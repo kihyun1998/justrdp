@@ -382,9 +382,14 @@ control response. Leaving one header out at a time, with `Rdg-Auth-Scheme: PAA` 
 | `Rdg-Client-Generation` | 0x3f | desktop |
 | all but `Rdg-Correlation-Id` | 0x4 | desktop |
 
-The value sent was a fresh GUID per connection, in braces, the same one as `RDG-Connection-Id`;
-whether another value passes was not tried. Why the gateway wants the header is unknown: its
-code and logs were not available. One gateway; justrdp has not been run against it, since it is
+The value sent was a fresh GUID per connection, in braces, the same one as `RDG-Connection-Id`.
+A value unlike it passes too (#669, 2026-11-30, two runs): with every header of the first row and
+`capsFlags` 0x3f, but `Rdg-Correlation-Id` a second fresh GUID, the relay reached the desktop. The
+two values were not captured on the wire; that they differ rests on the relay's request code. A
+second run paired the unlike id with the last row's request (no `User-Agent`,
+`Rdg-Client-Appbuild` or `Rdg-Client-Generation`, `capsFlags` 0x4), the shape justrdp sends:
+desktop too. So the gateway needs the header present, not equal to `RDG-Connection-Id`. Why the
+gateway wants the header is unknown: its code and logs were not available. One gateway; justrdp has not been run against it, since it is
 not reachable from here.
 
 **Still open after it**:
