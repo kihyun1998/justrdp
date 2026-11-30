@@ -70,9 +70,8 @@ places the sequence in a state machine.
   exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
-  `SendDataIndication` reads the same header but still clamps its length to what remains, as it did
-  before #668; whether the client's receive path should refuse instead is ADR-0009's question and
-  was left open. `encode_send_data_indication` shares `encode_send_data_request`'s writer, with its
+  `SendDataIndication` and `decode_connect_response` on the client's receive path hold their
+  lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer, with its
   16383-byte bound held by a `debug_assert` only. The vectors are 4.1.3, 4.1.10 and 4.1.11
   (`tests/spec_relay_vectors.rs`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
   annotation says `ELTONS-TEST2`; the test follows the bytes.

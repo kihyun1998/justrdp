@@ -199,7 +199,13 @@ pub fn decode_connect_response(body: &[u8]) -> Result<ConnectResponse, DecodeErr
     let called_connect_id = ber::read_integer(&mut cur)?;
     let domain_parameters = DomainParameters::decode(&mut cur)?;
     let user_data_len = ber::read_octet_string_tag(&mut cur)? as usize;
-    let user_data = cur.read_slice(user_data_len.min(cur.remaining()))?;
+    let user_data = cur.read_slice(user_data_len)?;
+    if cur.remaining() != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "ConnectResponse",
+            reason: "bytes after the user data",
+        });
+    }
     let conference = ConferenceCreateResponse::decode(user_data)?;
     Ok(ConnectResponse {
         result,
@@ -392,7 +398,13 @@ impl<'a> SendDataIndication<'a> {
             CHOICE_SEND_DATA_INDICATION,
             "SendDataIndication",
         )?;
-        let user_data = cur.read_slice(length.min(cur.remaining()))?;
+        let user_data = cur.read_slice(length)?;
+        if cur.remaining() != 0 {
+            return Err(DecodeError::InvalidField {
+                field: "SendDataIndication",
+                reason: "bytes after the user data",
+            });
+        }
         Ok(Self {
             initiator_id,
             channel_id,
@@ -514,9 +526,7 @@ mod tests {
         // integers -- but every one of them is `pub` over bytes an X.224 Data TPDU carried, and
         // `SendDataIndication` reads a PER length determinant that sizes the slice it hands to
         // the session loop, which is the reassembly-length shape the untrusted-decode invariant
-        // names. That clamp is load-bearing rather than defensive: replacing
-        // `read_slice(length.min(cur.remaining()))` with a direct `&body[..length]` turns this
-        // property red, which is how its discriminating power was checked.
+        // names.
         #[test]
         fn attach_user_confirm_decode_never_panics_on_arbitrary_input(
             body in proptest::collection::vec(any::<u8>(), 0..=512),
@@ -780,11 +790,23 @@ mod tests {
     }
 
     #[test]
-    fn a_send_data_indication_still_clamps_its_length() {
+    fn a_truncated_send_data_indication_is_a_decode_error() {
         let truncated = [0x68, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x02, 0xAA];
+        assert!(matches!(
+            SendDataIndication::decode(&truncated),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn a_send_data_indication_with_bytes_after_its_user_data_is_a_decode_error() {
+        let surplus = [0x68, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x01, 0xAA, 0xBB];
         assert_eq!(
-            SendDataIndication::decode(&truncated).map(|sdi| sdi.user_data),
-            Ok(&[0xAA][..])
+            SendDataIndication::decode(&surplus),
+            Err(DecodeError::InvalidField {
+                field: "SendDataIndication",
+                reason: "bytes after the user data",
+            })
         );
     }
 

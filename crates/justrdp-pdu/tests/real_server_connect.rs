@@ -69,6 +69,28 @@ fn the_two_fixtures_cannot_drift() {
 }
 
 #[test]
+fn a_real_response_whose_gcc_length_overruns_its_body_is_a_decode_error() {
+    let gcc_start = CONNECT_RESPONSE.len() - CONFERENCE_CREATE_RESPONSE.len();
+    assert_eq!(
+        usize::from(CONNECT_RESPONSE[gcc_start - 1]),
+        CONFERENCE_CREATE_RESPONSE.len()
+    );
+    let mut overrun = CONNECT_RESPONSE.to_vec();
+    overrun[gcc_start - 1] += 1;
+    assert!(matches!(
+        mcs::decode_connect_response(&overrun),
+        Err(justrdp_pdu::DecodeError::NotEnoughBytes { .. })
+    ));
+}
+
+#[test]
+fn a_real_response_with_bytes_after_its_gcc_data_is_a_decode_error() {
+    let mut surplus = CONNECT_RESPONSE.to_vec();
+    surplus.push(0);
+    assert!(mcs::decode_connect_response(&surplus).is_err());
+}
+
+#[test]
 fn every_truncation_of_a_real_response_is_an_error_not_a_panic() {
     // The no-panic properties in `mcs` and `gcc` feed the parsers random bytes, which almost
     // never get past the magic prefix -- measured, 200k of them reach 11.98% of `gcc.rs`. A real
