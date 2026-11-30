@@ -59,8 +59,17 @@ pub fn accept_for(key: &str) -> String {
 /// method on `/remoteDesktopGateway/`, accepting `*/*` and disallowing caching, with
 /// `RDG-Auth-Scheme: PAA` and no `Authorization`.
 /// `host` is the `Host` header's value, `key` the `Sec-WebSocket-Key`, and `connection_id` the
-/// GUID of `RDG-Connection-Id`, without braces.
-pub fn upgrade_request(host: &str, key: &str, connection_id: &str) -> Vec<u8> {
+/// GUID of `RDG-Connection-Id`, without braces. `correlation_id`, a GUID without braces, adds
+/// `RDG-Correlation-Id` (MS-TSGU 2.2.3.2.2) after `RDG-Connection-Id`.
+pub fn upgrade_request(
+    host: &str,
+    key: &str,
+    connection_id: &str,
+    correlation_id: Option<&str>,
+) -> Vec<u8> {
+    let correlation = correlation_id
+        .map(|id| format!("RDG-Correlation-Id: {{{id}}}\r\n"))
+        .unwrap_or_default();
     format!(
         "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
          Host: {host}\r\n\
@@ -72,6 +81,7 @@ pub fn upgrade_request(host: &str, key: &str, connection_id: &str) -> Vec<u8> {
          Sec-WebSocket-Version: 13\r\n\
          Sec-WebSocket-Key: {key}\r\n\
          RDG-Connection-Id: {{{connection_id}}}\r\n\
+         {correlation}\
          RDG-Auth-Scheme: PAA\r\n\
          \r\n"
     )
@@ -486,6 +496,7 @@ mod tests {
             "gw.example",
             "dGhlIHNhbXBsZSBub25jZQ==",
             "0f8fad5b-d9cb-469f-a165-70867728950e",
+            None,
         );
         assert_eq!(
             String::from_utf8(request).unwrap(),
@@ -499,6 +510,34 @@ mod tests {
              Sec-WebSocket-Version: 13\r\n\
              Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
              RDG-Connection-Id: {0f8fad5b-d9cb-469f-a165-70867728950e}\r\n\
+             RDG-Auth-Scheme: PAA\r\n\
+             \r\n"
+        );
+    }
+
+    /// A correlation id adds `RDG-Correlation-Id` in braces, after `RDG-Connection-Id`, and
+    /// changes nothing else.
+    #[test]
+    fn a_correlation_id_adds_its_header_after_the_connection_id() {
+        let request = upgrade_request(
+            "gw.example",
+            "dGhlIHNhbXBsZSBub25jZQ==",
+            "0f8fad5b-d9cb-469f-a165-70867728950e",
+            Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"),
+        );
+        assert_eq!(
+            String::from_utf8(request).unwrap(),
+            "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
+             Host: gw.example\r\n\
+             Accept: */*\r\n\
+             Cache-Control: no-cache\r\n\
+             Pragma: no-cache\r\n\
+             Connection: Upgrade\r\n\
+             Upgrade: websocket\r\n\
+             Sec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             RDG-Connection-Id: {0f8fad5b-d9cb-469f-a165-70867728950e}\r\n\
+             RDG-Correlation-Id: {f81d4fae-7dec-11d0-a765-00a0c91e6bf6}\r\n\
              RDG-Auth-Scheme: PAA\r\n\
              \r\n"
         );

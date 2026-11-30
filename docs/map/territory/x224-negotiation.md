@@ -68,7 +68,8 @@ deciding the exchange itself.
   sent (a first byte of 0x00 or 0xF4, or any 0x0D byte) are refused by `advertise::check`: the
   spec only advises against them, but FreeRDP's server fails a Connection Request carrying one.
   The same id is meant to reach RD Gateway and UDP transports (#23, #16). The RD Gateway
-  upgrade request does not carry it yet: it sends no `RDG-Correlation-Id`
+  upgrade request carries it as `RDG-Correlation-Id` when the host gives the gateway the same
+  bytes (#666), held to the same rule by `advertise::check_correlation_id`
   ([RD Gateway](rd-gateway.md)).
 
 - **A Disconnect Request TPDU ends the connect, in the negotiation and after it** (#631). X.224 13.5
@@ -103,7 +104,8 @@ deciding the exchange itself.
 
 - `justrdp-pdu/src/nego.rs` — `NegRequest`, `NegResponse`, `NegFailureCode`,
   `SecurityProtocol`, `CORRELATION_INFO_PRESENT` (#441)
-- `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441)
+- `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441), `check_correlation_id`,
+  which the RD Gateway transport shares (#666)
 - `justrdp-pdu/src/x224.rs` — `encode_connection_request`,
   `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631)
 - `justrdp/src/connect.rs` — `ConnectStateMachine`, `Stage`, `Action::StartTls`,

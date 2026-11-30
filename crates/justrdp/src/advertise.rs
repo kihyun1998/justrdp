@@ -305,13 +305,22 @@ pub fn check_persistent_bitmaps(
     Ok(())
 }
 
+/// Refuse a `correlationId` `[MS-RDPBCGR]` 2.2.1.1.2 rules out: a first byte of 0x00 or 0xF4,
+/// or a 0x0D byte anywhere. [`check`] holds [`ConnectConfig::correlation_id`] to it, and an
+/// RD Gateway transport holds the id it sends as `RDG-Correlation-Id` to it, since `[MS-TSGU]`
+/// 2.2.3.2.2 makes the two the same id.
+pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
+    if matches!(id[0], 0x00 | 0xF4) || id.contains(&0x0D) {
+        return Err(ConnectConfigError::CorrelationId(id));
+    }
+    Ok(())
+}
+
 /// Refuse the first advertisement in `config` the core cannot honour.
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
-    if let Some(id) = config.correlation_id
-        && (matches!(id[0], 0x00 | 0xF4) || id.contains(&0x0D))
-    {
-        return Err(ConnectConfigError::CorrelationId(id));
+    if let Some(id) = config.correlation_id {
+        check_correlation_id(id)?;
     }
     let early = config.core.early_capability_flags.bits() & !HONOURED_EARLY_CAPABILITY_FLAGS.bits();
     if early != 0 {

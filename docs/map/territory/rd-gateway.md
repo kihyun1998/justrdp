@@ -227,7 +227,34 @@ already holds. See `## Known holes / open` for the rest.
   scheme header is spelled as FreeRDP spells it; #613 records `mstsc.exe`'s as
   `Rdg-Auth-Scheme`, and header names compare without case. FreeRDP
   also sends `User-Agent: MS-RDGateway/1.0`, `RDG-Correlation-Id` and a `Content-Length`
-  (`http.c`, `http_request_write`). Whether a Windows gateway needs any of those is not measured.
+  (`http.c`, `http_request_write`). The Windows lab gateway accepts the request without them
+  (#613); one third-party gateway needs `RDG-Correlation-Id` (#666, under Reference behaviour).
+- **`RDG-Correlation-Id` is the host's** (#666, ADR-0016). `GatewayOptions::correlation_id` adds it
+  after `RDG-Connection-Id`; `None`, the default, leaves the request as it was. FreeRDP sets the
+  same header (`rdg.c`, `rdg_new`) from its own per-settings id, and writes its headers in
+  hash-table order (`http.c`, `http_request_write`), so no order is copied from it. The adapter
+  generates no id: `[MS-TSGU]` 2.2.3.2.2 makes the header, when present, the same id as the
+  Connection Request's `RDP_NEG_CORRELATION_INFO`, and `open_gateway` runs before the connect
+  config, so only the host holds both. Nothing checks that the two agree.
+- **The header's GUID is the 16 bytes in array order** (#666). `[MS-RDPBCGR]` 2.2.1.1.2 calls
+  `correlationId` an array of sixteen bytes and holds its *first* byte to the 0x00 / 0xF4 rule.
+  `[MS-RDPEUDP]` 2.2.2.8 carries the same id (it SHOULD equal 2.2.1.1.2's) as a `DTYP.GUID`
+  "transmitted in big-endian byte order" and holds its *most-significant* byte to the same rule, so
+  the first byte is the GUID's most significant. `[MS-TSGU]` 2.2.3.2.2 writes the header as the
+  curly-braced GUID string, which `[MS-DTYP]` 2.3.4.3 defines as RFC 4122 section 3's: the octets in
+  order. So `f8 1d 4f ae 7d ec 11 d0 a7 65 00 a0 c9 1e 6b f6` is
+  `{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}`, the same `guid_text` that writes `RDG-Connection-Id`.
+  The other reading, Windows' in-memory `GUID` with `Data1` to `Data3` little-endian (`[MS-DTYP]`
+  2.3.4.2), would reverse the first three groups; what `mstsc.exe` puts in each is not captured.
+  FreeRDP's client sends no `RDP_NEG_CORRELATION_INFO`, so it does not settle it either (`nego.c`
+  reads one in `nego_process_negotiation_request`, server side, and writes none). Pinned by
+  `the_correlation_header_names_the_bytes_the_connection_request_carries`.
+- **An id the Connection Request would refuse is refused before the gateway is dialed** (#666).
+  `open_gateway` holds it to `justrdp::advertise::check_correlation_id`, the rule
+  `advertise::check` applies to `ConnectConfig::correlation_id`, and fails in
+  `gateway-tcp-connect` with `GatewayFailureKind::CorrelationId` before any stage is announced:
+  the header is sent before the connect config is checked, so a later refusal would come after
+  the id reached the gateway.
 - **What the tunnel costs, measured** (#613, 2026-11-16, `--release`, 256 MiB in 16 KiB writes
   over an in-memory pipe on one thread, three runs, other work running on the host): the bare
   pipe moved 21,990 to 22,380 MiB/s, a `GatewayStream` read 5,360 to 5,680 MiB/s and wrote
@@ -252,7 +279,7 @@ already holds. See `## Known holes / open` for the rest.
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `accept_consent`, `decline_consent`
-- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`,
+- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `GatewayClosed`, `GatewayOptions`,
   `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`, `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/websocket.rs` — `upgrade_request`, `parse_upgrade_response`, `accept_for`,
@@ -266,8 +293,9 @@ already holds. See `## Known holes / open` for the rest.
 - Stage strings: `gateway-tcp-connect`, `gateway-tls-handshake`, `gateway-websocket-upgrade`,
   `gateway-handshake`, `gateway-tunnel-create`, `gateway-tunnel-auth`, `gateway-channel-create`,
   `gateway-channel-open`
-- Spec sections cited inline: `[MS-TSGU]` 2.2.5.3, 2.2.6, 2.2.10, 3.3.5.1, 3.3.5.3.2, 3.7.3,
-  3.7.5.2 to 3.7.5.4;
+- `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
+- Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.5.3, 2.2.6, 2.2.10, 3.3.5.1, 3.3.5.3.2,
+  3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
   RFC 6455 1.3, 4.1, 5.1 to 5.5
 
 ## Reference behaviour
@@ -339,6 +367,26 @@ with `fieldsPresent` 0x13 (tunnel id, caps, consent message), and the message as
 UTF-16LE with a terminating NUL, the length counting the NUL. The test accepted it and the
 connect reached session-active.
 
+**A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
+measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on
+2026-11-10 and 2026-11-30). Without the header it resets the connection before the first
+control response. Leaving one header out at a time, with `Rdg-Auth-Scheme: PAA` always sent:
+
+| Left out | `capsFlags` | Result |
+|---|---|---|
+| nothing | 0x3f | desktop |
+| `User-Agent`, `Rdg-Correlation-Id`, `Rdg-Client-Appbuild`, `Rdg-Client-Generation` | 0x4 | reset before the first control response |
+| `User-Agent` | 0x3f | desktop |
+| `Rdg-Correlation-Id` | 0x3f | reset before the first control response |
+| `Rdg-Client-Appbuild` | 0x3f | desktop |
+| `Rdg-Client-Generation` | 0x3f | desktop |
+| all but `Rdg-Correlation-Id` | 0x4 | desktop |
+
+The value sent was a fresh GUID per connection, in braces, the same one as `RDG-Connection-Id`;
+whether another value passes was not tried. Why the gateway wants the header is unknown: its
+code and logs were not available. One gateway; justrdp has not been run against it, since it is
+not reachable from here.
+
 **Still open after it**:
 
 - what the gateway sends when the target ends the connection: a close packet and its status, or
@@ -381,7 +429,9 @@ connect reached session-active.
   `TrustPolicy` now serve two handshakes, the gateway's and the target's.
 - [Adapter drive loop](adapter-drive-loop.md) — `connect_inner` is generic over the wire it
   dials, and `SessionStream` has two variants for a session inside a tunnel.
-- [X.224 negotiation](x224-negotiation.md) — the first bytes inside the tunnel.
+- [X.224 negotiation](x224-negotiation.md) — the first bytes inside the tunnel, and the correlation
+  id: `advertise::check_correlation_id` refuses the same ids for the Connection Request and for
+  `RDG-Correlation-Id`, so a change to that rule moves both (#666).
 - [NLA / CredSSP authentication](nla-credssp.md) — runs over `TlsStream<GatewayStream>`.
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
   `SessionStream`; keep-alives are answered only while they read.
@@ -414,10 +464,10 @@ connect reached session-active.
 - **Only the real-gateway test runs a whole connect after an accepted consent message.** The
   stand-in gateway of the adapter's unit tests sends one and opens the tunnel; `relay_gateway`,
   which the loopback connect runs through, sends none.
-- **`RDG-Correlation-Id` is not sent.** `[MS-TSGU]` 2.2.3.2.2 makes it optional, and equal to
-  the Connection Request's `RDP_NEG_CORRELATION_INFO` when present. `open_gateway` runs before
-  the connect config exists, so it does not know that id
-  ([X.224 negotiation](x224-negotiation.md)).
+- **`RDG-Correlation-Id` is sent only when the host gives an id, and no run has carried it.**
+  The third-party gateway that needs it is not reachable, and the Windows lab gateway accepts the
+  request without it. Which byte order `mstsc.exe` uses is derived from the specifications, not
+  captured ([X.224 negotiation](x224-negotiation.md)).
 - **The client's keep-alive timer is not run**, so a gateway that expects the client to
   originate keep-alives would see none.
 - **`JUSTRDP_GATEWAY_CAPTURE_FILE` has no test of its own**: it calls the same `append_capture`

@@ -12,6 +12,8 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+use justrdp::ConnectConfigError;
+use justrdp::advertise::check_correlation_id;
 use justrdp::gateway::{
     GatewayAction, GatewayChannel, GatewayConfig, GatewayConfigError, GatewayErrorKind,
     GatewayStateMachine, MAX_DATA_LEN, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN, STAGE_HANDSHAKE,
@@ -60,6 +62,19 @@ pub struct GatewayOptions {
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
+    /// The connection's correlation id, sent as `RDG-Correlation-Id` (`[MS-TSGU]` 2.2.3.2.2).
+    /// `None`, the default, sends no such header.
+    ///
+    /// 2.2.3.2.2 makes it the same id as the Connection Request's `RDP_NEG_CORRELATION_INFO`,
+    /// so a host that sets it gives [`justrdp::ConnectConfig::correlation_id`] the same bytes;
+    /// nothing checks that the two agree. The header writes the 16 bytes as a GUID in array
+    /// order: `[0xf8, 0x1d, 0x4f, 0xae, 0x7d, 0xec, 0x11, 0xd0, 0xa7, 0x65, 0x00, 0xa0, 0xc9,
+    /// 0x1e, 0x6b, 0xf6]` is `{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}`, the big-endian GUID
+    /// `[MS-RDPEUDP]` 2.2.2.8 sends for the same id.
+    ///
+    /// An id [`justrdp::advertise::check_correlation_id`] refuses fails [`open_gateway`] with
+    /// [`GatewayFailureKind::CorrelationId`] before anything is dialed.
+    pub correlation_id: Option<[u8; 16]>,
 }
 
 /// Why the tunnel to the target did not open, and the stage it failed in.
@@ -77,6 +92,9 @@ pub struct GatewayFailure {
 pub enum GatewayFailureKind {
     /// The config cannot be sent; nothing was dialed.
     Config(GatewayConfigError),
+    /// [`GatewayOptions::correlation_id`] is an id the Connection Request would refuse;
+    /// nothing was dialed.
+    CorrelationId(ConnectConfigError),
     /// A socket-level error, including the gateway ending the connection.
     Io(io::Error),
     /// The stage exceeded its timeout.
@@ -109,6 +127,7 @@ impl std::fmt::Display for GatewayFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GatewayFailureKind::Config(e) => write!(f, "{e}"),
+            GatewayFailureKind::CorrelationId(e) => write!(f, "{e}"),
             GatewayFailureKind::Io(e) => write!(f, "i/o error: {e}"),
             GatewayFailureKind::Timeout => f.write_str("timed out"),
             GatewayFailureKind::Tls { reason } => write!(f, "TLS handshake failed: {reason}"),
@@ -549,6 +568,12 @@ pub async fn open_gateway(
         stage: STAGE_TCP_CONNECT,
         kind: GatewayFailureKind::Config(e),
     })?;
+    if let Some(id) = options.correlation_id {
+        check_correlation_id(id).map_err(|e| GatewayFailure {
+            stage: STAGE_TCP_CONNECT,
+            kind: GatewayFailureKind::CorrelationId(e),
+        })?;
+    }
 
     on_stage(STAGE_TCP_CONNECT);
     tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
@@ -584,6 +609,7 @@ pub async fn open_gateway(
     open_over(
         tls,
         &host_header(&gateway),
+        options.correlation_id,
         machine,
         on_stage,
         on_consent,
@@ -667,11 +693,13 @@ fn guid_text(bytes: [u8; 16]) -> String {
 }
 
 /// The WebSocket upgrade and the MS-TSGU sequence over `io`, which already reaches the gateway.
-/// `host_header` is the `Host` header's value; `stage_timeout` bounds each stage on its own, and
-/// not the host's answer to a consent message.
+/// `host_header` is the `Host` header's value, and `correlation_id` the id of
+/// `RDG-Correlation-Id`, if any; `stage_timeout` bounds each stage on its own, and not the
+/// host's answer to a consent message.
 async fn open_over<S>(
     mut io: S,
     host_header: &str,
+    correlation_id: Option<[u8; 16]>,
     mut machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
     mut on_consent: impl AsyncFnMut(&str) -> bool,
@@ -696,7 +724,13 @@ where
             )))
         })?;
     let key = websocket::base64(&nonce);
-    let request = websocket::upgrade_request(host_header, &key, &guid_text(connection_id));
+    let correlation_id = correlation_id.map(guid_text);
+    let request = websocket::upgrade_request(
+        host_header,
+        &key,
+        &guid_text(connection_id),
+        correlation_id.as_deref(),
+    );
     let expected_accept = websocket::accept_for(&key);
 
     let mut response = Vec::new();
@@ -990,14 +1024,17 @@ pub(crate) mod tests {
         Packet::Data(data).encode().unwrap()
     }
 
-    fn machine(cookie: &str) -> GatewayStateMachine {
-        GatewayStateMachine::new(GatewayConfig {
+    fn config(cookie: &str) -> GatewayConfig {
+        GatewayConfig {
             paa_cookie: PaaCookie::from_token(cookie),
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
-        })
-        .unwrap()
+        }
+    }
+
+    fn machine(cookie: &str) -> GatewayStateMachine {
+        GatewayStateMachine::new(config(cookie)).unwrap()
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1027,6 +1064,7 @@ pub(crate) mod tests {
         let stream = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             never_asked,
@@ -1082,6 +1120,7 @@ pub(crate) mod tests {
         let mut stream = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |stage| stages.push(stage.to_string()),
             never_asked,
@@ -1160,6 +1199,132 @@ pub(crate) mod tests {
         assert_eq!(&received, b"from-the-target");
     }
 
+    /// `[MS-DTYP]` 2.3.4.3's example GUID, `{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}` (RFC 4122
+    /// section 3), as the 16 bytes `[MS-RDPEUDP]` 2.2.2.8 sends for it: big-endian, in text order.
+    pub(crate) const SPEC_GUID: [u8; 16] = [
+        0xF8, 0x1D, 0x4F, 0xAE, 0x7D, 0xEC, 0x11, 0xD0, 0xA7, 0x65, 0x00, 0xA0, 0xC9, 0x1E, 0x6B,
+        0xF6,
+    ];
+
+    /// #666: the header's GUID and the Connection Request's `correlationId` are the same 16
+    /// bytes in the same order, so a host that gives both the same id sends one id.
+    #[test]
+    fn the_correlation_header_names_the_bytes_the_connection_request_carries() {
+        assert_eq!(guid_text(SPEC_GUID), "f81d4fae-7dec-11d0-a765-00a0c91e6bf6");
+        let request = justrdp_pdu::nego::NegRequest {
+            correlation_id: Some(SPEC_GUID),
+            ..justrdp_pdu::nego::NegRequest::new(justrdp_pdu::nego::SecurityProtocol::SSL)
+        }
+        .encode();
+        // RDP_NEG_REQ (8 bytes), then type 0x06, flags 0, length 36, correlationId.
+        assert_eq!(request[8..12], [0x06, 0x00, 0x24, 0x00]);
+        assert_eq!(request[12..28], SPEC_GUID);
+    }
+
+    /// #666: a correlation id rides the upgrade request as `RDG-Correlation-Id`, once, and the
+    /// tunnel opens as without it; without one the request carries no such header. The cookie
+    /// reaches the tunnel create and no header.
+    #[tokio::test]
+    async fn a_correlation_id_rides_the_upgrade_request_and_the_cookie_does_not() {
+        let cookie = "paa-cookie-666";
+        for correlation_id in [Some(SPEC_GUID), None] {
+            let (client, mut gateway) = pipe();
+            let serve = tokio::spawn(async move {
+                let request = gateway.upgrade().await;
+                let requests = gateway.open_channel().await;
+                (request, requests)
+            });
+            open_over(
+                client,
+                "gw.example",
+                correlation_id,
+                machine(cookie),
+                |_| {},
+                never_asked,
+                TIMEOUT,
+            )
+            .await
+            .unwrap();
+            let (request, requests) = serve.await.unwrap();
+
+            let header = "RDG-Correlation-Id: {f81d4fae-7dec-11d0-a765-00a0c91e6bf6}\r\n";
+            let expected = usize::from(correlation_id.is_some());
+            assert_eq!(request.matches(header).count(), expected, "{request}");
+            assert_eq!(
+                request.to_ascii_lowercase().matches("correlation").count(),
+                expected,
+                "{request}"
+            );
+            assert!(
+                request.ends_with("RDG-Auth-Scheme: PAA\r\n\r\n"),
+                "{request}"
+            );
+            assert!(!request.contains(cookie), "{request}");
+            let utf16: Vec<u8> = cookie.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert!(requests[1].windows(utf16.len()).any(|w| w == utf16));
+        }
+    }
+
+    /// #666: an id `[MS-RDPBCGR]` 2.2.1.1.2 rules out is refused as the Connection Request
+    /// refuses it, before the gateway is dialed and before any stage is entered.
+    #[tokio::test]
+    async fn a_correlation_id_the_connection_request_refuses_is_refused_before_dialing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut ruled_out = Vec::new();
+        for first in [0x00, 0xF4] {
+            let mut id = SPEC_GUID;
+            id[0] = first;
+            ruled_out.push(id);
+        }
+        for at in [0, 7, 15] {
+            let mut id = SPEC_GUID;
+            id[at] = 0x0D;
+            ruled_out.push(id);
+        }
+        for id in ruled_out {
+            let mut stages = Vec::new();
+            let failure = open_gateway(
+                ServerAddr::new(addr.ip().to_string(), addr.port()),
+                config("tok"),
+                |stage| stages.push(stage.to_string()),
+                never_asked,
+                GatewayOptions {
+                    correlation_id: Some(id),
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.stage, STAGE_TCP_CONNECT, "{id:02x?}");
+            assert!(
+                matches!(
+                    &failure.kind,
+                    GatewayFailureKind::CorrelationId(ConnectConfigError::CorrelationId(refused))
+                        if *refused == id
+                ),
+                "{id:02x?}: {failure}"
+            );
+            assert!(stages.is_empty(), "{stages:?}");
+        }
+        let dialed = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+        assert!(dialed.is_err(), "nothing was dialed");
+
+        let failure = tokio::spawn(open_gateway(
+            ServerAddr::new(addr.ip().to_string(), addr.port()),
+            config("tok"),
+            |_| {},
+            never_asked,
+            GatewayOptions {
+                correlation_id: Some(SPEC_GUID),
+                ..GatewayOptions::default()
+            },
+        ));
+        drop(within(listener.accept()).await.unwrap());
+        let failure = within(failure).await.unwrap().unwrap_err();
+        assert_eq!(failure.stage, STAGE_TLS_HANDSHAKE, "{failure}");
+    }
+
     /// Frames that arrive in the same read as the 101 response belong to the WebSocket stream.
     #[tokio::test]
     async fn a_packet_in_the_same_read_as_the_101_response_is_acted_on() {
@@ -1193,6 +1358,7 @@ pub(crate) mod tests {
         open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             never_asked,
@@ -1384,6 +1550,7 @@ pub(crate) mod tests {
         let mut stream = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             never_asked,
@@ -1511,6 +1678,7 @@ pub(crate) mod tests {
         open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |stage| stages.push(stage.to_string()),
             never_asked,
@@ -1564,6 +1732,7 @@ pub(crate) mod tests {
         let stream = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |stage| stages.push(stage.to_string()),
             async |message: &str| {
@@ -1617,6 +1786,7 @@ pub(crate) mod tests {
         let failure = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |stage| stages.push(stage.to_string()),
             async |_: &str| {
@@ -1677,6 +1847,7 @@ pub(crate) mod tests {
         open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             async |message: &str| {
@@ -1725,6 +1896,7 @@ pub(crate) mod tests {
         let failure = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             async |_: &str| {
@@ -1862,6 +2034,7 @@ pub(crate) mod tests {
         let failure = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |stage| stages.push(stage.to_string()),
             never_asked,
@@ -1924,6 +2097,7 @@ pub(crate) mod tests {
         let failure = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             never_asked,
@@ -2055,6 +2229,7 @@ pub(crate) mod tests {
         let failure = open_over(
             client,
             "gw.example",
+            None,
             machine("tok"),
             |_| {},
             never_asked,
@@ -2231,6 +2406,7 @@ pub(crate) mod tests {
         let mut stream = open_over(
             client,
             "gw.example",
+            None,
             machine(COOKIE),
             |_| {},
             never_asked,

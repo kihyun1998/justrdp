@@ -3084,6 +3084,56 @@ mod tests {
         addr
     }
 
+    /// #666: the correlation id given to `open_gateway` reaches the upgrade request it sends
+    /// over TLS, and none is sent without one. The cookie is in no header.
+    #[tokio::test]
+    async fn open_gateway_sends_the_hosts_correlation_id_in_the_upgrade_request() {
+        use crate::gateway::tests::{SPEC_GUID, StandIn};
+
+        for correlation_id in [Some(SPEC_GUID), None] {
+            let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(server_config(
+                ck.cert.der().clone(),
+                ck.signing_key.serialize_der(),
+            )));
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let gateway = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(sock).await.unwrap();
+                StandIn::new(tls).read_request().await
+            });
+            let failure = open_gateway(
+                addr,
+                justrdp::gateway::GatewayConfig {
+                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666"),
+                    ..gateway_config(addr)
+                },
+                |_| {},
+                async |_: &str| false,
+                GatewayOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    correlation_id,
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.stage, STAGE_WEBSOCKET_UPGRADE, "{failure}");
+            let request = gateway.await.unwrap();
+
+            let header = "RDG-Correlation-Id: {f81d4fae-7dec-11d0-a765-00a0c91e6bf6}\r\n";
+            let expected = usize::from(correlation_id.is_some());
+            assert_eq!(request.matches(header).count(), expected, "{request}");
+            assert_eq!(
+                request.to_ascii_lowercase().matches("correlation").count(),
+                expected,
+                "{request}"
+            );
+            assert!(!request.contains("paa-cookie-666"), "{request}");
+        }
+    }
+
     fn gateway_config(target: SocketAddr) -> justrdp::gateway::GatewayConfig {
         justrdp::gateway::GatewayConfig {
             paa_cookie: justrdp::gateway::PaaCookie::from_token("tok"),
