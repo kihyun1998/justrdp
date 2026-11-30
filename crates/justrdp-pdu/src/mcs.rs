@@ -1,6 +1,8 @@
 //! T.125 MCS PDUs: the BER-encoded Connect-Initial / Connect-Response pair
 //! carrying the GCC conference payloads ([`crate::gcc`]), and the ALIGNED-PER domain PDUs that
-//! follow them — Erect Domain, Attach User, and Channel Join.
+//! follow them — Erect Domain, Attach User, Channel Join and Send Data. The core encodes what a
+//! client sends and decodes what a server sends; a relay host decodes the Connect-Initial and the
+//! Send Data Request and encodes the Send Data Indication (ADR-0021).
 //!
 //! All of these ride inside an X.224 Data TPDU ([`crate::x224::encode_data`]) inside a TPKT
 //! frame. This module produces and consumes the MCS payload only.
@@ -9,7 +11,10 @@
 
 use crate::cursor::ReadCursor;
 use crate::error::DecodeError;
-use crate::gcc::{ClientGccBlocks, ConferenceCreateResponse, encode_conference_create_request};
+use crate::gcc::{
+    ClientGccBlocks, ConferenceCreateResponse, decode_conference_create_request,
+    encode_conference_create_request,
+};
 use crate::{ber, per};
 
 /// `[APPLICATION 101]` — Connect-Initial.
@@ -33,8 +38,8 @@ const CHOICE_CHANNEL_JOIN_CONFIRM: u8 = 15;
 const CHOICE_SEND_DATA_REQUEST: u8 = 25;
 const CHOICE_SEND_DATA_INDICATION: u8 = 26;
 
-/// The `dataPriority` (high) + `segmentation` (begin|end) byte every RDP client sends on a Send
-/// Data Request — a fixed protocol value.
+/// The `dataPriority` (high) + `segmentation` (begin|end) byte of a Send Data Request and a Send
+/// Data Indication (MS-RDPBCGR 4.1.10, 4.1.11) — a fixed protocol value.
 const SEND_DATA_PRIORITY_AND_SEGMENTATION: u8 = 0x70;
 
 /// T.125 DomainParameters. The three parameter sets in the Connect-Initial are fixed
@@ -148,6 +153,31 @@ pub fn encode_connect_initial(blocks: &ClientGccBlocks) -> Vec<u8> {
     out
 }
 
+/// Decode an MCS Connect-Initial from its BER body (the X.224 Data TPDU payload) and return the
+/// client's GCC blocks: a relay host reads it from the client it serves (ADR-0021). The
+/// `[APPLICATION 101]` length must cover the body exactly. The domain selectors, the upward flag
+/// and the three parameter sets are read and not kept, the inverse of [`encode_connect_initial`],
+/// which writes fixed values for them.
+pub fn decode_connect_initial(body: &[u8]) -> Result<ClientGccBlocks, DecodeError> {
+    let mut outer = ReadCursor::new(body, "mcs connect initial");
+    let length = usize::from(ber::read_application_tag(&mut outer, TAG_CONNECT_INITIAL)?);
+    let fields = outer.read_slice(length)?;
+    if outer.remaining() != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "mcs.connect_initial",
+            reason: "bytes after the Connect-Initial",
+        });
+    }
+    let mut cur = ReadCursor::new(fields, "mcs connect initial");
+    let _calling_domain_selector = ber::read_octet_string(&mut cur)?;
+    let _called_domain_selector = ber::read_octet_string(&mut cur)?;
+    let _upward_flag = ber::read_bool(&mut cur)?;
+    let _target_parameters = DomainParameters::decode(&mut cur)?;
+    let _minimum_parameters = DomainParameters::decode(&mut cur)?;
+    let _maximum_parameters = DomainParameters::decode(&mut cur)?;
+    decode_conference_create_request(ber::read_octet_string(&mut cur)?)
+}
+
 /// A decoded MCS Connect-Response.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectResponse {
@@ -248,16 +278,97 @@ pub fn encode_channel_join_request(initiator_id: u16, channel_id: u16) -> Vec<u8
 /// bytes — far above any connect-time payload; larger PDUs need MCS segmentation (a later
 /// slice, if ever needed).
 pub fn encode_send_data_request(initiator_id: u16, channel_id: u16, user_data: &[u8]) -> Vec<u8> {
+    encode_send_data(
+        CHOICE_SEND_DATA_REQUEST,
+        initiator_id,
+        channel_id,
+        user_data,
+    )
+}
+
+/// Encode a Send Data Indication: `user_data` from `initiator_id` on `channel_id`, the
+/// server-to-client channel data a relay host writes to the client it serves (ADR-0021). The PER
+/// length determinant caps `user_data` at 16383 bytes, as for [`encode_send_data_request`].
+///
+/// # Panics
+///
+/// If `initiator_id` is below 1001, the T.125 UserId floor.
+pub fn encode_send_data_indication(
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: &[u8],
+) -> Vec<u8> {
+    encode_send_data(
+        CHOICE_SEND_DATA_INDICATION,
+        initiator_id,
+        channel_id,
+        user_data,
+    )
+}
+
+fn encode_send_data(choice: u8, initiator_id: u16, channel_id: u16, user_data: &[u8]) -> Vec<u8> {
     debug_assert!(user_data.len() <= 0x3FFF, "PER length determinant overflow");
     let mut out = Vec::with_capacity(8 + user_data.len());
-    per::write_choice(&mut out, CHOICE_SEND_DATA_REQUEST << 2);
+    per::write_choice(&mut out, choice << 2);
     per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE)
-        .expect("initiator is a server-assigned UserId >= 1001");
+        .expect("initiator is a T.125 UserId >= 1001");
     per::write_u16(&mut out, channel_id, 0).expect("base 0 cannot underflow");
     out.push(SEND_DATA_PRIORITY_AND_SEGMENTATION);
     per::write_length(&mut out, user_data.len() as u16);
     out.extend_from_slice(user_data);
     out
+}
+
+/// A decoded Send Data Request — client-to-server channel data, as a relay host reads it from the
+/// client it serves (ADR-0021). The PER length must cover the user data exactly. Borrows the user
+/// data from the input frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendDataRequest<'a> {
+    /// The sending user channel ID.
+    pub initiator_id: u16,
+    /// The MCS channel the data was sent on.
+    pub channel_id: u16,
+    /// The carried payload (e.g. a security header + Client Info PDU).
+    pub user_data: &'a [u8],
+}
+
+impl<'a> SendDataRequest<'a> {
+    /// Decode from the MCS payload of an X.224 Data TPDU.
+    pub fn decode(body: &'a [u8]) -> Result<Self, DecodeError> {
+        let (initiator_id, channel_id, length, mut cur) = read_send_data_header(
+            body,
+            "send data request",
+            CHOICE_SEND_DATA_REQUEST,
+            "SendDataRequest",
+        )?;
+        let user_data = cur.read_slice(length)?;
+        if cur.remaining() != 0 {
+            return Err(DecodeError::InvalidField {
+                field: "SendDataRequest",
+                reason: "bytes after the user data",
+            });
+        }
+        Ok(Self {
+            initiator_id,
+            channel_id,
+            user_data,
+        })
+    }
+}
+
+fn read_send_data_header<'a>(
+    body: &'a [u8],
+    context: &'static str,
+    choice: u8,
+    name: &'static str,
+) -> Result<(u16, u16, usize, ReadCursor<'a>), DecodeError> {
+    let mut cur = ReadCursor::new(body, context);
+    read_domain_choice(&mut cur, choice, name)?;
+    let initiator_id = per::read_u16(&mut cur, USER_CHANNEL_BASE)?;
+    let channel_id = per::read_u16(&mut cur, 0)?;
+    let _priority_and_segmentation = cur.read_u8()?;
+    let length = usize::from(per::read_length(&mut cur)?);
+    Ok((initiator_id, channel_id, length, cur))
 }
 
 /// A decoded Send Data Indication — server-to-client channel data (licensing PDUs, Share Data,
@@ -275,12 +386,12 @@ pub struct SendDataIndication<'a> {
 impl<'a> SendDataIndication<'a> {
     /// Decode from the MCS payload of an X.224 Data TPDU.
     pub fn decode(body: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut cur = ReadCursor::new(body, "send data indication");
-        read_domain_choice(&mut cur, CHOICE_SEND_DATA_INDICATION, "SendDataIndication")?;
-        let initiator_id = per::read_u16(&mut cur, USER_CHANNEL_BASE)?;
-        let channel_id = per::read_u16(&mut cur, 0)?;
-        cur.read_u8()?; // dataPriority + segmentation
-        let length = per::read_length(&mut cur)? as usize;
+        let (initiator_id, channel_id, length, mut cur) = read_send_data_header(
+            body,
+            "send data indication",
+            CHOICE_SEND_DATA_INDICATION,
+            "SendDataIndication",
+        )?;
         let user_data = cur.read_slice(length.min(cur.remaining()))?;
         Ok(Self {
             initiator_id,
@@ -421,6 +532,46 @@ mod tests {
         }
 
         #[test]
+        fn decode_connect_initial_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = decode_connect_initial(&body);
+        }
+
+        #[test]
+        fn connect_initial_round_trips(blocks in crate::gcc::arb_client_gcc_blocks()) {
+            prop_assert_eq!(
+                decode_connect_initial(&encode_connect_initial(&blocks)),
+                Ok(blocks)
+            );
+        }
+
+        #[test]
+        fn send_data_round_trips(
+            initiator_id in USER_CHANNEL_BASE..=u16::MAX,
+            channel_id in any::<u16>(),
+            user_data in proptest::collection::vec(any::<u8>(), 0..=1024),
+        ) {
+            let request = encode_send_data_request(initiator_id, channel_id, &user_data);
+            prop_assert_eq!(
+                SendDataRequest::decode(&request),
+                Ok(SendDataRequest { initiator_id, channel_id, user_data: &user_data })
+            );
+            let indication = encode_send_data_indication(initiator_id, channel_id, &user_data);
+            prop_assert_eq!(
+                SendDataIndication::decode(&indication),
+                Ok(SendDataIndication { initiator_id, channel_id, user_data: &user_data })
+            );
+        }
+
+        #[test]
+        fn send_data_request_decode_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = SendDataRequest::decode(&body);
+        }
+
+        #[test]
         fn channel_join_confirm_decode_never_panics_on_arbitrary_input(
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
@@ -549,6 +700,134 @@ mod tests {
         // An AttachUserConfirm fed to the ChannelJoinConfirm decoder must fail on the choice.
         let err = ChannelJoinConfirm::decode(&[0x2E, 0x00, 0x00, 0x06]).unwrap_err();
         assert!(matches!(err, DecodeError::InvalidField { .. }));
+    }
+
+    fn client_blocks() -> ClientGccBlocks {
+        ClientGccBlocks {
+            core: crate::gcc::ClientCoreData::default(),
+            security: crate::gcc::ClientSecurityData::default(),
+            network: crate::gcc::ClientNetworkData {
+                channels: vec![crate::gcc::ChannelDef::new("cliprdr", 0x8000_0000).unwrap()],
+            },
+        }
+    }
+
+    #[test]
+    fn decode_connect_initial_reads_what_the_encoder_writes() {
+        let blocks = client_blocks();
+        assert_eq!(
+            decode_connect_initial(&encode_connect_initial(&blocks)),
+            Ok(blocks)
+        );
+    }
+
+    #[test]
+    fn a_truncated_connect_initial_is_a_decode_error() {
+        let body = encode_connect_initial(&client_blocks());
+        for len in 0..body.len() {
+            assert!(
+                decode_connect_initial(&body[..len]).is_err(),
+                "a {len}-byte prefix decoded"
+            );
+        }
+    }
+
+    #[test]
+    fn a_connect_response_is_not_a_connect_initial() {
+        let mut body = encode_connect_initial(&client_blocks());
+        body[1] = TAG_CONNECT_RESPONSE;
+        assert_eq!(
+            decode_connect_initial(&body),
+            Err(DecodeError::InvalidField {
+                field: "ber.application_tag",
+                reason: "unexpected APPLICATION tag number",
+            })
+        );
+    }
+
+    #[test]
+    fn send_data_request_decode_reads_initiator_channel_and_user_data() {
+        let body = [0x64, 0x00, 0x06, 0x03, 0xEB, 0x70, 0x02, 0xAA, 0xBB];
+        assert_eq!(
+            SendDataRequest::decode(&body),
+            Ok(SendDataRequest {
+                initiator_id: 1007,
+                channel_id: 1003,
+                user_data: &[0xAA, 0xBB],
+            })
+        );
+        assert_eq!(
+            SendDataRequest::decode(&encode_send_data_request(1007, 1003, &[0xAA, 0xBB])),
+            SendDataRequest::decode(&body)
+        );
+    }
+
+    #[test]
+    fn a_send_data_request_whose_length_disagrees_with_its_user_data_is_a_decode_error() {
+        let truncated = [0x64, 0x00, 0x06, 0x03, 0xEB, 0x70, 0x02, 0xAA];
+        assert!(matches!(
+            SendDataRequest::decode(&truncated),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+        let overlong = [0x64, 0x00, 0x06, 0x03, 0xEB, 0x70, 0x01, 0xAA, 0xBB];
+        assert_eq!(
+            SendDataRequest::decode(&overlong),
+            Err(DecodeError::InvalidField {
+                field: "SendDataRequest",
+                reason: "bytes after the user data",
+            })
+        );
+    }
+
+    #[test]
+    fn a_send_data_indication_still_clamps_its_length() {
+        let truncated = [0x68, 0x00, 0x01, 0x03, 0xEB, 0x70, 0x02, 0xAA];
+        assert_eq!(
+            SendDataIndication::decode(&truncated).map(|sdi| sdi.user_data),
+            Ok(&[0xAA][..])
+        );
+    }
+
+    #[test]
+    fn a_connect_initial_whose_length_disagrees_with_its_body_is_a_decode_error() {
+        let good = encode_connect_initial(&client_blocks());
+        assert_eq!(&good[..3], &[0x7F, 0x65, 0x82]);
+        let mut overlong = good.clone();
+        overlong[3..5].copy_from_slice(&[0xFF, 0xFF]);
+        assert!(matches!(
+            decode_connect_initial(&overlong),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+        let mut trailing = good.clone();
+        trailing.push(0x00);
+        assert_eq!(
+            decode_connect_initial(&trailing),
+            Err(DecodeError::InvalidField {
+                field: "mcs.connect_initial",
+                reason: "bytes after the Connect-Initial",
+            })
+        );
+    }
+
+    #[test]
+    fn send_data_request_and_indication_refuse_each_other() {
+        let request = encode_send_data_request(1007, 1003, &[0xAA]);
+        let indication = encode_send_data_indication(1002, 1003, &[0xAA]);
+        assert_eq!(indication[0], CHOICE_SEND_DATA_INDICATION << 2);
+        assert!(matches!(
+            SendDataIndication::decode(&request),
+            Err(DecodeError::InvalidField {
+                field: "SendDataIndication",
+                ..
+            })
+        ));
+        assert!(matches!(
+            SendDataRequest::decode(&indication),
+            Err(DecodeError::InvalidField {
+                field: "SendDataRequest",
+                ..
+            })
+        ));
     }
 
     #[test]

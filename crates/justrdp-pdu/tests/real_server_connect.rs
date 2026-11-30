@@ -15,8 +15,9 @@
 //!   proves values against `ironrdp`; this proves the real thing parses.
 //!
 //! These are the only server-to-client connect bytes in the repo that no encoder of ours
-//! produced. Every encoder in `justrdp-pdu` writes client-to-server, because justrdp is a
-//! client — so a round-trip test structurally cannot reach these decoders, and this file plus
+//! produced. `justrdp-pdu` encodes no server PDU these fixtures hold (its only server-direction
+//! encoders are the Connection Confirm and the Send Data Indication a relay host writes,
+//! ADR-0021) — so a round-trip test structurally cannot reach these decoders, and this file plus
 //! the no-panic properties are what stands in for it.
 
 use justrdp_pdu::{gcc, mcs, tpkt, x224};

@@ -25,6 +25,10 @@ here, long before any graphics capability is negotiated.
   [capability exchange](capability-exchange-activation.md) (#357), which also covers channel
   options and the colour-depth fields (#590).
 
+- [ADR-0021](../../adr/0021-a-relay-host-reads-what-a-client-sends.md) — the Connect-Initial and
+  Send Data Request decoded and the Send Data Indication encoded, in `justrdp-pdu` for a relay
+  host, which is not a server role.
+
 Adjacent but not governing: [ADR-0001](../../adr/0001-sans-io-state-machine-core.md)
 places the sequence in a state machine.
 
@@ -53,6 +57,25 @@ places the sequence in a state machine.
   not test for one, since that stage reads a Connection Confirm. The host gets the raw T.125
   reason, not a `DisconnectClass`: `classify_ultimatum` reads reason 3 as a user logoff, which
   does not describe a server refusing a connect.
+- **A relay host reads the client's Connect-Initial and Send Data Requests and writes Send Data
+  Indications** (#668, ADR-0021). `decode_connect_initial` reads the domain selectors, the upward
+  flag and the three parameter sets without keeping them, the inverse of `encode_connect_initial`,
+  and hands the user data to `gcc::decode_conference_create_request`, which checks the wrapper
+  against the constants the encoder writes (the 4.1.3 example's) and refuses a request that selects
+  an optional field besides `userData`, since it does not parse them. The client blocks then go
+  through `ClientGccBlocks::decode`, which skips a block type it does not know (4.1.3 carries a
+  Cluster block). `ClientCoreData::decode` reads through `serverSelectedProtocol` and refuses a
+  core block that stops at an earlier field, although 2.2.1.3.2 makes every field from
+  `postBeta2ColorDepth` on optional. The relay host's three decoders hold the peer's lengths
+  exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
+  must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
+  user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
+  `SendDataIndication` reads the same header but still clamps its length to what remains, as it did
+  before #668; whether the client's receive path should refuse instead is ADR-0009's question and
+  was left open. `encode_send_data_indication` shares `encode_send_data_request`'s writer, with its
+  16383-byte bound held by a `debug_assert` only. The vectors are 4.1.3, 4.1.10 and 4.1.11
+  (`tests/spec_relay_vectors.rs`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
+  annotation says `ELTONS-TEST2`; the test follows the bytes.
 - **An X.224 Disconnect Request ends the connect in the same six stages** (#631). `on_frame`
   tests `x224::DisconnectRequest::matches` on the TPDU, before the ultimatum test and before the
   stage decodes its Data TPDU, and fails with `ConnectError::DisconnectRequest { reason }`
@@ -65,10 +88,12 @@ places the sequence in a state machine.
 
 - `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `ClientEarlyCapabilityFlags`
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
-  `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`
+  `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
+  `decode_conference_create_request` (#668)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
-  `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`
+  `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
+  `decode_connect_initial`, `SendDataRequest`, `encode_send_data_indication` (#668)
 - `justrdp-pdu/src/ber.rs`, `justrdp-pdu/src/per.rs` — the two encodings
 - `justrdp/src/connect.rs` — `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
@@ -123,7 +148,7 @@ recorded.
   — `ServerCoreData.client_requested_protocols` is the server's echo of what we asked for
   and nothing compares it, though `connect.rs` already rejects a *selected* protocol we
   never advertised. Downgrade evidence, unread.
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `gcc` and `mcs` carry both artifacts since #203, and `ber` / `per` are the recorded
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `gcc` and `mcs` carry both artifacts since #203, the relay host's three decoders joined them in #668, and `ber` / `per` are the recorded
   exception (primitives; their callers are covered). The edge is drawn by #237 because it was
   missing, not because anything here is uncovered — this section read **None.** while the
   territory parsed the whole Connect-Response.
@@ -144,6 +169,9 @@ recorded.
 ## Known holes / open
 
 - Multi-monitor and DPI (epic #27) add GCC monitor data that is not built.
+- **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
+  decode** (#668). 2.2.1.3.2 allows it; no such client has been seen, and `mstsc.exe` has not been
+  captured here.
 - Which connect stages a real server sends the Disconnect Provider Ultimatum in is not measured.
   It was seen once: xrdp 0.9.24 sent `0300000902f0802180` (reason 3) in `capability-exchange`
   after the channel join, under Standard RDP Security (#603, 2026-11-09). The other five stages

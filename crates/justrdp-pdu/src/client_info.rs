@@ -423,8 +423,8 @@ impl ClientInfo {
         }
     }
 
-    /// Decode a full Client Info PDU (security header + body). Round-trip aid; the client never
-    /// receives this PDU in production.
+    /// Decode a full Client Info PDU (security header + body), as a relay host reads it from the
+    /// client it serves (ADR-0021). The core never receives this PDU.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(bytes, "client info pdu");
         let flags = decode_basic_security_header(&mut cur)?;
@@ -548,6 +548,72 @@ mod tests {
         ) {
             let mut cur = ReadCursor::new(&body, "proptest basic security header");
             let _ = decode_basic_security_header(&mut cur);
+        }
+
+        #[test]
+        fn client_info_round_trips(
+            (code_page, flags, address_family, session_id, performance_flags) in
+                (any::<u32>(), any::<u32>(), any::<u16>(), any::<u32>(), any::<u32>()),
+            (domain, username, password, alternate_shell, work_dir) in (
+                "[A-Za-z0-9 .-]{0,40}",
+                "[A-Za-z0-9 .-]{0,40}",
+                "[A-Za-z0-9 .-]{0,40}",
+                "[A-Za-z0-9 .-]{0,40}",
+                "[A-Za-z0-9 .-]{0,40}",
+            ),
+            (address, dir) in ("[A-Za-z0-9 .:-]{0,40}", "[A-Za-z0-9 .:-]{0,40}"),
+            (bias, standard_name, standard_bias, daylight_name, daylight_bias) in (
+                any::<i32>(),
+                "[A-Za-z0-9 .-]{0,31}",
+                any::<i32>(),
+                "[A-Za-z0-9 .-]{0,31}",
+                any::<i32>(),
+            ),
+            cookie in proptest::option::of((any::<u32>(), any::<u32>(), any::<[u8; 16]>())),
+        ) {
+            let info = ClientInfo {
+                code_page,
+                flags: ClientInfoFlags::from_bits(flags) | ClientInfoFlags::UNICODE,
+                domain,
+                username,
+                password,
+                alternate_shell,
+                work_dir,
+                extra: ExtendedClientInfo {
+                    address_family,
+                    address,
+                    dir,
+                    timezone: TimezoneInfo {
+                        bias,
+                        standard_name,
+                        standard_bias,
+                        daylight_name,
+                        daylight_bias,
+                    },
+                    session_id,
+                    performance_flags,
+                    reconnect_cookie: cookie.map(|(version, logon_id, security_verifier)| {
+                        ClientAutoReconnect { version, logon_id, security_verifier }
+                    }),
+                },
+            };
+            prop_assert_eq!(ClientInfo::decode(&info.encode()), Ok(info));
+        }
+
+        #[test]
+        fn client_info_decode_never_panics_on_arbitrary_input(
+            bytes in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = ClientInfo::decode(&bytes);
+        }
+
+        #[test]
+        fn client_info_decode_never_panics_past_its_header(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let mut bytes = vec![0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00];
+            bytes.extend_from_slice(&body);
+            let _ = ClientInfo::decode(&bytes);
         }
     }
 

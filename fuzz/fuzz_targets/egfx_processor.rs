@@ -34,9 +34,9 @@
 //! ## Why the bodies are assembled by hand
 //!
 //! `ironrdp-fuzzing` generates typed PDUs and re-encodes them with `encode_vec`. That is not
-//! available here: **every encoder in `justrdp-pdu` writes client-to-server** (ADR-0008's
-//! 2026-09-04 amendment), so there is no server-side encoder to borrow and `Body` below is the
-//! generator's own.
+//! available here: **`justrdp-pdu` has no encoder for a server's EGFX PDU** (ADR-0008's
+//! 2026-09-04 amendment; ADR-0021's server-direction encoders are connection-setup only), so
+//! there is none to borrow and `Body` below is the generator's own.
 //!
 //! ## Why the crate needs a feature to be reachable
 //!

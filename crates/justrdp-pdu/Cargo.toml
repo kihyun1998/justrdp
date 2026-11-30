@@ -17,11 +17,13 @@ repository.workspace = true
 # **What ends it (ADR-0011):** R1, an owned basis for this layer — real server bytes plus expectations
 # derived independently of our encoder; R2, an encoder of ours; R3, a real-server capture of the
 # client-to-server leg or a VM run. `tests/fixtures/connect/` is the start of an owned basis (#203, #252)
-# and `tests/real_server_connect.rs` is what reads it; every encoder in this crate writes
-# client-to-server, so the oracle is currently the only thing that grades a server-to-client
-# decode. This entry carried **no comment at all** until #225, which is why it is spelled out.
+# and `tests/real_server_connect.rs` is what reads it. Apart from the Connection Confirm, the
+# negotiation response and the Send Data Indication a relay host writes (ADR-0021), every encoder in
+# this crate writes client-to-server, so for every other server-to-client decode the oracle is
+# still the only grader. This entry carried **no comment at all** until #225, which is why it is
+# spelled out.
 ironrdp-pdu = "0.11.0"
-# Property-based robustness tests for the server-controlled PDU parsers (ADR-0008, issue #97):
+# Property-based robustness tests for the peer-controlled PDU parsers (ADR-0008, issue #97):
 # "decode never panics on arbitrary bytes". The differential oracle only checks correctness on
 # hand-written valid streams; proptest stresses the malformed/adversarial input space. Dev-only —
 # the crate itself stays zero-dependency (ADR-0002).

@@ -163,6 +163,9 @@ down is indistinguishable from an absence of one.
   wire. And **a census can be blind to a whole class**: #241/#238's derivations were
   byte-scoped and path-scoped, so a parser in the core crate was invisible to it by
   construction. Both classes held live defects.
+  **Note (2026-11-30, #668):** ADR-0021 added the crate's first server-direction encoders, the
+  Connection Confirm and the Send Data Indication a relay host writes. None of them encodes a
+  PDU `tests/fixtures/connect/` holds, so those decoders are still reached only by obtained bytes.
 - **`justrdp-tokio` — a demo or a fake is a smoke test, not proof.** Its integration tests are
   `#[ignore]`d in CI by design (they need the VM), and `coverage.yml` excludes the crate.
   **Coverage silence here is expected, so it cannot be read as a signal either way.**

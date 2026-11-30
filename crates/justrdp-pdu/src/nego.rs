@@ -1,7 +1,11 @@
 //! RDP security-negotiation structures (MS-RDPBCGR 2.2.1.1.1 / 2.2.1.2.1). The client sends an
 //! `RDP_NEG_REQ` inside the X.224 Connection Request advertising which transport security
 //! protocols it supports; the server replies with an `RDP_NEG_RSP` (selected protocol) or an
-//! `RDP_NEG_FAILURE` (why it refused).
+//! `RDP_NEG_FAILURE` (why it refused). The core encodes the request and decodes the reply; a relay
+//! host decodes the request and encodes the reply (ADR-0021).
+
+use crate::cursor::ReadCursor;
+use crate::error::DecodeError;
 
 /// The set of transport security protocols a client advertises / a server selects, as the
 /// `requestedProtocols` / `selectedProtocol` bitmask. A hand-rolled bitflag newtype keeps
@@ -41,6 +45,14 @@ impl core::ops::BitOr for SecurityProtocol {
     }
 }
 
+const NEG_DATA_LEN: usize = 8;
+
+fn write_neg_data(out: &mut Vec<u8>, ty: u8, flags: u8, value: u32) {
+    out.extend_from_slice(&[ty, flags]);
+    out.extend_from_slice(&(NEG_DATA_LEN as u16).to_le_bytes());
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
 /// `TYPE_RDP_NEG_REQ` — the type byte of an `RDP_NEG_REQ`.
 const TYPE_RDP_NEG_REQ: u8 = 0x01;
 /// `TYPE_RDP_CORRELATION_INFO` — the type byte of an `RDP_NEG_CORRELATION_INFO`.
@@ -65,7 +77,7 @@ pub struct NegRequest {
 
 impl NegRequest {
     /// Size of an `RDP_NEG_REQ` on the wire (fixed by the spec).
-    pub const ENCODED_LEN: usize = 8;
+    pub const ENCODED_LEN: usize = NEG_DATA_LEN;
     /// Size of an `RDP_NEG_CORRELATION_INFO` on the wire (fixed by the spec).
     pub const CORRELATION_INFO_LEN: usize = 36;
 
@@ -85,9 +97,12 @@ impl NegRequest {
             None => self.flags & !CORRELATION_INFO_PRESENT,
         };
         let mut out = Vec::with_capacity(Self::ENCODED_LEN + Self::CORRELATION_INFO_LEN);
-        out.extend_from_slice(&[TYPE_RDP_NEG_REQ, flags]);
-        out.extend_from_slice(&(Self::ENCODED_LEN as u16).to_le_bytes());
-        out.extend_from_slice(&self.requested_protocols.bits().to_le_bytes());
+        write_neg_data(
+            &mut out,
+            TYPE_RDP_NEG_REQ,
+            flags,
+            self.requested_protocols.bits(),
+        );
         if let Some(id) = self.correlation_id {
             out.extend_from_slice(&[TYPE_RDP_CORRELATION_INFO, 0x00]);
             out.extend_from_slice(&(Self::CORRELATION_INFO_LEN as u16).to_le_bytes());
@@ -96,6 +111,91 @@ impl NegRequest {
         }
         out
     }
+
+    /// Decode the Connection Request variable part a client sent
+    /// ([`crate::x224::decode_connection_request`]), as a relay host reads it (ADR-0021).
+    ///
+    /// A routing token or cookie in front of the request is skipped through its CR LF and not
+    /// kept (2.2.1.1). `None` when no `RDP_NEG_REQ` follows, which 2.2.1.1 allows. `flags` is
+    /// kept as sent, [`CORRELATION_INFO_PRESENT`] included. The correlation info's `reserved`
+    /// bytes are not read. Bytes after the request or its correlation info are an error.
+    pub fn decode(variable: &[u8]) -> Result<Option<Self>, DecodeError> {
+        let request = skip_routing_token_or_cookie(variable)?;
+        if request.is_empty() {
+            return Ok(None);
+        }
+        let mut cur = ReadCursor::new(request, "rdp negotiation request");
+        if cur.read_u8()? != TYPE_RDP_NEG_REQ {
+            return Err(DecodeError::InvalidField {
+                field: "rdp_neg_req.type",
+                reason: "expected TYPE_RDP_NEG_REQ",
+            });
+        }
+        let flags = cur.read_u8()?;
+        if usize::from(cur.read_u16_le()?) != Self::ENCODED_LEN {
+            return Err(DecodeError::InvalidField {
+                field: "rdp_neg_req.length",
+                reason: "not 8",
+            });
+        }
+        let requested_protocols = SecurityProtocol::from_bits(cur.read_u32_le()?);
+        let correlation_id = if flags & CORRELATION_INFO_PRESENT != 0 {
+            Some(read_correlation_info(&mut cur)?)
+        } else {
+            None
+        };
+        if cur.remaining() != 0 {
+            return Err(DecodeError::InvalidField {
+                field: "x224.variable",
+                reason: "bytes after the negotiation request",
+            });
+        }
+        Ok(Some(Self {
+            requested_protocols,
+            flags,
+            correlation_id,
+        }))
+    }
+}
+
+fn skip_routing_token_or_cookie(variable: &[u8]) -> Result<&[u8], DecodeError> {
+    match variable.first() {
+        Some(0x20..=0x7E) => {
+            let end = variable.windows(2).position(|pair| pair == b"\r\n").ok_or(
+                DecodeError::InvalidField {
+                    field: "x224.cookie",
+                    reason: "routing token or cookie without its CR LF",
+                },
+            )?;
+            Ok(&variable[end + 2..])
+        }
+        _ => Ok(variable),
+    }
+}
+
+fn read_correlation_info(cur: &mut ReadCursor<'_>) -> Result<[u8; 16], DecodeError> {
+    if cur.read_u8()? != TYPE_RDP_CORRELATION_INFO {
+        return Err(DecodeError::InvalidField {
+            field: "rdp_neg_correlation_info.type",
+            reason: "expected TYPE_RDP_CORRELATION_INFO",
+        });
+    }
+    if cur.read_u8()? != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "rdp_neg_correlation_info.flags",
+            reason: "not 0",
+        });
+    }
+    if usize::from(cur.read_u16_le()?) != NegRequest::CORRELATION_INFO_LEN {
+        return Err(DecodeError::InvalidField {
+            field: "rdp_neg_correlation_info.length",
+            reason: "not 36",
+        });
+    }
+    let mut id = [0u8; 16];
+    id.copy_from_slice(cur.read_slice(16)?);
+    let _reserved = cur.read_slice(16)?;
+    Ok(id)
 }
 
 /// `TYPE_RDP_NEG_RSP` — the type byte of an `RDP_NEG_RSP`.
@@ -133,21 +233,37 @@ pub enum NegResponse {
 
 impl NegResponse {
     /// Decode a negotiation response from the Connection Confirm variable part (the 8-byte
-    /// `RDP_NEG_RSP` / `RDP_NEG_FAILURE`).
-    pub fn decode(variable: &[u8]) -> Result<Self, crate::error::DecodeError> {
-        let mut cur = crate::cursor::ReadCursor::new(variable, "rdp negotiation response");
+    /// `RDP_NEG_RSP` / `RDP_NEG_FAILURE`). The `RDP_NEG_RSP` flags are not kept.
+    pub fn decode(variable: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(variable, "rdp negotiation response");
         let ty = cur.read_u8()?;
         cur.read_slice(3)?; // flags (1) + length (2) — fixed, unused
         let value = cur.read_u32_le()?;
         match ty {
             TYPE_RDP_NEG_RSP => Ok(NegResponse::Selected(SecurityProtocol::from_bits(value))),
             TYPE_RDP_NEG_FAILURE => Ok(NegResponse::Failure(NegFailureCode(value))),
-            _ => Err(crate::error::DecodeError::InvalidField {
+            _ => Err(DecodeError::InvalidField {
                 field: "rdp_neg.type",
                 reason: "expected RDP_NEG_RSP or RDP_NEG_FAILURE",
             }),
         }
     }
+}
+
+/// Encode an `RDP_NEG_RSP` (2.2.1.2.1) selecting `selected`, with `flags` as given: the
+/// Connection Confirm variable part a relay host answers a client with (ADR-0021).
+pub fn encode_neg_rsp(selected: SecurityProtocol, flags: u8) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NEG_DATA_LEN);
+    write_neg_data(&mut out, TYPE_RDP_NEG_RSP, flags, selected.bits());
+    out
+}
+
+/// Encode an `RDP_NEG_FAILURE` (2.2.1.2.2) carrying `code`, with the flags 2.2.1.2.2 fixes at 0:
+/// the Connection Confirm variable part a relay host refuses a client with (ADR-0021).
+pub fn encode_neg_failure(code: NegFailureCode) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NEG_DATA_LEN);
+    write_neg_data(&mut out, TYPE_RDP_NEG_FAILURE, 0, code.0);
+    out
 }
 
 #[cfg(test)]
@@ -169,6 +285,69 @@ mod tests {
             variable in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = NegResponse::decode(&variable);
+        }
+
+        #[test]
+        fn neg_request_decode_never_panics_on_arbitrary_input(
+            variable in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = NegRequest::decode(&variable);
+        }
+
+        #[test]
+        fn neg_request_round_trips(
+            requested in any::<u32>(),
+            flags in any::<u8>(),
+            correlation_id in proptest::option::of(any::<[u8; 16]>()),
+        ) {
+            let request = NegRequest {
+                requested_protocols: SecurityProtocol::from_bits(requested),
+                flags,
+                correlation_id,
+            };
+            let sent_flags = match correlation_id {
+                Some(_) => flags | CORRELATION_INFO_PRESENT,
+                None => flags & !CORRELATION_INFO_PRESENT,
+            };
+            prop_assert_eq!(
+                NegRequest::decode(&request.encode()),
+                Ok(Some(NegRequest { flags: sent_flags, ..request }))
+            );
+        }
+
+        #[test]
+        fn neg_response_encoders_round_trip(
+            selected in any::<u32>(),
+            flags in any::<u8>(),
+            code in any::<u32>(),
+        ) {
+            let selected = SecurityProtocol::from_bits(selected);
+            prop_assert_eq!(
+                NegResponse::decode(&encode_neg_rsp(selected, flags)),
+                Ok(NegResponse::Selected(selected))
+            );
+            prop_assert_eq!(
+                NegResponse::decode(&encode_neg_failure(NegFailureCode(code))),
+                Ok(NegResponse::Failure(NegFailureCode(code)))
+            );
+        }
+
+        #[test]
+        fn neg_request_decode_never_panics_past_its_type_byte(
+            depth in 0..=2u8,
+            flags in any::<u8>(),
+            rest in proptest::collection::vec(any::<u8>(), 0..=48),
+        ) {
+            let mut variable = vec![TYPE_RDP_NEG_REQ];
+            if depth >= 1 {
+                variable.extend_from_slice(&[flags, 0x08, 0x00, 0x0B, 0x00, 0x00, 0x00]);
+            }
+            if depth == 2 {
+                variable[1] |= CORRELATION_INFO_PRESENT;
+                variable.extend_from_slice(&[TYPE_RDP_CORRELATION_INFO, 0x00, 0x24, 0x00]);
+            }
+            variable.extend_from_slice(&rest);
+            let _ = NegRequest::decode(&variable);
         }
     }
 
@@ -235,6 +414,167 @@ mod tests {
         assert_eq!(
             req.encode(),
             [0x01, 0x01, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]
+        );
+    }
+
+    fn neg_req(flags: u8, requested: u32) -> Vec<u8> {
+        let mut out = vec![0x01, flags, 0x08, 0x00];
+        out.extend_from_slice(&requested.to_le_bytes());
+        out
+    }
+
+    fn correlation_info(id: [u8; 16]) -> Vec<u8> {
+        let mut out = vec![0x06, 0x00, 0x24, 0x00];
+        out.extend_from_slice(&id);
+        out.extend_from_slice(&[0; 16]);
+        out
+    }
+
+    const ID: [u8; 16] = [
+        0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xF0,
+        0x01,
+    ];
+
+    #[test]
+    fn neg_request_decode_reads_protocols_flags_and_correlation_id() {
+        let mut variable = neg_req(0x08 | 0x01, 0x0B);
+        variable.extend_from_slice(&correlation_info(ID));
+        assert_eq!(
+            NegRequest::decode(&variable),
+            Ok(Some(NegRequest {
+                requested_protocols: SecurityProtocol::SSL
+                    | SecurityProtocol::HYBRID
+                    | SecurityProtocol::HYBRID_EX,
+                flags: 0x09,
+                correlation_id: Some(ID),
+            }))
+        );
+    }
+
+    #[test]
+    fn neg_request_decode_skips_a_cookie_or_a_routing_token() {
+        for text in [
+            &b"Cookie: mstshash=eltons\r\n"[..],
+            b"Cookie: msts=3640205228.15629.0000\r\n",
+            b"tsv://MS Terminal Services Plugin.1.Sessions\r\n",
+        ] {
+            let mut variable = text.to_vec();
+            variable.extend_from_slice(&neg_req(0, 0x03));
+            assert_eq!(
+                NegRequest::decode(&variable),
+                Ok(Some(NegRequest::new(
+                    SecurityProtocol::SSL | SecurityProtocol::HYBRID
+                ))),
+                "{text:?}"
+            );
+            assert_eq!(NegRequest::decode(text), Ok(None), "{text:?} alone");
+        }
+        assert_eq!(NegRequest::decode(&[]), Ok(None));
+    }
+
+    #[test]
+    fn neg_request_decode_without_correlation_info_keeps_none() {
+        assert_eq!(
+            NegRequest::decode(&neg_req(0x01, 0x02)),
+            Ok(Some(NegRequest {
+                requested_protocols: SecurityProtocol::HYBRID,
+                flags: 0x01,
+                correlation_id: None,
+            }))
+        );
+    }
+
+    #[test]
+    fn neg_request_decode_reads_what_the_encoder_writes() {
+        let req = NegRequest {
+            requested_protocols: SecurityProtocol::HYBRID_EX,
+            flags: 0x01,
+            correlation_id: Some(ID),
+        };
+        let decoded = NegRequest::decode(&req.encode()).unwrap().unwrap();
+        assert_eq!(decoded.flags, 0x01 | CORRELATION_INFO_PRESENT);
+        assert_eq!(decoded.requested_protocols, req.requested_protocols);
+        assert_eq!(decoded.correlation_id, req.correlation_id);
+    }
+
+    #[test]
+    fn a_malformed_neg_request_is_a_decode_error() {
+        let invalid = |field, reason| DecodeError::InvalidField { field, reason };
+        let mut bad_correlation_type = neg_req(0x08, 0x03);
+        bad_correlation_type.extend_from_slice(&correlation_info(ID));
+        bad_correlation_type[8] = 0x07;
+        let mut bad_correlation_flags = neg_req(0x08, 0x03);
+        bad_correlation_flags.extend_from_slice(&correlation_info(ID));
+        bad_correlation_flags[9] = 0x01;
+        let mut bad_correlation_length = neg_req(0x08, 0x03);
+        bad_correlation_length.extend_from_slice(&correlation_info(ID));
+        bad_correlation_length[10] = 0x23;
+        let mut trailing = neg_req(0x00, 0x03);
+        trailing.push(0x00);
+        let mut bad_length = neg_req(0x00, 0x03);
+        bad_length[2] = 0x09;
+        for (variable, err) in [
+            (
+                b"Cookie: mstshash=eltons".to_vec(),
+                invalid("x224.cookie", "routing token or cookie without its CR LF"),
+            ),
+            (
+                vec![0x02, 0x00, 0x08, 0x00, 0x03, 0x00, 0x00, 0x00],
+                invalid("rdp_neg_req.type", "expected TYPE_RDP_NEG_REQ"),
+            ),
+            (bad_length, invalid("rdp_neg_req.length", "not 8")),
+            (
+                bad_correlation_type,
+                invalid(
+                    "rdp_neg_correlation_info.type",
+                    "expected TYPE_RDP_CORRELATION_INFO",
+                ),
+            ),
+            (
+                bad_correlation_flags,
+                invalid("rdp_neg_correlation_info.flags", "not 0"),
+            ),
+            (
+                bad_correlation_length,
+                invalid("rdp_neg_correlation_info.length", "not 36"),
+            ),
+            (
+                trailing,
+                invalid("x224.variable", "bytes after the negotiation request"),
+            ),
+        ] {
+            assert_eq!(NegRequest::decode(&variable), Err(err), "{variable:02x?}");
+        }
+    }
+
+    #[test]
+    fn a_truncated_neg_request_is_a_decode_error() {
+        let mut variable = neg_req(0x08, 0x0B);
+        variable.extend_from_slice(&correlation_info(ID));
+        for len in 1..variable.len() {
+            assert!(
+                matches!(
+                    NegRequest::decode(&variable[..len]),
+                    Err(DecodeError::NotEnoughBytes { .. })
+                ),
+                "a {len}-byte prefix decoded"
+            );
+        }
+    }
+
+    #[test]
+    fn encode_neg_rsp_writes_the_flags_it_is_given() {
+        assert_eq!(
+            encode_neg_rsp(SecurityProtocol::HYBRID_EX, 0x1F),
+            [0x02, 0x1F, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00]
+        );
+    }
+
+    #[test]
+    fn encode_neg_failure_writes_flags_zero() {
+        assert_eq!(
+            encode_neg_failure(NegFailureCode::HYBRID_REQUIRED_BY_SERVER),
+            [0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00]
         );
     }
 

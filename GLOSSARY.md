@@ -67,6 +67,13 @@ A value the client sends that a host may legitimately want different for its own
 `earlyCapabilityFlags` or the EGFX versions. The host owns it.
 _Avoid_: feature flag, policy-bearing field
 
+**Relay host**:
+A host that is the server to an unmodified RDP client, such as `mstsc.exe`, and the client to the
+target. `justrdp-pdu` decodes what such a client sends and encodes the answers for the
+connection-setup PDUs it relays; that is wire codecs, not a server role
+([ADR-0021](docs/adr/0021-a-relay-host-reads-what-a-client-sends.md)).
+_Avoid_: server, acceptor (no state machine accepts a connection)
+
 **Implementation flag**:
 A value that only tells the server what the core handles, such as rdpdr's `ioCode1`. The core owns
 it.

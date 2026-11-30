@@ -2,7 +2,9 @@
 
 ## The fact
 
-Every byte this library parses came from a server it does not control, so **no
+Every byte this library parses came from a peer it does not control: a server, or, for
+the connection-setup PDUs a relay host reads, a client
+([ADR-0021](../../adr/0021-a-relay-host-reads-what-a-client-sends.md)). So **no
 decode path may panic, over-read, or loop unboundedly on arbitrary input** — it must
 return a typed error. "Arbitrary" is stronger than "malformed": truncated,
 self-contradictory, and hostile-but-well-formed inputs are all in scope, including
@@ -196,7 +198,20 @@ that trusts its server too much) rather than as memory safety.
   in `justrdp-pdu` writes client-to-server, because justrdp is a client — so no server PDU can be
   synthesised here, and the seed had to be a real capture. That asymmetry is why this invariant
   carries the receive path alone, and why #98 could give `decode_connect_response` a no-panic
-  property but no round-trip.
+  property but no round-trip. #668 (ADR-0021) added the first server-direction encoders, the
+  Connection Confirm and the Send Data Indication a relay host writes, and the first wire paths
+  into the decoders of a client's bytes; neither reaches `decode_connect_response`. With it each
+  of `gcc`'s two trees has a wire root: `decode_conference_create_request`, which
+  `mcs::decode_connect_initial` calls, heads the `Client*` tree as `ConferenceCreateResponse::decode`
+  heads the `Server*` one. Two of its no-panic properties needed weighting, the vacuous window of
+  #230 again: `NegRequest::decode`'s undirected property stayed green over an unchecked index
+  after the type byte and over a short `correlationId` copy, because random bytes mostly open with
+  a printable byte and end in the cookie scan; `neg_request_decode_never_panics_past_its_type_byte`
+  opens with `TYPE_RDP_NEG_REQ` and, by depth, a valid length and a valid correlation info header,
+  and both mutations turned it red. `ClientInfo::decode` gets a second case behind a header that
+  sets `SEC_INFO_PKT` and `INFO_UNICODE`, which undirected bytes rarely carry. The `gcc` and `mcs`
+  fuzz targets' new arms are appended to their `Entry` enums, so the minimal selector the seeder
+  writes for an existing arm still lands on it (`(sel * n) >> 32` with n one larger keeps the arm).
 - **#211/#233 → [ADR-0012](../../adr/0012-consumption-site-totality.md) — the derivation
   below exempts a whole class, and the class panics.** Both commands are *byte*-scoped:
   one lists fuzz targets, the other lists what parses untrusted bytes. `rfx::quant::dequantize`

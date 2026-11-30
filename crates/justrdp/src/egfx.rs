@@ -5021,9 +5021,9 @@ mod tests {
     //
     // **Prior art, read raw rather than summarised.** `ironrdp-fuzzing`'s `egfx_multi_frame`
     // generates typed PDUs and re-encodes them instead of feeding arbitrary bytes to the
-    // processor. Its mechanism does not transfer — every encoder in `justrdp-pdu` writes
-    // client-to-server (ADR-0008's 2026-09-04 amendment), so there is nothing to re-encode a
-    // *server* PDU with and the bodies are assembled below — but its *shape* is right, and
+    // processor. Its mechanism does not transfer — `justrdp-pdu` has no encoder for a server's
+    // EGFX PDU (ADR-0008's 2026-09-04 amendment; ADR-0021's server-direction encoders are
+    // connection-setup only), so the bodies are assembled below — but its *shape* is right, and
     // the reason is now measured rather than inherited.
     //
     // **Throwaway probe, 2026-09-07: 20 000 arbitrary blobs of 0..=512 bytes, wrapped the
@@ -5047,7 +5047,7 @@ mod tests {
     }
 
     /// Little-endian body writer — the generator's half of a wire format this crate only ever
-    /// decodes. It exists because `justrdp-pdu` has no server-side encoder to borrow.
+    /// decodes. It exists because `justrdp-pdu` has no encoder for a server's EGFX PDU to borrow.
     #[derive(Default)]
     struct Body(Vec<u8>);
 

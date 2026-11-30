@@ -6,7 +6,8 @@ the password travels the other way and never reaches a capture. Captured from th
 advertised configuration — **they prove what this server sends, never what servers send.**
 
 They are the repo's only server-to-client connect-sequence bytes that no encoder of ours
-produced. Every encoder in `justrdp-pdu` writes client-to-server, because justrdp is a client,
+produced. `justrdp-pdu` encodes no server PDU that these files hold (its only server-direction
+encoders are the Connection Confirm and the Send Data Indication a relay host writes, ADR-0021),
 so a round-trip test cannot reach these decoders at all. That is why they exist.
 
 The sibling `session/` holds bytes from after the Font Map. Keep the two apart: the replays walk

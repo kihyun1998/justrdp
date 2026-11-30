@@ -340,9 +340,10 @@ impl ClientCoreData {
         out.extend_from_slice(&self.server_selected_protocol.bits().to_le_bytes());
     }
 
-    /// Decode a block body of exactly the shape [`ClientCoreData::encode_into`] produces
-    /// (through `serverSelectedProtocol`). Round-trip aid; lenient decoding of foreign clients
-    /// is not this crate's job.
+    /// Decode a block body through `serverSelectedProtocol`, the shape
+    /// [`ClientCoreData::encode_into`] produces. A body that stops at an earlier optional field
+    /// (2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional) is an error, and the
+    /// fields after `serverSelectedProtocol` are not read. The 4.1.3 example's body ends there.
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(body, "client core data");
         let version = cur.read_u32_le()?;
@@ -503,7 +504,8 @@ impl ClientGccBlocks {
         out
     }
 
-    /// Decode a block sequence (round-trip aid).
+    /// Decode a block sequence: the client's, as a relay host reads it through
+    /// [`decode_conference_create_request`] (ADR-0021). Blocks of other types are skipped.
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(bytes, "client gcc blocks");
         let mut core = None;
@@ -742,6 +744,90 @@ pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
     out
 }
 
+/// Decode a GCC Conference Create Request, the `userData` of the MCS Connect-Initial, and return
+/// the client's blocks: a relay host reads it from the client it serves (ADR-0021). The wrapper
+/// must hold the constants [`encode_conference_create_request`] writes, which are the 4.1.3
+/// example's; a request selecting an optional field besides `userData` is an error, since this
+/// does not parse them. The client blocks must fill the user data length exactly; the connectPDU
+/// length is not read.
+pub fn decode_conference_create_request(bytes: &[u8]) -> Result<ClientGccBlocks, DecodeError> {
+    let mut cur = ReadCursor::new(bytes, "conference create request");
+    read_t124_key(&mut cur)?;
+    let _connect_pdu_length = per::read_length(&mut cur)?;
+    if per::read_choice(&mut cur)? != CONFERENCE_CREATE_REQUEST_CHOICE {
+        return Err(DecodeError::InvalidField {
+            field: "ConnectGCCPDU",
+            reason: "expected the conferenceCreateRequest choice",
+        });
+    }
+    if per::read_choice(&mut cur)? != USER_DATA_SELECTION {
+        return Err(DecodeError::InvalidField {
+            field: "ConferenceCreateRequest",
+            reason: "expected userData as the only optional field",
+        });
+    }
+    per::read_numeric_string(&mut cur, 1)?;
+    per::read_padding(&mut cur, 1)?;
+    read_h221_key(
+        &mut cur,
+        "ConferenceCreateRequest.userData",
+        b"Duca",
+        "expected the client-to-server H.221 key \"Duca\"",
+    )?;
+    let blocks_length = usize::from(per::read_length(&mut cur)?);
+    let blocks = cur.read_slice(blocks_length)?;
+    if cur.remaining() != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "ConferenceCreateRequest.userData",
+            reason: "bytes after the client blocks",
+        });
+    }
+    ClientGccBlocks::decode(blocks)
+}
+
+fn read_t124_key(cur: &mut ReadCursor<'_>) -> Result<(), DecodeError> {
+    if per::read_choice(cur)? != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "ConnectData.key",
+            reason: "expected the OBJECT IDENTIFIER key choice",
+        });
+    }
+    if per::read_object_id(cur)? != T124_OBJECT_ID {
+        return Err(DecodeError::InvalidField {
+            field: "ConnectData.key",
+            reason: "unexpected T.124 object identifier",
+        });
+    }
+    Ok(())
+}
+
+fn read_h221_key(
+    cur: &mut ReadCursor<'_>,
+    field: &'static str,
+    key: &[u8; 4],
+    wrong_key: &'static str,
+) -> Result<(), DecodeError> {
+    if cur.read_u8()? != USER_DATA_NUMBER_OF_SETS {
+        return Err(DecodeError::InvalidField {
+            field,
+            reason: "expected exactly one user data set",
+        });
+    }
+    if per::read_choice(cur)? != H221_NON_STANDARD_CHOICE {
+        return Err(DecodeError::InvalidField {
+            field,
+            reason: "expected the h221NonStandard choice",
+        });
+    }
+    if per::read_octet_string(cur, 4)? != key {
+        return Err(DecodeError::InvalidField {
+            field,
+            reason: wrong_key,
+        });
+    }
+    Ok(())
+}
+
 /// A decoded GCC Conference Create Response — the `userData` payload of the MCS
 /// Connect-Response.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -756,18 +842,7 @@ impl ConferenceCreateResponse {
     /// Decode the wrapper + server blocks (MS-RDPBCGR 2.2.1.4).
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(bytes, "conference create response");
-        if per::read_choice(&mut cur)? != 0 {
-            return Err(DecodeError::InvalidField {
-                field: "ConnectData.key",
-                reason: "expected the OBJECT IDENTIFIER key choice",
-            });
-        }
-        if per::read_object_id(&mut cur)? != T124_OBJECT_ID {
-            return Err(DecodeError::InvalidField {
-                field: "ConnectData.key",
-                reason: "unexpected T.124 object identifier",
-            });
-        }
+        read_t124_key(&mut cur)?;
         per::read_length(&mut cur)?; // connectPDU length — MUST be ignored per MS-RDPBCGR
         if per::read_choice(&mut cur)? != CONFERENCE_CREATE_RESPONSE_CHOICE {
             return Err(DecodeError::InvalidField {
@@ -788,28 +863,109 @@ impl ConferenceCreateResponse {
                 reason: "conference create was not successful",
             });
         }
-        if cur.read_u8()? != USER_DATA_NUMBER_OF_SETS {
-            return Err(DecodeError::InvalidField {
-                field: "ConferenceCreateResponse.userData",
-                reason: "expected exactly one user data set",
-            });
-        }
-        if per::read_choice(&mut cur)? != H221_NON_STANDARD_CHOICE {
-            return Err(DecodeError::InvalidField {
-                field: "ConferenceCreateResponse.userData",
-                reason: "expected the h221NonStandard choice",
-            });
-        }
-        if per::read_octet_string(&mut cur, 4)? != b"McDn" {
-            return Err(DecodeError::InvalidField {
-                field: "ConferenceCreateResponse.userData",
-                reason: "expected the server-to-client H.221 key \"McDn\"",
-            });
-        }
+        read_h221_key(
+            &mut cur,
+            "ConferenceCreateResponse.userData",
+            b"McDn",
+            "expected the server-to-client H.221 key \"McDn\"",
+        )?;
         per::read_length(&mut cur)?; // gcc blocks length (the remainder)
         let blocks = ServerGccBlocks::decode(cur.read_slice(cur.remaining())?)?;
         Ok(Self { node_id, blocks })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value = ClientGccBlocks>
+{
+    use proptest::prelude::*;
+    let core = (
+        (
+            any::<u32>(),
+            any::<u16>(),
+            any::<u16>(),
+            any::<u32>(),
+            any::<u32>(),
+            "[A-Za-z0-9 .-]{0,15}",
+            any::<u32>(),
+            any::<u32>(),
+        ),
+        (
+            any::<u32>(),
+            "[A-Za-z0-9 .-]{0,31}",
+            any::<u16>(),
+            any::<u16>(),
+            any::<u32>(),
+            any::<u16>(),
+            any::<u16>(),
+            any::<u16>(),
+        ),
+        ("[A-Za-z0-9 .-]{0,31}", any::<u8>(), any::<u32>()),
+    )
+        .prop_map(
+            |(
+                (
+                    version,
+                    desktop_width,
+                    desktop_height,
+                    keyboard_layout,
+                    client_build,
+                    client_name,
+                    keyboard_type,
+                    keyboard_subtype,
+                ),
+                (
+                    keyboard_functional_keys_count,
+                    ime_file_name,
+                    post_beta2_color_depth,
+                    client_product_id,
+                    serial_number,
+                    high_color_depth,
+                    supported_color_depths,
+                    early,
+                ),
+                (dig_product_id, connection_type, selected),
+            )| ClientCoreData {
+                version,
+                desktop_width,
+                desktop_height,
+                keyboard_layout,
+                client_build,
+                client_name,
+                keyboard_type,
+                keyboard_subtype,
+                keyboard_functional_keys_count,
+                ime_file_name,
+                post_beta2_color_depth,
+                client_product_id,
+                serial_number,
+                high_color_depth,
+                supported_color_depths,
+                early_capability_flags: ClientEarlyCapabilityFlags::from_bits(early),
+                dig_product_id,
+                connection_type,
+                server_selected_protocol: SecurityProtocol::from_bits(selected),
+            },
+        );
+    let security =
+        (any::<u32>(), any::<u32>()).prop_map(|(encryption_methods, ext)| ClientSecurityData {
+            encryption_methods,
+            ext_encryption_methods: ext,
+        });
+    let network =
+        proptest::collection::vec(("[a-z0-9]{0,7}", any::<u32>()), 0..=31).prop_map(|channels| {
+            ClientNetworkData {
+                channels: channels
+                    .iter()
+                    .map(|(name, options)| ChannelDef::new(name, *options).unwrap())
+                    .collect(),
+            }
+        });
+    (core, security, network).prop_map(|(core, security, network)| ClientGccBlocks {
+        core,
+        security,
+        network,
+    })
 }
 
 #[cfg(test)]
@@ -842,6 +998,14 @@ mod tests {
             dig_product_id: String::new(),
             connection_type: CONNECTION_TYPE_LAN,
             server_selected_protocol: SecurityProtocol::HYBRID,
+        }
+    }
+
+    fn client_blocks() -> ClientGccBlocks {
+        ClientGccBlocks {
+            core: core_data(),
+            security: ClientSecurityData::default(),
+            network: ClientNetworkData::default(),
         }
     }
 
@@ -944,6 +1108,115 @@ mod tests {
     }
 
     #[test]
+    fn conference_create_request_decode_reads_what_the_encoder_writes() {
+        let blocks = client_blocks();
+        let bytes = encode_conference_create_request(&blocks);
+        assert_eq!(decode_conference_create_request(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn a_conference_create_request_whose_blocks_length_disagrees_is_a_decode_error() {
+        let blocks = client_blocks();
+        let good = encode_conference_create_request(&blocks);
+        let len_at = 21;
+        let declared = usize::from(u16::from_be_bytes([good[len_at], good[len_at + 1]]) & 0x3FFF);
+        assert_eq!(declared, good.len() - len_at - 2);
+        let mut short = good.clone();
+        short[len_at..len_at + 2]
+            .copy_from_slice(&(0x8000u16 | (declared as u16 - 1)).to_be_bytes());
+        assert_eq!(
+            decode_conference_create_request(&short),
+            Err(DecodeError::InvalidField {
+                field: "ConferenceCreateRequest.userData",
+                reason: "bytes after the client blocks",
+            })
+        );
+        let mut long = good.clone();
+        long[len_at..len_at + 2]
+            .copy_from_slice(&(0x8000u16 | (declared as u16 + 1)).to_be_bytes());
+        assert!(matches!(
+            decode_conference_create_request(&long),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn a_conference_create_request_with_another_wrapper_is_a_decode_error() {
+        let blocks = client_blocks();
+        let good = encode_conference_create_request(&blocks);
+        let invalid = |field, reason| DecodeError::InvalidField { field, reason };
+        for (offset, value, err) in [
+            (
+                0,
+                0x01,
+                invalid(
+                    "ConnectData.key",
+                    "expected the OBJECT IDENTIFIER key choice",
+                ),
+            ),
+            (
+                3,
+                0x15,
+                invalid("ConnectData.key", "unexpected T.124 object identifier"),
+            ),
+            (
+                9,
+                0x14,
+                invalid(
+                    "ConnectGCCPDU",
+                    "expected the conferenceCreateRequest choice",
+                ),
+            ),
+            (
+                10,
+                0x0C,
+                invalid(
+                    "ConferenceCreateRequest",
+                    "expected userData as the only optional field",
+                ),
+            ),
+            (
+                14,
+                0x02,
+                invalid(
+                    "ConferenceCreateRequest.userData",
+                    "expected exactly one user data set",
+                ),
+            ),
+            (
+                15,
+                0x80,
+                invalid(
+                    "ConferenceCreateRequest.userData",
+                    "expected the h221NonStandard choice",
+                ),
+            ),
+            (
+                17,
+                b'M',
+                invalid(
+                    "ConferenceCreateRequest.userData",
+                    "expected the client-to-server H.221 key \"Duca\"",
+                ),
+            ),
+        ] {
+            let mut bytes = good.clone();
+            bytes[offset] = value;
+            assert_eq!(
+                decode_conference_create_request(&bytes),
+                Err(err),
+                "byte {offset}"
+            );
+        }
+        for len in 0..21 {
+            assert!(
+                decode_conference_create_request(&good[..len]).is_err(),
+                "a {len}-byte prefix decoded"
+            );
+        }
+    }
+
+    #[test]
     fn channel_def_rejects_long_or_non_ascii_names() {
         assert!(ChannelDef::new("rdpdr", 0).is_some());
         assert!(ChannelDef::new("eightcha", 0).is_none()); // 8 chars: too long
@@ -1042,12 +1315,6 @@ mod tests {
     // without unwinding IS the assertion; proptest shrinks any failure to a minimal
     // counterexample.
     //
-    // Nine entry points, but two trees. `ConferenceCreateResponse::decode` is the wire-reachable
-    // root (`mcs::decode_connect_response` calls it) and everything `Server*` hangs off it;
-    // `ClientGccBlocks::decode` is a round-trip aid with no caller outside this crate's tests.
-    // Both trees get properties anyway: they are `pub fn`s over `&[u8]` on a published surface,
-    // and they share the `read_block` walk, which is where the length arithmetic lives.
-    //
     // The inner blocks are driven directly rather than only through their root, and that is
     // measured rather than stylistic. 200k undirected inputs reach 11.98% of this file's regions
     // and leave all six per-block decoders dark, because the root demands ~12 bytes of exact
@@ -1111,6 +1378,21 @@ mod tests {
             let decoded = ServerSecurityData::decode(&body).unwrap();
             prop_assert_eq!(decoded.server_random, random);
             prop_assert_eq!(decoded.server_certificate, certificate);
+        }
+
+        #[test]
+        fn conference_create_request_round_trips(blocks in arb_client_gcc_blocks()) {
+            prop_assert_eq!(
+                decode_conference_create_request(&encode_conference_create_request(&blocks)),
+                Ok(blocks)
+            );
+        }
+
+        #[test]
+        fn conference_create_request_decode_never_panics_on_arbitrary_input(
+            bytes in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = decode_conference_create_request(&bytes);
         }
 
         #[test]

@@ -1,19 +1,22 @@
 #![no_main]
-//! Fuzz the MCS (T.125) PDU parsers (issue #203). Sibling of mcs's five
-//! `*_never_panics_on_arbitrary_input` proptests.
+//! Fuzz the MCS (T.125) PDU parsers (issue #203). Sibling of mcs's seven
+//! `*_never_panics_on_arbitrary_input` proptests. `ConnectInitial` and `SendDataRequest` read a
+//! client's bytes in a relay host (ADR-0021); the arms are appended so a seed's selector keeps
+//! naming the arm it was written for.
 //!
-//! ## Why one target with a selector rather than five
+//! ## Why one target with a selector rather than seven
 //!
-//! Unlike `gcc`, these five really are five grammars — but four of them are 2-to-8-byte PER
-//! `DomainMCSPDU`s sharing one `read_domain_choice` prefix, and they saturate in seconds. Five
-//! lane jobs would be one target doing work and four idling through a 300s budget. The selector
-//! is the shape `rfx.rs` already uses here for the same reason.
+//! Unlike `gcc`, these seven really are seven grammars — but five of them are short PER
+//! `DomainMCSPDU`s behind a one-byte choice, and they saturate in seconds. Seven lane jobs would
+//! be two targets doing work and five idling through a 300s budget. The selector is the shape
+//! `rfx.rs` already uses here for the same reason.
 //!
-//! `decode_connect_response` is the odd one: BER rather than PER, and the only entry point that
-//! recurses into another module (the whole `gcc` server tree hangs off it). Its prefix is deep
-//! enough to hide `DomainParameters::decode` from 200k **undirected** inputs — the measurement
-//! that governs the proptest beside this target, since proptest samples the same way. `mcs.rs`
-//! reaches 33.9% of its regions and 6 of its 19 functions that way.
+//! `decode_connect_response` and `decode_connect_initial` are the odd ones: BER rather than PER,
+//! and each recurses into another module (one of the two `gcc` trees hangs off each). The
+//! Connect-Response's prefix is deep enough to hide `DomainParameters::decode` from 200k
+//! **undirected** inputs — the measurement that governs the proptest beside this target, since
+//! proptest samples the same way. When #203 measured it, `mcs.rs` reached 33.9% of its regions
+//! and 6 of its 19 functions that way.
 //!
 //! It is seeded from a real Connect-Response captured off the test VM, but as an improvement
 //! rather than a rescue: the A/B in `gcc.rs` shows coverage guidance climbing a magic prefix on
@@ -49,6 +52,8 @@ enum Entry {
     SendDataIndication,
     ChannelJoinConfirm,
     DisconnectProviderUltimatum,
+    ConnectInitial,
+    SendDataRequest,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -79,6 +84,12 @@ fuzz_target!(|input: Input<'_>| {
         }
         Entry::DisconnectProviderUltimatum => {
             let _ = DisconnectProviderUltimatum::decode(d);
+        }
+        Entry::ConnectInitial => {
+            let _ = decode_connect_initial(d);
+        }
+        Entry::SendDataRequest => {
+            let _ = SendDataRequest::decode(d);
         }
     }
 });

@@ -15,33 +15,73 @@ pub const CONNECTION_CONFIRM: u8 = 0xD0;
 /// SRC-REF(2) + class(1).
 const FIXED_PART_LEN: usize = 6;
 
+const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN;
+
 /// Encode an X.224 Connection Request TPDU carrying `variable` (e.g. an `RDP_NEG_REQ`) as its
 /// variable part. Returns the raw TPDU bytes; the caller wraps them in TPKT.
 pub fn encode_connection_request(variable: &[u8]) -> Vec<u8> {
+    encode_connection_tpdu(CONNECTION_REQUEST, variable)
+}
+
+/// Encode an X.224 Connection Confirm TPDU carrying `variable` (an `RDP_NEG_RSP` or
+/// `RDP_NEG_FAILURE`, [`crate::nego::encode_neg_rsp`] and [`crate::nego::encode_neg_failure`])
+/// as its variable part: the answer a relay host gives the client it serves (ADR-0021).
+/// DST-REF and SRC-REF are 0. Returns the raw TPDU bytes; the caller wraps them in TPKT.
+pub fn encode_connection_confirm(variable: &[u8]) -> Vec<u8> {
+    encode_connection_tpdu(CONNECTION_CONFIRM, variable)
+}
+
+fn encode_connection_tpdu(code: u8, variable: &[u8]) -> Vec<u8> {
+    debug_assert!(
+        variable.len() <= MAX_VARIABLE_LEN,
+        "X.224 LI octet overflow"
+    );
     let li = (FIXED_PART_LEN + variable.len()) as u8;
     let mut tpdu = Vec::with_capacity(1 + FIXED_PART_LEN + variable.len());
     tpdu.extend_from_slice(&[
-        li,
-        CONNECTION_REQUEST,
-        0x00,
-        0x00, // DST-REF
-        0x00,
-        0x00, // SRC-REF
+        li, code, 0x00, 0x00, // DST-REF
+        0x00, 0x00, // SRC-REF
         0x00, // class 0 / options
     ]);
     tpdu.extend_from_slice(variable);
     tpdu
 }
 
+/// Decode an X.224 Connection Request TPDU and return its variable part: the routing token or
+/// cookie, and the `RDP_NEG_REQ` [`crate::nego::NegRequest::decode`] reads. A relay host reads it
+/// from the client it serves (ADR-0021). DST-REF, SRC-REF and the class octet are not read.
+pub fn decode_connection_request(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
+    decode_connection_tpdu(
+        tpdu,
+        "x224 connection request",
+        CONNECTION_REQUEST,
+        "expected Connection Request (0xE0)",
+    )
+}
+
 /// Decode an X.224 Connection Confirm TPDU and return its variable part (e.g. the `RDP_NEG_RSP`
 /// bytes). The SRC-REF the server fills in is ignored — RDP does not use it.
 pub fn decode_connection_confirm(tpdu: &[u8]) -> Result<&[u8], DecodeError> {
-    let mut cur = ReadCursor::new(tpdu, "x224 connection confirm");
+    decode_connection_tpdu(
+        tpdu,
+        "x224 connection confirm",
+        CONNECTION_CONFIRM,
+        "expected Connection Confirm (0xD0)",
+    )
+}
+
+fn decode_connection_tpdu<'a>(
+    tpdu: &'a [u8],
+    context: &'static str,
+    code: u8,
+    wrong_code: &'static str,
+) -> Result<&'a [u8], DecodeError> {
+    let mut cur = ReadCursor::new(tpdu, context);
     let li = cur.read_u8()? as usize;
-    if cur.read_u8()? != CONNECTION_CONFIRM {
+    if cur.read_u8()? != code {
         return Err(DecodeError::InvalidField {
             field: "x224.code",
-            reason: "expected Connection Confirm (0xD0)",
+            reason: wrong_code,
         });
     }
     // Skip the rest of the fixed part (DST-REF, SRC-REF, class) — the code byte is already read.
@@ -167,6 +207,23 @@ mod tests {
             tpdu in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = decode_connection_confirm(&tpdu);
+        }
+
+        #[test]
+        fn decode_connection_request_never_panics_on_arbitrary_input(
+            tpdu in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = decode_connection_request(&tpdu);
+        }
+
+        #[test]
+        fn connection_tpdus_round_trip(
+            variable in proptest::collection::vec(any::<u8>(), 0..=MAX_VARIABLE_LEN),
+        ) {
+            let request = encode_connection_request(&variable);
+            prop_assert_eq!(decode_connection_request(&request), Ok(&variable[..]));
+            let confirm = encode_connection_confirm(&variable);
+            prop_assert_eq!(decode_connection_confirm(&confirm), Ok(&variable[..]));
         }
 
         #[test]
@@ -333,6 +390,50 @@ mod tests {
         ];
         let variable = decode_connection_confirm(&tpdu).unwrap();
         assert_eq!(variable, &[0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn encode_connection_confirm_frames_variable_part() {
+        let variable = [0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00];
+        assert_eq!(
+            encode_connection_confirm(&variable),
+            vec![
+                0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00,
+                0x00,
+            ]
+        );
+    }
+
+    #[test]
+    fn decode_connection_request_returns_variable_part() {
+        let tpdu = [0x09, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC];
+        assert_eq!(
+            decode_connection_request(&tpdu).unwrap(),
+            &[0xAA, 0xBB, 0xCC]
+        );
+    }
+
+    #[test]
+    fn decode_connection_request_rejects_a_connection_confirm() {
+        let tpdu = [0x06, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(
+            decode_connection_request(&tpdu).unwrap_err(),
+            DecodeError::InvalidField {
+                field: "x224.code",
+                reason: "expected Connection Request (0xE0)",
+            }
+        );
+    }
+
+    #[test]
+    fn a_connection_request_shorter_than_its_li_is_a_decode_error() {
+        let tpdu = [0x0A, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, 0xAA, 0xBB, 0xCC];
+        assert!(matches!(
+            decode_connection_request(&tpdu),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+        let li_below_fixed_part = [0x05, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00];
+        assert!(decode_connection_request(&li_below_fixed_part).is_err());
     }
 
     #[test]

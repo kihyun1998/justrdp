@@ -1,23 +1,25 @@
 #![no_main]
-//! Fuzz the GCC conference / settings-block parsers (issue #203). Sibling of gcc's nine
+//! Fuzz the GCC conference / settings-block parsers (issue #203). Sibling of gcc's ten
 //! `*_never_panics_on_arbitrary_input` proptests.
 //!
 //! ## Why one target with a selector rather than nine
 //!
 //! #203 framed this as "nine entry points, no single top-level `decode`", and read that as a
 //! choice between nine targets and one selector. Following the call graph says the nine are not
-//! nine grammars — they are **two trees**, and only one of them is reachable from the wire:
+//! nine grammars — they are **two trees**. The client tree had no root on the wire until a relay
+//! host needed one (ADR-0021), which added the tenth entry point:
 //!
 //! ```text
 //! ConferenceCreateResponse::decode        <- mcs::decode_connect_response, i.e. a real server
 //!   └ ServerGccBlocks::decode
 //!      ├ ServerCoreData::decode  ├ ServerNetworkData::decode  └ ServerSecurityData::decode
 //!
-//! ClientGccBlocks::decode                 <- nothing outside this crate's own tests
-//!   ├ ClientCoreData::decode   ├ ClientSecurityData::decode   └ ClientNetworkData::decode
+//! decode_conference_create_request        <- mcs::decode_connect_initial, i.e. a client, read
+//!   └ ClientGccBlocks::decode                by a relay host
+//!      ├ ClientCoreData::decode  ├ ClientSecurityData::decode  └ ClientNetworkData::decode
 //! ```
 //!
-//! So the lane cost of "one target per entry point" is nine jobs to fuzz two roots, while a
+//! So the lane cost of "one target per entry point" is ten jobs to fuzz two roots, while a
 //! selector over the *roots* alone would leave the per-block field parsing behind a wall (below).
 //! Every entry point is an arm here instead: one lane job, and each parser still has a door that
 //! no magic guards.
@@ -73,9 +75,9 @@
 use libfuzzer_sys::arbitrary::{self, Arbitrary};
 use libfuzzer_sys::fuzz_target;
 
-/// Which parser `data` is handed to. The first arm is the only one a server can reach; the rest
-/// are doors into parsers that arm otherwise guards behind its magic prefix, plus the
-/// client-side tree, which is a round-trip aid on the public surface rather than wire input.
+/// Which parser `data` is handed to. The first arm is the root a server reaches and the last the
+/// root a client reaches in a relay host; the rest are doors into parsers those two guard behind
+/// their magic prefixes.
 #[derive(Arbitrary, Debug)]
 enum Entry {
     ConferenceCreateResponse,
@@ -87,6 +89,7 @@ enum Entry {
     ClientCore,
     ClientSecurity,
     ClientNetwork,
+    ConferenceCreateRequest,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -125,6 +128,9 @@ fuzz_target!(|input: Input<'_>| {
         }
         Entry::ClientNetwork => {
             let _ = ClientNetworkData::decode(d);
+        }
+        Entry::ConferenceCreateRequest => {
+            let _ = decode_conference_create_request(d);
         }
     }
 });

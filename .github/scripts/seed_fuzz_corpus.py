@@ -191,8 +191,8 @@ def seed_progressive_srl(out_dir):
 # The connect-sequence fixtures `capture_connect_response_against_real_vm` writes, and the arms
 # of the two selector targets they belong to. See `fuzz_targets/{gcc,mcs}.rs` for the layout.
 CONNECT_FIXTURES = REPO / "crates/justrdp-pdu/tests/fixtures/connect"
-GCC_ARMS = 9
-MCS_ARMS = 5
+GCC_ARMS = 10
+MCS_ARMS = 7
 
 
 def _selector(arm, arm_count):

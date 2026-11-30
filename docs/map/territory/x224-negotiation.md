@@ -15,7 +15,10 @@ belong to server redirection (#24).
 ## Governing decisions
 
 [ADR-0020](../../adr/0020-standard-rdp-security-when-the-host-opts-in.md) decides that Standard RDP
-Security is selectable, and only by a host that opted in. No ADR is about the rest of this exchange.
+Security is selectable, and only by a host that opted in.
+[ADR-0021](../../adr/0021-a-relay-host-reads-what-a-client-sends.md) decides that the reverse
+direction, the request decoded and the confirm encoded, is in `justrdp-pdu` for a relay host and
+is not a server role. No ADR is about the rest of this exchange.
 
 Adjacent but not governing: [ADR-0001](../../adr/0001-sans-io-state-machine-core.md)
 decides that this runs as a pure state transition rather than inline in a socket
@@ -72,6 +75,30 @@ deciding the exchange itself.
   bytes (#666), held to the same rule by `advertise::check_correlation_id`
   ([RD Gateway](rd-gateway.md)).
 
+- **A relay host reads the request and writes the confirm** (#668, ADR-0021).
+  `x224::decode_connection_request` returns the variable part and `NegRequest::decode` reads it.
+  A variable part that opens with a printable ASCII byte holds a routing token or cookie, which is
+  ANSI text ended by CR LF (2.2.1.1), and is skipped through the CR LF without being kept; the
+  `RDP_NEG_REQ` type byte 0x01 is not printable. With nothing after the text the result is `None`,
+  which 2.2.1.1 allows. The decoder refuses a wrong type, a length other than 8, a correlation info
+  with a wrong type, non-zero flags or a length other than 36, and any byte after the structures; it
+  keeps `flags` as sent and does not read the correlation info's `reserved` bytes. The correlation
+  id's SHOULD NOTs (a first byte of 0x00 or 0xF4, any 0x0D) are not checked: the decoder returns the
+  id and the host decides. Against the references: FreeRDP's server (`nego_read_request`,
+  `nego_read_request_token_or_cookie` and `nego_process_correlation_info` in
+  `libfreerdp/core/nego.c` at `81515ba7`) refuses the same structural faults and trailing bytes and
+  skips `reserved` too, but it recognises only text opening with `Cookie: mstshash=`,
+  `Cookie: msts=`, `tsv:` or `mth://`, and it refuses the three SHOULD-NOT ids. `ironrdp-pdu`
+  0.11 (`ConnectionRequest` in its `nego.rs`) refuses a non-zero `reserved`. The answer is
+  `x224::encode_connection_confirm` over `nego::encode_neg_rsp(selected, flags)` or
+  `nego::encode_neg_failure(code)`. The `RDP_NEG_RSP` flags are an argument of the encoder because
+  `NegResponse::decode` drops them and the connect machine reads none; the `RDP_NEG_FAILURE` flags
+  are 0, as 2.2.1.2.2 requires. The vectors are 4.1.1 and 4.1.2 (`tests/spec_relay_vectors.rs`);
+  4.1.2's SRC-REF is `0x1234`, which its annotation calls bogus, and the encoder writes 0. A CR or
+  CC TPDU carries at most 248 variable bytes: LI is one octet, 255 is reserved (X.224 13.2.1), and
+  LI counts the six-octet fixed part; `encode_connection_request` and `encode_connection_confirm`
+  hold that with a `debug_assert`.
+
 - **A Disconnect Request TPDU ends the connect, in the negotiation and after it** (#631). X.224 13.5
   (ITU-T X.224 11/1995, read from the PDF) gives it the full-octet code `0x80`, a six-octet fixed
   part (code, DST-REF, SRC-REF, `REASON`) counted in LI, then a variable part, and forbids user
@@ -103,11 +130,13 @@ deciding the exchange itself.
 ## Code
 
 - `justrdp-pdu/src/nego.rs` — `NegRequest`, `NegResponse`, `NegFailureCode`,
-  `SecurityProtocol`, `CORRELATION_INFO_PRESENT` (#441)
+  `SecurityProtocol`, `CORRELATION_INFO_PRESENT` (#441), `NegRequest::decode`,
+  `encode_neg_rsp`, `encode_neg_failure` (#668)
 - `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441), `check_correlation_id`,
   which the RD Gateway transport shares (#666)
 - `justrdp-pdu/src/x224.rs` — `encode_connection_request`,
-  `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631)
+  `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631),
+  `decode_connection_request`, `encode_connection_confirm` (#668)
 - `justrdp/src/connect.rs` — `ConnectStateMachine`, `Stage`, `Action::StartTls`,
   `Stage::reads_disconnect_request` (#631), `decode_confirm`, `Action::ServerCertificate`, `ConnectStateMachine::take_standard_security`
 - Stage strings: `tcp-connect`, `x224-negotiate`
@@ -159,7 +188,7 @@ on has never been written down for this territory.
 
 ## Cross-cutting invariants
 
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `x224` and `nego` carry both artifacts since #200. The edge is drawn by #237 because it was
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `x224` and `nego` carry both artifacts since #200, and the relay host's two decoders joined both in #668. The edge is drawn by #237 because it was
   missing, not because anything here is uncovered — this section read **None.** while the
   territory parsed the connect sequence's first server bytes.
 

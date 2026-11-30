@@ -41,7 +41,7 @@ and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
 
 | Crate | Role | Depends on |
 |---|---|---|
-| [`justrdp-pdu`](crates/justrdp-pdu) | RDP wire-format PDUs: encode and decode | nothing |
+| [`justrdp-pdu`](crates/justrdp-pdu) | RDP wire-format PDUs: encode what a client sends and decode what it receives, and the reverse for the connection-setup PDUs a relay host needs | nothing |
 | [`justrdp-security`](crates/justrdp-security) | The legacy RDP cryptography, usable without the rest of justrdp | `justrdp-pdu` |
 | [`justrdp-codecs`](crates/justrdp-codecs) | Bitmap and surface codecs, decoding to RGBA8888 | `justrdp-pdu` |
 | [`justrdp`](crates/justrdp) | The sans-IO core: connect and session state machines, virtual channels, framebuffer | `justrdp-pdu`, `justrdp-security`, `justrdp-codecs` |
@@ -59,6 +59,10 @@ and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
 - A timeout for each stage; a failure names the stage it happened in (`tcp-connect`,
   `x224-negotiate`, `tls-handshake`, `nla-credssp`, …)
 - Typed disconnect reasons and auto-reconnect cookies
+- For a relay host, which is the server to an unmodified client: decoding the client's X.224
+  Connection Request, MCS Connect-Initial, Send Data Request and Client Info, and encoding the
+  Connection Confirm and Send Data Indication it answers with. This is not a server role
+  (ADR-0021)
 
 **Graphics**
 - Slow-path and fast-path bitmap updates (interleaved RLE, Planar)
