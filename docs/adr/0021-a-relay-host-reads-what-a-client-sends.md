@@ -54,11 +54,8 @@ dependency must be kept out or a consumer needs a part alone, and neither holds.
 
 - "Every encoder in `justrdp-pdu` writes client-to-server" is no longer true. The Connection
   Confirm, the negotiation response and the Send Data Indication are encoded for the other peer.
-- `ClientCoreData::decode` reads through `serverSelectedProtocol` and refuses a core block that
-  stops earlier, although `[MS-RDPBCGR]` 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on
-  optional. The 4.1.3 example's block ends at `serverSelectedProtocol`.
-- `encode_send_data_indication` shares `encode_send_data_request`'s length bound: 16383 bytes,
-  checked by a `debug_assert` only.
+- A relay host inherits two limits, recorded in `docs/map/territory/mcs-gcc-channel-setup.md`:
+  the client core block `ClientCoreData::decode` accepts, and the Send Data writer's length bound.
 - The test vectors are `[MS-RDPBCGR]` 4.1's annotated dumps (the `spec_vectors` tests in `x224.rs`
   and `mcs.rs`). No capture of `mstsc.exe` was taken.
 

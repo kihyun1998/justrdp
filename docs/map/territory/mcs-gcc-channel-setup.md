@@ -64,10 +64,8 @@ places the sequence in a state machine.
   against the constants the encoder writes (the 4.1.3 example's) and refuses a request that selects
   an optional field besides `userData`, since it does not parse them. The client blocks then go
   through `ClientGccBlocks::decode`, which skips a block type it does not know (4.1.3 carries a
-  Cluster block). `ClientCoreData::decode` reads through `serverSelectedProtocol` and refuses a
-  core block that stops at an earlier field, although 2.2.1.3.2 makes every field from
-  `postBeta2ColorDepth` on optional. The relay host's three decoders hold the peer's lengths
-  exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
+  Cluster block); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
+  decoders hold the peer's lengths exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
   `SendDataIndication` and `decode_connect_response` on the client's receive path hold their
@@ -169,8 +167,9 @@ recorded.
 
 - Multi-monitor and DPI (epic #27) add GCC monitor data that is not built.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
-  decode** (#668). 2.2.1.3.2 allows it; no such client has been seen, and `mstsc.exe` has not been
-  captured here.
+  decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
+  while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has
+  been seen, and `mstsc.exe` has not been captured here.
 - Which connect stages a real server sends the Disconnect Provider Ultimatum in is not measured.
   It was seen once: xrdp 0.9.24 sent `0300000902f0802180` (reason 3) in `capability-exchange`
   after the channel join, under Standard RDP Security (#603, 2026-11-09). The other five stages
