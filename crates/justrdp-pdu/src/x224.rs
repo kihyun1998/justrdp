@@ -449,4 +449,52 @@ mod tests {
             }
         );
     }
+
+    mod spec_vectors {
+        use crate::nego::{self, NegRequest, NegResponse, SecurityProtocol};
+        use crate::{tpkt, x224};
+
+        const CONNECTION_REQUEST_4_1_1: [u8; 44] = [
+            0x03, 0x00, 0x00, 0x2c, 0x27, 0xe0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x43, 0x6f, 0x6f,
+            0x6b, 0x69, 0x65, 0x3a, 0x20, 0x6d, 0x73, 0x74, 0x73, 0x68, 0x61, 0x73, 0x68, 0x3d,
+            0x65, 0x6c, 0x74, 0x6f, 0x6e, 0x73, 0x0d, 0x0a, 0x01, 0x00, 0x08, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        const CONNECTION_CONFIRM_4_1_2: [u8; 19] = [
+            0x03, 0x00, 0x00, 0x13, 0x0e, 0xd0, 0x00, 0x00, 0x12, 0x34, 0x00, 0x02, 0x00, 0x08,
+            0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+
+        #[test]
+        fn the_4_1_1_connection_request_skips_its_cookie_and_reads_the_negotiation_request() {
+            let variable =
+                x224::decode_connection_request(tpkt::decode(&CONNECTION_REQUEST_4_1_1).unwrap())
+                    .unwrap();
+            assert_eq!(variable, &CONNECTION_REQUEST_4_1_1[11..]);
+            assert_eq!(
+                NegRequest::decode(variable),
+                Ok(Some(NegRequest {
+                    requested_protocols: SecurityProtocol::from_bits(0),
+                    flags: 0,
+                    correlation_id: None,
+                }))
+            );
+        }
+
+        #[test]
+        fn the_4_1_2_connection_confirm_is_what_the_encoder_writes() {
+            let mut expected = CONNECTION_CONFIRM_4_1_2[4..].to_vec();
+            let src_ref = 4..6;
+            expected[src_ref].copy_from_slice(&[0x00, 0x00]);
+            let tpdu = x224::encode_connection_confirm(&nego::encode_neg_rsp(
+                SecurityProtocol::from_bits(0),
+                0,
+            ));
+            assert_eq!(tpdu, expected);
+            assert_eq!(
+                NegResponse::decode(x224::decode_connection_confirm(&tpdu).unwrap()),
+                Ok(NegResponse::Selected(SecurityProtocol::from_bits(0)))
+            );
+        }
+    }
 }

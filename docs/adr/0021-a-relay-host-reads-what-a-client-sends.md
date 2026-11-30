@@ -59,8 +59,8 @@ dependency must be kept out or a consumer needs a part alone, and neither holds.
   optional. The 4.1.3 example's block ends at `serverSelectedProtocol`.
 - `encode_send_data_indication` shares `encode_send_data_request`'s length bound: 16383 bytes,
   checked by a `debug_assert` only.
-- The test vectors are `[MS-RDPBCGR]` 4.1's annotated dumps (`tests/spec_relay_vectors.rs`). No
-  capture of `mstsc.exe` was taken.
+- The test vectors are `[MS-RDPBCGR]` 4.1's annotated dumps (the `spec_vectors` tests in `x224.rs`
+  and `mcs.rs`). No capture of `mstsc.exe` was taken.
 
 ## What this did not cover
 

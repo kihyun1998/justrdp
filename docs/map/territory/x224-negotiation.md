@@ -93,7 +93,7 @@ deciding the exchange itself.
   `x224::encode_connection_confirm` over `nego::encode_neg_rsp(selected, flags)` or
   `nego::encode_neg_failure(code)`. The `RDP_NEG_RSP` flags are an argument of the encoder because
   `NegResponse::decode` drops them and the connect machine reads none; the `RDP_NEG_FAILURE` flags
-  are 0, as 2.2.1.2.2 requires. The vectors are 4.1.1 and 4.1.2 (`tests/spec_relay_vectors.rs`);
+  are 0, as 2.2.1.2.2 requires. The vectors are 4.1.1 and 4.1.2 (`x224.rs`'s `tests::spec_vectors`);
   4.1.2's SRC-REF is `0x1234`, which its annotation calls bogus, and the encoder writes 0. A CR or
   CC TPDU carries at most 248 variable bytes: LI is one octet, 255 is reserved (X.224 13.2.1), and
   LI counts the six-octet fixed part; `encode_connection_request` and `encode_connection_confirm`

@@ -73,7 +73,7 @@ places the sequence in a state machine.
   `SendDataIndication` and `decode_connect_response` on the client's receive path hold their
   lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer, with its
   16383-byte bound held by a `debug_assert` only. The vectors are 4.1.3, 4.1.10 and 4.1.11
-  (`tests/spec_relay_vectors.rs`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
+  (`mcs.rs`'s `tests::spec_vectors`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
   annotation says `ELTONS-TEST2`; the test follows the bytes.
 - **An X.224 Disconnect Request ends the connect in the same six stages** (#631). `on_frame`
   tests `x224::DisconnectRequest::matches` on the TPDU, before the ultimatum test and before the
