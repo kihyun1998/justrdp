@@ -92,9 +92,9 @@ pub struct GatewayFailure {
 pub enum GatewayFailureKind {
     /// The config cannot be sent; nothing was dialed.
     Config(GatewayConfigError),
-    /// [`GatewayOptions::correlation_id`] is an id the Connection Request would refuse;
-    /// nothing was dialed.
-    CorrelationId(ConnectConfigError),
+    /// [`GatewayOptions::correlation_id`] holds this id, which the Connection Request would
+    /// refuse (`[MS-RDPBCGR]` 2.2.1.1.2); nothing was dialed.
+    CorrelationId([u8; 16]),
     /// A socket-level error, including the gateway ending the connection.
     Io(io::Error),
     /// The stage exceeded its timeout.
@@ -127,7 +127,9 @@ impl std::fmt::Display for GatewayFailureKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             GatewayFailureKind::Config(e) => write!(f, "{e}"),
-            GatewayFailureKind::CorrelationId(e) => write!(f, "{e}"),
+            GatewayFailureKind::CorrelationId(id) => {
+                write!(f, "{}", ConnectConfigError::CorrelationId(*id))
+            }
             GatewayFailureKind::Io(e) => write!(f, "i/o error: {e}"),
             GatewayFailureKind::Timeout => f.write_str("timed out"),
             GatewayFailureKind::Tls { reason } => write!(f, "TLS handshake failed: {reason}"),
@@ -569,9 +571,9 @@ pub async fn open_gateway(
         kind: GatewayFailureKind::Config(e),
     })?;
     if let Some(id) = options.correlation_id {
-        check_correlation_id(id).map_err(|e| GatewayFailure {
+        check_correlation_id(id).map_err(|_| GatewayFailure {
             stage: STAGE_TCP_CONNECT,
-            kind: GatewayFailureKind::CorrelationId(e),
+            kind: GatewayFailureKind::CorrelationId(id),
         })?;
     }
 
@@ -1300,8 +1302,7 @@ pub(crate) mod tests {
             assert!(
                 matches!(
                     &failure.kind,
-                    GatewayFailureKind::CorrelationId(ConnectConfigError::CorrelationId(refused))
-                        if *refused == id
+                    GatewayFailureKind::CorrelationId(refused) if *refused == id
                 ),
                 "{id:02x?}: {failure}"
             );
