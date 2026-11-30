@@ -392,6 +392,18 @@ desktop too. So the gateway needs the header present, not equal to `RDG-Connecti
 gateway wants the header is unknown: its code and logs were not available. One gateway; justrdp has not been run against it, since it is
 not reachable from here.
 
+**`Chain` already accepts that gateway's certificate on its relay host** (#667, 2026-11-30,
+closed as not needed). The relay's application puts a self-signed certificate in the current
+user's root store at login: not a CA, `serverAuth`, its SAN listing `localhost`, `127.0.0.1` and
+`127.0.0.2` to `127.0.0.99`. The relay dials the gateway at a loopback address in that range,
+through a local tunnel. `rustls-platform-verifier` 0.7.1, which `Chain` uses, accepted both such
+certificates in that store for `127.0.0.15` and `localhost`, refused them for `127.0.0.200`
+(`NotValidForName`), and refused the same bytes with one bit changed. The verifier was called on
+the stored certificates; no handshake with the gateway ran. The relay's own rule (the leaf, byte
+for byte, in that store, the name not compared) differs from `Chain` only for a certificate whose
+names miss the address dialed, or one issued by a certificate in the store. The gateway there
+presents neither.
+
 **Still open after it**:
 
 - what the gateway sends when the target ends the connection: a close packet and its status, or
