@@ -40,10 +40,10 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/cursor.rs` — `ReadCursor`
 - `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
-- `justrdp-pdu/src/per.rs` — `read_length`, `read_choice`, `read_enum`,
+- `justrdp-pdu/src/per.rs` — `read_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
   `read_octet_string`, `read_numeric_string`, `read_object_id`, `read_u16`,
   `read_padding`
-- `justrdp-pdu/src/error.rs` — `DecodeError`
+- `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670)
 
 ## Reference behaviour
 

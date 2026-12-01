@@ -8,10 +8,13 @@
 //! construction so the differential tests can compare against it.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
+
+/// The largest length determinant [`read_length`] reads and [`write_length`] writes: 15 bits.
+pub const MAX_LENGTH: u16 = 0x7FFF;
 
 /// Read a PER length determinant: one byte below 0x80, else two bytes with the top bit set
-/// (`0x80 | hi, lo` — 14-bit max).
+/// (`0x80 | hi, lo` — up to [`MAX_LENGTH`]).
 pub fn read_length(cur: &mut ReadCursor<'_>) -> Result<u16, DecodeError> {
     let a = cur.read_u8()?;
     if a & 0x80 != 0 {
@@ -22,7 +25,8 @@ pub fn read_length(cur: &mut ReadCursor<'_>) -> Result<u16, DecodeError> {
     }
 }
 
-/// Write a PER length determinant (see [`read_length`]).
+/// Write a PER length determinant (see [`read_length`]). `length` is at most [`MAX_LENGTH`]; the
+/// caller holds that bound.
 pub fn write_length(out: &mut Vec<u8>, length: u16) {
     if length > 0x7F {
         out.extend_from_slice(&(length | 0x8000).to_be_bytes());
@@ -73,11 +77,13 @@ pub fn read_u16(cur: &mut ReadCursor<'_>, base: u16) -> Result<u16, DecodeError>
     })
 }
 
-/// Write a constrained integer as a big-endian u16 offset from `base`.
-pub fn write_u16(out: &mut Vec<u8>, value: u16, base: u16) -> Result<(), DecodeError> {
-    let offset = value.checked_sub(base).ok_or(DecodeError::InvalidField {
+/// Write a constrained integer as a big-endian u16 offset from `base`;
+/// [`EncodeError::BelowBase`] when `value` is below `base`.
+pub fn write_u16(out: &mut Vec<u8>, value: u16, base: u16) -> Result<(), EncodeError> {
+    let offset = value.checked_sub(base).ok_or(EncodeError::BelowBase {
         field: "per.u16",
-        reason: "constrained integer below its base",
+        value,
+        base,
     })?;
     out.extend_from_slice(&offset.to_be_bytes());
     Ok(())
@@ -252,9 +258,16 @@ mod tests {
         let mut cur = ReadCursor::new(&out, "t");
         assert_eq!(read_u16(&mut cur, 1001).unwrap(), 1007);
 
-        // Below the base is invalid.
         let mut bad = Vec::new();
-        assert!(write_u16(&mut bad, 5, 1001).is_err());
+        assert_eq!(
+            write_u16(&mut bad, 5, 1001),
+            Err(EncodeError::BelowBase {
+                field: "per.u16",
+                value: 5,
+                base: 1001,
+            })
+        );
+        assert!(bad.is_empty());
     }
 
     #[test]

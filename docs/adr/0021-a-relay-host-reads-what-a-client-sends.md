@@ -55,7 +55,9 @@ dependency must be kept out or a consumer needs a part alone, and neither holds.
 - "Every encoder in `justrdp-pdu` writes client-to-server" is no longer true. The Connection
   Confirm, the negotiation response and the Send Data Indication are encoded for the other peer.
 - A relay host inherits two limits, recorded in `docs/map/territory/mcs-gcc-channel-setup.md`:
-  the client core block `ClientCoreData::decode` accepts, and the Send Data writer's length bound.
+  the client core block `ClientCoreData::decode` accepts, and the Send Data writer's length bound:
+  user data over 0x7FFF bytes is refused with `EncodeError::TooLong` (#670), and larger user data
+  needs MCS segmentation, which is not built.
 - The test vectors are `[MS-RDPBCGR]` 4.1's annotated dumps (the `spec_vectors` tests in `x224.rs`
   and `mcs.rs`). No capture of `mstsc.exe` was taken.
 

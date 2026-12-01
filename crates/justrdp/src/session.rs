@@ -21,8 +21,8 @@ use justrdp_pdu::input::InputEvent;
 use justrdp_pdu::pointer::PointerUpdate;
 use justrdp_pdu::surface_commands::{self, SurfaceBits, SurfaceCommand};
 use justrdp_pdu::{
-    displaycontrol, dvc, fastpath, finalization, input, mcs, output_control, pointer, session_info,
-    share, sound, svc, tpkt, update, x224,
+    EncodeError, displaycontrol, dvc, fastpath, finalization, input, mcs, output_control, pointer,
+    session_info, share, sound, svc, tpkt, update, x224,
 };
 
 /// The server PDUs the session reads as neither share nor channel data: their bytes are not for
@@ -1788,7 +1788,10 @@ impl SessionStateMachine {
             header.share_id,
             &capability::encode_confirm_active(header.pdu_source, b"justrdp\0", &caps),
         );
-        outputs.push(self.send_io(&confirm));
+        outputs.push(
+            self.send_io(&confirm)
+                .expect("the host's capability sets total far below 0x7FFF bytes"),
+        );
         let batch = [
             (
                 share::PDU_TYPE2_SYNCHRONIZE,
@@ -1808,13 +1811,16 @@ impl SessionStateMachine {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            outputs.push(self.send_io(&share::encode_share_data(
-                self.config.user_channel_id,
-                header.share_id,
-                share::STREAM_MED,
-                pdu_type2,
-                &body,
-            )));
+            outputs.push(
+                self.send_io(&share::encode_share_data(
+                    self.config.user_channel_id,
+                    header.share_id,
+                    share::STREAM_MED,
+                    pdu_type2,
+                    &body,
+                ))
+                .expect("finalization PDUs are fixed-size"),
+            );
         }
         self.phase = Phase::Reactivating;
         Ok(())
@@ -1924,6 +1930,7 @@ impl SessionStateMachine {
                         share::PDU_TYPE2_INPUT,
                         &input::encode_slowpath_input_body(chunk),
                     ))
+                    .expect("a slow-path Input PDU holds at most 255 events")
                 })
                 .collect()
         }
@@ -2000,9 +2007,7 @@ impl SessionStateMachine {
         {
             tracing::debug!(target: "rdp_svc", frames = held.len(), "virtual channel traffic resumed");
             for (channel, chunk) in held {
-                outputs.push(SessionOutput::WriteBytes(
-                    self.wrap_channel(channel, &chunk),
-                ));
+                outputs.push(SessionOutput::WriteBytes(self.wrap_chunk(channel, &chunk)));
             }
             self.held_bytes = 0;
         }
@@ -2022,7 +2027,7 @@ impl SessionStateMachine {
         }
         chunks
             .into_iter()
-            .map(|chunk| self.wrap_channel(channel, &chunk))
+            .map(|chunk| self.wrap_chunk(channel, &chunk))
             .collect()
     }
 
@@ -2174,13 +2179,16 @@ impl SessionStateMachine {
             );
             return Vec::new();
         }
-        vec![self.wrap_io(&share::encode_share_data(
-            self.config.user_channel_id,
-            self.config.share_id,
-            share::STREAM_MED,
-            share::PDU_TYPE2_SHUTDOWN_REQUEST,
-            &[],
-        ))]
+        vec![
+            self.wrap_io(&share::encode_share_data(
+                self.config.user_channel_id,
+                self.config.share_id,
+                share::STREAM_MED,
+                share::PDU_TYPE2_SHUTDOWN_REQUEST,
+                &[],
+            ))
+            .expect("a Shutdown Request PDU has no body"),
+        ]
     }
 
     /// Ask the server to redraw `areas` — the Refresh Rect PDU (`[MS-RDPBCGR]` 2.2.11.2), in
@@ -2306,6 +2314,7 @@ impl SessionStateMachine {
             pdu_type2,
             body,
         ))
+        .expect("a Refresh Rect PDU holds at most 255 rectangles and Suppress Output one")
     }
 
     /// Encode a client-initiated resize as a Display Control Monitor Layout PDU
@@ -2448,26 +2457,33 @@ impl SessionStateMachine {
     }
 
     /// Wrap a channel payload into a complete outbound frame on `channel_id`.
-    fn wrap_channel(&mut self, channel_id: u16, payload: &[u8]) -> Vec<u8> {
+    fn wrap_channel(&mut self, channel_id: u16, payload: &[u8]) -> Result<Vec<u8>, EncodeError> {
         let protected = self
             .security
             .as_mut()
             .map(|security| security.protect_slow_path(0, payload));
-        tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
-            self.config.user_channel_id,
-            channel_id,
-            protected.as_deref().unwrap_or(payload),
+        Ok(tpkt::encode(&x224::encode_data(
+            &mcs::encode_send_data_request(
+                self.config.user_channel_id,
+                channel_id,
+                protected.as_deref().unwrap_or(payload),
+            )?,
         )))
     }
 
+    fn wrap_chunk(&mut self, channel: u16, chunk: &[u8]) -> Vec<u8> {
+        self.wrap_channel(channel, chunk)
+            .expect("a virtual channel chunk is its header and at most 1600 data bytes")
+    }
+
     /// Wrap an I/O-channel payload into a complete outbound frame.
-    fn wrap_io(&mut self, payload: &[u8]) -> Vec<u8> {
+    fn wrap_io(&mut self, payload: &[u8]) -> Result<Vec<u8>, EncodeError> {
         self.wrap_channel(self.config.io_channel_id, payload)
     }
 
     /// Wrap an I/O-channel payload into an outbound [`SessionOutput`].
-    fn send_io(&mut self, payload: &[u8]) -> SessionOutput {
-        SessionOutput::WriteBytes(self.wrap_io(payload))
+    fn send_io(&mut self, payload: &[u8]) -> Result<SessionOutput, EncodeError> {
+        Ok(SessionOutput::WriteBytes(self.wrap_io(payload)?))
     }
 }
 
@@ -7054,7 +7070,7 @@ mod tests {
     fn client_dvc_frames(sm: &mut SessionStateMachine, pdu: &[u8]) -> Vec<SessionOutput> {
         svc::encode_chunks(pdu)
             .iter()
-            .map(|chunk| SessionOutput::WriteBytes(sm.wrap_channel(DRDYNVC, chunk)))
+            .map(|chunk| SessionOutput::WriteBytes(sm.wrap_chunk(DRDYNVC, chunk)))
             .collect()
     }
 

@@ -33,6 +33,8 @@ decision of its own. That inference has never been written down as a record.
   one `BigUint::rem` reduces nothing and `modpow` squares without bound. The same arithmetic with the
   guard removed ran past 280 s against `u32::MAX` as the exponent. The server supplies both, on the
   default TLS path too.
+- **A Platform Challenge whose response would exceed 0x7FFF bytes fails the connect** (#670); the
+  error and why it is not an `expect` are in [MCS/GCC channel setup](mcs-gcc-channel-setup.md).
 - `BigUint` exists only to do one modular exponentiation — a deliberate refusal to
   pull an RSA crate in for a single operation.
 - **The crypto is a crate of its own** (#597), `justrdp-security`, because a host that relays RDP

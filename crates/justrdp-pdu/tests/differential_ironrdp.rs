@@ -18,7 +18,7 @@ use ironrdp_pdu::x224::X224;
 /// Build a full Connection Request frame (TPKT + X.224 CR + RDP_NEG_REQ) the way justrdp emits it.
 fn our_connection_request(protocols: SecurityProtocol) -> Vec<u8> {
     let neg = NegRequest::new(protocols).encode();
-    let tpdu = justrdp_pdu::x224::encode_connection_request(&neg);
+    let tpdu = justrdp_pdu::x224::encode_connection_request(&neg).unwrap();
     justrdp_pdu::tpkt::encode(&tpdu)
 }
 
@@ -55,8 +55,9 @@ fn our_correlation_info_decodes_identically_in_ironrdp() {
         correlation_id: Some(id),
         ..NegRequest::new(protocols)
     };
-    let frame =
-        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_connection_request(&neg.encode()));
+    let frame = justrdp_pdu::tpkt::encode(
+        &justrdp_pdu::x224::encode_connection_request(&neg.encode()).unwrap(),
+    );
 
     let parsed: X224<IronRequest> = ironrdp_decode(&frame).expect("ironrdp decodes our CR");
     assert_eq!(parsed.0.protocol.bits(), protocols.bits());
@@ -468,7 +469,7 @@ fn our_send_data_request_decodes_in_ironrdp_with_the_client_info_payload() {
     };
     let payload = info.encode();
     let frame = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
-        &mcs::encode_send_data_request(1007, 1003, &payload),
+        &mcs::encode_send_data_request(1007, 1003, &payload).unwrap(),
     ));
 
     let parsed: X224<iron_mcs::McsMessage<'_>> =

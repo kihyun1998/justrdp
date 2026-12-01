@@ -1,4 +1,4 @@
-//! Typed decode errors for the wire layer. Kept deliberately small — variants are
+//! Typed decode and encode errors for the wire layer. Kept deliberately small — variants are
 //! added as PDUs that need them are implemented, not speculatively.
 
 /// An error raised while decoding bytes into a typed PDU.
@@ -42,3 +42,55 @@ impl core::fmt::Display for DecodeError {
 }
 
 impl core::error::Error for DecodeError {}
+
+/// An error raised while encoding a PDU whose field the wire format cannot carry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodeError {
+    /// `field` holds `len` units and its length prefix admits at most `max`.
+    TooLong {
+        /// The field whose length prefix overflows.
+        field: &'static str,
+        /// The field's length.
+        len: usize,
+        /// The largest length the prefix admits.
+        max: usize,
+    },
+    /// `field` is a constrained integer whose `value` is below the `base` it is written as an
+    /// offset from.
+    BelowBase {
+        /// The constrained integer.
+        field: &'static str,
+        /// The value given.
+        value: u16,
+        /// The lower bound of its range.
+        base: u16,
+    },
+    /// [`crate::tsgu::Packet::Other`] was given a `packetType` that module decodes into its own
+    /// variant.
+    ParsedType {
+        /// The `packetType`.
+        packet_type: u16,
+    },
+}
+
+impl core::fmt::Display for EncodeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            EncodeError::TooLong { field, len, max } => {
+                write!(
+                    f,
+                    "{field} is {len} long, and its length prefix admits {max}"
+                )
+            }
+            EncodeError::BelowBase { field, value, base } => {
+                write!(f, "{field} is {value}, below its base {base}")
+            }
+            EncodeError::ParsedType { packet_type } => write!(
+                f,
+                "packet type {packet_type:#x} has its own variant and cannot be sent as Other"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for EncodeError {}

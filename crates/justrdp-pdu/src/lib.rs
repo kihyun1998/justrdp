@@ -46,4 +46,4 @@ pub mod tsgu;
 pub mod update;
 pub mod x224;
 
-pub use error::DecodeError;
+pub use error::{DecodeError, EncodeError};

@@ -4,7 +4,7 @@
 //! `RDP_NEG_RSP` structures in the TPDU *variable part*, so they are counted in the LI byte.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 /// Connection Request TPDU code (client → server).
 pub const CONNECTION_REQUEST: u8 = 0xE0;
@@ -19,23 +19,48 @@ const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN;
 
 /// Encode an X.224 Connection Request TPDU carrying `variable` (e.g. an `RDP_NEG_REQ`) as its
 /// variable part. Returns the raw TPDU bytes; the caller wraps them in TPKT.
-pub fn encode_connection_request(variable: &[u8]) -> Vec<u8> {
-    encode_connection_tpdu(CONNECTION_REQUEST, variable)
+///
+/// # Errors
+///
+/// [`EncodeError::TooLong`] when `variable` is over 248 bytes, the most the LI octet counts
+/// beside the fixed part.
+pub fn encode_connection_request(variable: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    encode_connection_tpdu(
+        CONNECTION_REQUEST,
+        "ConnectionRequest.variablePart",
+        variable,
+    )
 }
 
 /// Encode an X.224 Connection Confirm TPDU carrying `variable` (an `RDP_NEG_RSP` or
 /// `RDP_NEG_FAILURE`, [`crate::nego::encode_neg_rsp`] and [`crate::nego::encode_neg_failure`])
 /// as its variable part: the answer a relay host gives the client it serves (ADR-0021).
 /// DST-REF and SRC-REF are 0. Returns the raw TPDU bytes; the caller wraps them in TPKT.
-pub fn encode_connection_confirm(variable: &[u8]) -> Vec<u8> {
-    encode_connection_tpdu(CONNECTION_CONFIRM, variable)
+///
+/// # Errors
+///
+/// [`EncodeError::TooLong`] when `variable` is over 248 bytes, as for
+/// [`encode_connection_request`].
+pub fn encode_connection_confirm(variable: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    encode_connection_tpdu(
+        CONNECTION_CONFIRM,
+        "ConnectionConfirm.variablePart",
+        variable,
+    )
 }
 
-fn encode_connection_tpdu(code: u8, variable: &[u8]) -> Vec<u8> {
-    debug_assert!(
-        variable.len() <= MAX_VARIABLE_LEN,
-        "X.224 LI octet overflow"
-    );
+fn encode_connection_tpdu(
+    code: u8,
+    field: &'static str,
+    variable: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    if variable.len() > MAX_VARIABLE_LEN {
+        return Err(EncodeError::TooLong {
+            field,
+            len: variable.len(),
+            max: MAX_VARIABLE_LEN,
+        });
+    }
     let li = (FIXED_PART_LEN + variable.len()) as u8;
     let mut tpdu = Vec::with_capacity(1 + FIXED_PART_LEN + variable.len());
     tpdu.extend_from_slice(&[
@@ -44,7 +69,7 @@ fn encode_connection_tpdu(code: u8, variable: &[u8]) -> Vec<u8> {
         0x00, // class 0 / options
     ]);
     tpdu.extend_from_slice(variable);
-    tpdu
+    Ok(tpdu)
 }
 
 /// Decode an X.224 Connection Request TPDU and return its variable part: the routing token or
@@ -220,10 +245,25 @@ mod tests {
         fn connection_tpdus_round_trip(
             variable in proptest::collection::vec(any::<u8>(), 0..=MAX_VARIABLE_LEN),
         ) {
-            let request = encode_connection_request(&variable);
+            let request = encode_connection_request(&variable).unwrap();
             prop_assert_eq!(decode_connection_request(&request), Ok(&variable[..]));
-            let confirm = encode_connection_confirm(&variable);
+            let confirm = encode_connection_confirm(&variable).unwrap();
             prop_assert_eq!(decode_connection_confirm(&confirm), Ok(&variable[..]));
+        }
+
+        #[test]
+        fn connection_tpdus_refuse_a_variable_part_past_the_li_range(
+            variable in proptest::collection::vec(any::<u8>(), MAX_VARIABLE_LEN + 1..=1024),
+        ) {
+            let len = variable.len();
+            prop_assert_eq!(
+                encode_connection_request(&variable),
+                Err(EncodeError::TooLong { field: "ConnectionRequest.variablePart", len, max: 248 })
+            );
+            prop_assert_eq!(
+                encode_connection_confirm(&variable),
+                Err(EncodeError::TooLong { field: "ConnectionConfirm.variablePart", len, max: 248 })
+            );
         }
 
         #[test]
@@ -364,7 +404,7 @@ mod tests {
     #[test]
     fn encode_connection_request_frames_variable_part() {
         let variable = [0x01, 0x02, 0x03]; // stand-in for RDP_NEG_REQ
-        let tpdu = encode_connection_request(&variable);
+        let tpdu = encode_connection_request(&variable).unwrap();
         assert_eq!(
             tpdu,
             vec![
@@ -396,11 +436,40 @@ mod tests {
     fn encode_connection_confirm_frames_variable_part() {
         let variable = [0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00, 0x00];
         assert_eq!(
-            encode_connection_confirm(&variable),
+            encode_connection_confirm(&variable).unwrap(),
             vec![
                 0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x08, 0x00, 0x05, 0x00, 0x00,
                 0x00,
             ]
+        );
+    }
+
+    #[test]
+    fn a_248_byte_variable_part_encodes_and_249_is_too_long() {
+        let variable = vec![0xAB; 248];
+        let request = encode_connection_request(&variable).unwrap();
+        assert_eq!(request[0], 254);
+        assert_eq!(decode_connection_request(&request), Ok(&variable[..]));
+        let confirm = encode_connection_confirm(&variable).unwrap();
+        assert_eq!(confirm[0], 254);
+        assert_eq!(decode_connection_confirm(&confirm), Ok(&variable[..]));
+
+        let variable = vec![0xAB; 249];
+        assert_eq!(
+            encode_connection_request(&variable),
+            Err(EncodeError::TooLong {
+                field: "ConnectionRequest.variablePart",
+                len: 249,
+                max: 248,
+            })
+        );
+        assert_eq!(
+            encode_connection_confirm(&variable),
+            Err(EncodeError::TooLong {
+                field: "ConnectionConfirm.variablePart",
+                len: 249,
+                max: 248,
+            })
         );
     }
 
@@ -489,7 +558,8 @@ mod tests {
             let tpdu = x224::encode_connection_confirm(&nego::encode_neg_rsp(
                 SecurityProtocol::from_bits(0),
                 0,
-            ));
+            ))
+            .unwrap();
             assert_eq!(tpdu, expected);
             assert_eq!(
                 NegResponse::decode(x224::decode_connection_confirm(&tpdu).unwrap()),

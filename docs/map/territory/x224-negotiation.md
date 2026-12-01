@@ -97,7 +97,7 @@ deciding the exchange itself.
   4.1.2's SRC-REF is `0x1234`, which its annotation calls bogus, and the encoder writes 0. A CR or
   CC TPDU carries at most 248 variable bytes: LI is one octet, 255 is reserved (X.224 13.2.1), and
   LI counts the six-octet fixed part; `encode_connection_request` and `encode_connection_confirm`
-  hold that with a `debug_assert`.
+  refuse a longer one with `EncodeError::TooLong` (#670).
 
 - **A Disconnect Request TPDU ends the connect, in the negotiation and after it** (#631). X.224 13.5
   (ITU-T X.224 11/1995, read from the PDF) gives it the full-octet code `0x80`, a six-octet fixed

@@ -275,7 +275,9 @@ already holds. See `## Known holes / open` for the rest.
 
 - `justrdp-pdu/src/tsgu.rs` — `Packet`, `decode_with_unread`, `PacketHeader`, `PaaCookie`,
   `UnicodeString`, `TunnelCreate`, `TunnelResponse`, `SohRequest`, `TunnelAuth`, `TunnelAuthResponse`,
-  `ChannelCreate`, `ChannelResponse`, `EncodeError`
+  `ChannelCreate`, `ChannelResponse`
+- `justrdp-pdu/src/error.rs` — `EncodeError`, which `Packet::encode` returns (crate-level since
+  #670)
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `accept_consent`, `decline_consent`

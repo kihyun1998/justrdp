@@ -10,7 +10,7 @@
 //! Wire-format reference: ironrdp-pdu `mcs.rs` (the differential oracle).
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 use crate::gcc::{
     ClientGccBlocks, ConferenceCreateResponse, decode_conference_create_request,
     encode_conference_create_request,
@@ -280,12 +280,22 @@ pub fn encode_channel_join_request(initiator_id: u16, channel_id: u16) -> Vec<u8
 }
 
 /// Encode a Send Data Request: `user_data` sent by `initiator_id` on `channel_id` (e.g. the
-/// Client Info PDU on the I/O channel). The PER length determinant caps `user_data` at 16383
-/// bytes — far above any connect-time payload; larger PDUs need MCS segmentation (a later
-/// slice, if ever needed).
-pub fn encode_send_data_request(initiator_id: u16, channel_id: u16, user_data: &[u8]) -> Vec<u8> {
+/// Client Info PDU on the I/O channel). Larger user data needs MCS segmentation, which is not
+/// built.
+///
+/// # Errors
+///
+/// [`EncodeError::TooLong`] when `user_data` is over [`per::MAX_LENGTH`] (0x7FFF) bytes, the
+/// range of the PER length determinant; [`EncodeError::BelowBase`] when `initiator_id` is below
+/// [`USER_CHANNEL_BASE`], the T.125 UserId floor.
+pub fn encode_send_data_request(
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
     encode_send_data(
         CHOICE_SEND_DATA_REQUEST,
+        "SendDataRequest.userData",
         initiator_id,
         channel_id,
         user_data,
@@ -293,36 +303,50 @@ pub fn encode_send_data_request(initiator_id: u16, channel_id: u16, user_data: &
 }
 
 /// Encode a Send Data Indication: `user_data` from `initiator_id` on `channel_id`, the
-/// server-to-client channel data a relay host writes to the client it serves (ADR-0021). The PER
-/// length determinant caps `user_data` at 16383 bytes, as for [`encode_send_data_request`].
+/// server-to-client channel data a relay host writes to the client it serves (ADR-0021).
 ///
-/// # Panics
+/// # Errors
 ///
-/// If `initiator_id` is below 1001, the T.125 UserId floor.
+/// As for [`encode_send_data_request`]: [`EncodeError::TooLong`] when `user_data` is over
+/// [`per::MAX_LENGTH`] (0x7FFF) bytes, [`EncodeError::BelowBase`] when `initiator_id` is below
+/// [`USER_CHANNEL_BASE`].
 pub fn encode_send_data_indication(
     initiator_id: u16,
     channel_id: u16,
     user_data: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     encode_send_data(
         CHOICE_SEND_DATA_INDICATION,
+        "SendDataIndication.userData",
         initiator_id,
         channel_id,
         user_data,
     )
 }
 
-fn encode_send_data(choice: u8, initiator_id: u16, channel_id: u16, user_data: &[u8]) -> Vec<u8> {
-    debug_assert!(user_data.len() <= 0x3FFF, "PER length determinant overflow");
+fn encode_send_data(
+    choice: u8,
+    field: &'static str,
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let length = u16::try_from(user_data.len())
+        .ok()
+        .filter(|&length| length <= per::MAX_LENGTH)
+        .ok_or(EncodeError::TooLong {
+            field,
+            len: user_data.len(),
+            max: usize::from(per::MAX_LENGTH),
+        })?;
     let mut out = Vec::with_capacity(8 + user_data.len());
     per::write_choice(&mut out, choice << 2);
-    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE)
-        .expect("initiator is a T.125 UserId >= 1001");
+    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE)?;
     per::write_u16(&mut out, channel_id, 0).expect("base 0 cannot underflow");
     out.push(SEND_DATA_PRIORITY_AND_SEGMENTATION);
-    per::write_length(&mut out, user_data.len() as u16);
+    per::write_length(&mut out, length);
     out.extend_from_slice(user_data);
-    out
+    Ok(out)
 }
 
 /// A decoded Send Data Request — client-to-server channel data, as a relay host reads it from the
@@ -562,16 +586,49 @@ mod tests {
             channel_id in any::<u16>(),
             user_data in proptest::collection::vec(any::<u8>(), 0..=1024),
         ) {
-            let request = encode_send_data_request(initiator_id, channel_id, &user_data);
+            let request = encode_send_data_request(initiator_id, channel_id, &user_data).unwrap();
             prop_assert_eq!(
                 SendDataRequest::decode(&request),
                 Ok(SendDataRequest { initiator_id, channel_id, user_data: &user_data })
             );
-            let indication = encode_send_data_indication(initiator_id, channel_id, &user_data);
+            let indication =
+                encode_send_data_indication(initiator_id, channel_id, &user_data).unwrap();
             prop_assert_eq!(
                 SendDataIndication::decode(&indication),
                 Ok(SendDataIndication { initiator_id, channel_id, user_data: &user_data })
             );
+        }
+
+        #[test]
+        fn send_data_refuses_user_data_past_the_per_length_range(
+            initiator_id in USER_CHANNEL_BASE..=u16::MAX,
+            channel_id in any::<u16>(),
+            len in 0x8000usize..=0x2_0000,
+        ) {
+            let user_data = vec![0; len];
+            prop_assert_eq!(
+                encode_send_data_request(initiator_id, channel_id, &user_data),
+                Err(EncodeError::TooLong { field: "SendDataRequest.userData", len, max: 0x7FFF })
+            );
+            prop_assert_eq!(
+                encode_send_data_indication(initiator_id, channel_id, &user_data),
+                Err(EncodeError::TooLong { field: "SendDataIndication.userData", len, max: 0x7FFF })
+            );
+        }
+
+        #[test]
+        fn send_data_refuses_an_initiator_below_its_base(
+            initiator_id in 0..USER_CHANNEL_BASE,
+            channel_id in any::<u16>(),
+            user_data in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let below = Err(EncodeError::BelowBase {
+                field: "per.u16",
+                value: initiator_id,
+                base: USER_CHANNEL_BASE,
+            });
+            prop_assert_eq!(encode_send_data_request(initiator_id, channel_id, &user_data), below.clone());
+            prop_assert_eq!(encode_send_data_indication(initiator_id, channel_id, &user_data), below);
         }
 
         #[test]
@@ -767,7 +824,7 @@ mod tests {
             })
         );
         assert_eq!(
-            SendDataRequest::decode(&encode_send_data_request(1007, 1003, &[0xAA, 0xBB])),
+            SendDataRequest::decode(&encode_send_data_request(1007, 1003, &[0xAA, 0xBB]).unwrap()),
             SendDataRequest::decode(&body)
         );
     }
@@ -833,8 +890,8 @@ mod tests {
 
     #[test]
     fn send_data_request_and_indication_refuse_each_other() {
-        let request = encode_send_data_request(1007, 1003, &[0xAA]);
-        let indication = encode_send_data_indication(1002, 1003, &[0xAA]);
+        let request = encode_send_data_request(1007, 1003, &[0xAA]).unwrap();
+        let indication = encode_send_data_indication(1002, 1003, &[0xAA]).unwrap();
         assert_eq!(indication[0], CHOICE_SEND_DATA_INDICATION << 2);
         assert!(matches!(
             SendDataIndication::decode(&request),
@@ -850,6 +907,66 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn send_data_of_0x7fff_bytes_round_trips() {
+        let user_data = vec![0xA5; 0x7FFF];
+        let request = encode_send_data_request(1007, 1003, &user_data).unwrap();
+        assert_eq!(&request[6..8], &[0xFF, 0xFF]);
+        assert_eq!(request.len(), 8 + 0x7FFF);
+        assert_eq!(
+            SendDataRequest::decode(&request),
+            Ok(SendDataRequest {
+                initiator_id: 1007,
+                channel_id: 1003,
+                user_data: &user_data,
+            })
+        );
+        let indication = encode_send_data_indication(1002, 1003, &user_data).unwrap();
+        assert_eq!(&indication[6..8], &[0xFF, 0xFF]);
+        assert_eq!(
+            SendDataIndication::decode(&indication),
+            Ok(SendDataIndication {
+                initiator_id: 1002,
+                channel_id: 1003,
+                user_data: &user_data,
+            })
+        );
+    }
+
+    #[test]
+    fn send_data_over_0x7fff_bytes_is_too_long() {
+        for len in [0x8000, 0x10005] {
+            let user_data = vec![0; len];
+            assert_eq!(
+                encode_send_data_request(1007, 1003, &user_data),
+                Err(EncodeError::TooLong {
+                    field: "SendDataRequest.userData",
+                    len,
+                    max: 0x7FFF,
+                })
+            );
+            assert_eq!(
+                encode_send_data_indication(1002, 1003, &user_data),
+                Err(EncodeError::TooLong {
+                    field: "SendDataIndication.userData",
+                    len,
+                    max: 0x7FFF,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn send_data_from_initiator_1000_is_refused() {
+        let below = Err(EncodeError::BelowBase {
+            field: "per.u16",
+            value: 1000,
+            base: 1001,
+        });
+        assert_eq!(encode_send_data_request(1000, 1003, &[0xAA]), below);
+        assert_eq!(encode_send_data_indication(1000, 1003, &[0xAA]), below);
     }
 
     #[test]
@@ -1006,7 +1123,7 @@ mod tests {
         fn the_4_1_11_send_data_indication_is_what_the_encoder_writes() {
             let user_data = &LICENSE_ERROR_4_1_11[14..];
             assert_eq!(user_data.len(), 28);
-            let body = mcs::encode_send_data_indication(1002, 1003, user_data);
+            let body = mcs::encode_send_data_indication(1002, 1003, user_data).unwrap();
             assert_eq!(body, mcs_payload(&LICENSE_ERROR_4_1_11));
             assert_eq!(
                 SendDataIndication::decode(&body),

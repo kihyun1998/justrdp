@@ -69,10 +69,24 @@ places the sequence in a state machine.
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
   `SendDataIndication` and `decode_connect_response` on the client's receive path hold their
-  lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer, with its
-  16383-byte bound held by a `debug_assert` only. The vectors are 4.1.3, 4.1.10 and 4.1.11
+  lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer. It
+  refuses user data over 0x7FFF bytes (`per::MAX_LENGTH`, the 15 bits `per::read_length` reads, as
+  IronRDP's PER does) with `EncodeError::TooLong`, and an initiator below 1001 with
+  `EncodeError::BelowBase` (#670); larger user data needs MCS segmentation, which is not built.
+  Whether `mstsc.exe` accepts a length above 0x3FFF is unmeasured. The vectors are 4.1.3, 4.1.10 and 4.1.11
   (`mcs.rs`'s `tests::spec_vectors`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
   annotation says `ELTONS-TEST2`; the test follows the bytes.
+- **The core takes the Send Data writer's `Ok` with `expect` wherever the user data size is
+  the core's or the host's, and refuses it where the server sets it** (#670, the maintainer's
+  call on 2026-12-01). Fixed in the core: the Security Exchange (a modulus of at most 512 bytes),
+  the finalization batch, persistent key lists (169 keys a PDU), virtual channel chunks (1600 data
+  bytes), slow-path input (255 events a PDU), Refresh Rect (255 rectangles), Suppress Output and
+  the Shutdown Request. Set by the host: Client Info (each string at most 512 bytes in
+  MS-RDPBCGR 2.2.1.11.1.1, which the core does not check), the New License Request's user and client
+  names, and the Confirm Active's capability sets; an input past those makes the `expect` panic.
+  Set by the server: the Platform Challenge Response echoes the server's challenge, so a challenge
+  whose response would exceed 0x7FFF bytes fails the connect with
+  `ConnectError::Decode(InvalidField { field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge", .. })`.
 - **An X.224 Disconnect Request ends the connect in the same six stages** (#631). `on_frame`
   tests `x224::DisconnectRequest::matches` on the TPDU, before the ultimatum test and before the
   stage decodes its Data TPDU, and fails with `ConnectError::DisconnectRequest { reason }`
@@ -91,7 +105,9 @@ places the sequence in a state machine.
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
   `decode_connect_initial`, `SendDataRequest`, `encode_send_data_indication` (#668)
-- `justrdp-pdu/src/ber.rs`, `justrdp-pdu/src/per.rs` — the two encodings
+- `justrdp-pdu/src/ber.rs`, `justrdp-pdu/src/per.rs` — the two encodings; `per::MAX_LENGTH` (#670)
+- `justrdp-pdu/src/error.rs` — `EncodeError`, which the Send Data and X.224 connection encoders
+  return (#670)
 - `justrdp/src/connect.rs` — `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)

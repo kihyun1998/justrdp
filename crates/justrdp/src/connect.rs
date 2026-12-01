@@ -11,7 +11,7 @@ use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::gcc::{ClientGccBlocks, ClientNetworkData, ServerEarlyCapabilityFlags};
 use justrdp_pdu::nego::{NegFailureCode, NegRequest, NegResponse, SecurityProtocol};
-use justrdp_pdu::{finalization, gcc, license, mcs, share, tpkt, x224};
+use justrdp_pdu::{EncodeError, finalization, gcc, license, mcs, share, tpkt, x224};
 use justrdp_security::license_crypto;
 use justrdp_security::standard::{
     ClientRandom, EncryptionLevel, EncryptionMethod, StandardSecurity, StandardSecurityError,
@@ -646,7 +646,8 @@ impl ConnectStateMachine {
                     ..NegRequest::new(self.config.requested)
                 }
                 .encode();
-                let tpdu = x224::encode_connection_request(&neg);
+                let tpdu = x224::encode_connection_request(&neg)
+                    .expect("the core's RDP_NEG_REQ and correlation info are at most 44 bytes");
                 vec![Action::WriteBytes(tpkt::encode(&tpdu))]
             }
             (stage, Event::Received(bytes)) if stage.accepts_received() => {
@@ -1192,7 +1193,8 @@ impl ConnectStateMachine {
                         self.user_channel_id,
                         self.io_channel_id,
                         &client_info::encode_security_exchange(&encrypted),
-                    ),
+                    )
+                    .expect("the encrypted client random is at most a 512-byte modulus plus 8"),
                 ))));
             }
             let mut body = Vec::new();
@@ -1201,11 +1203,10 @@ impl ConnectStateMachine {
         } else {
             info.encode()
         };
-        let frame = tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
-            self.user_channel_id,
-            self.io_channel_id,
-            &payload,
-        )));
+        let frame = tpkt::encode(&x224::encode_data(
+            &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, &payload)
+                .expect("a Client Info PDU from host strings within the MS-RDPBCGR 2.2.1.11.1.1 maxima fits 0x7FFF bytes"),
+        ));
         actions.push(Action::WriteBytes(frame));
 
         self.stage = Stage::Licensing { selected };
@@ -1227,7 +1228,7 @@ impl ConnectStateMachine {
 
     /// Wrap an I/O-channel payload (security header / share PDU and inward) into a complete
     /// outbound frame: MCS Send Data Request → X.224 Data → TPKT.
-    fn send_io(&mut self, payload: &[u8]) -> Action {
+    fn send_io(&mut self, payload: &[u8]) -> Result<Action, EncodeError> {
         match self.security.as_mut() {
             Some(security) => {
                 let protected = security.protect_slow_path(0, payload);
@@ -1239,10 +1240,10 @@ impl ConnectStateMachine {
 
     /// [`Self::send_io`] without the security layer. A licensing PDU carries its own basic
     /// security header, and its encryption is optional (`[MS-RDPBCGR]` 5.3.6).
-    fn send_clear(&self, payload: &[u8]) -> Action {
-        Action::WriteBytes(tpkt::encode(&x224::encode_data(
-            &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, payload),
-        )))
+    fn send_clear(&self, payload: &[u8]) -> Result<Action, EncodeError> {
+        Ok(Action::WriteBytes(tpkt::encode(&x224::encode_data(
+            &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, payload)?,
+        ))))
     }
 
     /// One licensing message arrived (MS-RDPELE 3.2.5). Advances to capability exchange on
@@ -1333,7 +1334,10 @@ impl ConnectStateMachine {
                     branch = "license-request",
                     "server License Request; New License Request sent"
                 );
-                Ok(vec![self.send_clear(&msg)])
+                Ok(vec![self.send_clear(&msg).expect(
+                    "a user name within the Client Info maximum and a client name within GCC's \
+                     32-byte field fit 0x7FFF bytes",
+                )])
             }
             license::MSG_PLATFORM_CHALLENGE => {
                 let challenge =
@@ -1369,12 +1373,18 @@ impl ConnectStateMachine {
                     &license_crypto::rc4(&keys.license_key, &hwid),
                     &mac,
                 );
+                let answer = self.send_clear(&msg).map_err(|_| {
+                    ConnectError::Decode(justrdp_pdu::DecodeError::InvalidField {
+                        field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge",
+                        reason: "too long for its response to fit a Send Data Request",
+                    })
+                })?;
                 tracing::debug!(
                     target: "rdp_licensing",
                     branch = "platform-challenge",
                     "server Platform Challenge; Platform Challenge Response sent"
                 );
-                Ok(vec![self.send_clear(&msg)])
+                Ok(vec![answer])
             }
             license::MSG_NEW_LICENSE | license::MSG_UPGRADE_LICENSE => {
                 let new_license =
@@ -1543,15 +1553,24 @@ impl ConnectStateMachine {
                     self.announced_bitmaps = bitmaps;
                 }
                 batch.push((share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()));
-                let mut actions = vec![self.send_io(&confirm)];
+                let mut actions = vec![
+                    self.send_io(&confirm)
+                        .expect("the host's capability sets total far below 0x7FFF bytes"),
+                ];
                 for (pdu_type2, body) in batch {
-                    actions.push(self.send_io(&share::encode_share_data(
-                        self.user_channel_id,
-                        header.share_id,
-                        share::STREAM_MED,
-                        pdu_type2,
-                        &body,
-                    )));
+                    actions.push(
+                        self.send_io(&share::encode_share_data(
+                            self.user_channel_id,
+                            header.share_id,
+                            share::STREAM_MED,
+                            pdu_type2,
+                            &body,
+                        ))
+                        .expect(
+                            "finalization PDUs are fixed-size and a persistent key list PDU holds \
+                             at most 169 keys",
+                        ),
+                    );
                 }
                 tracing::debug!(
                     target: "rdp_demand_active",
@@ -3091,9 +3110,9 @@ pub(crate) mod tests {
 
     /// Frame a client I/O payload the way the machine does (user 1007, I/O channel 1003).
     fn frame_io(payload: &[u8]) -> Vec<u8> {
-        tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
-            1007, 1003, payload,
-        )))
+        tpkt::encode(&x224::encode_data(
+            &mcs::encode_send_data_request(1007, 1003, payload).unwrap(),
+        ))
     }
 
     /// A server Share Data PDU on the synthetic share.
@@ -3511,6 +3530,42 @@ pub(crate) mod tests {
         assert_eq!(
             actions,
             vec![Action::FailWith(ConnectError::LicenseMacMismatch)]
+        );
+    }
+
+    #[test]
+    fn a_platform_challenge_too_long_to_answer_fails_typed() {
+        let mut sm = licensing();
+        sm.process(Event::Received(&server_io_frame(&server_license_request())));
+
+        let keys = test_license_keys();
+        let challenge_plain = vec![0x5A; 32_730];
+        let encrypted = license_crypto::rc4(&keys.license_key, &challenge_plain);
+        let mut challenge_body = Vec::new();
+        challenge_body.extend_from_slice(&0u32.to_le_bytes());
+        challenge_body.extend_from_slice(&0x0009u16.to_le_bytes());
+        challenge_body.extend_from_slice(&(encrypted.len() as u16).to_le_bytes());
+        challenge_body.extend_from_slice(&encrypted);
+        challenge_body
+            .extend_from_slice(&license_crypto::mac_data(&keys.mac_salt, &challenge_plain));
+        let message = license_message(license::MSG_PLATFORM_CHALLENGE, &challenge_body);
+        assert!(message.len() <= 0x7FFF, "the challenge itself fits");
+        let response = license::encode_platform_challenge_response(
+            &vec![0; 8 + challenge_plain.len()],
+            &[0; 20],
+            &[0; 16],
+        );
+        assert!(response.len() > 0x7FFF, "its response does not");
+
+        let actions = sm.process(Event::Received(&server_io_frame(&message)));
+        assert_eq!(
+            actions,
+            vec![Action::FailWith(ConnectError::Decode(
+                justrdp_pdu::DecodeError::InvalidField {
+                    field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge",
+                    reason: "too long for its response to fit a Send Data Request",
+                }
+            ))]
         );
     }
 

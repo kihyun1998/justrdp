@@ -7,7 +7,7 @@
 //! [`Packet::Other`] with their body unparsed.
 
 use crate::cursor::{ReadCursor, utf16_string};
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 /// `PKT_TYPE_HANDSHAKE_REQUEST` (2.2.5.3.3).
 pub const PKT_TYPE_HANDSHAKE_REQUEST: u16 = 0x1;
@@ -137,44 +137,6 @@ impl PacketHeader {
         })
     }
 }
-
-/// A packet that cannot be encoded because a field is longer than its length prefix admits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EncodeError {
-    /// `field` holds `len` units and its length prefix admits at most `max`.
-    TooLong {
-        /// The field whose length prefix overflows.
-        field: &'static str,
-        /// The field's length.
-        len: usize,
-        /// The largest length the prefix admits.
-        max: usize,
-    },
-    /// [`Packet::Other`] was given a `packetType` this module decodes into its own variant.
-    ParsedType {
-        /// The `packetType`.
-        packet_type: u16,
-    },
-}
-
-impl core::fmt::Display for EncodeError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            EncodeError::TooLong { field, len, max } => {
-                write!(
-                    f,
-                    "{field} is {len} long, and its length prefix admits {max}"
-                )
-            }
-            EncodeError::ParsedType { packet_type } => write!(
-                f,
-                "packet type {packet_type:#x} has its own variant and cannot be sent as Other"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for EncodeError {}
 
 /// `HTTP_UNICODE_STRING` (2.2.10.22): the `str` bytes behind a `u16` `cbLen`, kept as sent.
 /// The senders write UTF-16LE, and a terminating NUL is part of the bytes when the sender wrote
