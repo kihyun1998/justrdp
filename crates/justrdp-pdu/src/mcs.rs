@@ -270,13 +270,26 @@ impl AttachUserConfirm {
 }
 
 /// Encode a Channel Join Request for `channel_id` on behalf of `initiator_id`.
-pub fn encode_channel_join_request(initiator_id: u16, channel_id: u16) -> Vec<u8> {
+///
+/// # Errors
+///
+/// [`EncodeError::BelowBase`] when `initiator_id` is below [`USER_CHANNEL_BASE`], the T.125
+/// UserId floor.
+pub fn encode_channel_join_request(
+    initiator_id: u16,
+    channel_id: u16,
+) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(5);
     per::write_choice(&mut out, CHOICE_CHANNEL_JOIN_REQUEST << 2);
-    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE)
-        .expect("initiator is a server-assigned UserId >= 1001");
-    per::write_u16(&mut out, channel_id, 0).expect("base 0 cannot underflow");
-    out
+    per::write_u16(
+        &mut out,
+        initiator_id,
+        USER_CHANNEL_BASE,
+        "ChannelJoinRequest.initiator",
+    )?;
+    per::write_u16(&mut out, channel_id, 0, "ChannelJoinRequest.channelId")
+        .expect("base 0 cannot underflow");
+    Ok(out)
 }
 
 /// Encode a Send Data Request: `user_data` sent by `initiator_id` on `channel_id` (e.g. the
@@ -295,7 +308,11 @@ pub fn encode_send_data_request(
 ) -> Result<Vec<u8>, EncodeError> {
     encode_send_data(
         CHOICE_SEND_DATA_REQUEST,
-        "SendDataRequest.userData",
+        [
+            "SendDataRequest.initiator",
+            "SendDataRequest.channelId",
+            "SendDataRequest.userData",
+        ],
         initiator_id,
         channel_id,
         user_data,
@@ -317,7 +334,11 @@ pub fn encode_send_data_indication(
 ) -> Result<Vec<u8>, EncodeError> {
     encode_send_data(
         CHOICE_SEND_DATA_INDICATION,
-        "SendDataIndication.userData",
+        [
+            "SendDataIndication.initiator",
+            "SendDataIndication.channelId",
+            "SendDataIndication.userData",
+        ],
         initiator_id,
         channel_id,
         user_data,
@@ -326,7 +347,7 @@ pub fn encode_send_data_indication(
 
 fn encode_send_data(
     choice: u8,
-    field: &'static str,
+    [initiator_field, channel_field, user_data_field]: [&'static str; 3],
     initiator_id: u16,
     channel_id: u16,
     user_data: &[u8],
@@ -335,14 +356,14 @@ fn encode_send_data(
         .ok()
         .filter(|&length| length <= per::MAX_LENGTH)
         .ok_or(EncodeError::TooLong {
-            field,
+            field: user_data_field,
             len: user_data.len(),
             max: usize::from(per::MAX_LENGTH),
         })?;
     let mut out = Vec::with_capacity(8 + user_data.len());
     per::write_choice(&mut out, choice << 2);
-    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE)?;
-    per::write_u16(&mut out, channel_id, 0).expect("base 0 cannot underflow");
+    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE, initiator_field)?;
+    per::write_u16(&mut out, channel_id, 0, channel_field).expect("base 0 cannot underflow");
     out.push(SEND_DATA_PRIORITY_AND_SEGMENTATION);
     per::write_length(&mut out, length);
     out.extend_from_slice(user_data);
@@ -622,13 +643,19 @@ mod tests {
             channel_id in any::<u16>(),
             user_data in proptest::collection::vec(any::<u8>(), 0..=64),
         ) {
-            let below = Err(EncodeError::BelowBase {
-                field: "per.u16",
+            let below = |field| Err(EncodeError::BelowBase {
+                field,
                 value: initiator_id,
                 base: USER_CHANNEL_BASE,
             });
-            prop_assert_eq!(encode_send_data_request(initiator_id, channel_id, &user_data), below.clone());
-            prop_assert_eq!(encode_send_data_indication(initiator_id, channel_id, &user_data), below);
+            prop_assert_eq!(
+                encode_send_data_request(initiator_id, channel_id, &user_data),
+                below("SendDataRequest.initiator")
+            );
+            prop_assert_eq!(
+                encode_send_data_indication(initiator_id, channel_id, &user_data),
+                below("SendDataIndication.initiator")
+            );
         }
 
         #[test]
@@ -728,7 +755,7 @@ mod tests {
     fn channel_join_request_offsets_the_initiator_from_1001() {
         // initiator 1007 → 6; channel 1003 raw.
         assert_eq!(
-            encode_channel_join_request(1007, 1003),
+            encode_channel_join_request(1007, 1003).unwrap(),
             vec![0x38, 0x00, 0x06, 0x03, 0xEB]
         );
     }
@@ -960,13 +987,33 @@ mod tests {
 
     #[test]
     fn send_data_from_initiator_1000_is_refused() {
-        let below = Err(EncodeError::BelowBase {
-            field: "per.u16",
-            value: 1000,
-            base: 1001,
-        });
-        assert_eq!(encode_send_data_request(1000, 1003, &[0xAA]), below);
-        assert_eq!(encode_send_data_indication(1000, 1003, &[0xAA]), below);
+        let below = |field| {
+            Err(EncodeError::BelowBase {
+                field,
+                value: 1000,
+                base: 1001,
+            })
+        };
+        assert_eq!(
+            encode_send_data_request(1000, 1003, &[0xAA]),
+            below("SendDataRequest.initiator")
+        );
+        assert_eq!(
+            encode_send_data_indication(1000, 1003, &[0xAA]),
+            below("SendDataIndication.initiator")
+        );
+    }
+
+    #[test]
+    fn a_channel_join_from_initiator_1000_is_refused() {
+        assert_eq!(
+            encode_channel_join_request(1000, 1003),
+            Err(EncodeError::BelowBase {
+                field: "ChannelJoinRequest.initiator",
+                value: 1000,
+                base: 1001,
+            })
+        );
     }
 
     #[test]

@@ -77,14 +77,17 @@ pub fn read_u16(cur: &mut ReadCursor<'_>, base: u16) -> Result<u16, DecodeError>
     })
 }
 
-/// Write a constrained integer as a big-endian u16 offset from `base`;
-/// [`EncodeError::BelowBase`] when `value` is below `base`.
-pub fn write_u16(out: &mut Vec<u8>, value: u16, base: u16) -> Result<(), EncodeError> {
-    let offset = value.checked_sub(base).ok_or(EncodeError::BelowBase {
-        field: "per.u16",
-        value,
-        base,
-    })?;
+/// Write `field`, a constrained integer, as a big-endian u16 offset from `base`;
+/// [`EncodeError::BelowBase`], naming `field`, when `value` is below `base`.
+pub fn write_u16(
+    out: &mut Vec<u8>,
+    value: u16,
+    base: u16,
+    field: &'static str,
+) -> Result<(), EncodeError> {
+    let offset = value
+        .checked_sub(base)
+        .ok_or(EncodeError::BelowBase { field, value, base })?;
     out.extend_from_slice(&offset.to_be_bytes());
     Ok(())
 }
@@ -253,16 +256,16 @@ mod tests {
     #[test]
     fn constrained_u16_offsets_from_its_base() {
         let mut out = Vec::new();
-        write_u16(&mut out, 1007, 1001).unwrap(); // T.125 UserId base
+        write_u16(&mut out, 1007, 1001, "t.initiator").unwrap(); // T.125 UserId base
         assert_eq!(out, vec![0x00, 0x06]);
         let mut cur = ReadCursor::new(&out, "t");
         assert_eq!(read_u16(&mut cur, 1001).unwrap(), 1007);
 
         let mut bad = Vec::new();
         assert_eq!(
-            write_u16(&mut bad, 5, 1001),
+            write_u16(&mut bad, 5, 1001, "t.initiator"),
             Err(EncodeError::BelowBase {
-                field: "per.u16",
+                field: "t.initiator",
                 value: 5,
                 base: 1001,
             })

@@ -1099,7 +1099,8 @@ impl ConnectStateMachine {
             .iter()
             .map(|&channel_id| {
                 Action::WriteBytes(tpkt::encode(&x224::encode_data(
-                    &mcs::encode_channel_join_request(self.user_channel_id, channel_id),
+                    &mcs::encode_channel_join_request(self.user_channel_id, channel_id)
+                        .expect("the user channel id was decoded at or above the 1001 base"),
                 )))
             })
             .collect();
@@ -2375,7 +2376,11 @@ pub(crate) mod tests {
         let actions = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
         let expected_joins: Vec<Action> = [1007u16, 1003, 1004, 1005]
             .iter()
-            .map(|&id| Action::WriteBytes(frame_mcs(&mcs::encode_channel_join_request(1007, id))))
+            .map(|&id| {
+                Action::WriteBytes(frame_mcs(
+                    &mcs::encode_channel_join_request(1007, id).unwrap(),
+                ))
+            })
             .collect();
         assert_eq!(actions, expected_joins);
 

@@ -296,7 +296,7 @@ fn our_erect_domain_and_channel_join_requests_decode_in_ironrdp() {
     ));
 
     let join = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
-        &mcs::encode_channel_join_request(1007, 1003),
+        &mcs::encode_channel_join_request(1007, 1003).unwrap(),
     ));
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&join).expect("ironrdp decodes our ChannelJoinRequest");
