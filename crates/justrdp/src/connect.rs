@@ -1187,28 +1187,25 @@ impl ConnectStateMachine {
                 },
             };
         let mut actions = Vec::new();
-        let payload = if let Some(security) = self.security.as_mut() {
-            if let Some(encrypted) = self.encrypted_client_random.take() {
-                actions.push(Action::WriteBytes(tpkt::encode(&x224::encode_data(
-                    &mcs::encode_send_data_request(
-                        self.user_channel_id,
-                        self.io_channel_id,
-                        &client_info::encode_security_exchange(&encrypted),
-                    )
+        if self.security.is_some()
+            && let Some(encrypted) = self.encrypted_client_random.take()
+        {
+            actions.push(
+                self.send_clear(&client_info::encode_security_exchange(&encrypted))
                     .expect("the encrypted client random is at most a 512-byte modulus plus 8"),
-                ))));
-            }
+            );
+        }
+        let payload = if let Some(security) = self.security.as_mut() {
             let mut body = Vec::new();
             info.encode_body_into(&mut body);
             security.protect_slow_path(client_info::SEC_INFO_PKT, &body)
         } else {
             info.encode()
         };
-        let frame = tpkt::encode(&x224::encode_data(
-            &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, &payload)
-                .expect("a Client Info PDU from host strings within the MS-RDPBCGR 2.2.1.11.1.1 maxima fits 0x7FFF bytes"),
+        actions.push(self.send_clear(&payload).expect(
+            "a Client Info PDU from host strings within the MS-RDPBCGR 2.2.1.11.1.1 maxima fits \
+             0x7FFF bytes (#671)",
         ));
-        actions.push(Action::WriteBytes(frame));
 
         self.stage = Stage::Licensing { selected };
         actions.extend([Action::McsConnected {

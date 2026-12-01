@@ -1788,10 +1788,7 @@ impl SessionStateMachine {
             header.share_id,
             &capability::encode_confirm_active(header.pdu_source, b"justrdp\0", &caps),
         );
-        outputs.push(
-            self.send_io(&confirm)
-                .expect("the host's capability sets total far below 0x7FFF bytes"),
-        );
+        outputs.push(self.send_io(&confirm));
         let batch = [
             (
                 share::PDU_TYPE2_SYNCHRONIZE,
@@ -1811,16 +1808,13 @@ impl SessionStateMachine {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            outputs.push(
-                self.send_io(&share::encode_share_data(
-                    self.config.user_channel_id,
-                    header.share_id,
-                    share::STREAM_MED,
-                    pdu_type2,
-                    &body,
-                ))
-                .expect("finalization PDUs are fixed-size"),
-            );
+            outputs.push(self.send_io(&share::encode_share_data(
+                self.config.user_channel_id,
+                header.share_id,
+                share::STREAM_MED,
+                pdu_type2,
+                &body,
+            )));
         }
         self.phase = Phase::Reactivating;
         Ok(())
@@ -1930,7 +1924,6 @@ impl SessionStateMachine {
                         share::PDU_TYPE2_INPUT,
                         &input::encode_slowpath_input_body(chunk),
                     ))
-                    .expect("a slow-path Input PDU holds at most 255 events")
                 })
                 .collect()
         }
@@ -2179,16 +2172,13 @@ impl SessionStateMachine {
             );
             return Vec::new();
         }
-        vec![
-            self.wrap_io(&share::encode_share_data(
-                self.config.user_channel_id,
-                self.config.share_id,
-                share::STREAM_MED,
-                share::PDU_TYPE2_SHUTDOWN_REQUEST,
-                &[],
-            ))
-            .expect("a Shutdown Request PDU has no body"),
-        ]
+        vec![self.wrap_io(&share::encode_share_data(
+            self.config.user_channel_id,
+            self.config.share_id,
+            share::STREAM_MED,
+            share::PDU_TYPE2_SHUTDOWN_REQUEST,
+            &[],
+        ))]
     }
 
     /// Ask the server to redraw `areas` — the Refresh Rect PDU (`[MS-RDPBCGR]` 2.2.11.2), in
@@ -2314,7 +2304,6 @@ impl SessionStateMachine {
             pdu_type2,
             body,
         ))
-        .expect("a Refresh Rect PDU holds at most 255 rectangles and Suppress Output one")
     }
 
     /// Encode a client-initiated resize as a Display Control Monitor Layout PDU
@@ -2477,13 +2466,17 @@ impl SessionStateMachine {
     }
 
     /// Wrap an I/O-channel payload into a complete outbound frame.
-    fn wrap_io(&mut self, payload: &[u8]) -> Result<Vec<u8>, EncodeError> {
-        self.wrap_channel(self.config.io_channel_id, payload)
+    fn wrap_io(&mut self, payload: &[u8]) -> Vec<u8> {
+        self.wrap_channel(self.config.io_channel_id, payload).expect(
+            "the session's I/O PDUs fit 0x7FFF bytes: finalization, Shutdown and Suppress Output \
+             are fixed-size, Input and Refresh Rect hold at most 255 entries, and Confirm Active \
+             holds the host's capability sets (#671)",
+        )
     }
 
     /// Wrap an I/O-channel payload into an outbound [`SessionOutput`].
-    fn send_io(&mut self, payload: &[u8]) -> Result<SessionOutput, EncodeError> {
-        Ok(SessionOutput::WriteBytes(self.wrap_io(payload)?))
+    fn send_io(&mut self, payload: &[u8]) -> SessionOutput {
+        SessionOutput::WriteBytes(self.wrap_io(payload))
     }
 }
 
