@@ -33,6 +33,8 @@ pub struct ConnectConfig {
     pub correlation_id: Option<[u8; 16]>,
     /// The Client Core Data exactly as it should appear in GCC. Nothing in this struct is
     /// defaulted, derived, or overridden by the machine (except `server_selected_protocol`).
+    /// `client_name` is at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
+    /// since the New License Request sends it whole.
     pub core: gcc::ClientCoreData,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
     /// [`Self::standard_security`].
@@ -41,8 +43,9 @@ pub struct ConnectConfig {
     /// from a cryptographically safe source. `requested` must then be empty. `None` is the default,
     /// and a server that selects this protection is then refused.
     pub standard_security: Option<ClientRandom>,
-    /// Static virtual channels to request in the Client Network Data, in order. The server
-    /// answers with one channel ID per entry.
+    /// Static virtual channels to request in the Client Network Data, in order, at most
+    /// [`gcc::MAX_STATIC_CHANNELS`]. The server answers with one channel ID per
+    /// entry.
     pub channels: Vec<gcc::ChannelDef>,
     /// The Client Info PDU settings (Secure Settings Exchange, MS-RDPBCGR 2.2.1.11) — sent on
     /// the I/O channel as soon as the channel join completes.
@@ -52,7 +55,7 @@ pub struct ConnectConfig {
     /// thing: the Bitmap set's desktop size is overwritten with the server-negotiated size from
     /// Demand Active (a wire fact, like `serverSelectedProtocol`). Start from
     /// [`capability::default_client_capabilities`] and edit as needed, within what
-    /// [`crate::advertise`] honours.
+    /// [`crate::advertise`] honours and a Confirm Active that fits a Send Data Request.
     pub capabilities: Vec<CapabilitySet>,
     /// Licensing parameters for the full MS-RDPELE negotiation (most servers short-circuit it
     /// with `STATUS_VALID_CLIENT` and never consume these).
@@ -107,19 +110,25 @@ pub struct ClientInfoConfig {
     /// [`crate::advertise::HONOURED_CLIENT_INFO_FLAGS`]. The PDU encoder adds only
     /// `INFO_UNICODE`, which must match the UTF-16 strings it writes.
     pub flags: client_info::ClientInfoFlags,
-    /// Logon domain (may be empty).
+    /// Logon domain (may be empty), at most [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`]
+    /// UTF-16 code units.
     pub domain: String,
-    /// Logon user name (may be empty; under NLA the delegated identity wins).
+    /// Logon user name (may be empty; under NLA the delegated identity wins), at most
+    /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub username: String,
-    /// Program to run instead of the shell (usually empty).
+    /// Program to run instead of the shell (usually empty), at most
+    /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub alternate_shell: String,
-    /// Working directory for the alternate shell.
+    /// Working directory for the alternate shell, at most
+    /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub work_dir: String,
     /// `clientAddressFamily` (see [`client_info::ADDRESS_FAMILY_INET`]).
     pub address_family: u16,
-    /// The client's own address as text (informational).
+    /// The client's own address as text (informational), at most
+    /// [`crate::advertise::MAX_CLIENT_ADDRESS_UNITS`] UTF-16 code units.
     pub client_address: String,
-    /// The client software directory (informational).
+    /// The client software directory (informational), at most
+    /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub client_dir: String,
     /// The client time zone.
     pub timezone: client_info::TimezoneInfo,
@@ -567,12 +576,35 @@ pub struct ConnectStateMachine {
     key_list_sent: bool,
 }
 
+pub(crate) fn confirm_active_pdu(
+    user_channel_id: u16,
+    share_id: u32,
+    pdu_source: u16,
+    capabilities: &[CapabilitySet],
+    (desktop_width, desktop_height): (u16, u16),
+) -> Vec<u8> {
+    let mut caps = capabilities.to_vec();
+    for set in &mut caps {
+        if let CapabilitySet::Bitmap(bitmap) = set {
+            bitmap.desktop_width = desktop_width;
+            bitmap.desktop_height = desktop_height;
+        }
+    }
+    share::encode_share_control(
+        share::PDU_TYPE_CONFIRM_ACTIVE,
+        user_channel_id,
+        share_id,
+        &capability::encode_confirm_active(pdu_source, b"justrdp\0", &caps),
+    )
+}
+
 impl ConnectStateMachine {
     /// Create a machine that will drive the connect sequence with `config`. The GCC fields are
     /// used verbatim when the MCS Connect-Initial is built — nothing is added or stripped.
     ///
     /// Refused, before anything is sent, when `config` advertises something the core cannot
-    /// honour ([`crate::advertise`], ADR-0016 Decision 3).
+    /// honour or holds a value longer than the wire carries ([`crate::advertise`], ADR-0016
+    /// Decision 3).
     pub fn new(config: ConnectConfig) -> Result<Self, ConnectConfigError> {
         crate::advertise::check(&config)?;
         Ok(Self {
@@ -1203,8 +1235,8 @@ impl ConnectStateMachine {
             info.encode()
         };
         actions.push(self.send_clear(&payload).expect(
-            "a Client Info PDU from host strings within the MS-RDPBCGR 2.2.1.11.1.1 maxima fits \
-             0x7FFF bytes (#671)",
+            "advertise::check holds the Client Info strings to their MS-RDPBCGR 2.2.1.11.1.1 \
+             maxima, within which the PDU fits 0x7FFF bytes",
         ));
 
         self.stage = Stage::Licensing { selected };
@@ -1333,8 +1365,8 @@ impl ConnectStateMachine {
                     "server License Request; New License Request sent"
                 );
                 Ok(vec![self.send_clear(&msg).expect(
-                    "a user name within the Client Info maximum and a client name within GCC's \
-                     32-byte field fit 0x7FFF bytes",
+                    "advertise::check holds the user and client names to their maxima, within \
+                     which the New License Request fits 0x7FFF bytes",
                 )])
             }
             license::MSG_PLATFORM_CHALLENGE => {
@@ -1500,18 +1532,12 @@ impl ConnectStateMachine {
 
                 // Echo the negotiated size into our Bitmap set — the one wire fact the machine
                 // writes into the caller's capability list (like `serverSelectedProtocol`).
-                let mut caps = self.config.capabilities.clone();
-                for set in &mut caps {
-                    if let CapabilitySet::Bitmap(bitmap) = set {
-                        bitmap.desktop_width = self.negotiated_size.0;
-                        bitmap.desktop_height = self.negotiated_size.1;
-                    }
-                }
-                let confirm = share::encode_share_control(
-                    share::PDU_TYPE_CONFIRM_ACTIVE,
+                let confirm = confirm_active_pdu(
                     self.user_channel_id,
                     header.share_id,
-                    &capability::encode_confirm_active(header.pdu_source, b"justrdp\0", &caps),
+                    header.pdu_source,
+                    &self.config.capabilities,
+                    self.negotiated_size,
                 );
 
                 // Pipeline the whole finalization batch with the confirm (MS-RDPBCGR
@@ -1551,10 +1577,10 @@ impl ConnectStateMachine {
                     self.announced_bitmaps = bitmaps;
                 }
                 batch.push((share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()));
-                let mut actions = vec![
-                    self.send_io(&confirm)
-                        .expect("the host's capability sets total far below 0x7FFF bytes"),
-                ];
+                let mut actions = vec![self.send_io(&confirm).expect(
+                    "advertise::check measured this Confirm Active, security header \
+                         included, against 0x7FFF bytes",
+                )];
                 for (pdu_type2, body) in batch {
                     actions.push(
                         self.send_io(&share::encode_share_data(
@@ -4192,6 +4218,123 @@ pub(crate) mod tests {
 
     // ---- Standard RDP Security (ADR-0020)
 
+    /// `[MS-RDPBCGR]` 2.2.1.13.2.1: a Confirm Active's fixed part, `shareControlHeader` (6),
+    /// `shareId` (4), `originatorId`, `lengthSourceDescriptor` and `lengthCombinedCapabilities`
+    /// (2 each), the core's 8-byte `sourceDescriptor` `"justrdp\0"`, `numberCapabilities` and
+    /// `pad2Octets` (2 each), ahead of the sets.
+    const CONFIRM_ACTIVE_FIXED: usize = 6 + 4 + 2 + 2 + 2 + 8 + 2 + 2;
+
+    fn set_len(set: &CapabilitySet) -> usize {
+        let mut out = Vec::new();
+        set.encode(&mut out);
+        out.len()
+    }
+
+    pub(crate) fn capabilities_with_confirm_active_of(len: usize) -> Vec<CapabilitySet> {
+        let mut caps = capability::default_client_capabilities(&core_for_caps());
+        let sound = CapabilitySet::Sound(capability::SoundCapabilitySet {
+            sound_flags: capability::SOUND_FLAG_BEEPS,
+        });
+        let codecs = CapabilitySet::BitmapCodecs(capability::BitmapCodecsCapabilitySet {
+            codecs: vec![capability::BitmapCodec {
+                guid: capability::CODEC_GUID_NSCODEC,
+                id: capability::CODEC_ID_NSCODEC,
+                properties: capability::NsCodecProperties {
+                    allow_dynamic_fidelity: true,
+                    allow_subsampling: true,
+                    color_loss_level: 3,
+                }
+                .encode(),
+            }],
+        });
+        let gap = len - CONFIRM_ACTIVE_FIXED - caps.iter().map(set_len).sum::<usize>();
+        let (sound_len, codecs_len) = (set_len(&sound), set_len(&codecs));
+        let odd = (0..sound_len)
+            .find(|k| gap >= k * codecs_len && (gap - k * codecs_len).is_multiple_of(sound_len))
+            .expect("Sound and Bitmap Codecs set lengths are coprime");
+        caps.extend(std::iter::repeat_n(codecs, odd));
+        caps.extend(std::iter::repeat_n(
+            sound,
+            (gap - odd * codecs_len) / sound_len,
+        ));
+        caps
+    }
+
+    pub(crate) fn units(units: usize) -> String {
+        "\u{AC00}".repeat(units)
+    }
+
+    fn largest_config(mut config: ConnectConfig, security_header: usize) -> ConnectConfig {
+        let info = &mut config.client_info;
+        for string in [
+            &mut info.domain,
+            &mut info.username,
+            &mut info.alternate_shell,
+            &mut info.work_dir,
+            &mut info.client_dir,
+        ] {
+            *string = units((512 - 2) / 2);
+        }
+        info.client_address = units((80 - 2) / 2);
+        config.core.client_name = units(15);
+        config.channels = (0..31)
+            .map(|i| ChannelDef::new(&format!("ch{i}"), CHANNEL_OPTION_INITIALIZED).unwrap())
+            .collect();
+        config.capabilities = capabilities_with_confirm_active_of(0x7FFF - security_header);
+        config
+    }
+
+    #[test]
+    fn the_largest_accepted_config_goes_out_through_every_host_sized_send() {
+        let config = largest_config(config(), 0);
+        let username = config.client_info.username.clone();
+        let ids: Vec<u16> = (1004..1004 + 31).collect();
+        let mut sm = awaiting_connect_response(config);
+        sm.process(Event::Received(&iron_connect_response(false, ids.clone())));
+        let joins = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        assert_eq!(joins.len(), 2 + 31, "user + io + 31 static channel joins");
+        let mut batch = Vec::new();
+        for id in [1007, 1003].into_iter().chain(ids) {
+            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+        }
+        let actions = sm.process(Event::Received(&batch));
+        let [Action::WriteBytes(info), Action::McsConnected { .. }] = actions.as_slice() else {
+            panic!("expected the Client Info write, got {actions:?}");
+        };
+        let sent = client_info::ClientInfo::decode(&client_user_data(info)).unwrap();
+        assert_eq!(sent.username, username, "sent whole");
+
+        let actions = sm.process(Event::Received(&server_io_frame(&server_license_request())));
+        let [Action::WriteBytes(request)] = actions.as_slice() else {
+            panic!("expected the New License Request, got {actions:?}");
+        };
+        let user_data = client_user_data(request);
+        let mut name = username.into_bytes();
+        name.push(0);
+        assert!(
+            user_data.windows(name.len()).any(|window| window == name),
+            "the user name rides the New License Request whole"
+        );
+
+        let alert = license_alert(license::STATUS_VALID_CLIENT);
+        assert!(
+            sm.process(Event::Received(&server_io_frame(&alert)))
+                .is_empty()
+        );
+        let actions = sm.process(Event::Received(&server_io_frame(&server_demand_active(
+            1920, 1080,
+        ))));
+        let Some(Action::WriteBytes(confirm)) = actions.first() else {
+            panic!("expected the Confirm Active, got {actions:?}");
+        };
+        assert_eq!(client_user_data(confirm).len(), 0x7FFF);
+        assert_eq!(
+            actions.len(),
+            5,
+            "Confirm Active and the finalization batch"
+        );
+    }
+
     const STANDARD_RANDOM: [u8; 32] = [0x44; 32];
 
     fn standard_config() -> ConnectConfig {
@@ -4441,6 +4584,33 @@ pub(crate) mod tests {
             b"next"
         );
         assert!(sm.take_standard_security().is_none());
+    }
+
+    #[test]
+    fn the_largest_accepted_confirm_active_fits_under_standard_security() {
+        let mut config = standard_config();
+        config.capabilities = capabilities_with_confirm_active_of(0x7FFF - 12);
+        let (mut sm, joined) = standard_joined_with(config);
+        let mut peer = standard_peer();
+        let Action::WriteBytes(info) = &joined[1] else {
+            panic!("{joined:?}");
+        };
+        peer.unprotect_slow_path(&client_user_data(info)).unwrap();
+        let alert = license_alert(license::STATUS_VALID_CLIENT);
+        let actions = sm.process(Event::Received(&server_io_frame(
+            &peer.protect_slow_path(client_info::SEC_LICENSE_PKT, &alert[4..]),
+        )));
+        assert!(actions.is_empty(), "{actions:?}");
+        let actions = sm.process(Event::Received(&server_io_frame(
+            &peer.protect_slow_path(0, &server_demand_active(1920, 1080)),
+        )));
+        let Some(Action::WriteBytes(confirm)) = actions.first() else {
+            panic!("expected the Confirm Active, got {actions:?}");
+        };
+        let user_data = client_user_data(confirm);
+        assert_eq!(user_data.len(), 0x7FFF);
+        let pdu = peer.unprotect_slow_path(&user_data).unwrap();
+        assert_eq!(pdu.payload.len(), 0x7FFF - 12);
     }
 
     /// `[MS-RDPBCGR]` 5.3.6.1.1: the MAC is salted once both sides have advertised it, and only

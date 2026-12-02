@@ -1,7 +1,8 @@
 //! What the connect layer may advertise: the allow-lists [`check`] holds a [`ConnectConfig`]
 //! against before the connection starts (ADR-0016 Decision 3). The config still reaches the
 //! wire verbatim; an advertisement the core cannot honour is refused instead of sent, and so
-//! is a correlation id `[MS-RDPBCGR]` 2.2.1.1.2 rules out.
+//! is a correlation id `[MS-RDPBCGR]` 2.2.1.1.2 rules out, and a Client Info string, client name,
+//! channel list or Confirm Active longer than the wire carries.
 //!
 //! Every list here names what the core handles, so it grows as the core implements more.
 
@@ -9,6 +10,8 @@ use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::ClientInfoFlags;
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
+use justrdp_pdu::per;
+use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
 
 /// The `earlyCapabilityFlags` the core honours.
 pub const HONOURED_EARLY_CAPABILITY_FLAGS: ClientEarlyCapabilityFlags =
@@ -141,6 +144,19 @@ pub const HONOURED_BITMAP_CACHE_REV2_FLAGS: u16 =
 /// reassembly cap at its floor, which no desktop size lowers.
 pub const HONOURED_MAX_REQUEST_SIZE: u32 = (1 << 20) + (64 << 10);
 
+/// The most UTF-16 code units a Client Info `Domain`, `UserName`, `AlternateShell`,
+/// `WorkingDir` or `clientDir` carries: 512 bytes with the null terminator (`[MS-RDPBCGR]`
+/// 2.2.1.11.1.1, 2.2.1.11.1.1.1).
+pub const MAX_CLIENT_INFO_STRING_UNITS: usize = 255;
+
+/// The most UTF-16 code units a Client Info `clientAddress` carries: 80 bytes with the null
+/// terminator (`[MS-RDPBCGR]` 2.2.1.11.1.1.1).
+pub const MAX_CLIENT_ADDRESS_UNITS: usize = 39;
+
+/// The most UTF-16 code units the Client Core Data `clientName` carries (`[MS-RDPBCGR]`
+/// 2.2.1.3.2).
+pub const MAX_CLIENT_NAME_UNITS: usize = 15;
+
 /// Why a [`ConnectConfig`] cannot be advertised.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectConfigError {
@@ -187,6 +203,17 @@ pub enum ConnectConfigError {
         /// Why.
         reason: &'static str,
     },
+    /// A [`ConnectConfig`] value longer than its place on the wire carries.
+    TooLong {
+        /// The [`ConnectConfig`] field.
+        field: &'static str,
+        /// Its length, in `unit`.
+        length: usize,
+        /// The most the wire carries, in `unit`.
+        maximum: usize,
+        /// What `length` and `maximum` count.
+        unit: &'static str,
+    },
 }
 
 impl core::fmt::Display for ConnectConfigError {
@@ -231,6 +258,15 @@ impl core::fmt::Display for ConnectConfigError {
             Self::PersistentBitmap { index, reason } => {
                 write!(f, "persistent bitmap {index} cannot be cached: {reason}")
             }
+            Self::TooLong {
+                field,
+                length,
+                maximum,
+                unit,
+            } => write!(
+                f,
+                "{field} is {length} {unit}, past the maximum of {maximum}"
+            ),
         }
     }
 }
@@ -316,7 +352,11 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
     Ok(())
 }
 
-/// Refuse the first advertisement in `config` the core cannot honour.
+/// Refuse the first advertisement in `config` the core cannot honour, or the first value longer
+/// than its place on the wire carries: a Client Info string past its [`MAX_CLIENT_INFO_STRING_UNITS`]
+/// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], more than
+/// [`gcc::MAX_STATIC_CHANNELS`] channels, or capability sets whose Confirm Active, with the security
+/// header Standard RDP Security adds, is past the 0x7FFF bytes of a Send Data Request's user data.
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -380,7 +420,93 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             "surface commands require FASTPATH_OUTPUT_SUPPORTED in the General set (2.2.7.2.9)",
         );
     }
-    check_orders(&config.capabilities)
+    check_orders(&config.capabilities)?;
+    check_lengths(config)
+}
+
+fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
+    let too_long = |field, length, maximum, unit| {
+        Err(ConnectConfigError::TooLong {
+            field,
+            length,
+            maximum,
+            unit,
+        })
+    };
+    let info = &config.client_info;
+    for (field, value, maximum) in [
+        (
+            "client_info.domain",
+            &info.domain,
+            MAX_CLIENT_INFO_STRING_UNITS,
+        ),
+        (
+            "client_info.username",
+            &info.username,
+            MAX_CLIENT_INFO_STRING_UNITS,
+        ),
+        (
+            "client_info.alternate_shell",
+            &info.alternate_shell,
+            MAX_CLIENT_INFO_STRING_UNITS,
+        ),
+        (
+            "client_info.work_dir",
+            &info.work_dir,
+            MAX_CLIENT_INFO_STRING_UNITS,
+        ),
+        (
+            "client_info.client_address",
+            &info.client_address,
+            MAX_CLIENT_ADDRESS_UNITS,
+        ),
+        (
+            "client_info.client_dir",
+            &info.client_dir,
+            MAX_CLIENT_INFO_STRING_UNITS,
+        ),
+        (
+            "core.client_name",
+            &config.core.client_name,
+            MAX_CLIENT_NAME_UNITS,
+        ),
+    ] {
+        let length = value.encode_utf16().count();
+        if length > maximum {
+            return too_long(field, length, maximum, "UTF-16 code units");
+        }
+    }
+    if config.channels.len() > gcc::MAX_STATIC_CHANNELS {
+        return too_long(
+            "channels",
+            config.channels.len(),
+            gcc::MAX_STATIC_CHANNELS,
+            "static channels",
+        );
+    }
+    let security_header = if config.standard_security.is_some() {
+        SLOW_PATH_HEADER_LEN
+    } else {
+        0
+    };
+    let confirm_active = crate::connect::confirm_active_pdu(
+        0,
+        0,
+        0,
+        &config.capabilities,
+        (config.core.desktop_width, config.core.desktop_height),
+    );
+    let length = security_header + confirm_active.len();
+    let maximum = usize::from(per::MAX_LENGTH);
+    if length > maximum {
+        return too_long(
+            "capabilities",
+            length,
+            maximum,
+            "bytes of Confirm Active user data",
+        );
+    }
+    Ok(())
 }
 
 /// Refuse a Client Core Data colour-depth field outside its allow-list.
@@ -643,6 +769,115 @@ mod tests {
             config.correlation_id = Some(id);
             assert_eq!(check(&config), Ok(()), "{id:02x?}");
         }
+    }
+
+    #[test]
+    fn a_host_string_past_its_spec_maximum_is_refused_naming_it() {
+        type Field = fn(&mut ConnectConfig) -> &mut String;
+        let fields: [(&str, Field, usize); 7] = [
+            (
+                "client_info.domain",
+                |c| &mut c.client_info.domain,
+                (512 - 2) / 2,
+            ),
+            (
+                "client_info.username",
+                |c| &mut c.client_info.username,
+                (512 - 2) / 2,
+            ),
+            (
+                "client_info.alternate_shell",
+                |c| &mut c.client_info.alternate_shell,
+                (512 - 2) / 2,
+            ),
+            (
+                "client_info.work_dir",
+                |c| &mut c.client_info.work_dir,
+                (512 - 2) / 2,
+            ),
+            (
+                "client_info.client_address",
+                |c| &mut c.client_info.client_address,
+                (80 - 2) / 2,
+            ),
+            (
+                "client_info.client_dir",
+                |c| &mut c.client_info.client_dir,
+                (512 - 2) / 2,
+            ),
+            ("core.client_name", |c| &mut c.core.client_name, 15),
+        ];
+        let bmp = |n: usize| "a".repeat(n);
+        let paired = |n: usize| "\u{1F600}".repeat(n / 2) + &"a".repeat(n % 2);
+        for (name, field, maximum) in fields {
+            for string in [bmp, paired] {
+                let mut config = config();
+                *field(&mut config) = string(maximum);
+                assert_eq!(check(&config), Ok(()), "{name} at {maximum}");
+                *field(&mut config) = string(maximum + 1);
+                assert_eq!(
+                    check(&config),
+                    Err(ConnectConfigError::TooLong {
+                        field: name,
+                        length: maximum + 1,
+                        maximum,
+                        unit: "UTF-16 code units",
+                    }),
+                    "{name} past {maximum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn more_than_31_static_channels_are_refused() {
+        let channels = |n: usize| {
+            (0..n)
+                .map(|i| gcc::ChannelDef::new(&format!("ch{i}"), gcc::CHANNEL_OPTION_INITIALIZED))
+                .collect::<Option<Vec<_>>>()
+                .unwrap()
+        };
+        let mut config = config();
+        config.channels = channels(31);
+        assert_eq!(check(&config), Ok(()));
+        config.channels = channels(32);
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::TooLong {
+                field: "channels",
+                length: 32,
+                maximum: 31,
+                unit: "static channels",
+            })
+        );
+    }
+
+    #[test]
+    fn capability_sets_whose_confirm_active_overflows_send_data_are_refused() {
+        use crate::connect::tests::capabilities_with_confirm_active_of as sized;
+        let refused = |length| {
+            Err(ConnectConfigError::TooLong {
+                field: "capabilities",
+                length,
+                maximum: 0x7FFF,
+                unit: "bytes of Confirm Active user data",
+            })
+        };
+        let mut tls = config();
+        tls.capabilities = sized(0x7FFF);
+        assert_eq!(check(&tls), Ok(()));
+        tls.capabilities = sized(0x8000);
+        assert_eq!(check(&tls), refused(0x8000));
+
+        let mut standard = config();
+        standard.requested = justrdp_pdu::nego::SecurityProtocol::from_bits(0);
+        standard.security.encryption_methods = 0x02;
+        standard.standard_security =
+            Some(justrdp_security::standard::ClientRandom::new([0x44; 32]));
+        standard.capabilities = sized(0x7FFF - 12);
+        assert_eq!(check(&standard), Ok(()));
+        standard.capabilities = sized(0x7FFF);
+        assert_eq!(check(&standard), refused(0x7FFF + 12));
     }
 
     /// Issue #357: the shipped defaults — `ClientCoreData::default`, the default capability

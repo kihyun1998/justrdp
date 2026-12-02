@@ -207,7 +207,8 @@ pub struct ClientCoreData {
     pub keyboard_layout: u32,
     /// Client build number (informational).
     pub client_build: u32,
-    /// Client machine name (truncated to 15 UTF-16 units on the wire).
+    /// Client machine name (truncated to 15 UTF-16 units on the wire; `justrdp`'s connect layer
+    /// refuses a longer one, #671).
     pub client_name: String,
     /// Keyboard type (e.g. [`KEYBOARD_TYPE_IBM_ENHANCED`]).
     pub keyboard_type: u32,
@@ -420,11 +421,14 @@ impl ClientSecurityData {
     }
 }
 
+/// The most static channels a Client Network Data requests (`[MS-RDPBCGR]` 2.2.1.3.4).
+pub const MAX_STATIC_CHANNELS: usize = 31;
+
 /// Client Network Data (TS_UD_CS_NET, 0xC003): the static virtual channel request list. The
 /// server answers with one channel ID per requested channel, in order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ClientNetworkData {
-    /// Requested static channels (at most 31 per spec).
+    /// Requested static channels, at most [`MAX_STATIC_CHANNELS`].
     pub channels: Vec<ChannelDef>,
 }
 
@@ -442,7 +446,7 @@ impl ClientNetworkData {
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(body, "client network data");
         let count = cur.read_u32_le()? as usize;
-        if count > 31 {
+        if count > MAX_STATIC_CHANNELS {
             return Err(DecodeError::InvalidField {
                 field: "channelCount",
                 reason: "more than 31 static channels",

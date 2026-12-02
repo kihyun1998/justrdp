@@ -1775,18 +1775,12 @@ impl SessionStateMachine {
             self.config.desktop_size = (width, height);
         }
 
-        let mut caps = self.config.capabilities.clone();
-        for set in &mut caps {
-            if let CapabilitySet::Bitmap(bitmap) = set {
-                bitmap.desktop_width = width;
-                bitmap.desktop_height = height;
-            }
-        }
-        let confirm = share::encode_share_control(
-            share::PDU_TYPE_CONFIRM_ACTIVE,
+        let confirm = crate::connect::confirm_active_pdu(
             self.config.user_channel_id,
             header.share_id,
-            &capability::encode_confirm_active(header.pdu_source, b"justrdp\0", &caps),
+            header.pdu_source,
+            &self.config.capabilities,
+            (width, height),
         );
         outputs.push(self.send_io(&confirm));
         let batch = [
@@ -2469,8 +2463,8 @@ impl SessionStateMachine {
     fn wrap_io(&mut self, payload: &[u8]) -> Vec<u8> {
         self.wrap_channel(self.config.io_channel_id, payload).expect(
             "the session's I/O PDUs fit 0x7FFF bytes: finalization, Shutdown and Suppress Output \
-             are fixed-size, Input and Refresh Rect hold at most 255 entries, and Confirm Active \
-             holds the host's capability sets (#671)",
+             are fixed-size, Input and Refresh Rect hold at most 255 entries, and a Confirm \
+             Active of capability sets advertise::check passed fits",
         )
     }
 

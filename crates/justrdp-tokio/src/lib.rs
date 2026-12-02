@@ -373,8 +373,8 @@ pub enum ConnectFailure {
         /// Why.
         reason: String,
     },
-    /// The config advertises something the core cannot honour, so nothing was dialed
-    /// ([`justrdp::advertise`], ADR-0016 Decision 3).
+    /// The config advertises something the core cannot honour, or holds a value longer than the
+    /// wire carries, so nothing was dialed ([`justrdp::advertise`], ADR-0016 Decision 3).
     Config(justrdp::ConnectConfigError),
     /// A socket-level error.
     Io(io::Error),

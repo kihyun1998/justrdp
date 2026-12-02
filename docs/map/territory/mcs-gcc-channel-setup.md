@@ -81,9 +81,9 @@ places the sequence in a state machine.
   call on 2026-12-01). Fixed in the core: the Security Exchange (a modulus of at most 512 bytes),
   the finalization batch, persistent key lists (169 keys a PDU), virtual channel chunks (1600 data
   bytes), slow-path input (255 events a PDU), Refresh Rect (255 rectangles), Suppress Output and
-  the Shutdown Request. Set by the host: Client Info (each string at most 512 bytes in
-  MS-RDPBCGR 2.2.1.11.1.1, which the core does not check), the New License Request's user and client
-  names, and the Confirm Active's capability sets; an input past those makes the `expect` panic.
+  the Shutdown Request. Set by the host, and bounded before connecting by `advertise::check` (#671,
+  [capability exchange](capability-exchange-activation.md)): Client Info, the New License Request's
+  user and client names, and the Confirm Active's capability sets; each `expect` names that check.
   Set by the server: the Platform Challenge Response echoes the server's challenge, so a challenge
   whose response would exceed 0x7FFF bytes fails the connect with
   `ConnectError::Decode(InvalidField { field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge", .. })`.
@@ -100,7 +100,7 @@ places the sequence in a state machine.
 - `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `ClientEarlyCapabilityFlags`
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
   `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
-  `decode_conference_create_request` (#668)
+  `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,

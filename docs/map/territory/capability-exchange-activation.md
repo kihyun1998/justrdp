@@ -93,6 +93,27 @@ Deactivation–Reactivation, which is how a resize actually happens.
   server-to-client traffic (2.2.1.3.2 points only at client input events), so it is honoured.
   `DYNAMIC_TIME_ZONE` is refused on a different ground than #352 gave: it invites no server
   PDU, but it promises Client Info fields the encoder does not write.
+- **A Client Info string, the client name, the channel list or a Confirm Active longer than the
+  wire carries is refused the same way** (#671; the maintainer's call on 2026-12-02: refuse at
+  configuration, refuse a long client name rather than cut it, bound the Confirm Active by
+  encoding it). `check` returns `ConnectConfigError::TooLong { field, length,
+  maximum, unit }` for a Client Info `domain`, `username`, `alternate_shell`, `work_dir` or
+  `client_dir` past 255 UTF-16 code units (512 bytes with the terminator, 2.2.1.11.1.1 and
+  2.2.1.11.1.1.1), a `client_address` past 39 (80 bytes), a `core.client_name` past 15
+  (2.2.1.3.2: the GCC field would cut it, while the New License Request sends it whole), more than
+  31 static channels (2.2.1.3.4, `gcc::MAX_STATIC_CHANNELS`, which `ClientNetworkData::decode`
+  holds too), and capability sets whose Confirm Active is past the 0x7FFF bytes of Send Data user
+  data. That last one is measured
+  by encoding: `connect::confirm_active_pdu`, the encoder the connect and the reactivation send
+  with, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security. Strings count UTF-16 code units,
+  the unit the wire writes, so a surrogate pair counts two. The lower maxima 2.2.1.11.1.1 and
+  2.2.1.11.1.1.1 give RDP 4.0 to 6.0 servers are not held. The password has no field to bound:
+  `ClientInfoConfig` holds none. The other host strings the encoders write into a fixed field are
+  still cut, not refused: `ime_file_name` and `dig_product_id` to 31 UTF-16 code units
+  (`put_utf16_fixed`), and the time zone names to 31 (`put_utf16_padded`); the 2026-12-02 call
+  covered the client name alone. `SessionConfig::capabilities`, which the host sets apart from
+  `ConnectConfig`, is not checked, so the reactivation's `expect` holds for capability sets
+  `check` passed.
 - **`STATUSINFO` stays refused, and the Status Info PDU belongs to server redirection (#24) — the
   maintainer's call** (#440, 2026-10-13). Its status codes (2.2.5.2) are broker and VM-pool
   progress: finding, loading and redirecting to a destination (0x401–0x404), a VM loading, waking
@@ -142,13 +163,15 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `HONOURED_DRAWING_FLAGS`, `HONOURED_VIRTUAL_CHANNEL_FLAGS`, `HONOURED_SOUND_FLAGS`,
   `HONOURED_SURFACE_COMMANDS`, `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
   `HONOURED_POST_BETA2_COLOR_DEPTHS`, `HONOURED_SUPPORTED_COLOR_DEPTHS`,
-  `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`
+  `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
+  `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671)
+- `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,
   `encode_share_control`, `encode_share_data`
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
   `Control::check_server_action`, `encode_font_list`
-- `justrdp/src/connect.rs` — `ActivationResult`, `Stage`
+- `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
 - `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`
 - Stage strings: `capability-exchange`, `session-active`

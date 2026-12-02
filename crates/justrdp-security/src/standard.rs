@@ -15,6 +15,10 @@ use justrdp_pdu::license::RsaPublicKey;
 
 /// The size of the client and server randoms (5.3.4).
 pub const RANDOM_SIZE: usize = 32;
+/// The bytes [`StandardSecurity::protect_slow_path`] puts before the ciphertext, which is as long
+/// as the plaintext: the basic security header and the MAC signature (`TS_SECURITY_HEADER1`,
+/// 2.2.8.1.1.2.2).
+pub const SLOW_PATH_HEADER_LEN: usize = 4 + MAC_SIGNATURE_SIZE;
 /// Packets one key encrypts before it is updated (5.3.7.1).
 const PACKETS_PER_KEY: u32 = 4096;
 /// `FASTPATH_*_SECURE_CHECKSUM`, as a fast-path header's two flag bits hold it.
@@ -387,7 +391,7 @@ impl StandardSecurity {
         let salted = self.salted_mac;
         let (signature, ciphertext) = self.protect(plain, salted);
         let checksum = if salted { SEC_SECURE_CHECKSUM } else { 0 };
-        let mut out = Vec::with_capacity(4 + MAC_SIGNATURE_SIZE + ciphertext.len());
+        let mut out = Vec::with_capacity(SLOW_PATH_HEADER_LEN + ciphertext.len());
         encode_basic_security_header(&mut out, flags | SEC_ENCRYPT | checksum);
         out.extend_from_slice(&signature);
         out.extend_from_slice(&ciphertext);
