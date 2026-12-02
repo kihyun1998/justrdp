@@ -55,6 +55,18 @@ and binding the exchange to the server's public key.
     2026-11-10 over returning the stream with a `leftover` field that would always be empty.
   - `Ok(())` is not admission: under HYBRID_EX the Early User Authorization Result can still
     deny the user.
+  - A host reads a refused login from `Nla { status }`, not from `reason` (#672). `status` is
+    the NTSTATUS the server put in a `TSRequest`'s `errorCode`, as sent, and `None` for every
+    other NLA failure. Only `nla_failure`, the conversion from `sspi::Error`, sets it, from that
+    error's `nstatus`. In `sspi` 0.23.1 the CredSSP client sets `nstatus` only in
+    `TsRequest::check_error` (`src/credssp/ts_request/mod.rs`), for an `errorCode` other than
+    success; its one other site is PKU2U, which the package list disables. `reason` keeps
+    `sspi`'s text, `; status is …` included. The maintainer chose a raw `u32` at #672's triage on
+    2026-12-02 over an `sspi` type, a separate variant or an accessor, so no `sspi` type enters
+    the adapter's public API. ADR-0002 states no such rule; its 2026-11-20 amendment gives the cost
+    such a type carries: a dependency's type in the public API makes that dependency's major
+    release a breaking change of `justrdp-tokio`. The status `sspi`'s own `CredSspServer` sends is not `STATUS_LOGON_FAILURE` but
+    an NTSTATUS built from its error type, so the tests against it compare with what it sent.
   - The peer's identity is the caller's. The account name and NTLM response are sent before
     `pubKeyAuth` is checked; only the delegated password waits for it.
 - **No secret enters the sans-IO machine.** Credentials are an input to `connect()` or
@@ -74,7 +86,7 @@ and binding the exchange to the server's public key.
 
 ## Code
 
-- `justrdp-tokio/src/lib.rs` — `run_credssp`, `drive_credssp`, `credssp_spn`, `write_ts_request`, `read_ts_request`,
+- `justrdp-tokio/src/lib.rs` — `run_credssp`, `drive_credssp`, `nla_failure`, `credssp_spn`, `write_ts_request`, `read_ts_request`,
   `Credentials`, the `Action::StartNla` arm
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
@@ -112,8 +124,12 @@ defect), #689 (the maintainer's rework that fixed it).
 
 - **A wrong password was measured on one server.** Called directly against the WS2019 VM on
   2026-11-10, `run_credssp` returned `Nla` with `STATUS_LOGON_FAILURE`; with the right password
-  it returned `Ok` and the 4-byte result `00 00 00 00` was read from the stream next. A server
-  that ends the stream or sends a fatal TLS alert would be `Io`; no run has shown which servers
+  it returned `Ok` and the 4-byte result `00 00 00 00` was read from the stream next. On
+  2026-12-02 (#672) `connect` with a wrong password against the same VM returned
+  `Nla { status: Some(0xC000_006D) }`, so WS2019 encodes `errorCode` in a form `sspi`'s BER
+  reader takes; `sspi` 0.23.1 reads an INTEGER of 1, 2, 3, 4 or 8 bytes only
+  (`src/ber/mod.rs`), and a server writing another length would reach the host as
+  `status: None`. A server that ends the stream or sends a fatal TLS alert would be `Io`; no run has shown which servers
   do that. `sspi` reads `errorCode` only from a peer at version 3 or later.
 - **The version-bump gate ADR-0004 requires is satisfied for the current pin** (`sspi
   = "=0.23.1"`, 2026-11-09, Dependabot #582). 0.23.1 leaves `src/ntlm` as it was and changes

@@ -296,6 +296,7 @@ impl Credentials {
         }
         .map_err(|e| ConnectFailure::Nla {
             reason: format!("invalid username: {e}"),
+            status: None,
         })?;
         Ok(SspiCredentials::AuthIdentity(AuthIdentity {
             username,
@@ -396,9 +397,17 @@ pub enum ConnectFailure {
     /// unsupported mechanism (e.g. the server demanded Kerberos, which needs a KDC round-trip this
     /// slice does not drive). A *denied* HYBRID_EX early-auth result is a protocol error
     /// ([`ConnectError::EarlyUserAuthDenied`]) and arrives via [`ConnectFailure::Protocol`] instead.
+    ///
+    /// A host tells a login the server refused from every other NLA failure by `status`, not by
+    /// `reason`: `Some` holds the NTSTATUS the server answered the CredSSP exchange with (for a
+    /// wrong password, typically `STATUS_LOGON_FAILURE`, `0xC000_006D`).
     Nla {
         /// A human-readable description of the authentication failure.
         reason: String,
+        /// The NTSTATUS the server put in a `TSRequest`'s `errorCode` to refuse the exchange, as
+        /// sent. `None` when the server reported no status: a malformed or over-cap `TSRequest`,
+        /// an unparseable user name, a required KDC round-trip, or a failure inside the client.
+        status: Option<u32>,
     },
 }
 
@@ -417,7 +426,7 @@ impl std::fmt::Display for ConnectFailure {
             ConnectFailure::Protocol(e) => write!(f, "protocol error: {e:?}"),
             ConnectFailure::TlsHandshake { reason } => write!(f, "TLS handshake failed: {reason}"),
             ConnectFailure::Timeout { stage } => write!(f, "timed out during stage {stage}"),
-            ConnectFailure::Nla { reason } => write!(f, "NLA authentication failed: {reason}"),
+            ConnectFailure::Nla { reason, .. } => write!(f, "NLA authentication failed: {reason}"),
         }
     }
 }
@@ -1700,7 +1709,8 @@ pub fn tls_server_public_key<IO>(stream: &TlsStream<IO>) -> Result<Vec<u8>, Conn
 ///   anything else, and that result can still deny the user.
 /// - No timeout applies; the caller bounds the returned future.
 ///
-/// A logon the server refuses with a `TsRequest` `errorCode` is [`ConnectFailure::Nla`]. A failure
+/// A logon the server refuses with a `TsRequest` `errorCode` is [`ConnectFailure::Nla`] whose
+/// `status` holds that code; every other NLA failure has `status: None`. A failure
 /// of `stream`, including a server that ends it instead of answering, is [`ConnectFailure::Io`].
 ///
 /// This slice drives **NTLM only** — but wrapped in SPNEGO (`ClientMode::Negotiate` with a package
@@ -1734,9 +1744,6 @@ async fn drive_credssp<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let nla_err = |e: sspi::Error| ConnectFailure::Nla {
-        reason: e.to_string(),
-    };
     // The CredSSP SPN identifies the target service; RDP uses `TERMSRV/<host>`, with the host as
     // dialed (hostname when available — the form Kerberos will require, #45).
     let spn = credssp_spn(server_name);
@@ -1755,7 +1762,7 @@ where
         ClientMode::Negotiate(negotiate),
         spn,
     )
-    .map_err(nla_err)?;
+    .map_err(nla_failure)?;
 
     // The client speaks first: process an empty TsRequest to get the initial token, then ping-pong
     // (Negotiate → Challenge → Authenticate → pubKeyAuth) until `FinalMessage` (the TSCredentials
@@ -1764,13 +1771,14 @@ where
     loop {
         let mut generator = client.process(ts_request);
         let client_state = match generator.start() {
-            GeneratorState::Completed(result) => result.map_err(nla_err)?,
+            GeneratorState::Completed(result) => result.map_err(nla_failure)?,
             GeneratorState::Suspended(_network_request) => {
                 return Err(ConnectFailure::Nla {
                     reason:
                         "server requires a KDC round-trip (Kerberos); only NTLM is supported in \
                              this slice"
                             .to_string(),
+                    status: None,
                 });
             }
         };
@@ -1792,6 +1800,13 @@ where
     }
 }
 
+fn nla_failure(e: sspi::Error) -> ConnectFailure {
+    ConnectFailure::Nla {
+        status: e.nstatus.map(|code| code.0),
+        reason: e.to_string(),
+    }
+}
+
 /// Encode a `TsRequest` (BER) and write it to `stream`.
 async fn write_ts_request(
     stream: &mut (impl AsyncWrite + Unpin),
@@ -1800,6 +1815,7 @@ async fn write_ts_request(
     fn nla(e: impl std::fmt::Display) -> ConnectFailure {
         ConnectFailure::Nla {
             reason: e.to_string(),
+            status: None,
         }
     }
     let mut buf = Vec::with_capacity(usize::from(ts.buffer_len().map_err(nla)?));
@@ -1831,6 +1847,7 @@ async fn read_ts_request(
         if n > std::mem::size_of::<usize>() {
             return Err(ConnectFailure::Nla {
                 reason: format!("TSRequest BER length field uses {n} bytes; refusing to parse"),
+                status: None,
             });
         }
         let mut len_bytes = vec![0u8; n];
@@ -1846,6 +1863,7 @@ async fn read_ts_request(
             reason: format!(
                 "TSRequest length {content_len} exceeds the {MAX_TS_REQUEST_LEN}-byte cap"
             ),
+            status: None,
         });
     }
     let mut content = vec![0u8; content_len];
@@ -1853,6 +1871,7 @@ async fn read_ts_request(
     frame.extend_from_slice(&content);
     TsRequest::from_buffer(&frame).map_err(|e| ConnectFailure::Nla {
         reason: e.to_string(),
+        status: None,
     })
 }
 
@@ -2582,8 +2601,9 @@ mod tests {
             .await
             .unwrap_err();
         match &err {
-            ConnectFailure::Nla { reason } => {
-                assert!(reason.contains("exceeds"), "unexpected reason: {reason}")
+            ConnectFailure::Nla { reason, status } => {
+                assert!(reason.contains("exceeds"), "unexpected reason: {reason}");
+                assert_eq!(*status, None, "the server reported no status");
             }
             other => panic!("expected an over-cap Nla rejection, got {other:?}"),
         }
@@ -2598,11 +2618,12 @@ mod tests {
             .await
             .unwrap_err();
         match &err {
-            ConnectFailure::Nla { reason } => {
+            ConnectFailure::Nla { reason, status } => {
                 assert!(
                     reason.contains("refusing to parse"),
                     "unexpected reason: {reason}"
-                )
+                );
+                assert_eq!(*status, None, "the server reported no status");
             }
             other => panic!("expected an over-wide length rejection, got {other:?}"),
         }
@@ -2657,9 +2678,10 @@ mod tests {
             .await
             .unwrap_err();
         match &err {
-            ConnectFailure::Nla { reason } => assert!(
-                reason.contains("error status"),
-                "expected the server-reported CredSSP error, got: {reason}"
+            ConnectFailure::Nla { status, .. } => assert_eq!(
+                *status,
+                Some(STATUS_LOGON_FAILURE),
+                "the server's status reaches the host typed"
             ),
             other => panic!("expected an Nla failure, got {other:?}"),
         }
@@ -2689,9 +2711,10 @@ mod tests {
             .await
             .unwrap_err();
         match &err {
-            ConnectFailure::Nla { reason } => assert!(
-                reason.contains("error status"),
-                "expected the server-reported CredSSP error, got: {reason}"
+            ConnectFailure::Nla { status, .. } => assert_eq!(
+                *status,
+                Some(STATUS_LOGON_FAILURE),
+                "the server's status reaches the host typed"
             ),
             other => panic!("expected an Nla failure, got {other:?}"),
         }
@@ -2739,7 +2762,7 @@ mod tests {
         proxy: SingleUser,
         after_last_reply: &[u8],
         reply_delay: Duration,
-    ) -> Option<String>
+    ) -> Result<String, Option<u32>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -2773,7 +2796,7 @@ mod tests {
                 }
                 let n = stream.read(&mut buf).await.unwrap();
                 if n == 0 {
-                    return None;
+                    return Err(None);
                 }
                 inbox.extend_from_slice(&buf[..n]);
             };
@@ -2791,13 +2814,21 @@ mod tests {
                     stream.write_all(&out).await.unwrap();
                 }
                 Ok(ServerState::Finished(identity)) => {
-                    return Some(identity.username.account_name().to_string());
+                    return Ok(identity.username.account_name().to_string());
                 }
                 Err(error) => {
-                    if let Some(ts) = error.ts_request {
-                        stream.write_all(&encode(&ts)).await.unwrap();
-                    }
-                    return None;
+                    let sent = error.ts_request.map(|ts| {
+                        let code = ts.error_code.map(|c| c.0);
+                        let bytes = encode(&ts);
+                        (code, bytes)
+                    });
+                    return match sent {
+                        Some((code, bytes)) => {
+                            stream.write_all(&bytes).await.unwrap();
+                            Err(code)
+                        }
+                        None => Err(None),
+                    };
                 }
             }
         }
@@ -2839,8 +2870,7 @@ mod tests {
             .await
             .unwrap(); // select HYBRID: the client proceeds to TLS + NLA
             let mut tls = acceptor.accept(sock).await.unwrap();
-            if let Some(account) =
-                serve_credssp(&mut tls, public_key, proxy, &[], reply_delay).await
+            if let Ok(account) = serve_credssp(&mut tls, public_key, proxy, &[], reply_delay).await
             {
                 // The delegated TSCredentials arrived: CredSSP is complete. Report the
                 // authenticated account and drop the connection — the client is already
@@ -3374,7 +3404,7 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(peer.await.unwrap().as_deref(), Some("test"));
+        assert_eq!(peer.await.unwrap().as_deref(), Ok("test"));
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, NEXT_BYTES);
@@ -3410,15 +3440,16 @@ mod tests {
         .await
         .unwrap_err();
 
-        assert_eq!(
-            peer.await.unwrap(),
-            None,
-            "the server must refuse the logon"
-        );
+        let sent = peer
+            .await
+            .unwrap()
+            .expect_err("the server must refuse the logon")
+            .expect("the server answers the refusal with an errorCode");
         match &err {
-            ConnectFailure::Nla { reason } => assert!(
-                reason.contains("error status"),
-                "expected the server-reported CredSSP error, got: {reason}"
+            ConnectFailure::Nla { status, .. } => assert_eq!(
+                *status,
+                Some(sent),
+                "the status the server sent reaches the host typed"
             ),
             other => panic!("expected an Nla failure, got {other:?}"),
         }
@@ -3456,33 +3487,93 @@ mod tests {
 
     #[tokio::test]
     async fn run_credssp_refuses_an_oversized_ts_request() {
+        let err = run_credssp_against_one_reply(vec![0x30, 0x84, 0x00, 0xFF, 0xFF, 0xFF]).await;
+        match &err {
+            ConnectFailure::Nla { reason, status } => {
+                assert!(reason.contains("exceeds"), "unexpected reason: {reason}");
+                assert_eq!(*status, None, "the server reported no status");
+            }
+            other => panic!("expected an over-cap Nla rejection, got {other:?}"),
+        }
+    }
+
+    async fn run_credssp_against_one_reply(reply: Vec<u8>) -> ConnectFailure {
         let (mut client, mut server) = tokio::io::duplex(64 * 1024);
         let _peer = tokio::spawn(async move {
             let mut first_request = [0u8; 1];
             server.read_exact(&mut first_request).await.unwrap();
-            server
-                .write_all(&[0x30, 0x84, 0x00, 0xFF, 0xFF, 0xFF])
-                .await
-                .unwrap();
-            // Holds the stream open: only the length cap can end the read.
+            server.write_all(&reply).await.unwrap();
+            // Holds the stream open: only the reply can end the exchange.
             tokio::time::sleep(Duration::from_secs(60)).await;
             drop(server);
         });
-
-        let err = run_credssp(
+        run_credssp(
             &mut client,
             TEST_SERVER_KEY.to_vec(),
             &test_credentials(),
             "vm.example.test",
         )
         .await
-        .unwrap_err();
+        .unwrap_err()
+    }
 
+    #[tokio::test]
+    async fn run_credssp_surfaces_the_status_of_a_refused_logon() {
+        let err =
+            run_credssp_against_one_reply(ts_request_with_error_code(0, STATUS_LOGON_FAILURE))
+                .await;
         match &err {
-            ConnectFailure::Nla { reason } => {
-                assert!(reason.contains("exceeds"), "unexpected reason: {reason}")
+            ConnectFailure::Nla { status, .. } => assert_eq!(
+                *status,
+                Some(STATUS_LOGON_FAILURE),
+                "the server's status reaches the host typed"
+            ),
+            other => panic!("expected an Nla failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_credssp_reports_no_status_for_a_ts_request_it_cannot_parse() {
+        // A SEQUENCE whose content is not the `[0] version` field a TSRequest starts with.
+        let err = run_credssp_against_one_reply(vec![0x30, 0x02, 0xFF, 0xFF]).await;
+        match &err {
+            ConnectFailure::Nla { status, .. } => {
+                assert_eq!(*status, None, "the server reported no status")
             }
-            other => panic!("expected an over-cap Nla rejection, got {other:?}"),
+            other => panic!("expected an Nla failure, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn run_credssp_reports_no_status_for_a_token_sspi_refuses() {
+        // A well-formed TSRequest with no errorCode whose token is not SPNEGO: sspi fails the
+        // exchange itself, so its error carries no server status.
+        let ts = TsRequest {
+            nego_tokens: Some(vec![0xAB; 8]),
+            ..TsRequest::default()
+        };
+        let mut reply = Vec::new();
+        ts.encode_ts_request(&mut reply).unwrap();
+        let err = run_credssp_against_one_reply(reply).await;
+        match &err {
+            ConnectFailure::Nla { status, .. } => {
+                assert_eq!(*status, None, "the server reported no status")
+            }
+            other => panic!("expected an Nla failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_unparseable_username_is_nla_with_no_status() {
+        let credentials = Credentials {
+            username: "a\\b".to_string(),
+            password: "pw".to_string().into(),
+            domain: Some("DOM".to_string()),
+        };
+        match credentials.to_sspi() {
+            Err(ConnectFailure::Nla { status, .. }) => assert_eq!(status, None),
+            Err(other) => panic!("expected an Nla failure, got {other:?}"),
+            Ok(_) => panic!("a name holding a backslash under a domain must be refused"),
         }
     }
 
