@@ -95,7 +95,9 @@ pub struct SessionConfig {
     pub share_id: u32,
     /// The negotiated desktop size — the framebuffer's initial dimensions.
     pub desktop_size: (u16, u16),
-    /// The Confirm Active capability sets (caller-owned, verbatim — ADR-0016).
+    /// The Confirm Active capability sets (caller-owned, verbatim — ADR-0016), within a
+    /// reactivation Confirm Active that fits a Send Data Request, which
+    /// [`SessionStateMachine::new`] holds them to.
     pub capabilities: Vec<CapabilitySet>,
     /// What the server's Demand Active announced: build it with
     /// [`ServerAnnouncement::from_capabilities`] over
@@ -556,6 +558,11 @@ pub enum SessionError {
     EgfxConfig(crate::EgfxConfigError),
     /// One of [`SessionConfig::persistent_bitmaps`] does not fit the advertised caches.
     PersistentBitmap(crate::ConnectConfigError),
+    /// [`SessionConfig::capabilities`] encode a reactivation Confirm Active that, with the
+    /// 12-byte Standard RDP Security header counted whether or not
+    /// [`SessionStateMachine::with_standard_security`] adds it, is past the 0x7FFF bytes of a
+    /// Send Data Request's user data: [`crate::ConnectConfigError::TooLong`].
+    Capabilities(crate::ConnectConfigError),
     /// [`SessionConfig::dynamic_channels`] names a channel the core terminates.
     DynamicChannelConfig(crate::dvc::CoreOwnedDynamicChannel),
     /// Interleaved-RLE bitmap data failed to decompress.
@@ -582,6 +589,7 @@ impl core::fmt::Display for SessionError {
             }
             SessionError::EgfxConfig(e) => write!(f, "EGFX config: {e}"),
             SessionError::PersistentBitmap(e) => write!(f, "persistent bitmaps: {e}"),
+            SessionError::Capabilities(e) => write!(f, "capabilities: {e}"),
             SessionError::DynamicChannelConfig(e) => write!(f, "dynamic channel config: {e}"),
             SessionError::Rle(e) => write!(f, "interleaved RLE: {e}"),
             SessionError::Planar(e) => write!(f, "RDP6 planar: {e}"),
@@ -700,6 +708,8 @@ impl SessionStateMachine {
     /// [`crate::framebuffer::MAX_DESKTOP_DIM`] — a server-declared value that reaches an
     /// allocation, so refusing it here is what keeps the allocation total
     /// (ADR-0012 §1; the 32-bit overflow it prevents is reproduced in `framebuffer`'s tests).
+    /// Fails too, with [`SessionError::Capabilities`], when [`SessionConfig::capabilities`] would
+    /// not fit the Confirm Active a reactivation sends.
     pub fn new(mut config: SessionConfig, leftover: Vec<u8>) -> Result<Self, SessionError> {
         let framebuffer =
             Framebuffer::new(config.desktop_size.0, config.desktop_size.1).map_err(|error| {
@@ -746,6 +756,11 @@ impl SessionStateMachine {
             &config.persistent_bitmaps,
         )
         .map_err(SessionError::PersistentBitmap)?;
+        crate::advertise::check_confirm_active(
+            &config.capabilities,
+            justrdp_security::standard::SLOW_PATH_HEADER_LEN,
+        )
+        .map_err(SessionError::Capabilities)?;
         let mut orders = crate::orders::Orders::new(&config.capabilities);
         orders.preload(std::mem::take(&mut config.persistent_bitmaps));
         let channels = config
@@ -2463,8 +2478,9 @@ impl SessionStateMachine {
     fn wrap_io(&mut self, payload: &[u8]) -> Vec<u8> {
         self.wrap_channel(self.config.io_channel_id, payload).expect(
             "the session's I/O PDUs fit 0x7FFF bytes: finalization, Shutdown and Suppress Output \
-             are fixed-size, Input and Refresh Rect hold at most 255 entries, and a Confirm \
-             Active of capability sets advertise::check passed fits",
+             are fixed-size, Input and Refresh Rect hold at most 255 entries, and the reactivation \
+             Confirm Active fits because SessionStateMachine::new measured its capability sets \
+             with the security header counted",
         )
     }
 
@@ -3733,10 +3749,11 @@ mod tests {
     }
 
     /// DeactivateAll, then a Demand Active carrying `sets`.
-    fn reactivate(sm: &mut SessionStateMachine, sets: Vec<CapabilitySet>) {
+    fn reactivate(sm: &mut SessionStateMachine, sets: Vec<CapabilitySet>) -> Vec<SessionOutput> {
         assert_eq!(deactivate_all(sm), vec![SessionOutput::Deactivated]);
         let outputs = demand_active(sm, sets);
         assert_eq!(outputs.len(), 5, "Confirm Active + the finalization batch");
+        outputs
     }
 
     /// Feed the server's DeactivateAll.
@@ -3761,6 +3778,11 @@ mod tests {
 
     /// Feed a Demand Active carrying `sets`.
     fn demand_active(sm: &mut SessionStateMachine, sets: Vec<CapabilitySet>) -> Vec<SessionOutput> {
+        sm.process_bytes(&server_io_frame(&demand_active_pdu(sets)))
+            .unwrap()
+    }
+
+    fn demand_active_pdu(sets: Vec<CapabilitySet>) -> Vec<u8> {
         let mut caps = Vec::new();
         for set in &sets {
             set.encode(&mut caps);
@@ -3773,13 +3795,7 @@ mod tests {
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&caps);
         body.extend_from_slice(&0u32.to_le_bytes());
-        let demand = server_io_frame(&share::encode_share_control(
-            share::PDU_TYPE_DEMAND_ACTIVE,
-            1002,
-            SHARE + 1,
-            &body,
-        ));
-        sm.process_bytes(&demand).unwrap()
+        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE + 1, &body)
     }
 
     /// The General set [`output_control_machine`]'s server announced, so a reactivation keeps
@@ -4236,6 +4252,79 @@ mod tests {
             SessionStateMachine::new(config, Vec::new()),
             Err(SessionError::PersistentBitmap(_))
         ));
+    }
+
+    /// Issue #673: a reactivation sends a Confirm Active of `SessionConfig::capabilities`, and
+    /// `with_standard_security` may put the 12-byte security header in front of it later.
+    #[test]
+    fn capabilities_whose_reactivation_confirm_active_overflows_send_data_refuse_the_session() {
+        use crate::connect::tests::capabilities_with_confirm_active_of as sized;
+        let with = |capabilities| {
+            SessionStateMachine::new(
+                SessionConfig {
+                    capabilities,
+                    ..config()
+                },
+                Vec::new(),
+            )
+            .err()
+        };
+        assert_eq!(with(sized(0x7FFF - 12)), None);
+        assert_eq!(
+            with(sized(0x7FFF - 11)),
+            Some(SessionError::Capabilities(
+                crate::ConnectConfigError::TooLong {
+                    field: "capabilities",
+                    length: 0x8000,
+                    maximum: 0x7FFF,
+                    unit: "bytes of Confirm Active user data",
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn the_largest_accepted_capabilities_answer_a_reactivation() {
+        use crate::connect::tests::capabilities_with_confirm_active_of as sized;
+        let largest = || SessionConfig {
+            capabilities: sized(0x7FFF - 12),
+            ..config()
+        };
+
+        let confirm_user_data = |outputs: &[SessionOutput]| {
+            let SessionOutput::WriteBytes(confirm) = &outputs[0] else {
+                panic!("the Confirm Active goes out first: {:?}", outputs[0]);
+            };
+            client_user_data(confirm)
+        };
+
+        let mut tls = SessionStateMachine::new(largest(), Vec::new()).unwrap();
+        let outputs = reactivate(&mut tls, Vec::new());
+        assert_eq!(confirm_user_data(&outputs).len(), 0x7FFF - 12);
+
+        let (client, mut server) = standard_pair();
+        let mut standard = SessionStateMachine::new(largest(), Vec::new())
+            .unwrap()
+            .with_standard_security(Some(client));
+        assert_eq!(
+            standard
+                .process_bytes(&protected_deactivate_all(&mut server))
+                .unwrap(),
+            vec![SessionOutput::Deactivated]
+        );
+        let demand = server.protect_slow_path(0, &demand_active_pdu(Vec::new()));
+        let outputs = standard.process_bytes(&server_io_frame(&demand)).unwrap();
+        assert_eq!(outputs.len(), 5, "Confirm Active + the finalization batch");
+        let user_data = confirm_user_data(&outputs);
+        assert_eq!(user_data.len(), 0x7FFF);
+        assert_eq!(
+            server
+                .unprotect_slow_path(&user_data)
+                .unwrap()
+                .payload
+                .len(),
+            0x7FFF - 12
+        );
     }
 
     fn red_at(x: i16) -> Vec<Vec<u8>> {
@@ -7623,10 +7712,7 @@ mod tests {
     /// A server's slow-path PDU decrypts before the share parser reads it, and its MAC is checked.
     #[test]
     fn an_encrypted_slow_path_pdu_reaches_the_handlers() {
-        let deactivate = |server: &mut justrdp_security::standard::StandardSecurity| {
-            let pdu = share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]);
-            server_io_frame(&server.protect_slow_path(0, &pdu))
-        };
+        let deactivate = protected_deactivate_all;
         let (mut sm, mut server) = standard_machine();
         let outputs = sm.process_bytes(&deactivate(&mut server)).unwrap();
         assert!(
@@ -7644,6 +7730,13 @@ mod tests {
                 justrdp_security::standard::StandardSecurityError::MacMismatch
             )
         );
+    }
+
+    fn protected_deactivate_all(
+        server: &mut justrdp_security::standard::StandardSecurity,
+    ) -> Vec<u8> {
+        let pdu = share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]);
+        server_io_frame(&server.protect_slow_path(0, &pdu))
     }
 
     fn client_user_data(frame: &[u8]) -> Vec<u8> {

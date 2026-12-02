@@ -84,6 +84,9 @@ places the sequence in a state machine.
   the Shutdown Request. Set by the host, and bounded before connecting by `advertise::check` (#671,
   [capability exchange](capability-exchange-activation.md)): Client Info, the New License Request's
   user and client names, and the Confirm Active's capability sets; each `expect` names that check.
+  The reactivation's Confirm Active is the exception: its capability sets are
+  `SessionConfig::capabilities`, measured by `SessionStateMachine::new` (#673), which its
+  `expect` names.
   Set by the server: the Platform Challenge Response echoes the server's challenge, so a challenge
   whose response would exceed 0x7FFF bytes fails the connect with
   `ConnectError::Decode(InvalidField { field: "PLATFORM_CHALLENGE.EncryptedPlatformChallenge", .. })`.

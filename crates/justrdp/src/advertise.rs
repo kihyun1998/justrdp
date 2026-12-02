@@ -203,9 +203,12 @@ pub enum ConnectConfigError {
         /// Why.
         reason: &'static str,
     },
-    /// A [`ConnectConfig`] value longer than its place on the wire carries.
+    /// A [`ConnectConfig`] value, or the [`SessionConfig::capabilities`] a session is built with,
+    /// longer than its place on the wire carries.
+    ///
+    /// [`SessionConfig::capabilities`]: crate::SessionConfig::capabilities
     TooLong {
-        /// The [`ConnectConfig`] field.
+        /// The [`ConnectConfig`] or [`SessionConfig`](crate::SessionConfig) field.
         field: &'static str,
         /// Its length, in `unit`.
         length: usize,
@@ -489,22 +492,23 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     } else {
         0
     };
-    let confirm_active = crate::connect::confirm_active_pdu(
-        0,
-        0,
-        0,
-        &config.capabilities,
-        (config.core.desktop_width, config.core.desktop_height),
-    );
+    check_confirm_active(&config.capabilities, security_header)
+}
+
+pub(crate) fn check_confirm_active(
+    capabilities: &[CapabilitySet],
+    security_header: usize,
+) -> Result<(), ConnectConfigError> {
+    let confirm_active = crate::connect::confirm_active_pdu(0, 0, 0, capabilities, (0, 0));
     let length = security_header + confirm_active.len();
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
-        return too_long(
-            "capabilities",
+        return Err(ConnectConfigError::TooLong {
+            field: "capabilities",
             length,
             maximum,
-            "bytes of Confirm Active user data",
-        );
+            unit: "bytes of Confirm Active user data",
+        });
     }
     Ok(())
 }

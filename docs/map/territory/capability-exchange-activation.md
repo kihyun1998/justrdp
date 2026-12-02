@@ -112,8 +112,14 @@ Deactivation–Reactivation, which is how a resize actually happens.
   still cut, not refused: `ime_file_name` and `dig_product_id` to 31 UTF-16 code units
   (`put_utf16_fixed`), and the time zone names to 31 (`put_utf16_padded`); the 2026-12-02 call
   covered the client name alone. `SessionConfig::capabilities`, which the host sets apart from
-  `ConnectConfig`, is not checked, so the reactivation's `expect` holds for capability sets
-  `check` passed.
+  `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
+  (`advertise::check_confirm_active`, which `check` calls too), and refused as
+  `SessionError::Capabilities`. It always counts `SLOW_PATH_HEADER_LEN`, since
+  `with_standard_security` can add the header after the machine is built and stays infallible
+  (#673, the maintainer's call at triage, 2026-12-02). The reactivation's `expect` so holds for
+  any list the session was built with. Its consequence: under TLS, a list whose Confirm Active is
+  in (0x7FFF − 12, 0x7FFF] bytes passes `check`, which counts no header there, and is refused by
+  `SessionStateMachine::new` once the connect has finished.
 - **`STATUSINFO` stays refused, and the Status Info PDU belongs to server redirection (#24) — the
   maintainer's call** (#440, 2026-10-13). Its status codes (2.2.5.2) are broker and VM-pool
   progress: finding, loading and redirecting to a destination (0x401–0x404), a VM loading, waking
@@ -164,7 +170,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `HONOURED_SURFACE_COMMANDS`, `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
   `HONOURED_POST_BETA2_COLOR_DEPTHS`, `HONOURED_SUPPORTED_COLOR_DEPTHS`,
   `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
-  `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671)
+  `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671),
+  `check_confirm_active` (#673)
 - `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,
@@ -173,7 +180,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `Control::check_server_action`, `encode_font_list`
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
-- `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`
+- `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`, `SessionError::Capabilities`
+  (#673)
 - Stage strings: `capability-exchange`, `session-active`
 
 ## Reference behaviour
@@ -295,7 +303,9 @@ still discriminate; no owned check was added. The licensing frames in the same f
   **And a fourth since #252**: it re-runs this territory's finalization parsers on the
   reactivation leg, `Control::check_server_action` included, so a change to what a server
   reply may contain moves `session.rs` too. That edge was silent before #252, and the
-  silence is what let the two legs disagree.
+  silence is what let the two legs disagree. **A fifth since #673**: `SessionStateMachine::new`
+  measures the capability sets with `advertise::check_confirm_active`, so a change to that
+  measurement moves what the session constructor refuses.
 - [Framebuffer & frame delivery](framebuffer-frame-delivery.md) — allocated from
   the negotiated size, and reallocated on reactivation.
 - [Drawing orders](drawing-orders.md) — the Order and Revision 2 rows decide which orders can
