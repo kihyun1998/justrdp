@@ -196,7 +196,10 @@ pub enum ConnectConfigError {
     /// A `correlationId` whose first byte is 0x00 or 0xF4, or with a 0x0D byte
     /// (`[MS-RDPBCGR]` 2.2.1.1.2).
     CorrelationId([u8; 16]),
-    /// A [`ConnectConfig::persistent_bitmaps`] entry the advertised caches cannot hold.
+    /// A [`ConnectConfig::persistent_bitmaps`] or [`SessionConfig::persistent_bitmaps`] entry the
+    /// advertised caches cannot hold.
+    ///
+    /// [`SessionConfig::persistent_bitmaps`]: crate::SessionConfig::persistent_bitmaps
     PersistentBitmap {
         /// Its position in the list.
         index: usize,

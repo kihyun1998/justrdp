@@ -4254,8 +4254,6 @@ mod tests {
         ));
     }
 
-    /// Issue #673: a reactivation sends a Confirm Active of `SessionConfig::capabilities`, and
-    /// `with_standard_security` may put the 12-byte security header in front of it later.
     #[test]
     fn capabilities_whose_reactivation_confirm_active_overflows_send_data_refuse_the_session() {
         use crate::connect::tests::capabilities_with_confirm_active_of as sized;
