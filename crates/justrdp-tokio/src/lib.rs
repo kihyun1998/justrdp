@@ -294,10 +294,7 @@ impl Credentials {
                 Username::parse(&self.username).or_else(|_| Username::new(&self.username, None))
             }
         }
-        .map_err(|e| ConnectFailure::Nla {
-            reason: format!("invalid username: {e}"),
-            status: None,
-        })?;
+        .map_err(|e| nla_without_status(format!("invalid username: {e}")))?;
         Ok(SspiCredentials::AuthIdentity(AuthIdentity {
             username,
             password: Secret::new(String::clone(&self.password)),
@@ -397,16 +394,15 @@ pub enum ConnectFailure {
     /// unsupported mechanism (e.g. the server demanded Kerberos, which needs a KDC round-trip this
     /// slice does not drive). A *denied* HYBRID_EX early-auth result is a protocol error
     /// ([`ConnectError::EarlyUserAuthDenied`]) and arrives via [`ConnectFailure::Protocol`] instead.
-    ///
-    /// A host tells a login the server refused from every other NLA failure by `status`, not by
-    /// `reason`: `Some` holds the NTSTATUS the server answered the CredSSP exchange with (for a
-    /// wrong password, typically `STATUS_LOGON_FAILURE`, `0xC000_006D`).
     Nla {
         /// A human-readable description of the authentication failure.
         reason: String,
         /// The NTSTATUS the server put in a `TSRequest`'s `errorCode` to refuse the exchange, as
-        /// sent. `None` when the server reported no status: a malformed or over-cap `TSRequest`,
-        /// an unparseable user name, a required KDC round-trip, or a failure inside the client.
+        /// sent (for a wrong password, typically `STATUS_LOGON_FAILURE`, `0xC000_006D`). A host
+        /// tells a login the server refused from every other NLA failure by this field, not by
+        /// `reason`. `None` when the server reported no status: a malformed or over-cap
+        /// `TSRequest`, an unparseable user name, a required KDC round-trip, or a failure inside
+        /// the client.
         status: Option<u32>,
     },
 }
@@ -1709,9 +1705,9 @@ pub fn tls_server_public_key<IO>(stream: &TlsStream<IO>) -> Result<Vec<u8>, Conn
 ///   anything else, and that result can still deny the user.
 /// - No timeout applies; the caller bounds the returned future.
 ///
-/// A logon the server refuses with a `TsRequest` `errorCode` is [`ConnectFailure::Nla`] whose
-/// `status` holds that code; every other NLA failure has `status: None`. A failure
-/// of `stream`, including a server that ends it instead of answering, is [`ConnectFailure::Io`].
+/// A logon the server refuses is a [`ConnectFailure::Nla`], whose `status` field says how a host
+/// tells it from every other NLA failure. A failure of `stream`, including a server that ends it
+/// instead of answering, is [`ConnectFailure::Io`].
 ///
 /// This slice drives **NTLM only** — but wrapped in SPNEGO (`ClientMode::Negotiate` with a package
 /// list pinned to `ntlm`), which is what Windows servers expect ("per spec we should always use the
@@ -1773,13 +1769,10 @@ where
         let client_state = match generator.start() {
             GeneratorState::Completed(result) => result.map_err(nla_failure)?,
             GeneratorState::Suspended(_network_request) => {
-                return Err(ConnectFailure::Nla {
-                    reason:
-                        "server requires a KDC round-trip (Kerberos); only NTLM is supported in \
-                             this slice"
-                            .to_string(),
-                    status: None,
-                });
+                return Err(nla_without_status(
+                    "server requires a KDC round-trip (Kerberos); only NTLM is supported in this \
+                     slice",
+                ));
             }
         };
         match client_state {
@@ -1807,19 +1800,20 @@ fn nla_failure(e: sspi::Error) -> ConnectFailure {
     }
 }
 
+fn nla_without_status(reason: impl std::fmt::Display) -> ConnectFailure {
+    ConnectFailure::Nla {
+        reason: reason.to_string(),
+        status: None,
+    }
+}
+
 /// Encode a `TsRequest` (BER) and write it to `stream`.
 async fn write_ts_request(
     stream: &mut (impl AsyncWrite + Unpin),
     ts: &TsRequest,
 ) -> Result<(), ConnectFailure> {
-    fn nla(e: impl std::fmt::Display) -> ConnectFailure {
-        ConnectFailure::Nla {
-            reason: e.to_string(),
-            status: None,
-        }
-    }
-    let mut buf = Vec::with_capacity(usize::from(ts.buffer_len().map_err(nla)?));
-    ts.encode_ts_request(&mut buf).map_err(nla)?;
+    let mut buf = Vec::with_capacity(usize::from(ts.buffer_len().map_err(nla_without_status)?));
+    ts.encode_ts_request(&mut buf).map_err(nla_without_status)?;
     write_frame(stream, &buf).await?;
     Ok(())
 }
@@ -1845,10 +1839,9 @@ async fn read_ts_request(
         // width that would overflow `usize` (no real TSRequest length needs more than 8 bytes).
         let n = (head[1] & 0x7f) as usize;
         if n > std::mem::size_of::<usize>() {
-            return Err(ConnectFailure::Nla {
-                reason: format!("TSRequest BER length field uses {n} bytes; refusing to parse"),
-                status: None,
-            });
+            return Err(nla_without_status(format!(
+                "TSRequest BER length field uses {n} bytes; refusing to parse"
+            )));
         }
         let mut len_bytes = vec![0u8; n];
         reader.read_exact(&mut len_bytes).await?;
@@ -1859,20 +1852,14 @@ async fn read_ts_request(
     };
     // Cap before allocating: a server-controlled length must not drive an unbounded allocation.
     if content_len > MAX_TS_REQUEST_LEN {
-        return Err(ConnectFailure::Nla {
-            reason: format!(
-                "TSRequest length {content_len} exceeds the {MAX_TS_REQUEST_LEN}-byte cap"
-            ),
-            status: None,
-        });
+        return Err(nla_without_status(format!(
+            "TSRequest length {content_len} exceeds the {MAX_TS_REQUEST_LEN}-byte cap"
+        )));
     }
     let mut content = vec![0u8; content_len];
     reader.read_exact(&mut content).await?;
     frame.extend_from_slice(&content);
-    TsRequest::from_buffer(&frame).map_err(|e| ConnectFailure::Nla {
-        reason: e.to_string(),
-        status: None,
-    })
+    TsRequest::from_buffer(&frame).map_err(nla_without_status)
 }
 
 #[cfg(test)]
@@ -2817,18 +2804,11 @@ mod tests {
                     return Ok(identity.username.account_name().to_string());
                 }
                 Err(error) => {
-                    let sent = error.ts_request.map(|ts| {
-                        let code = ts.error_code.map(|c| c.0);
-                        let bytes = encode(&ts);
-                        (code, bytes)
-                    });
-                    return match sent {
-                        Some((code, bytes)) => {
-                            stream.write_all(&bytes).await.unwrap();
-                            Err(code)
-                        }
-                        None => Err(None),
+                    let Some(ts) = error.ts_request else {
+                        return Err(None);
                     };
+                    stream.write_all(&encode(&ts)).await.unwrap();
+                    return Err(ts.error_code.map(|code| code.0));
                 }
             }
         }
