@@ -363,8 +363,9 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], a
 /// `core.ime_file_name` or `core.dig_product_id` past [`gcc::MAX_CORE_STRING_UNITS`], a time zone
 /// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
-/// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or capability sets whose Confirm Active, with the security header
-/// Standard RDP Security adds, is past the 0x7FFF bytes of a Send Data Request's user data.
+/// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or
+/// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
+/// past the 0x7FFF bytes of a Send Data Request's user data.
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
