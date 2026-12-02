@@ -34,7 +34,8 @@ pub struct ConnectConfig {
     /// The Client Core Data exactly as it should appear in GCC. Nothing in this struct is
     /// defaulted, derived, or overridden by the machine (except `server_selected_protocol`).
     /// `client_name` is at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
-    /// since the New License Request sends it whole.
+    /// since the New License Request sends it whole, and `ime_file_name` and `dig_product_id` at
+    /// most [`gcc::MAX_CORE_STRING_UNITS`].
     pub core: gcc::ClientCoreData,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
     /// [`Self::standard_security`].
@@ -55,7 +56,8 @@ pub struct ConnectConfig {
     /// thing: the Bitmap set's desktop size is overwritten with the server-negotiated size from
     /// Demand Active (a wire fact, like `serverSelectedProtocol`). Start from
     /// [`capability::default_client_capabilities`] and edit as needed, within what
-    /// [`crate::advertise`] honours and a Confirm Active that fits a Send Data Request.
+    /// [`crate::advertise`] honours and a Confirm Active that fits a Send Data Request, with at most
+    /// [`capability::MAX_BITMAP_CODECS`] codecs in a Bitmap Codecs set.
     pub capabilities: Vec<CapabilitySet>,
     /// Licensing parameters for the full MS-RDPELE negotiation (most servers short-circuit it
     /// with `STATUS_VALID_CLIENT` and never consume these).
@@ -130,7 +132,8 @@ pub struct ClientInfoConfig {
     /// The client software directory (informational), at most
     /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub client_dir: String,
-    /// The client time zone.
+    /// The client time zone, whose names are at most
+    /// [`client_info::MAX_TIME_ZONE_NAME_UNITS`] UTF-16 code units each.
     pub timezone: client_info::TimezoneInfo,
     /// `clientSessionId` — 2.2.1.11.1.1.1: ignored by the server, SHOULD be zero.
     pub session_id: u32,

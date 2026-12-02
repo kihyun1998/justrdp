@@ -163,11 +163,13 @@ pub const ADDRESS_FAMILY_INET6: u16 = 0x0017;
 pub struct TimezoneInfo {
     /// Minutes west of UTC (`UTC = local time + bias`); e.g. -540 for KST (UTC+9).
     pub bias: i32,
-    /// Standard-time zone name (at most 31 UTF-16 units).
+    /// Standard-time zone name (truncated to [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 units on the
+    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
     pub standard_name: String,
     /// Additional bias while standard time is active (usually 0).
     pub standard_bias: i32,
-    /// Daylight-time zone name.
+    /// Daylight-time zone name (truncated to [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 units on the
+    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
     pub daylight_name: String,
     /// Additional bias while daylight time is active (conventionally -60).
     pub daylight_bias: i32,
@@ -190,20 +192,20 @@ impl TimezoneInfo {
 
     fn encode_into(&self, out: &mut Vec<u8>) {
         out.extend_from_slice(&self.bias.to_le_bytes());
-        put_utf16_padded(out, &self.standard_name, 64);
+        put_utf16_padded(out, &self.standard_name, TIME_ZONE_NAME_FIELD_LEN);
         out.extend(std::iter::repeat_n(0u8, 16)); // StandardDate: no transition
         out.extend_from_slice(&self.standard_bias.to_le_bytes());
-        put_utf16_padded(out, &self.daylight_name, 64);
+        put_utf16_padded(out, &self.daylight_name, TIME_ZONE_NAME_FIELD_LEN);
         out.extend(std::iter::repeat_n(0u8, 16)); // DaylightDate: no transition
         out.extend_from_slice(&self.daylight_bias.to_le_bytes());
     }
 
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
         let bias = cur.read_u32_le()? as i32;
-        let standard_name = read_utf16_padded(cur, 64)?;
+        let standard_name = read_utf16_padded(cur, TIME_ZONE_NAME_FIELD_LEN)?;
         cur.read_slice(16)?; // StandardDate
         let standard_bias = cur.read_u32_le()? as i32;
-        let daylight_name = read_utf16_padded(cur, 64)?;
+        let daylight_name = read_utf16_padded(cur, TIME_ZONE_NAME_FIELD_LEN)?;
         cur.read_slice(16)?; // DaylightDate
         let daylight_bias = cur.read_u32_le()? as i32;
         Ok(Self {
@@ -328,6 +330,13 @@ fn put_utf16_nul(out: &mut Vec<u8>, s: &str) -> usize {
     out.extend_from_slice(&[0, 0]);
     len
 }
+
+/// The most UTF-16 code units a `TS_TIME_ZONE_INFORMATION` `StandardName` or `DaylightName`
+/// carries as encoded here: a 64-byte field (`[MS-RDPBCGR]` 2.2.1.11.1.1.1.1) the encoder ends
+/// with at least one null code unit.
+pub const MAX_TIME_ZONE_NAME_UNITS: usize = 31;
+
+const TIME_ZONE_NAME_FIELD_LEN: usize = (MAX_TIME_ZONE_NAME_UNITS + 1) * 2;
 
 /// Write `s` as UTF-16LE into exactly `total` bytes, zero-padded (no separate terminator
 /// convention — the padding is the terminator).

@@ -216,7 +216,8 @@ pub struct ClientCoreData {
     pub keyboard_subtype: u32,
     /// Number of function keys.
     pub keyboard_functional_keys_count: u32,
-    /// IME file name (usually empty).
+    /// IME file name (usually empty; truncated to [`MAX_CORE_STRING_UNITS`] UTF-16 units on the
+    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
     pub ime_file_name: String,
     /// `postBeta2ColorDepth` (e.g. [`COLOR_DEPTH_8BPP`]); servers ignore it when
     /// `highColorDepth` is present. `justrdp::advertise` holds the values the core honours.
@@ -231,7 +232,8 @@ pub struct ClientCoreData {
     pub supported_color_depths: u16,
     /// **`earlyCapabilityFlags` — fully caller-controlled, all twelve flags** (ADR-0016).
     pub early_capability_flags: ClientEarlyCapabilityFlags,
-    /// `clientDigProductId` (informational, usually empty).
+    /// `clientDigProductId` (informational, usually empty; truncated to [`MAX_CORE_STRING_UNITS`]
+    /// UTF-16 units on the wire; `justrdp`'s connect layer refuses a longer one, #674).
     pub dig_product_id: String,
     /// `connectionType` (meaningful only with
     /// [`ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE`]).
@@ -241,6 +243,13 @@ pub struct ClientCoreData {
     /// caller policy.
     pub server_selected_protocol: SecurityProtocol,
 }
+
+/// The most UTF-16 code units the Client Core Data `imeFileName` and `clientDigProductId`
+/// carry: each is a 64-byte field (`[MS-RDPBCGR]` 2.2.1.3.2) the encoder ends with a null
+/// terminator.
+pub const MAX_CORE_STRING_UNITS: usize = 31;
+
+const CORE_STRING_FIELD_LEN: usize = (MAX_CORE_STRING_UNITS + 1) * 2;
 
 /// Write `s` as UTF-16LE into exactly `total` bytes: truncated to `total/2 - 1` code units,
 /// zero-padded, always null-terminated.
@@ -327,7 +336,7 @@ impl ClientCoreData {
         out.extend_from_slice(&self.keyboard_type.to_le_bytes());
         out.extend_from_slice(&self.keyboard_subtype.to_le_bytes());
         out.extend_from_slice(&self.keyboard_functional_keys_count.to_le_bytes());
-        put_utf16_fixed(out, &self.ime_file_name, 64);
+        put_utf16_fixed(out, &self.ime_file_name, CORE_STRING_FIELD_LEN);
         // Optional chain (each field requires all previous ones — MS-RDPBCGR 2.2.1.3.2):
         out.extend_from_slice(&self.post_beta2_color_depth.to_le_bytes());
         out.extend_from_slice(&self.client_product_id.to_le_bytes());
@@ -335,7 +344,7 @@ impl ClientCoreData {
         out.extend_from_slice(&self.high_color_depth.to_le_bytes());
         out.extend_from_slice(&self.supported_color_depths.to_le_bytes());
         out.extend_from_slice(&self.early_capability_flags.bits().to_le_bytes());
-        put_utf16_fixed(out, &self.dig_product_id, 64);
+        put_utf16_fixed(out, &self.dig_product_id, CORE_STRING_FIELD_LEN);
         out.push(self.connection_type);
         out.push(0); // pad1octet
         out.extend_from_slice(&self.server_selected_protocol.bits().to_le_bytes());
@@ -358,14 +367,14 @@ impl ClientCoreData {
         let keyboard_type = cur.read_u32_le()?;
         let keyboard_subtype = cur.read_u32_le()?;
         let keyboard_functional_keys_count = cur.read_u32_le()?;
-        let ime_file_name = read_utf16_fixed(&mut cur, 64)?;
+        let ime_file_name = read_utf16_fixed(&mut cur, CORE_STRING_FIELD_LEN)?;
         let post_beta2_color_depth = cur.read_u16_le()?;
         let client_product_id = cur.read_u16_le()?;
         let serial_number = cur.read_u32_le()?;
         let high_color_depth = cur.read_u16_le()?;
         let supported_color_depths = cur.read_u16_le()?;
         let early_capability_flags = ClientEarlyCapabilityFlags::from_bits(cur.read_u16_le()?);
-        let dig_product_id = read_utf16_fixed(&mut cur, 64)?;
+        let dig_product_id = read_utf16_fixed(&mut cur, CORE_STRING_FIELD_LEN)?;
         let connection_type = cur.read_u8()?;
         cur.read_u8()?; // pad1octet
         let server_selected_protocol = SecurityProtocol::from_bits(cur.read_u32_le()?);

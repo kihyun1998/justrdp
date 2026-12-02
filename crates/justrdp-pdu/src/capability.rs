@@ -730,10 +730,15 @@ pub struct BitmapCodec {
     pub properties: Vec<u8>,
 }
 
+/// The most codecs a Bitmap Codecs capability set carries: its `bitmapCodecCount` is one byte
+/// (`[MS-RDPBCGR]` 2.2.7.2.10).
+pub const MAX_BITMAP_CODECS: usize = u8::MAX as usize;
+
 /// Bitmap Codecs Capability Set (TS_BITMAPCODECS_CAPABILITYSET, 2.2.7.2.10).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BitmapCodecsCapabilitySet {
-    /// The advertised codecs.
+    /// The advertised codecs. The encoder writes their count modulo 256; `justrdp`'s connect
+    /// layer refuses more than [`MAX_BITMAP_CODECS`], #674.
     pub codecs: Vec<BitmapCodec>,
 }
 

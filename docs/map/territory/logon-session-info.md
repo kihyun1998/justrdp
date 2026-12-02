@@ -89,7 +89,8 @@ host's rather than the core's. Neither is about this PDU.
 - `justrdp/src/session.rs` — `SessionOutput::SaveSessionInfo`, `log_save_session_info`
 - `justrdp/src/connect.rs` — `ActivationResult`, `ClientInfoConfig`
 - `justrdp/src/auto_reconnect.rs` — `client_cookie`, `security_verifier`, `hmac_md5`
-- `justrdp-pdu/src/client_info.rs` — `ClientInfo`, `ClientAutoReconnect`, `ExtendedClientInfo`
+- `justrdp-pdu/src/client_info.rs` — `ClientInfo`, `ClientAutoReconnect`, `ExtendedClientInfo`,
+  `MAX_TIME_ZONE_NAME_UNITS` (#674)
 - `justrdp-pdu/src/capability.rs` — `GENERAL_AUTORECONNECT_SUPPORTED`,
   `default_client_capabilities`
 - `justrdp-tokio/src/lib.rs` — `SessionEvent`,

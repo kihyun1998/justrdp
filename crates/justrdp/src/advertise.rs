@@ -8,7 +8,7 @@
 
 use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
-use justrdp_pdu::client_info::ClientInfoFlags;
+use justrdp_pdu::client_info::{self, ClientInfoFlags};
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
 use justrdp_pdu::per;
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
@@ -360,9 +360,11 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 
 /// Refuse the first advertisement in `config` the core cannot honour, or the first value longer
 /// than its place on the wire carries: a Client Info string past its [`MAX_CLIENT_INFO_STRING_UNITS`]
-/// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], more than
-/// [`gcc::MAX_STATIC_CHANNELS`] channels, or capability sets whose Confirm Active, with the security
-/// header Standard RDP Security adds, is past the 0x7FFF bytes of a Send Data Request's user data.
+/// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], a
+/// `core.ime_file_name` or `core.dig_product_id` past [`gcc::MAX_CORE_STRING_UNITS`], a time zone
+/// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
+/// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or capability sets whose Confirm Active, with the security header
+/// Standard RDP Security adds, is past the 0x7FFF bytes of a Send Data Request's user data.
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -476,6 +478,26 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             &config.core.client_name,
             MAX_CLIENT_NAME_UNITS,
         ),
+        (
+            "core.ime_file_name",
+            &config.core.ime_file_name,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "core.dig_product_id",
+            &config.core.dig_product_id,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "client_info.timezone.standard_name",
+            &info.timezone.standard_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
+        (
+            "client_info.timezone.daylight_name",
+            &info.timezone.daylight_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
     ] {
         let length = value.encode_utf16().count();
         if length > maximum {
@@ -489,6 +511,18 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             gcc::MAX_STATIC_CHANNELS,
             "static channels",
         );
+    }
+    for set in &config.capabilities {
+        if let CapabilitySet::BitmapCodecs(c) = set
+            && c.codecs.len() > capability::MAX_BITMAP_CODECS
+        {
+            return too_long(
+                "capabilities",
+                c.codecs.len(),
+                capability::MAX_BITMAP_CODECS,
+                "codecs in a Bitmap Codecs set",
+            );
+        }
     }
     let security_header = if config.standard_security.is_some() {
         SLOW_PATH_HEADER_LEN
@@ -781,7 +815,7 @@ mod tests {
     #[test]
     fn a_host_string_past_its_spec_maximum_is_refused_naming_it() {
         type Field = fn(&mut ConnectConfig) -> &mut String;
-        let fields: [(&str, Field, usize); 7] = [
+        let fields: [(&str, Field, usize); 11] = [
             (
                 "client_info.domain",
                 |c| &mut c.client_info.domain,
@@ -813,6 +847,26 @@ mod tests {
                 (512 - 2) / 2,
             ),
             ("core.client_name", |c| &mut c.core.client_name, 15),
+            (
+                "core.ime_file_name",
+                |c| &mut c.core.ime_file_name,
+                (64 - 2) / 2,
+            ),
+            (
+                "core.dig_product_id",
+                |c| &mut c.core.dig_product_id,
+                (64 - 2) / 2,
+            ),
+            (
+                "client_info.timezone.standard_name",
+                |c| &mut c.client_info.timezone.standard_name,
+                (64 - 2) / 2,
+            ),
+            (
+                "client_info.timezone.daylight_name",
+                |c| &mut c.client_info.timezone.daylight_name,
+                (64 - 2) / 2,
+            ),
         ];
         let bmp = |n: usize| "a".repeat(n);
         let paired = |n: usize| "\u{1F600}".repeat(n / 2) + &"a".repeat(n % 2);
@@ -834,6 +888,32 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn more_than_255_bitmap_codecs_are_refused() {
+        let codecs = |n: usize| {
+            CapabilitySet::BitmapCodecs(BitmapCodecsCapabilitySet {
+                codecs: vec![
+                    BitmapCodec {
+                        guid: capability::CODEC_GUID_NSCODEC,
+                        id: capability::CODEC_ID_NSCODEC,
+                        properties: vec![0, 0, 1],
+                    };
+                    n
+                ],
+            })
+        };
+        assert_eq!(with_set(codecs(255)), Ok(()));
+        assert_eq!(
+            with_set(codecs(256)),
+            Err(ConnectConfigError::TooLong {
+                field: "capabilities",
+                length: 256,
+                maximum: 255,
+                unit: "codecs in a Bitmap Codecs set",
+            })
+        );
     }
 
     #[test]

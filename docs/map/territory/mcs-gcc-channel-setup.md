@@ -103,7 +103,8 @@ places the sequence in a state machine.
 - `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `ClientEarlyCapabilityFlags`
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
   `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
-  `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671)
+  `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
+  `MAX_CORE_STRING_UNITS` (#674)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,

@@ -93,28 +93,39 @@ Deactivation–Reactivation, which is how a resize actually happens.
   server-to-client traffic (2.2.1.3.2 points only at client input events), so it is honoured.
   `DYNAMIC_TIME_ZONE` is refused on a different ground than #352 gave: it invites no server
   PDU, but it promises Client Info fields the encoder does not write.
-- **A Client Info string, the client name, the channel list or a Confirm Active longer than the
-  wire carries is refused the same way** (#671; the maintainer's call on 2026-12-02: refuse at
+- **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
+  Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
+  maintainer's calls on 2026-12-02: refuse at
   configuration, refuse a long client name rather than cut it, bound the Confirm Active by
-  encoding it). `check` returns `ConnectConfigError::TooLong { field, length,
+  encoding it; refuse the strings and the codec list the encoders cut or wrap rather than cut and
+  document). `check` returns `ConnectConfigError::TooLong { field, length,
   maximum, unit }` for a Client Info `domain`, `username`, `alternate_shell`, `work_dir` or
   `client_dir` past 255 UTF-16 code units (512 bytes with the terminator, 2.2.1.11.1.1 and
   2.2.1.11.1.1.1), a `client_address` past 39 (80 bytes), a `core.client_name` past 15
   (2.2.1.3.2: the GCC field would cut it, while the New License Request sends it whole), more than
   31 static channels (2.2.1.3.4, `gcc::MAX_STATIC_CHANNELS`, which `ClientNetworkData::decode`
   holds too), and capability sets whose Confirm Active is past the 0x7FFF bytes of Send Data user
-  data. That last one is measured
+  data, a `core.ime_file_name` or `core.dig_product_id` past 31 UTF-16 code units
+  (`gcc::MAX_CORE_STRING_UNITS`, from which the encoder sizes its 64-byte fields), a time zone
+  `standard_name` or `daylight_name` past 31 (`client_info::MAX_TIME_ZONE_NAME_UNITS`, the same),
+  and a Bitmap Codecs set with more than 255 codecs (`capability::MAX_BITMAP_CODECS`: its
+  one-byte `bitmapCodecCount`, which the encoder would wrap; 256 codecs encode a count of 0, in a
+  set of 4869 bytes with empty properties as measured at triage, inside the 0x7FFF bound). The
+  31 is the encoders' cut, not the spec's: MS-RDPBCGR gives `imeFileName` 31 units and a
+  terminator, but `StandardName`, `DaylightName` and `clientDigProductId` 32 with none stated
+  (read by #674's `lens` review), so a change to the encoders would move those three to 32. The
+  Confirm Active bound is measured
   by encoding: `connect::confirm_active_pdu`, the encoder the connect and the reactivation send
   with, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security. Strings count UTF-16 code units,
   the unit the wire writes, so a surrogate pair counts two. The lower maxima 2.2.1.11.1.1 and
   2.2.1.11.1.1.1 give RDP 4.0 to 6.0 servers are not held. The password has no field to bound:
-  `ClientInfoConfig` holds none. The other host strings the encoders write into a fixed field are
-  still cut, not refused: `ime_file_name` and `dig_product_id` to 31 UTF-16 code units
-  (`put_utf16_fixed`), and the time zone names to 31 (`put_utf16_padded`); the 2026-12-02 call
-  covered the client name alone. `SessionConfig::capabilities`, which the host sets apart from
+  `ClientInfoConfig` holds none. The PDU encoders still cut and wrap; the refusal lives in
+  `advertise::check` alone. `SessionConfig::capabilities`, which the host sets apart from
   `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
   (`advertise::check_confirm_active`, which `check` calls too), and refused as
-  `SessionError::Capabilities`. It always counts `SLOW_PATH_HEADER_LEN`, since
+  `SessionError::Capabilities`; it counts no codecs, so the 255-codec bound holds for the list
+  `check` passed and not for one a host builds a session with apart from it (#674 left that out of
+  scope, as #673 left out tying the two lists). It always counts `SLOW_PATH_HEADER_LEN`, since
   `with_standard_security` can add the header after the machine is built and stays infallible
   (#673, the maintainer's call at triage, 2026-12-02). The reactivation's `expect` so holds for
   any list the session was built with. Its consequence: under TLS, a list whose Confirm Active is
@@ -163,8 +174,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `BitmapCacheCapabilitySet`, `BrushCapabilitySet`, `GlyphCacheCapabilitySet`,
   `OffscreenCacheCapabilitySet` (#357), `MultifragmentUpdateCapabilitySet`,
   `SurfaceCommandsCapabilitySet`, `NsCodecProperties`, `CODEC_GUID_NSCODEC`, `CODEC_ID_NSCODEC`
-  (#150)
-- `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
+  (#150), `MAX_BITMAP_CODECS` (#674)- `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
   `HONOURED_CLIENT_INFO_FLAGS`, `HONOURED_CHANNEL_OPTIONS`, `HONOURED_GENERAL_EXTRA_FLAGS`,
   `HONOURED_DRAWING_FLAGS`, `HONOURED_VIRTUAL_CHANNEL_FLAGS`, `HONOURED_SOUND_FLAGS`,
   `HONOURED_SURFACE_COMMANDS`, `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
