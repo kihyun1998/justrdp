@@ -209,7 +209,7 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
 /// The SHA-256 fingerprint of a pin, lowercase hex — the form TOFU mismatch errors use, exposed
 /// so host applications can render their own "server key changed" warnings consistently.
 pub fn pin_fingerprint(pin: &[u8]) -> String {
-    let digest = ring::digest::digest(&ring::digest::SHA256, pin);
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, pin);
     digest
         .as_ref()
         .iter()
@@ -220,19 +220,14 @@ pub fn pin_fingerprint(pin: &[u8]) -> String {
         })
 }
 
-/// The rustls client config for the connect's TLS upgrade, with the verifier chosen by `trust`.
-/// `host` is the server host as the caller dialed it — the TOFU pin-store key. The `ring`
-/// crypto provider is selected explicitly so no process-default provider needs installing.
-/// Default protocol versions (TLS 1.2 and 1.3) are kept — CredSSP/NLA over TLS 1.3 was verified
-/// against the real VM (slice-3).
 pub(crate) fn client_config(
     trust: &TrustPolicy,
     host: &str,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .expect("ring provider supports the default TLS protocol versions");
+        .expect("aws-lc-rs provider supports the default TLS protocol versions");
     let config = match trust {
         TrustPolicy::Chain => builder.with_platform_verifier()?.with_no_client_auth(),
         TrustPolicy::Tofu(store) => builder
@@ -362,6 +357,14 @@ mod tests {
             store.lookup("h").unwrap(),
             None,
             "a TLS pin for the host stays apart"
+        );
+    }
+
+    #[test]
+    fn pin_fingerprint_is_the_sha256_of_the_pin() {
+        assert_eq!(
+            pin_fingerprint(b"abc"),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
     }
 

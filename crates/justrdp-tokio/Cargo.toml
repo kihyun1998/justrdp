@@ -21,9 +21,9 @@ tracing = { workspace = true, features = ["std", "attributes"] }
 rustls = { workspace = true }
 tokio-rustls = { workspace = true }
 # Server-certificate trust (issue #36): the Chain policy verifies against the OS trust store;
-# TOFU mismatch errors carry SHA-256 pin fingerprints (ring is already rustls' provider here).
+# TOFU mismatch errors carry SHA-256 pin fingerprints.
 rustls-platform-verifier = { workspace = true }
-ring = { workspace = true }
+aws-lc-rs = { workspace = true }
 # NLA authentication (slice-3, ADR-0002): the adapter drives `sspi::credssp::CredSspClient`
 # over the TLS stream; the sans-IO core never sees a TSRequest.
 sspi = { workspace = true }

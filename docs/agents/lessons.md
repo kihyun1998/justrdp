@@ -115,9 +115,10 @@ Read this before starting so the graph does not read as abstractions.
   `rustls` are security-critical, non-RDP leaf deps, so they live in the adapter
   (`justrdp-tokio`), not the core — the core stays socket-free, runtime-free, and
   policy-agnostic, which is exactly what makes it deterministically testable.
-- **`ring` over `aws-lc-rs`** — the rustls provider is chosen to avoid the NASM
-  build requirement on Windows; `rustls-platform-verifier` supplies the OS trust
-  store (#36).
+- **aws-lc-rs, with `prefer-post-quantum`, is the rustls provider** (ADR-0022, #677)
+  — the default handshake offers `X25519MLKEM768` first. The NASM reason `ring` was
+  chosen for no longer holds on x86-64 Windows (prebuilt NASM objects), but 32-bit
+  Windows still needs NASM; `rustls-platform-verifier` supplies the OS trust store (#36).
 
 ## Step 3 — the test-trust gate
 

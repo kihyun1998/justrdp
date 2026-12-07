@@ -49,7 +49,7 @@ pub fn base64(bytes: &[u8]) -> String {
 
 /// The `Sec-WebSocket-Accept` value a server derives from `key` (RFC 6455 section 4.2.2).
 pub fn accept_for(key: &str) -> String {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY);
+    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY);
     context.update(key.as_bytes());
     context.update(ACCEPT_GUID.as_bytes());
     base64(context.finish().as_ref())

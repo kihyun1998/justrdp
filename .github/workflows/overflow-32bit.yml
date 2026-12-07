@@ -26,9 +26,6 @@
 # has the same 32-bit `usize` at 1x billing, but nothing here has ever run it (it needs
 # `gcc-multilib` for linking, and the maintainer's host cannot execute the binaries to check).
 # Switching is a measurement away, not an argument away — take it if the billing ever matters.
-#
-# No new third-party action to pin (ADR-0006): the checkout below reuses the SHA the other
-# workflows already carry, and everything else is rustup and cargo.
 name: overflow-32bit
 
 on:
@@ -78,6 +75,11 @@ jobs:
       - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
         with:
           key: i686
+
+      # `justrdp`'s dev-dependency `rcgen` builds aws-lc-sys (ADR-0022), which needs NASM for
+      # 32-bit Windows: its prebuilt NASM objects cover x86-64 only, and the runner image has no
+      # NASM.
+      - uses: ilammy/setup-nasm@72793074d3c8cdda771dba85f6deafe00623038b # v1.5.2
 
       # Not `--workspace`: that would pull in justrdp-tokio, whose tests need the VM. Not
       # `-p justrdp-codecs` alone either — see the scope note in the header.

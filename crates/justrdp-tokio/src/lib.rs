@@ -191,7 +191,7 @@ impl AsyncWrite for SessionStream {
 /// Generate this connection's client random for [`justrdp::ConnectConfig::standard_security`],
 /// from the same RNG as [`generate_license_entropy`].
 pub fn generate_client_random() -> io::Result<ClientRandom> {
-    let rng = rustls::crypto::ring::default_provider().secure_random;
+    let rng = rustls::crypto::aws_lc_rs::default_provider().secure_random;
     let mut bytes = [0u8; 32];
     rng.fill(&mut bytes).map_err(|e| {
         io::Error::other(format!("OS RNG failed generating a client random: {e:?}"))
@@ -199,11 +199,10 @@ pub fn generate_client_random() -> io::Result<ClientRandom> {
     Ok(ClientRandom::new(bytes))
 }
 
-/// Generate fresh per-connection licensing entropy ([`LicenseEntropy`]) from the process RNG
-/// (rustls' ring provider — the same RNG the TLS handshake trusts; no new dependency). The
+/// Generate fresh per-connection licensing entropy ([`LicenseEntropy`]) from the process RNG. The
 /// sans-IO core cannot produce randomness, so the adapter boundary owns this.
 pub fn generate_license_entropy() -> io::Result<LicenseEntropy> {
-    let rng = rustls::crypto::ring::default_provider().secure_random;
+    let rng = rustls::crypto::aws_lc_rs::default_provider().secure_random;
     let mut client_random = [0u8; 32];
     let mut premaster_secret = [0u8; 48];
     rng.fill(&mut client_random)
@@ -2001,13 +2000,24 @@ mod tests {
         justrdp_pdu::tpkt::encode(&cc)
     }
 
-    /// A rustls server config presenting `cert` / `key` (DER), accepting any client. Mirrors the
-    /// client's explicit `ring` provider selection.
     fn server_config(cert: CertificateDer<'static>, key_pkcs8: Vec<u8>) -> rustls::ServerConfig {
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        rustls::ServerConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
-            .expect("ring provider supports the default TLS protocol versions")
+        server_config_on(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+            cert,
+            key_pkcs8,
+        )
+    }
+
+    fn server_config_on(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        cert: CertificateDer<'static>,
+        key_pkcs8: Vec<u8>,
+    ) -> rustls::ServerConfig {
+        rustls::ServerConfig::builder_with_provider(Arc::new(provider))
+            .with_protocol_versions(versions)
+            .expect("the provider supports the requested TLS protocol versions")
             .with_no_client_auth()
             .with_single_cert(
                 vec![cert],
@@ -2066,7 +2076,17 @@ mod tests {
         let cert = ck.cert.der().clone();
         let cert_der = cert.as_ref().to_vec();
         let key = ck.signing_key.serialize_der();
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)));
+        let (addr, _) = mock_tls_server_observing(server_config(cert, key), nego, |_| ()).await;
+        (addr, cert_der)
+    }
+
+    async fn mock_tls_server_observing<T: Send + 'static>(
+        config: rustls::ServerConfig,
+        nego: [u8; 8],
+        observe: impl FnOnce(&rustls::ServerConnection) -> T + Send + 'static,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<T>) {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (observed_tx, observed_rx) = tokio::sync::oneshot::channel();
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2078,10 +2098,11 @@ mod tests {
             let Ok(mut tls) = acceptor.accept(sock).await else {
                 return; // the client (correctly) refused the cert — nothing more to serve
             };
+            let _ = observed_tx.send(observe(tls.get_ref().1));
             let mut buf = [0u8; 1];
             let _ = tls.read(&mut buf).await; // read one byte of the first TSRequest, then drop → close
         });
-        (addr, cert_der)
+        (addr, observed_rx)
     }
 
     /// Issue #357: a config the core cannot honour is refused before the TCP dial — the
@@ -2263,6 +2284,35 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn the_default_handshake_offers_the_hybrid_group_first() {
+        use rustls::NamedGroup;
+        let policies = [
+            TrustPolicy::Chain,
+            TrustPolicy::Tofu(Arc::new(MemoryPinStore::default())),
+            TrustPolicy::DangerAcceptAny,
+        ];
+        for policy in &policies {
+            let config = client_config(policy, "localhost").unwrap();
+            let offered: Vec<NamedGroup> = config
+                .crypto_provider()
+                .kx_groups
+                .iter()
+                .map(|g| g.name())
+                .collect();
+            assert_eq!(
+                offered,
+                [
+                    NamedGroup::X25519MLKEM768,
+                    NamedGroup::X25519,
+                    NamedGroup::secp256r1,
+                    NamedGroup::secp384r1,
+                ],
+                "{policy:?}"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn connect_rejects_an_untrusted_certificate_by_default() {
         // The mock presents a throwaway self-signed cert no trust store contains. The default
@@ -2418,24 +2468,8 @@ mod tests {
         nego: [u8; 8],
     ) -> (SocketAddr, tokio::sync::oneshot::Receiver<Option<String>>) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let cert = ck.cert.der().clone();
-        let key = ck.signing_key.serialize_der();
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)));
-        let (sni_tx, sni_rx) = tokio::sync::oneshot::channel();
-
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut scratch = [0u8; 64];
-            let _ = sock.read(&mut scratch).await.unwrap();
-            sock.write_all(&confirm_frame(nego)).await.unwrap();
-            let mut tls = acceptor.accept(sock).await.unwrap();
-            let _ = sni_tx.send(tls.get_ref().1.server_name().map(str::to_owned));
-            let mut buf = [0u8; 1];
-            let _ = tls.read(&mut buf).await;
-        });
-        (addr, sni_rx)
+        let config = server_config(ck.cert.der().clone(), ck.signing_key.serialize_der());
+        mock_tls_server_observing(config, nego, |conn| conn.server_name().map(str::to_owned)).await
     }
 
     #[tokio::test]
@@ -2472,6 +2506,77 @@ mod tests {
         let _ = connect_danger(addr, test_config(), test_credentials(), |_| {}).await;
 
         assert_eq!(sni_rx.await.unwrap(), None);
+    }
+
+    fn nego_hybrid() -> [u8; 8] {
+        [0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]
+    }
+
+    async fn negotiated_group_of_a_default_connect(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> (Option<rustls::NamedGroup>, Vec<String>) {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let config = server_config_on(
+            provider,
+            versions,
+            ck.cert.der().clone(),
+            ck.signing_key.serialize_der(),
+        );
+        let (addr, group_rx) = mock_tls_server_observing(config, nego_hybrid(), |conn| {
+            conn.negotiated_key_exchange_group().map(|g| g.name())
+        })
+        .await;
+        let mut stages = Vec::new();
+        let _ = connect_danger(addr, test_config(), test_credentials(), |s| {
+            stages.push(s.to_string())
+        })
+        .await;
+        (group_rx.await.ok().flatten(), stages)
+    }
+
+    #[tokio::test]
+    async fn a_default_connect_negotiates_the_hybrid_group_with_a_server_offering_it() {
+        let (group, stages) = negotiated_group_of_a_default_connect(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+        )
+        .await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519MLKEM768));
+        assert!(
+            stages.contains(&"nla-credssp".to_string()),
+            "expected the handshake to complete, got {stages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_default_connect_negotiates_x25519_with_a_classical_server() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let provider = rustls::crypto::CryptoProvider {
+            kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        };
+        let (group, stages) =
+            negotiated_group_of_a_default_connect(provider, rustls::DEFAULT_VERSIONS).await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        assert!(
+            stages.contains(&"nla-credssp".to_string()),
+            "expected the handshake to complete, got {stages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_default_connect_completes_against_a_tls12_only_server() {
+        let (group, stages) = negotiated_group_of_a_default_connect(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            &[&rustls::version::TLS12],
+        )
+        .await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        assert!(
+            stages.contains(&"nla-credssp".to_string()),
+            "expected the handshake to complete, got {stages:?}"
+        );
     }
 
     /// Spawn a server that completes X.224 but then speaks garbage instead of TLS, so the handshake

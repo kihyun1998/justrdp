@@ -147,6 +147,23 @@ like any other.
   requires each `[[bin]]`'s `path` to be `fuzz_targets/<name>.rs`, because the lane runs a target
   by the file's stem. It reads the directory's top level only, so a non-compiling file in a
   subdirectory of `fuzz_targets/` passes it and `cargo check` both.
+- **The TLS provider compiles C, and on 32-bit Windows it needs NASM** (ADR-0022, #677). The
+  adapter's rustls provider is aws-lc-rs, whose aws-lc-sys builds AWS-LC from source. Measured on
+  the maintainer's Windows host (28 threads, `x86_64-pc-windows-msvc`, dev profile), a clean
+  `cargo build -p justrdp-tokio` in a fresh worktree took **60 s on `ring`** (`d8f15ef`) and
+  **165 s on aws-lc-rs**. The second ran with NASM and CMake both removed from `PATH` and
+  succeeded, compiling no `ring`: on x86-64 Windows aws-lc-sys uses its `cc` builder with
+  prebuilt NASM objects (rustls's `aws_lc_rs` feature turns on `prebuilt-nasm`), so that target
+  needs only the MSVC C compiler. `i686-pc-windows-msvc` has no prebuilt objects: with NASM off
+  `PATH`, aws-lc-sys stops with *NASM command not found! Build cannot continue.* (measured), and
+  with NASM it builds. `overflow-32bit.yml` builds `justrdp`'s tests for that target, and
+  `rcgen` (a dev-dependency) brings aws-lc-sys in, so the job installs NASM with a SHA-pinned
+  `ilammy/setup-nasm` (the maintainer's call at #677, over Chocolatey, keeping `ring` for the core's
+  `rcgen`, or a fixture certificate). The windows-2022 and windows-2025 runner images list no
+  NASM. What the `ubuntu-latest` runner needs was not measured here; aws-lc-sys's `cc` builder
+  needs a C compiler there. `Cargo.lock` keeps a `ring` entry that nothing builds:
+  `rustls-webpki`'s `alloc` feature names `ring?/alloc`, and
+  `cargo tree -i ring --workspace -e all --target all` prints nothing.
 - **Pinning is cheap only because it is automated** — `just-shield fix` writes the
   SHA, Dependabot bumps it with a version comment. That pairing is the whole reason
   the earlier "pinning is unmaintainable" objection was resolved.
@@ -215,8 +232,8 @@ and never re-read. Verify at the source before a decision rests on it.
   actually run, and when.
 - [NLA / CredSSP authentication](nla-credssp.md) — the fork bridge is that
   territory's dependency.
-- [TLS transport security & trust](tls-transport-security.md) — the `ring` provider
-  choice is a build-time constraint on Windows.
+- [TLS transport security & trust](tls-transport-security.md) — the aws-lc-rs provider
+  choice is a build-time constraint: a C compiler everywhere, NASM on 32-bit Windows.
 - [Bitmap codecs](bitmap-codecs.md) — the weekly fuzz lane is the gap between
   a new decoder landing and being fuzzed.
 

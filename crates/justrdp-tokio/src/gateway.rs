@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use justrdp::ConnectConfigError;
 use justrdp::advertise::check_correlation_id;
 use justrdp::gateway::{
@@ -19,7 +20,6 @@ use justrdp::gateway::{
     GatewayStateMachine, MAX_DATA_LEN, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN, STAGE_HANDSHAKE,
     STAGE_TUNNEL_AUTH, STAGE_TUNNEL_CREATE,
 };
-use ring::rand::{SecureRandom, SystemRandom};
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;

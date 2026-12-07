@@ -16,6 +16,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - [ADR-0002](../../adr/0002-dependency-boundary.md) — `rustls` is a leaf,
   security-critical, non-RDP dependency used verbatim, and therefore lives in the
   adapter.
+- [ADR-0022](../../adr/0022-the-tls-crypto-provider-is-the-hosts-and-prefers-hybrid-post-quantum-key-exchange.md)
+  — the crypto provider is the host's policy, and the default (aws-lc-rs) offers hybrid
+  post-quantum key exchange first.
 
 ## Design model
 
@@ -24,10 +27,23 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   public key. It never sees a certificate chain.
 - Three policies, one of which is the default and two of which are opt-ins the host
   must name: OS-store chain validation · TOFU pinning (a pin store) · accept-any.
-  A pin mismatch reports a SHA-256 fingerprint, which is why `ring` is a direct
+  A pin mismatch reports a SHA-256 fingerprint, which is why `aws-lc-rs` is a direct
   dependency of the adapter.
-- `ring` over `aws-lc-rs` as the rustls provider — chosen to avoid the NASM build
-  requirement on Windows.
+- **aws-lc-rs with `prefer-post-quantum` is the rustls provider** (ADR-0022, #677). The
+  handshake offers `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1` in that order (rustls
+  0.23.46); `ring`, the provider before, had the last three only. The order is guarded by
+  `the_default_handshake_offers_the_hybrid_group_first`, and the loopback tests read the group
+  the server side negotiated: `X25519MLKEM768` against a server offering it, `X25519` against a
+  classical one and against a TLS 1.2 one, since the hybrid groups are TLS 1.3 only. Without
+  `prefer-post-quantum` the hybrid group is offered last and the loopback server takes `X25519`
+  (measured). `client_config` builds every config on this provider explicitly, so no
+  process-default provider needs installing, and keeps rustls's default protocol versions, TLS 1.2
+  and 1.3 (CredSSP/NLA over TLS 1.3 was verified against the real VM in slice-3). The adapter's
+  direct `aws-lc-rs` dependency takes the features rustls's `aws_lc_rs` turns on (`aws-lc-sys`,
+  `prebuilt-nasm`), and serves the pin fingerprint's SHA-256, the RD Gateway's random bytes and
+  the WebSocket accept key's SHA-1. `ring` had been chosen to avoid NASM on Windows; rustls's
+  `aws_lc_rs` feature now brings prebuilt NASM objects for x86-64, and what is left of the cost is in
+  [Supply chain & gates](supply-chain-and-gates.md).
 - **`extract_subject_public_key` returns the inner BIT STRING contents of the
   `SubjectPublicKeyInfo`, not the whole SPKI.** The distinction is load-bearing and
   is stated at the `Action::StartNla` docs; getting it wrong produces a CredSSP
@@ -84,9 +100,9 @@ behavioural question no spec section answers, and it is unrecorded.
 - [Adapter drive loop](adapter-drive-loop.md) — owns the `Transport` switch from
   plaintext to TLS stream, so every later write goes through code this territory
   changed.
-- [Supply chain & gates](supply-chain-and-gates.md) — the provider choice (`ring`)
-  and `rustls-platform-verifier` are pinned dependencies with a build-time
-  consequence on Windows.
+- [Supply chain & gates](supply-chain-and-gates.md) — the provider choice (aws-lc-rs)
+  and `rustls-platform-verifier` are dependencies with a build-time consequence: aws-lc-sys
+  compiles C everywhere and needs NASM on 32-bit Windows.
 
 ## Known holes / open
 
