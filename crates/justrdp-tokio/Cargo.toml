@@ -59,6 +59,8 @@ tracing-test = { version = "0.2", features = ["no-env-filter"] }
 ctor = "1"
 # The mock TLS server in the adapter tests presents a throwaway self-signed cert.
 rcgen = { workspace = true }
+# Scripts a server's side of Standard RDP Security in the loopback connect tests.
+justrdp-security = { workspace = true, features = ["test-peer"] }
 # **R1 verifier** (ADR-0011's 2026-08-26 table) for the live-capture codec test (gate #6 fix
 # note 3): bitmap rectangles captured from the real VM are decoded by both our codecs and
 # ironrdp's and asserted byte-identical (`captured_bitmap_rectangles_decode_identically_in_ironrdp`

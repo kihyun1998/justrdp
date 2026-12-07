@@ -217,6 +217,7 @@ pub struct GatewayStream {
     write_waker: Option<Waker>,
     /// A reader waiting for `out` to drain below the limit.
     read_waker: Option<Waker>,
+    tls_key_exchange_group: Option<rustls::NamedGroup>,
 }
 
 impl std::fmt::Debug for GatewayStream {
@@ -268,6 +269,15 @@ impl GatewayStream {
     /// [`GatewayClosed`]; this is the code itself.
     pub fn close_status(&self) -> Option<u32> {
         self.closed
+    }
+
+    /// The key-exchange group the TLS handshake with the RD Gateway negotiated, such as
+    /// `X25519MLKEM768` for a hybrid post-quantum exchange. It is never `None` on a stream
+    /// [`open_gateway`] returned: that handshake ran in full, on a client configuration of its
+    /// own, so it was not resumed. This hop only: the target's handshake inside the tunnel is
+    /// [`ConnectOutcome::tls_key_exchange_group`](crate::ConnectOutcome::tls_key_exchange_group).
+    pub fn tls_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
+        self.tls_key_exchange_group
     }
 
     fn pending_out(&self) -> usize {
@@ -630,7 +640,8 @@ pub async fn open_gateway(
         }
     };
 
-    open_over(
+    let group = crate::tls_key_exchange_group(&tls);
+    let mut stream = open_over(
         tls,
         &host_header(&gateway),
         options.correlation_id,
@@ -639,7 +650,9 @@ pub async fn open_gateway(
         on_consent,
         timeouts.stage,
     )
-    .await
+    .await?;
+    stream.tls_key_exchange_group = group;
+    Ok(stream)
 }
 
 /// The `Host` header's value for `gateway`: an IPv6 literal in brackets, and the port unless it
@@ -802,6 +815,7 @@ where
         unflushed: false,
         write_waker: None,
         read_waker: None,
+        tls_key_exchange_group: None,
     };
     on_stage(SEQUENCE[0]);
     let mut announced = 0;

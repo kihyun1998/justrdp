@@ -90,6 +90,13 @@ pub struct ConnectOutcome {
     /// Standard RDP Security's state for
     /// [`SessionStateMachine::with_standard_security`]. `None` under TLS.
     pub standard_security: Option<StandardSecurity>,
+    /// The key-exchange group the target's TLS handshake negotiated, such as `X25519MLKEM768`
+    /// for a hybrid post-quantum exchange, as [`tls_key_exchange_group`] reads it from
+    /// [`ConnectOutcome::stream`]. `None` when no TLS ran, under Standard RDP Security.
+    ///
+    /// Through an RD Gateway this is the target's handshake inside the tunnel; the gateway's own
+    /// hop is [`GatewayStream::tls_key_exchange_group`].
+    pub tls_key_exchange_group: Option<rustls::NamedGroup>,
 }
 
 /// What a session runs over: TLS, or the plain stream under Standard RDP Security (ADR-0020),
@@ -801,10 +808,14 @@ async fn connect_inner<W: ConnectWire>(
                             "session-active reached without an MCS result",
                         )));
                     };
-                    let stream = match std::mem::replace(&mut transport, Transport::Absent) {
-                        Transport::Tls(stream) => W::tls_session(stream),
+                    let (stream, group) = match std::mem::replace(&mut transport, Transport::Absent)
+                    {
+                        Transport::Tls(stream) => {
+                            let group = tls_key_exchange_group(&stream);
+                            (W::tls_session(stream), group)
+                        }
                         Transport::Tcp(stream) if mcs.selected.bits() == 0 => {
-                            stream.plain_session()
+                            (stream.plain_session(), None)
                         }
                         Transport::Tcp(_) | Transport::Absent => {
                             return Err(ConnectFailure::Io(io::Error::new(
@@ -818,6 +829,7 @@ async fn connect_inner<W: ConnectWire>(
                         activation: result,
                         stream,
                         standard_security: sm.take_standard_security(),
+                        tls_key_exchange_group: group,
                     });
                 }
                 Action::FailWith(e) => return Err(ConnectFailure::Protocol(e)),
@@ -1710,6 +1722,22 @@ pub fn tls_server_public_key<IO>(stream: &TlsStream<IO>) -> Result<Vec<u8>, Conn
         .map_err(|e| ConnectFailure::Protocol(ConnectError::TlsHandshake(e)))
 }
 
+/// The key-exchange group the handshake on an established TLS stream negotiated, such as
+/// `X25519MLKEM768` for a hybrid post-quantum exchange: what
+/// [`ConnectOutcome::tls_key_exchange_group`] reports, for a host that runs the handshake and
+/// [`run_credssp`] itself.
+///
+/// `None` where rustls reports no group: while the handshake is under way, and after a resumed
+/// TLS 1.2 handshake, which exchanges no key. [`connect`] builds a fresh client configuration
+/// for each handshake, so its handshakes are never resumed.
+pub fn tls_key_exchange_group<IO>(stream: &TlsStream<IO>) -> Option<rustls::NamedGroup> {
+    stream
+        .get_ref()
+        .1
+        .negotiated_key_exchange_group()
+        .map(|group| group.name())
+}
+
 /// Drive the CredSSP / NLA token exchange to completion over the (already TLS-upgraded) `stream`,
 /// binding `pubKeyAuth` to `server_public_key` and delegating `credentials` once the SPNEGO/NTLM
 /// handshake finalizes. `sspi` owns the protocol; we only shuttle its `TsRequest`s over TLS
@@ -2571,13 +2599,7 @@ mod tests {
         Vec<String>,
         Result<ConnectOutcome, ConnectFailure>,
     ) {
-        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-        let config = server_config_on(
-            server_provider,
-            versions,
-            ck.cert.der().clone(),
-            ck.signing_key.serialize_der(),
-        );
+        let config = self_signed_server_config(server_provider, versions);
         let (addr, group_rx) = mock_tls_server_observing(config, nego_hybrid(), |conn| {
             conn.negotiated_key_exchange_group().map(|g| g.name())
         })
@@ -2847,6 +2869,367 @@ mod tests {
             stages.contains(&"nla-credssp".to_string()),
             "expected the handshake to complete, got {stages:?}"
         );
+    }
+
+    const SESSION_ACTIVE_RANDOM: [u8; 32] = [0x44; 32];
+    const SESSION_ACTIVE_SERVER_RANDOM: [u8; 32] = [0x5A; 32];
+    const SESSION_ACTIVE_SHARE_ID: u32 = 0x0001_03EA;
+
+    fn session_active_config(standard: bool) -> ConnectConfig {
+        let mut config = test_config();
+        if standard {
+            config.requested = SecurityProtocol::from_bits(0);
+            config.security.encryption_methods = 0x02;
+            config.standard_security = Some(ClientRandom::new(SESSION_ACTIVE_RANDOM));
+        }
+        config
+    }
+
+    fn session_active_certificate() -> Vec<u8> {
+        let modulus = [0xC3u8; 64];
+        let mut key = Vec::new();
+        key.extend_from_slice(b"RSA1");
+        key.extend_from_slice(&((modulus.len() + 8) as u32).to_le_bytes());
+        key.extend_from_slice(&((modulus.len() * 8) as u32).to_le_bytes());
+        key.extend_from_slice(&((modulus.len() - 1) as u32).to_le_bytes());
+        key.extend_from_slice(&65537u32.to_le_bytes());
+        key.extend(modulus.iter().rev());
+        key.extend_from_slice(&[0u8; 8]);
+        let mut cert = Vec::new();
+        for field in [1u32, 1, 1] {
+            cert.extend_from_slice(&field.to_le_bytes());
+        }
+        cert.extend_from_slice(&0x0006u16.to_le_bytes());
+        cert.extend_from_slice(&(key.len() as u16).to_le_bytes());
+        cert.extend_from_slice(&key);
+        cert
+    }
+
+    fn session_active_connect_response(config: &ConnectConfig, security: &[u8]) -> Vec<u8> {
+        use justrdp_pdu::{ber, per};
+        let block = |kind: u16, body: &[u8], out: &mut Vec<u8>| {
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+            out.extend_from_slice(body);
+        };
+        let mut core = 0x0008_0004u32.to_le_bytes().to_vec();
+        core.extend_from_slice(&config.requested.bits().to_le_bytes());
+        let mut network = justrdp_pdu::mcs::IO_CHANNEL_ID.to_le_bytes().to_vec();
+        network.extend_from_slice(&(config.channels.len() as u16).to_le_bytes());
+        for id in (1004..).take(config.channels.len()) {
+            network.extend_from_slice(&u16::to_le_bytes(id));
+        }
+        let mut blocks = Vec::new();
+        block(0x0C01, &core, &mut blocks);
+        block(0x0C02, security, &mut blocks);
+        block(0x0C03, &network, &mut blocks);
+
+        let mut gcc = Vec::new();
+        per::write_choice(&mut gcc, 0);
+        per::write_object_id(&mut gcc, [0, 0, 20, 124, 0, 1]);
+        per::write_length(&mut gcc, (blocks.len() + 14) as u16);
+        per::write_choice(&mut gcc, 0x14);
+        per::write_u16(&mut gcc, 1002, 1001, "nodeID").unwrap();
+        per::write_u32(&mut gcc, 1);
+        per::write_enum(&mut gcc, 0);
+        gcc.push(1);
+        per::write_choice(&mut gcc, 0xC0);
+        per::write_octet_string(&mut gcc, b"McDn", 4).unwrap();
+        per::write_length(&mut gcc, blocks.len() as u16);
+        gcc.extend_from_slice(&blocks);
+
+        let mut parameters = Vec::new();
+        for value in [34, 3, 0, 1, 0, 1, 65528, 2] {
+            ber::write_integer(&mut parameters, value);
+        }
+        let mut fields = Vec::new();
+        ber::write_enumerated(&mut fields, 0);
+        ber::write_integer(&mut fields, 0);
+        ber::write_sequence_tag(&mut fields, parameters.len() as u16);
+        fields.extend_from_slice(&parameters);
+        ber::write_octet_string(&mut fields, &gcc);
+        let mut response = Vec::new();
+        ber::write_application_tag(&mut response, 102, fields.len() as u16);
+        response.extend_from_slice(&fields);
+        response
+    }
+
+    fn session_active_script(
+        config: &ConnectConfig,
+        security: &[u8],
+        mut protect: impl FnMut(u16, &[u8]) -> Vec<u8>,
+    ) -> Vec<u8> {
+        use justrdp_pdu::{capability, finalization, license, mcs, per, share, tpkt, x224};
+        let frame = |mcs_pdu: &[u8]| tpkt::encode(&x224::encode_data(mcs_pdu));
+        let user = 1007;
+        let mut script = frame(&session_active_connect_response(config, security));
+
+        let mut attach = Vec::new();
+        per::write_choice(&mut attach, 11 << 2 | 2);
+        per::write_enum(&mut attach, 0);
+        per::write_u16(&mut attach, user, 1001, "initiator").unwrap();
+        script.extend(frame(&attach));
+        let channels = (1004..).take(config.channels.len());
+        for id in [user, mcs::IO_CHANNEL_ID].into_iter().chain(channels) {
+            let mut join = Vec::new();
+            per::write_choice(&mut join, 15 << 2 | 2);
+            per::write_enum(&mut join, 0);
+            per::write_u16(&mut join, user, 1001, "initiator").unwrap();
+            per::write_u16(&mut join, id, 0, "requested").unwrap();
+            per::write_u16(&mut join, id, 0, "channelId").unwrap();
+            script.extend(frame(&join));
+        }
+
+        let mut alert = vec![license::MSG_ERROR_ALERT, 0x03, 16, 0];
+        alert.extend_from_slice(&license::STATUS_VALID_CLIENT.to_le_bytes());
+        alert.extend_from_slice(&license::ST_NO_TRANSITION.to_le_bytes());
+        alert.extend_from_slice(&[0x04, 0x00, 0x00, 0x00]);
+        let sets = [
+            capability::CapabilitySet::General(capability::GeneralCapabilitySet {
+                os_major_type: 1,
+                os_minor_type: 3,
+                extra_flags: capability::GENERAL_FASTPATH_OUTPUT_SUPPORTED,
+                refresh_rect_support: 1,
+                suppress_output_support: 1,
+            }),
+            capability::CapabilitySet::Bitmap(capability::BitmapCapabilitySet {
+                preferred_bits_per_pixel: 32,
+                desktop_width: 1024,
+                desktop_height: 768,
+                desktop_resize_flag: 1,
+                drawing_flags: 0,
+            }),
+            capability::CapabilitySet::Input(capability::InputCapabilitySet {
+                input_flags: capability::INPUT_FLAG_SCANCODES,
+                keyboard_layout: 0,
+                keyboard_type: 4,
+                keyboard_subtype: 0,
+                keyboard_function_key: 12,
+            }),
+        ];
+        let mut caps = Vec::new();
+        for set in &sets {
+            set.encode(&mut caps);
+        }
+        let mut demand = 4u16.to_le_bytes().to_vec();
+        demand.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
+        demand.extend_from_slice(b"RDP\0");
+        demand.extend_from_slice(&(sets.len() as u16).to_le_bytes());
+        demand.extend_from_slice(&0u16.to_le_bytes());
+        demand.extend_from_slice(&caps);
+        demand.extend_from_slice(&0u32.to_le_bytes());
+        let share_data = |pdu_type2, body: &[u8]| {
+            share::encode_share_data(
+                1002,
+                SESSION_ACTIVE_SHARE_ID,
+                share::STREAM_MED,
+                pdu_type2,
+                body,
+            )
+        };
+        let granted = finalization::Control {
+            action: finalization::CTRLACTION_GRANTED_CONTROL,
+            grant_id: user,
+            control_id: 1002,
+        };
+        let payloads = [
+            (client_info::SEC_LICENSE_PKT, alert),
+            (
+                0,
+                share::encode_share_control(
+                    share::PDU_TYPE_DEMAND_ACTIVE,
+                    1002,
+                    SESSION_ACTIVE_SHARE_ID,
+                    &demand,
+                ),
+            ),
+            (
+                0,
+                share_data(
+                    share::PDU_TYPE2_SYNCHRONIZE,
+                    &finalization::Synchronize { target_user: user }.encode(),
+                ),
+            ),
+            (
+                0,
+                share_data(
+                    share::PDU_TYPE2_CONTROL,
+                    &finalization::Control::new(finalization::CTRLACTION_COOPERATE).encode(),
+                ),
+            ),
+            (0, share_data(share::PDU_TYPE2_CONTROL, &granted.encode())),
+            (
+                0,
+                share_data(share::PDU_TYPE2_FONT_MAP, &[0, 0, 0, 0, 3, 0, 4, 0]),
+            ),
+        ];
+        for (flags, payload) in payloads {
+            let wire = protect(flags, &payload);
+            script.extend(frame(
+                &mcs::encode_send_data_indication(1002, mcs::IO_CHANNEL_ID, &wire).unwrap(),
+            ));
+        }
+        script
+    }
+
+    async fn session_active_server(
+        tls: Option<rustls::ServerConfig>,
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Receiver<Option<rustls::NamedGroup>>,
+    ) {
+        use justrdp_security::standard::{EncryptionLevel, EncryptionMethod};
+        let standard = tls.is_none();
+        let config = session_active_config(standard);
+        let script = if standard {
+            let mut peer = StandardSecurity::new(
+                EncryptionMethod::Rc4Bit128,
+                EncryptionLevel::ClientCompatible,
+                &ClientRandom::new(SESSION_ACTIVE_RANDOM),
+                &SESSION_ACTIVE_SERVER_RANDOM,
+            )
+            .unwrap()
+            .into_server_peer();
+            let certificate = session_active_certificate();
+            let mut security = Vec::new();
+            for field in [0x02, 2, 32, certificate.len() as u32] {
+                security.extend_from_slice(&u32::to_le_bytes(field));
+            }
+            security.extend_from_slice(&SESSION_ACTIVE_SERVER_RANDOM);
+            security.extend_from_slice(&certificate);
+            session_active_script(&config, &security, |flags, payload| {
+                peer.protect_slow_path(flags, payload)
+            })
+        } else {
+            session_active_script(&config, &[0; 8], |flags, payload| {
+                let mut wire = Vec::new();
+                if flags != 0 {
+                    client_info::encode_basic_security_header(&mut wire, flags);
+                }
+                wire.extend_from_slice(payload);
+                wire
+            })
+        };
+        let selected: u8 = if standard { 0 } else { 1 };
+        let (group_tx, group_rx) = tokio::sync::oneshot::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            async fn serve(mut stream: impl AsyncRead + AsyncWrite + Unpin, script: &[u8]) {
+                let mut buf = [0u8; 4096];
+                let _ = stream.read(&mut buf).await;
+                stream.write_all(script).await.unwrap();
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+            }
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 64];
+            let _ = sock.read(&mut scratch).await.unwrap();
+            sock.write_all(&confirm_frame([0x02, 0x00, 0x08, 0x00, selected, 0, 0, 0]))
+                .await
+                .unwrap();
+            match tls {
+                Some(config) => {
+                    let tls = TlsAcceptor::from(Arc::new(config))
+                        .accept(sock)
+                        .await
+                        .unwrap();
+                    let negotiated = tls.get_ref().1.negotiated_key_exchange_group();
+                    let _ = group_tx.send(negotiated.map(|g| g.name()));
+                    serve(tls, &script).await;
+                }
+                None => {
+                    let _ = group_tx.send(None);
+                    serve(sock, &script).await;
+                }
+            }
+        });
+        (addr, group_rx)
+    }
+
+    fn self_signed_server_config(
+        provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+    ) -> rustls::ServerConfig {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        server_config_on(
+            provider,
+            versions,
+            ck.cert.der().clone(),
+            ck.signing_key.serialize_der(),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_outcome_reports_the_group_the_targets_handshake_negotiated() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let hybrid = rustls::crypto::aws_lc_rs::default_provider;
+        let classical = || {
+            provider_with_groups(vec![
+                kx_group::X25519,
+                kx_group::SECP256R1,
+                kx_group::SECP384R1,
+            ])
+        };
+        let tls12: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        let cases = [
+            (hybrid(), rustls::DEFAULT_VERSIONS, X25519MLKEM768),
+            (classical(), rustls::DEFAULT_VERSIONS, X25519),
+            (hybrid(), tls12, X25519),
+        ];
+        for (provider, versions, expected) in cases {
+            let (addr, group_rx) =
+                session_active_server(Some(self_signed_server_config(provider, versions))).await;
+            let mut stages = Vec::new();
+            let outcome = connect_danger(
+                addr,
+                session_active_config(false),
+                test_credentials(),
+                |s| stages.push(s.to_string()),
+            )
+            .await
+            .unwrap();
+            let negotiated = group_rx.await.unwrap();
+
+            assert_eq!(stages.last().map(String::as_str), Some("session-active"));
+            assert_eq!(negotiated, Some(expected), "{versions:?}");
+            assert_eq!(outcome.tls_key_exchange_group, negotiated, "{versions:?}");
+            let SessionStream::Tls(stream) = &outcome.stream else {
+                panic!("a TLS session: {:?}", outcome.stream);
+            };
+            assert_eq!(
+                tls_key_exchange_group(&**stream),
+                negotiated,
+                "{versions:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_outcome_of_a_standard_security_connect_reports_no_group() {
+        let (addr, group_rx) = session_active_server(None).await;
+        let mut stages = Vec::new();
+        let outcome = connect_danger(addr, session_active_config(true), test_credentials(), |s| {
+            stages.push(s.to_string())
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(group_rx.await.unwrap(), None, "the server ran no TLS");
+        assert!(
+            !stages.iter().any(|s| s == "tls-handshake"),
+            "no TLS: {stages:?}"
+        );
+        assert!(
+            matches!(outcome.stream, SessionStream::Tcp(_)),
+            "{:?}",
+            outcome.stream
+        );
+        assert!(
+            outcome.standard_security.is_some(),
+            "Standard RDP Security ran"
+        );
+        assert_eq!(outcome.tls_key_exchange_group, None);
     }
 
     /// Spawn a server that completes X.224 but then speaks garbage instead of TLS, so the handshake
@@ -3687,6 +4070,57 @@ mod tests {
                 "expected the target's handshake to complete, got {stages:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn through_a_gateway_each_hop_reports_its_own_group() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (target, target_rx) = session_active_server(Some(self_signed_server_config(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+        )))
+        .await;
+        let (gateway, gateway_rx) = relay_gateway_with(None).await;
+
+        let tunnel = open_gateway(
+            gateway,
+            gateway_config(target),
+            |_| {},
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                crypto_provider: Arc::new(provider_with_groups(vec![kx_group::X25519])),
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let gateway_group = gateway_rx.await.unwrap();
+        assert_eq!(gateway_group, Some(X25519));
+        assert_eq!(tunnel.tls_key_exchange_group(), gateway_group);
+
+        let outcome = connect_over_gateway(
+            tunnel,
+            ServerAddr::new("localhost", 3389),
+            session_active_config(false),
+            test_credentials(),
+            |_| {},
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..ConnectOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let target_group = target_rx.await.unwrap();
+        assert_eq!(target_group, Some(X25519MLKEM768));
+        assert_eq!(outcome.tls_key_exchange_group, target_group);
+        let SessionStream::GatewayTls(stream) = &outcome.stream else {
+            panic!("a TLS session through the gateway: {:?}", outcome.stream);
+        };
+        assert_eq!(tls_key_exchange_group(&**stream), target_group);
+        assert_eq!(stream.get_ref().0.tls_key_exchange_group(), gateway_group);
     }
 
     #[tokio::test]

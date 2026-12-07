@@ -283,8 +283,9 @@ already holds. See `## Known holes / open` for the rest.
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`, `guid_text`,
-  `announce_up_to`, `GatewayStream`, `close_status`, `GatewayClosed`, `GatewayOptions`,
-  `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`, `GATEWAY_CAPTURE_FILE`
+  `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
+  `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
+  `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/websocket.rs` — `upgrade_request`, `parse_upgrade_response`, `accept_for`,
   `base64`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
   `MAX_UPGRADE_RESPONSE_LEN`
@@ -472,10 +473,12 @@ presents neither.
   that came with it is read.** A runner reads at most 16 KiB at a time. When that data is
   longer and the answer to its first part fails, a server attribution further on is never fed,
   and the end is `GatewayClosed`. Traced, not tested.
-- **No test reaches session-active through a tunnel.** The loopback connect ends after CredSSP,
-  where the mock target hangs up, so `ConnectWire`'s two conversions to a `SessionStream` run
-  only in the real-gateway test. A session runner over `SessionStream::GatewayTls` is tested
-  (`a_session_runs_inside_a_gateway_tunnel`).
+- **Only a TLS-only connect reaches session-active through a tunnel in a loopback test.**
+  `through_a_gateway_each_hop_reports_its_own_group` (#679) connects through `relay_gateway_with`
+  to `session_active_server`, so `ConnectWire::tls_session` for a `GatewayStream` runs there and
+  in the real-gateway test; `plain_session` runs in neither (the next item). The NLA loopback
+  connects through a tunnel still end after CredSSP, where the mock target hangs up. A session
+  runner over `SessionStream::GatewayTls` is tested (`a_session_runs_inside_a_gateway_tunnel`).
 - **Standard RDP Security through a tunnel is untested.** `SessionStream::Gateway` exists
   because `connect_inner` is generic; the server's refusal of that protection is recognised by
   a reset or an end of the socket, which a tunnel may report differently.

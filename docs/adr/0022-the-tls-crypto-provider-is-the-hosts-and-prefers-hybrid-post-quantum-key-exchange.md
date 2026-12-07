@@ -1,6 +1,6 @@
 # 0022 — The TLS crypto provider is the host's, and the default prefers hybrid post-quantum key exchange
 
-- Status: Accepted (#676; slices #677, #678)
+- Status: Accepted (#676; slices #677, #678, #679)
 - Date: 2026-12-07
 - Kind: **judgement**. The maintainer chose it in #676 and at #677's stops; a better derivation
   does not reopen it, the maintainer does.
@@ -65,13 +65,16 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
 
 - #676's implementation decisions: aws-lc-rs with post-quantum preference as the default, the
   provider as a host field on `ConnectOptions` and `GatewayOptions`, the negotiated group made
-  observable, and `ring` removed. This record covers the parts #677 and #678 build; the
-  observable group lands with #679.
+  observable, and `ring` removed. This record covers the parts #677, #678 and #679 build.
 - At #678's confirm stop: the provider field on both options defaulting to Decision 1's
   provider, used for the whole handshake under every `TrustPolicy`, each hop taking its own
   options' provider, no group filtering, and the free functions `generate_client_random` and
   `generate_license_entropy` left on the aws-lc-rs default provider's random source because they
   take no options.
+- At #679's confirm stop: `ConnectOutcome` reporting the target handshake's negotiated group
+  (`None` when no TLS ran, under Standard RDP Security), `GatewayStream` reporting its own hop's
+  group, a public function on an established TLS stream beside `tls_server_public_key` for a host
+  running `run_credssp`, and no enforcement option: the host enforces with the value.
 - At #677: aws-lc-sys cannot build for `i686-pc-windows-msvc` without NASM, and
   `overflow-32bit.yml` builds `justrdp`'s tests, `rcgen` included, for that target on a runner
   with no NASM. Shown four options: install NASM in that job with a SHA-pinned `ilammy/setup-nasm`

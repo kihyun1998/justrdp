@@ -75,7 +75,12 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - **A connection through an RD Gateway has two handshakes and two policies** (#613, ADR-0005's
   2026-11-16 amendment): `GatewayOptions::trust` and `GatewayOptions::crypto_provider` for the
   gateway's handshake, `ConnectOptions::trust` and `ConnectOptions::crypto_provider` for the
-  target's, inside the tunnel. `client_config` builds both.
+  target's, inside the tunnel. `client_config` builds both. Each reports the key-exchange group
+  its own handshake negotiated (#679): `GatewayStream::tls_key_exchange_group` the gateway's,
+  `ConnectOutcome::tls_key_exchange_group` the target's, which is `None` under Standard RDP
+  Security. Against the WS2019 VM the target's is `secp384r1`, on TLS 1.2 with
+  `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` under `HYBRID_EX` (measured 2026-12-07, #679): the
+  server picks by its own order, not the client's, which offers `X25519` before it.
   One `PinStore` shared by the two holds one pin for a name both use
   ([RD Gateway](rd-gateway.md)).
 
@@ -85,7 +90,12 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `pin_fingerprint`, `client_config`
 - `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`
 - `justrdp-tokio/src/lib.rs` — `Transport`, the `Action::StartTls` arm, `peer_certificate`,
-  `tls_server_public_key` (the key for a host running `run_credssp` itself; it verifies nothing)
+  `tls_server_public_key` (the key for a host running `run_credssp` itself; it verifies nothing),
+  `tls_key_exchange_group` and `ConnectOutcome::tls_key_exchange_group` (the group the target's
+  handshake negotiated), `session_active_server` (the loopback server its tests reach
+  session-active against, under TLS-only security or Standard RDP Security)
+- `justrdp-tokio/src/gateway.rs` — `GatewayStream::tls_key_exchange_group` (the gateway hop's
+  group)
 - Stage string: `tls-handshake`
 
 ## Reference behaviour
