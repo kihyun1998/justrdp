@@ -36,7 +36,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   the server side negotiated: `X25519MLKEM768` against a server offering it, `X25519` against a
   classical one and against a TLS 1.2 one, since the hybrid groups are TLS 1.3 only. Without
   `prefer-post-quantum` the hybrid group is offered last and the loopback server takes `X25519`
-  (measured). `client_config` builds every config on this provider explicitly, so no
+  (measured). `client_config` builds every config on the provider it is given, so no
   process-default provider needs installing, and keeps rustls's default protocol versions, TLS 1.2
   and 1.3 (CredSSP/NLA over TLS 1.3 was verified against the real VM in slice-3). The adapter's
   direct `aws-lc-rs` dependency takes the features rustls's `aws_lc_rs` turns on (`aws-lc-sys`,
@@ -53,9 +53,29 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   certificate's key and nothing after the handshake checks the server again. Whatever the
   `TrustPolicy` accepts is the server. The machine does not parse the certificate on this path.
 
+- **The host supplies the provider** (ADR-0022 Decision 2, #678): `ConnectOptions::crypto_provider`
+  and `GatewayOptions::crypto_provider`, both defaulting to the aws-lc-rs provider above. The
+  adapter takes it verbatim: the `ClientConfig` is built on it, and every `TrustPolicy` offers its
+  signature schemes. `Tofu` verifies the server's handshake signature with it, and so does `Chain`
+  through `rustls-platform-verifier`, which builds its verifier from the builder's provider.
+  `Chain`'s certificate-chain validation, though, is the operating system's on Windows, Apple
+  platforms and Android, not the provider's; only rustls-platform-verifier 0.7.1's backend for
+  platforms without a native verifier (`verification/others.rs`, Linux among them) validates the
+  chain with the provider, through webpki. `DangerAcceptAny` verifies nothing but still offers the
+  provider's schemes. Its groups are neither filtered nor reordered. A provider with no group, or
+  with no cipher suite for TLS 1.2 or 1.3, fails while the config is built (rustls refuses it in
+  `with_protocol_versions`); one that shares no group or signature scheme with the server fails in
+  the handshake. Both surface as `ConnectFailure::TlsHandshake` in `tls-handshake` for the target,
+  and as `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway. The loopback tests
+  prove each case: a provider that does not offer ECDSA fails under every policy before a
+  certificate is judged, and one that offers ECDSA but refuses every ECDSA signature fails `Tofu`
+  with `BadSignature` on TLS 1.3 and 1.2. `Chain` cannot be driven that far against a self-signed
+  loopback certificate. `generate_client_random` and `generate_license_entropy` take no options and
+  stay on the default provider's random source.
 - **A connection through an RD Gateway has two handshakes and two policies** (#613, ADR-0005's
-  2026-11-16 amendment): `GatewayOptions::trust` for the gateway's certificate and
-  `ConnectOptions::trust` for the target's, inside the tunnel. `client_config` builds both.
+  2026-11-16 amendment): `GatewayOptions::trust` and `GatewayOptions::crypto_provider` for the
+  gateway's handshake, `ConnectOptions::trust` and `ConnectOptions::crypto_provider` for the
+  target's, inside the tunnel. `client_config` builds both.
   One `PinStore` shared by the two holds one pin for a name both use
   ([RD Gateway](rd-gateway.md)).
 

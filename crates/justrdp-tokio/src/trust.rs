@@ -220,14 +220,18 @@ pub fn pin_fingerprint(pin: &[u8]) -> String {
         })
 }
 
+pub(crate) fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+}
+
 pub(crate) fn client_config(
     trust: &TrustPolicy,
     host: &str,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let provider = provider.clone();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-        .expect("aws-lc-rs provider supports the default TLS protocol versions");
+        .with_safe_default_protocol_versions()?;
     let config = match trust {
         TrustPolicy::Chain => builder.with_platform_verifier()?.with_no_client_auth(),
         TrustPolicy::Tofu(store) => builder

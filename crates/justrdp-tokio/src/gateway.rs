@@ -51,17 +51,27 @@ const GATEWAY_CAPTURE_FILE: &str = "JUSTRDP_GATEWAY_CAPTURE_FILE";
 /// The WebSocket status code of a normal closure (RFC 6455 section 7.4.1).
 const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 
-/// The adapter-level knobs of [`open_gateway`]. The trust policy is the gateway's own: it is
-/// separate from the one the target's certificate is checked with (ADR-0005).
+/// The adapter-level knobs of [`open_gateway`]. The trust policy and the crypto provider are the
+/// gateway's own: they are separate from the ones the target's handshake uses (ADR-0005).
 ///
-/// `Default` validates the gateway's certificate against the OS trust store.
-#[derive(Debug, Clone, Default)]
+/// `Default` validates the gateway's certificate against the OS trust store and takes the
+/// post-quantum default provider.
+#[derive(Debug, Clone)]
 pub struct GatewayOptions {
     /// The TCP dial timeout, and the timeout of each stage after it. The host's answer to a
     /// consent message is under neither.
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
+    /// The rustls crypto provider of the gateway's TLS handshake, taken verbatim as
+    /// [`ConnectOptions::crypto_provider`](crate::ConnectOptions::crypto_provider) is for the
+    /// target's, under each [`TrustPolicy`] as that field describes. A provider that shares no
+    /// group, cipher suite or signature scheme with the gateway, or that has none, fails
+    /// [`open_gateway`] with [`GatewayFailureKind::Tls`] in [`STAGE_TLS_HANDSHAKE`].
+    ///
+    /// The default is the same aws-lc-rs provider as the target's, which offers
+    /// `X25519MLKEM768` first (ADR-0022).
+    pub crypto_provider: Arc<rustls::crypto::CryptoProvider>,
     /// The connection's correlation id, sent as `RDG-Correlation-Id` (`[MS-TSGU]` 2.2.3.2.2).
     /// `None`, the default, sends no such header.
     ///
@@ -75,6 +85,17 @@ pub struct GatewayOptions {
     /// An id [`justrdp::advertise::check_correlation_id`] refuses fails [`open_gateway`] with
     /// [`GatewayFailureKind::CorrelationId`] before anything is dialed.
     pub correlation_id: Option<[u8; 16]>,
+}
+
+impl Default for GatewayOptions {
+    fn default() -> Self {
+        Self {
+            timeouts: ConnectTimeouts::default(),
+            trust: TrustPolicy::default(),
+            crypto_provider: crate::trust::default_crypto_provider(),
+            correlation_id: None,
+        }
+    }
 }
 
 /// Why the tunnel to the target did not open, and the stage it failed in.
@@ -541,8 +562,9 @@ impl AsyncWrite for GatewayStream {
 }
 
 /// Open a tunnel to `config`'s target through the RD Gateway at `gateway`, authenticating with
-/// the config's PAA cookie: TCP, TLS under `options.trust`, the WebSocket upgrade, then the
-/// MS-TSGU handshake, tunnel create, tunnel authorize and channel create.
+/// the config's PAA cookie: TCP, TLS on `options.crypto_provider` under `options.trust`, the
+/// WebSocket upgrade, then the MS-TSGU handshake, tunnel create, tunnel authorize and channel
+/// create.
 ///
 /// `on_stage` is called with each stage label as it is entered, ending with
 /// [`justrdp::gateway::STAGE_CHANNEL_OPEN`]. A failure carries the stage it happened in. The
@@ -591,8 +613,8 @@ pub async fn open_gateway(
         stage: STAGE_TLS_HANDSHAKE,
         kind: GatewayFailureKind::Tls { reason },
     };
-    let tls_config = client_config(&options.trust, &gateway.host)
-        .map_err(|e| tls_failure(format!("building the TLS trust configuration: {e}")))?;
+    let tls_config = client_config(&options.trust, &gateway.host, &options.crypto_provider)
+        .map_err(|e| tls_failure(format!("building the TLS configuration: {e}")))?;
     let server_name = ServerName::try_from(gateway.host.clone())
         .map_err(|e| tls_failure(format!("invalid gateway name {:?}: {e}", gateway.host)))?;
     let connector = TlsConnector::from(Arc::new(tls_config));

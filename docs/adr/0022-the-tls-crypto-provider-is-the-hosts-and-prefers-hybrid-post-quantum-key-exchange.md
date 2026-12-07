@@ -1,6 +1,6 @@
 # 0022 — The TLS crypto provider is the host's, and the default prefers hybrid post-quantum key exchange
 
-- Status: Accepted (#676; first slice #677)
+- Status: Accepted (#676; slices #677, #678)
 - Date: 2026-12-07
 - Kind: **judgement**. The maintainer chose it in #676 and at #677's stops; a better derivation
   does not reopen it, the maintainer does.
@@ -34,12 +34,25 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
    guards the default trust policy.
 2. **The crypto provider is a policy flag** by [ADR-0016](0016-policy-flags-are-the-hosts.md)'s
    test: the key-exchange groups and the crypto module are values a host may want different for
-   security reasons. The host-supplied provider arrives with #678; until then the adapter fixes the
-   default above. Once the host supplies one, the adapter uses it as given and does not filter or
-   reorder its groups.
+   security reasons. `ConnectOptions::crypto_provider` and `GatewayOptions::crypto_provider`
+   (`Arc<rustls::crypto::CryptoProvider>`, #678) carry it, and both default to the provider of
+   Decision 1. The adapter uses the host's provider as given and does not filter or reorder its
+   groups. A provider that shares no group, cipher suite or signature scheme with the server, or
+   that has none, fails the handshake: `ConnectFailure::TlsHandshake` in `tls-handshake` for
+   the target, `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway. The
+   default guard covers both options' defaults.
 3. **One provider per handshake, used throughout**: the same provider builds the `ClientConfig`
-   and verifies signatures under every `TrustPolicy` (`rustls-platform-verifier` builds its
-   verifier from the builder's provider).
+   and its signature schemes are the ones offered. `Tofu` and `Chain` verify the server's
+   handshake signature with it (`rustls-platform-verifier` builds its verifier from the builder's
+   provider). `Chain`'s certificate-chain validation is the platform verifier's: on Windows, Apple
+   platforms and Android it is the operating system's, not the provider's; only the backend for
+   platforms without a native verifier (Linux among them) validates with the provider, through
+   webpki (`rustls-platform-verifier` 0.7.1 `src/verification/`: `windows.rs`
+   `verify_server_cert`, `apple.rs` `SecTrust`, `others.rs`
+   `WebPkiServerVerifier::builder_with_provider`). `DangerAcceptAny` verifies nothing. The
+   gateway's handshake takes `GatewayOptions`' provider and the target's takes
+   `ConnectOptions`', as the trust policy is split in [ADR-0005](0005-tls-trust-policy.md)'s
+   2026-11-16 amendment.
 4. **`ring` leaves the build graph.** The adapter's other crypto (the SHA-256 pin fingerprint, the
    RD Gateway's random bytes, the WebSocket accept key's SHA-1) moves to aws-lc-rs, which becomes a
    direct dependency of `justrdp-tokio` in `ring`'s place. That replaces `ring` in
@@ -52,8 +65,13 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
 
 - #676's implementation decisions: aws-lc-rs with post-quantum preference as the default, the
   provider as a host field on `ConnectOptions` and `GatewayOptions`, the negotiated group made
-  observable, and `ring` removed. This record covers the parts #677 builds; the rest lands with
-  #678 and #679.
+  observable, and `ring` removed. This record covers the parts #677 and #678 build; the
+  observable group lands with #679.
+- At #678's confirm stop: the provider field on both options defaulting to Decision 1's
+  provider, used for the whole handshake under every `TrustPolicy`, each hop taking its own
+  options' provider, no group filtering, and the free functions `generate_client_random` and
+  `generate_license_entropy` left on the aws-lc-rs default provider's random source because they
+  take no options.
 - At #677: aws-lc-sys cannot build for `i686-pc-windows-msvc` without NASM, and
   `overflow-32bit.yml` builds `justrdp`'s tests, `rcgen` included, for that target on a runner
   with no NASM. Shown four options: install NASM in that job with a SHA-pinned `ilammy/setup-nasm`
@@ -73,4 +91,10 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
 
 - Post-quantum certificates and signatures, a pure ML-KEM default, and a FIPS build feature in
   the adapter (#676's out-of-scope list).
+- The random source of `generate_client_random` and `generate_license_entropy`: they take no
+  options, so a host's provider does not reach them.
+- `Chain`'s certificate-chain validation on Windows, Apple platforms and Android, which is the
+  operating system's and not the host's provider (Decision 3). #678's confirm stop showed the
+  provider "used for the whole handshake under every `TrustPolicy`"; this was found by its
+  review afterwards, so whether it matters to a FIPS host is not decided here.
 - Proof against a real server offering the hybrid groups (#680). The WS2019 test VM speaks TLS 1.2.

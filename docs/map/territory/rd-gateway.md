@@ -183,10 +183,11 @@ already holds. See `## Known holes / open` for the rest.
 - **`fieldsPresent` of the tunnel create is 0x1 for a PAA cookie.** The spec contradicts itself:
   2.2.5.3.6 defines `HTTP_TUNNEL_PACKET_FIELD_PAA_COOKIE` as 0x1, and 3.7.5.2 step 1 says "set
   fieldsPresent to 2". `mstsc.exe` and FreeRDP send 0x1.
-- **The gateway's trust policy is separate from the target's.** `GatewayOptions::trust` is
-  applied to the gateway's certificate, `ConnectOptions::trust` to the target's inside the
-  tunnel. A TOFU pin store keys by host name, so a host that pins both gives each its own store
-  when the two names could collide.
+- **The gateway's trust policy and crypto provider are separate from the target's.**
+  `GatewayOptions::trust` is applied to the gateway's certificate, `ConnectOptions::trust` to
+  the target's inside the tunnel; `GatewayOptions::crypto_provider` and
+  `ConnectOptions::crypto_provider` split the same way (#678). A TOFU pin store keys by host
+  name, so a host that pins both gives each its own store when the two names could collide.
 - **Replies go out while the stream is read.** A keep-alive or a WebSocket ping is answered from
   `poll_read`, ahead of the bytes it returns, and flushed, since a TLS stream can hold a write
   until the next one. The answer to the gateway's close goes out the same way, with the read

@@ -496,7 +496,8 @@ impl Default for ConnectTimeouts {
 }
 
 /// [`connect`] with the caller's [`ConnectTimeouts`] instead of the defaults. The trust policy
-/// stays the default ([`TrustPolicy::Chain`]); use [`connect_with_options`] to choose both.
+/// and the crypto provider stay the defaults ([`TrustPolicy::Chain`] and
+/// [`ConnectOptions::crypto_provider`]'s); use [`connect_with_options`] to choose them.
 pub async fn connect_with_timeouts(
     server: impl Into<ServerAddr>,
     config: ConnectConfig,
@@ -514,22 +515,48 @@ pub async fn connect_with_timeouts(
 }
 
 /// The adapter-level knobs for [`connect`] that are not protocol configuration: the per-stage
-/// [`ConnectTimeouts`] and the server-certificate [`TrustPolicy`]. Protocol settings (GCC blocks,
-/// requested security protocols, channels) stay in the sans-IO core's `ConnectConfig`; these
-/// options exist only where the I/O actually happens.
+/// [`ConnectTimeouts`], the server-certificate [`TrustPolicy`] and the TLS crypto provider.
+/// Protocol settings (GCC blocks, requested security protocols, channels) stay in the sans-IO
+/// core's `ConnectConfig`; these options exist only where the I/O actually happens.
 ///
-/// `Default` is the safe configuration: default timeouts and **real certificate validation**
-/// ([`TrustPolicy::Chain`]).
-#[derive(Debug, Clone, Default)]
+/// `Default` is the safe configuration: default timeouts, **real certificate validation**
+/// ([`TrustPolicy::Chain`]) and the post-quantum default provider.
+#[derive(Debug, Clone)]
 pub struct ConnectOptions {
     /// Per-stage timeout policy.
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the server's TLS certificate is trusted.
     pub trust: TrustPolicy,
+    /// The rustls crypto provider of the server's TLS handshake: its key-exchange groups, cipher
+    /// suites, signature schemes and randomness. The adapter takes it verbatim: it builds the
+    /// handshake on it, offers its signature schemes, and does not filter or reorder its groups.
+    /// [`TrustPolicy::Tofu`] and [`TrustPolicy::Chain`] verify the server's handshake signature
+    /// with it; `Chain`'s certificate-chain validation is the platform verifier's, which on
+    /// Windows, Apple platforms and Android is the operating system's own and not this
+    /// provider's (ADR-0005); [`TrustPolicy::DangerAcceptAny`] verifies nothing. A provider that
+    /// shares no group, cipher suite or signature scheme with the server, or that has none, fails
+    /// the connect with [`ConnectFailure::TlsHandshake`] in the `tls-handshake` stage.
+    ///
+    /// The default is rustls's aws-lc-rs provider, which offers `X25519MLKEM768` first, then
+    /// `X25519`, `secp256r1` and `secp384r1` (ADR-0022). A host that needs a FIPS module,
+    /// other groups, or classical groups only for a server that mishandles a large ClientHello
+    /// supplies its own. Through an RD Gateway this is the target's provider;
+    /// [`GatewayOptions::crypto_provider`] is the gateway's.
+    pub crypto_provider: Arc<rustls::crypto::CryptoProvider>,
 }
 
-/// [`connect`] with the caller's [`ConnectOptions`] (timeouts and trust policy) instead of the
-/// defaults.
+impl Default for ConnectOptions {
+    fn default() -> Self {
+        Self {
+            timeouts: ConnectTimeouts::default(),
+            trust: TrustPolicy::default(),
+            crypto_provider: trust::default_crypto_provider(),
+        }
+    }
+}
+
+/// [`connect`] with the caller's [`ConnectOptions`] (timeouts, trust policy and crypto provider)
+/// instead of the defaults.
 pub async fn connect_with_options(
     server: impl Into<ServerAddr>,
     config: ConnectConfig,
@@ -548,8 +575,9 @@ pub async fn connect_with_options(
 ///
 /// `server` names the target for TLS SNI, the CredSSP SPN and `options.trust`, as in
 /// [`connect`]; its port is not dialed, since the gateway already reached the target named in
-/// the tunnel's [`justrdp::gateway::GatewayConfig`]. `options.trust` is the target's policy: the
-/// gateway's own was applied by [`open_gateway`]. The `tcp-connect` stage is still announced and
+/// the tunnel's [`justrdp::gateway::GatewayConfig`]. `options.trust` and
+/// `options.crypto_provider` are the target's: the gateway's own were applied by
+/// [`open_gateway`]. The `tcp-connect` stage is still announced and
 /// completes at once.
 pub async fn connect_over_gateway(
     tunnel: GatewayStream,
@@ -660,11 +688,11 @@ async fn connect_inner<W: ConnectWire>(
                     };
                     // The trust policy decides the verifier: Chain fails *here*, inside the
                     // handshake, when the cert is untrusted — nothing after it is reached.
-                    let tls_config = client_config(&options.trust, &server.host).map_err(|e| {
-                        ConnectFailure::TlsHandshake {
-                            reason: format!("building the TLS trust configuration: {e}"),
-                        }
-                    })?;
+                    let tls_config =
+                        client_config(&options.trust, &server.host, &options.crypto_provider)
+                            .map_err(|e| ConnectFailure::TlsHandshake {
+                                reason: format!("building the TLS configuration: {e}"),
+                            })?;
                     let connector = TlsConnector::from(Arc::new(tls_config));
                     // SNI carries the host exactly as dialed: `ServerName` parses both DNS names
                     // and IP literals, so a hostname reaches the server (and #36's validation)
@@ -2292,24 +2320,30 @@ mod tests {
             TrustPolicy::Tofu(Arc::new(MemoryPinStore::default())),
             TrustPolicy::DangerAcceptAny,
         ];
-        for policy in &policies {
-            let config = client_config(policy, "localhost").unwrap();
-            let offered: Vec<NamedGroup> = config
-                .crypto_provider()
-                .kx_groups
-                .iter()
-                .map(|g| g.name())
-                .collect();
-            assert_eq!(
-                offered,
-                [
-                    NamedGroup::X25519MLKEM768,
-                    NamedGroup::X25519,
-                    NamedGroup::secp256r1,
-                    NamedGroup::secp384r1,
-                ],
-                "{policy:?}"
-            );
+        let defaults = [
+            ("ConnectOptions", ConnectOptions::default().crypto_provider),
+            ("GatewayOptions", GatewayOptions::default().crypto_provider),
+        ];
+        for (options, provider) in &defaults {
+            for policy in &policies {
+                let config = client_config(policy, "localhost", provider).unwrap();
+                let offered: Vec<NamedGroup> = config
+                    .crypto_provider()
+                    .kx_groups
+                    .iter()
+                    .map(|g| g.name())
+                    .collect();
+                assert_eq!(
+                    offered,
+                    [
+                        NamedGroup::X25519MLKEM768,
+                        NamedGroup::X25519,
+                        NamedGroup::secp256r1,
+                        NamedGroup::secp384r1,
+                    ],
+                    "{options}, {policy:?}"
+                );
+            }
         }
     }
 
@@ -2516,9 +2550,30 @@ mod tests {
         provider: rustls::crypto::CryptoProvider,
         versions: &[&'static rustls::SupportedProtocolVersion],
     ) -> (Option<rustls::NamedGroup>, Vec<String>) {
+        let (group, stages, _) = negotiated_group_of_a_connect(
+            provider,
+            versions,
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..ConnectOptions::default()
+            },
+        )
+        .await;
+        (group, stages)
+    }
+
+    async fn negotiated_group_of_a_connect(
+        server_provider: rustls::crypto::CryptoProvider,
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        options: ConnectOptions,
+    ) -> (
+        Option<rustls::NamedGroup>,
+        Vec<String>,
+        Result<ConnectOutcome, ConnectFailure>,
+    ) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let config = server_config_on(
-            provider,
+            server_provider,
             versions,
             ck.cert.der().clone(),
             ck.signing_key.serialize_der(),
@@ -2528,11 +2583,226 @@ mod tests {
         })
         .await;
         let mut stages = Vec::new();
-        let _ = connect_danger(addr, test_config(), test_credentials(), |s| {
-            stages.push(s.to_string())
-        })
+        let result = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            options,
+        )
         .await;
-        (group_rx.await.ok().flatten(), stages)
+        (group_rx.await.ok().flatten(), stages, result)
+    }
+
+    fn provider_with_groups(
+        groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    ) -> rustls::crypto::CryptoProvider {
+        rustls::crypto::CryptoProvider {
+            kx_groups: groups,
+            ..rustls::crypto::aws_lc_rs::default_provider()
+        }
+    }
+
+    fn is_ecdsa(scheme: rustls::SignatureScheme) -> bool {
+        format!("{scheme:?}").starts_with("ECDSA")
+    }
+
+    fn provider_without_ecdsa() -> rustls::crypto::CryptoProvider {
+        let default = rustls::crypto::aws_lc_rs::default_provider();
+        let mapping: Vec<_> = default
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .filter(|(scheme, _)| !is_ecdsa(*scheme))
+            .copied()
+            .collect();
+        rustls::crypto::CryptoProvider {
+            signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms {
+                all: default.signature_verification_algorithms.all,
+                mapping: Box::leak(mapping.into_boxed_slice()),
+            },
+            ..default
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_provider_restricted_to_x25519_negotiates_x25519_with_a_hybrid_server() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (group, stages, _) = negotiated_group_of_a_connect(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                crypto_provider: Arc::new(provider_with_groups(vec![kx_group::X25519])),
+                ..ConnectOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        assert!(
+            stages.contains(&"nla-credssp".to_string()),
+            "expected the handshake to complete, got {stages:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_provider_sharing_no_group_with_the_server_fails_the_tls_handshake() {
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let (group, stages, result) = negotiated_group_of_a_connect(
+            provider_with_groups(vec![kx_group::X25519]),
+            rustls::DEFAULT_VERSIONS,
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                crypto_provider: Arc::new(provider_with_groups(vec![kx_group::SECP384R1])),
+                ..ConnectOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ConnectFailure::TlsHandshake { .. })),
+            "{result:?}"
+        );
+        assert_eq!(stages.last().map(String::as_str), Some("tls-handshake"));
+        assert_eq!(group, None, "no handshake completed");
+    }
+
+    #[tokio::test]
+    async fn a_host_provider_with_no_group_fails_the_tls_handshake() {
+        let (group, stages, result) = negotiated_group_of_a_connect(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            rustls::DEFAULT_VERSIONS,
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                crypto_provider: Arc::new(provider_with_groups(Vec::new())),
+                ..ConnectOptions::default()
+            },
+        )
+        .await;
+        assert!(
+            matches!(&result, Err(ConnectFailure::TlsHandshake { reason }) if reason.contains("no kx groups")),
+            "{result:?}"
+        );
+        assert_eq!(stages.last().map(String::as_str), Some("tls-handshake"));
+        assert_eq!(group, None, "no handshake completed");
+    }
+
+    #[derive(Debug)]
+    struct RefusingVerification(&'static dyn rustls::pki_types::SignatureVerificationAlgorithm);
+
+    impl rustls::pki_types::SignatureVerificationAlgorithm for RefusingVerification {
+        fn verify_signature(
+            &self,
+            _public_key: &[u8],
+            _message: &[u8],
+            _signature: &[u8],
+        ) -> Result<(), rustls::pki_types::InvalidSignature> {
+            Err(rustls::pki_types::InvalidSignature)
+        }
+
+        fn public_key_alg_id(&self) -> rustls::pki_types::AlgorithmIdentifier {
+            self.0.public_key_alg_id()
+        }
+
+        fn signature_alg_id(&self) -> rustls::pki_types::AlgorithmIdentifier {
+            self.0.signature_alg_id()
+        }
+    }
+
+    fn provider_refusing_ecdsa() -> rustls::crypto::CryptoProvider {
+        type Algorithm = &'static dyn rustls::pki_types::SignatureVerificationAlgorithm;
+        let default = rustls::crypto::aws_lc_rs::default_provider();
+        let mapping: Vec<(rustls::SignatureScheme, &'static [Algorithm])> = default
+            .signature_verification_algorithms
+            .mapping
+            .iter()
+            .map(|&(scheme, algorithms)| {
+                if !is_ecdsa(scheme) {
+                    return (scheme, algorithms);
+                }
+                let refusing: Vec<Algorithm> = algorithms
+                    .iter()
+                    .map(|&algorithm| -> Algorithm {
+                        Box::leak(Box::new(RefusingVerification(algorithm)))
+                    })
+                    .collect();
+                (scheme, &*Box::leak(refusing.into_boxed_slice()))
+            })
+            .collect();
+        rustls::crypto::CryptoProvider {
+            signature_verification_algorithms: rustls::crypto::WebPkiSupportedAlgorithms {
+                all: default.signature_verification_algorithms.all,
+                mapping: Box::leak(mapping.into_boxed_slice()),
+            },
+            ..default
+        }
+    }
+
+    #[tokio::test]
+    async fn tofu_verifies_the_servers_signature_with_the_host_provider() {
+        let versions: [&[&'static rustls::SupportedProtocolVersion]; 2] =
+            [&[&rustls::version::TLS13], &[&rustls::version::TLS12]];
+        for versions in versions {
+            let (group, stages, result) = negotiated_group_of_a_connect(
+                rustls::crypto::aws_lc_rs::default_provider(),
+                versions,
+                ConnectOptions {
+                    trust: TrustPolicy::Tofu(Arc::new(MemoryPinStore::default())),
+                    crypto_provider: Arc::new(provider_refusing_ecdsa()),
+                    ..ConnectOptions::default()
+                },
+            )
+            .await;
+            let Err(ConnectFailure::TlsHandshake { reason }) = &result else {
+                panic!("{versions:?}: {result:?}");
+            };
+            assert!(reason.contains("BadSignature"), "{versions:?}: {reason}");
+            assert_eq!(
+                stages.last().map(String::as_str),
+                Some("tls-handshake"),
+                "{versions:?}"
+            );
+            assert_eq!(group, None, "{versions:?}: no handshake completed");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_host_provider_without_the_certificates_signature_scheme_fails_under_every_policy() {
+        let store = Arc::new(MemoryPinStore::default());
+        let policies = [
+            TrustPolicy::Chain,
+            TrustPolicy::Tofu(store.clone()),
+            TrustPolicy::DangerAcceptAny,
+        ];
+        for policy in policies {
+            let (group, stages, result) = negotiated_group_of_a_connect(
+                rustls::crypto::aws_lc_rs::default_provider(),
+                rustls::DEFAULT_VERSIONS,
+                ConnectOptions {
+                    trust: policy.clone(),
+                    crypto_provider: Arc::new(provider_without_ecdsa()),
+                    ..ConnectOptions::default()
+                },
+            )
+            .await;
+            let Err(ConnectFailure::TlsHandshake { reason }) = &result else {
+                panic!("{policy:?}: {result:?}");
+            };
+            assert!(
+                !reason.to_ascii_lowercase().contains("certificate"),
+                "{policy:?}: the failure came before a certificate was judged: {reason}"
+            );
+            assert_eq!(
+                stages.last().map(String::as_str),
+                Some("tls-handshake"),
+                "{policy:?}"
+            );
+            assert_eq!(group, None, "{policy:?}: no handshake completed");
+        }
+        assert_eq!(
+            store.lookup("127.0.0.1").unwrap(),
+            None,
+            "nothing was pinned"
+        );
     }
 
     #[tokio::test]
@@ -3005,6 +3275,7 @@ mod tests {
                 ..ConnectTimeouts::default()
             },
             trust: TrustPolicy::DangerAcceptAny,
+            ..ConnectOptions::default()
         };
 
         let mut stages = Vec::new();
@@ -3047,6 +3318,7 @@ mod tests {
                 ..ConnectTimeouts::default()
             },
             trust: TrustPolicy::DangerAcceptAny,
+            ..ConnectOptions::default()
         };
 
         let mut stages: Vec<(String, std::time::Instant)> = Vec::new();
@@ -3083,7 +3355,7 @@ mod tests {
     /// tunnel, dials the target the channel create names, and relays data packets both ways
     /// until either side ends.
     async fn relay_gateway() -> SocketAddr {
-        relay_gateway_with(None).await
+        relay_gateway_with(None).await.0
     }
 
     async fn relay_gateway_closing(close: Arc<tokio::sync::Notify>, status: u32) -> SocketAddr {
@@ -3093,6 +3365,7 @@ mod tests {
             with_next_data: false,
         }))
         .await
+        .0
     }
 
     async fn relay_gateway_closing_with_next_data(
@@ -3105,6 +3378,7 @@ mod tests {
             with_next_data: true,
         }))
         .await
+        .0
     }
 
     struct GatewayClose {
@@ -3113,7 +3387,12 @@ mod tests {
         with_next_data: bool,
     }
 
-    async fn relay_gateway_with(close: Option<GatewayClose>) -> SocketAddr {
+    async fn relay_gateway_with(
+        close: Option<GatewayClose>,
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Receiver<Option<rustls::NamedGroup>>,
+    ) {
         use crate::gateway::tests::StandIn;
         use justrdp_pdu::tsgu::{Packet, PacketHeader};
 
@@ -3122,6 +3401,7 @@ mod tests {
             ck.cert.der().clone(),
             ck.signing_key.serialize_der(),
         )));
+        let (group_tx, group_rx) = tokio::sync::oneshot::channel();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
@@ -3129,6 +3409,8 @@ mod tests {
             let Ok(tls) = acceptor.accept(sock).await else {
                 return; // the client refused the certificate
             };
+            let negotiated = tls.get_ref().1.negotiated_key_exchange_group();
+            let _ = group_tx.send(negotiated.map(|g| g.name()));
             let mut gateway = StandIn::new(tls);
             gateway.upgrade().await;
             let requests = gateway.open_channel().await;
@@ -3197,7 +3479,7 @@ mod tests {
             }
             upstream.abort();
         });
-        addr
+        (addr, group_rx)
     }
 
     /// #666: the correlation id given to `open_gateway` reaches the upgrade request it sends
@@ -3349,6 +3631,62 @@ mod tests {
             matches!(failure.kind, GatewayFailureKind::Tls { .. }),
             "{failure:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn the_gateway_and_the_target_handshakes_each_take_their_own_provider() {
+        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        use rustls::crypto::aws_lc_rs::kx_group;
+        let default = trust::default_crypto_provider;
+        let x25519 = || Arc::new(provider_with_groups(vec![kx_group::X25519]));
+        let cases = [
+            (x25519(), default(), X25519, X25519MLKEM768),
+            (default(), x25519(), X25519MLKEM768, X25519),
+        ];
+        for (gateway_provider, target_provider, gateway_group, target_group) in cases {
+            let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let config = server_config(ck.cert.der().clone(), ck.signing_key.serialize_der());
+            let (target, target_rx) = mock_tls_server_observing(config, nego_hybrid(), |conn| {
+                conn.negotiated_key_exchange_group().map(|g| g.name())
+            })
+            .await;
+            let (gateway, gateway_rx) = relay_gateway_with(None).await;
+
+            let tunnel = open_gateway(
+                gateway,
+                gateway_config(target),
+                |_| {},
+                async |_: &str| false,
+                GatewayOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    crypto_provider: gateway_provider,
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+            let mut stages = Vec::new();
+            let _ = connect_over_gateway(
+                tunnel,
+                ServerAddr::new("localhost", 3389),
+                test_config(),
+                test_credentials(),
+                |s| stages.push(s.to_string()),
+                ConnectOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    crypto_provider: target_provider,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await;
+
+            assert_eq!(gateway_rx.await.unwrap(), Some(gateway_group));
+            assert_eq!(target_rx.await.unwrap(), Some(target_group));
+            assert!(
+                stages.contains(&"nla-credssp".to_string()),
+                "expected the target's handshake to complete, got {stages:?}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -3680,7 +4018,12 @@ mod tests {
         });
 
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let tls = connector
             .connect(
@@ -13361,7 +13704,12 @@ mod tests {
         // This raw session-loop test trusts the throwaway cert explicitly; trust policy is
         // exercised by the connect-level tests.
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
@@ -13480,7 +13828,12 @@ mod tests {
 
         let sock = TcpStream::connect(addr).await.unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
@@ -13548,7 +13901,12 @@ mod tests {
 
         let sock = TcpStream::connect(addr).await.unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
@@ -13617,7 +13975,12 @@ mod tests {
     ) -> Result<justrdp::DisconnectReason, SessionFailure> {
         let sock = TcpStream::connect(addr).await.unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
@@ -13673,7 +14036,12 @@ mod tests {
         .await
         .unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let tls = connector
             .connect(ServerName::try_from("localhost").unwrap(), tunnel)
@@ -13908,7 +14276,12 @@ mod tests {
         .await
         .unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let tls = connector
             .connect(ServerName::try_from("localhost").unwrap(), tunnel)
@@ -13959,7 +14332,12 @@ mod tests {
         .await
         .unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let tls = connector
             .connect(ServerName::try_from("localhost").unwrap(), tunnel)
@@ -14111,7 +14489,12 @@ mod tests {
 
         let sock = TcpStream::connect(addr).await.unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
@@ -14227,7 +14610,12 @@ mod tests {
         });
         let sock = TcpStream::connect(addr).await.unwrap();
         let connector = TlsConnector::from(Arc::new(
-            client_config(&TrustPolicy::DangerAcceptAny, "localhost").unwrap(),
+            client_config(
+                &TrustPolicy::DangerAcceptAny,
+                "localhost",
+                &trust::default_crypto_provider(),
+            )
+            .unwrap(),
         ));
         let mut stream = connector
             .connect(ServerName::try_from("localhost").unwrap(), sock)
