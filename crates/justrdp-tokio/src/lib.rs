@@ -4703,6 +4703,28 @@ mod tests {
         .await
     }
 
+    /// Real-VM acceptance for #680 (ADR-0022): with default options, the target's TLS handshake
+    /// against the Windows 11 VM negotiates the hybrid post-quantum group the default provider
+    /// offers first, `X25519MLKEM768`. Windows offers it only once `Enable-TlsEccCurve` has
+    /// enabled it at position 0; the VM setup is in docs/map/territory/tls-transport-security.md.
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01) with the hybrid TLS group enabled, and JUSTRDP_TEST_* \
+                env vars"]
+    async fn connect_negotiates_the_hybrid_group_against_the_real_win11_vm() {
+        with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let outcome = vm.connect(test_config()).await;
+            assert_eq!(
+                outcome.tls_key_exchange_group,
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                "the Windows 11 VM must offer X25519MLKEM768: enable it with \
+                 Enable-TlsEccCurve -Name \"X25519_MLKEM768\" -Position 0, as \
+                 docs/map/territory/tls-transport-security.md records"
+            );
+        })
+        .await
+    }
+
     /// Real-VM acceptance for #385 (ADR-0018): dynamic channels the host registers are opened
     /// by the server and their messages reach the host. `ECHO` (`[MS-RDPEECO]`) proves the
     /// receive path, because this server sends Echo Requests on it unprompted. `AUDIO_PLAYBACK_DVC`

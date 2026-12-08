@@ -83,6 +83,19 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   server picks by its own order, not the client's, which offers `X25519` before it.
   One `PinStore` shared by the two holds one pin for a name both use
   ([RD Gateway](rd-gateway.md)).
+- **A real Windows server negotiates the hybrid group** (#680): the Windows 11 VM (192.168.136.163,
+  26H2, build 26300.9974) under default options. As installed it took TLS 1.3 with
+  `TLS13_AES_256_GCM_SHA384` and `X25519`: Windows ships the ML-KEM groups disabled (Microsoft
+  Learn, *TLS supported groups in Windows 11 24H2 and later*). After
+  `Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0` on the VM's console, with no restart,
+  the target's group is `X25519MLKEM768` (measured 2026-12-07,
+  `connect_negotiates_the_hybrid_group_against_the_real_win11_vm`), and again after the VM
+  rebooted (2026-12-08): the setting survives a reboot. `-Position 0` puts it first,
+  which Microsoft's FAQ says is needed, because the server picks by its own order. The change is
+  system-wide on that VM and is kept as its baseline; `Disable-TlsEccCurve -Name
+  "X25519_MLKEM768"` reverts it, and a VM rebuilt without it fails the test with that setup in its
+  message. KB5089573, the update Microsoft's FAQ names for the hybrid groups, is the 26100/26200
+  branch's; it does not apply to build 26300, and the group was enabled without it.
 
 ## Code
 

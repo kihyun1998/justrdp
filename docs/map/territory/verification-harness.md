@@ -749,6 +749,10 @@ right (2026-11-09).
     widget.
   - The evaluation **expires around 2027-01**; after that a connect fails in TCP or the session,
     not in the client. The `#[ignore]` reasons say so.
+  - The hybrid TLS group first (#680): `Enable-TlsEccCurve -Name "X25519_MLKEM768" -Position 0`,
+    system-wide, kept as the VM's baseline; `Disable-TlsEccCurve -Name "X25519_MLKEM768"` reverts
+    it. Without it `connect_negotiates_the_hybrid_group_against_the_real_win11_vm` fails
+    ([TLS transport security](tls-transport-security.md)).
 
   What the harness does differently there, each measured on it:
   - **It signs out with `logoff`, not `shutdown /l /f`.** Windows 11's Start search offers a
