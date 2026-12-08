@@ -310,7 +310,12 @@ in-session query.
 | WS2019 Standard, .136 | 10.0.17763 | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | 52/53 (2026-10-21) |
 | WS2008 R2 Standard, .167 | 6.1.7601 | HYBRID | 1280×800, 16 | NSCodec | none | 23/55 (2026-10-22) |
 | Win11 Ent eval 24H2, .163 | 10.0.26100 | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | 47/54 (2026-10-23) |
+| Win11 Ent eval 26H2, .163 | 10.0.26100 (NTLM); 26300.9974 (registry) | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | not re-run (row probed 2026-12-08) |
 
+- **The 26H2 row carries two builds** (2026-12-08, #680's ask-it). The NTLM CHALLENGE `Version`
+  still reads 10.0.26100 (`0A 00 F4 65`), while the VM's registry reads CurrentBuild 26300, UBR
+  9974, DisplayVersion 26H2 (the maintainer's read on the console). So the method above names the
+  servicing base, not the feature update. Every probed column matches the 24H2 row.
 - **WS2019's one failure**, `a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm`,
   is the test's own: the `late seen` clipboard text arrives twice, and the second removal of the
   same drive returns `UnknownDrive`. It predated the switch; since #519 the test removes the
