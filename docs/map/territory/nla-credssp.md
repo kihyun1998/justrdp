@@ -75,7 +75,15 @@ and binding the exchange to the server's public key.
   core hand-rolls none of the CredSSP crypto (ADR-0002).
 - **Credentials are host-supplied and zeroed on drop** (#616). `Credentials::password` is a
   `zeroize::Zeroizing<String>` (ADR-0002's 2026-11-20 amendment). `Debug` is implemented by hand
-  and `connect`'s tracing span skips the credentials, so a password never reaches a log.
+  and `connect`'s tracing span skips the credentials, so justrdp itself writes no password to a
+  log. `sspi` 0.23.1 does: `write_password_credentials` (`src/credssp/ts_request/mod.rs`) carries
+  `#[instrument(ret, level = "debug")]`, so a host that enables DEBUG for `sspi` logs the DER
+  `TSPasswordCreds` with the password in plaintext UTF-16 (seen in the real-VM test output of
+  #680, 2026-12-07); `write_ts_credentials` does the same at TRACE. Upstream PR 792 of
+  `Devolutions/sspi-rs` ("make `DEBUG` logging safe in production", merged 2026-11-10) removes the
+  DEBUG leak and leaves TRACE unsafe; no release carries it yet (crates.io's newest is 0.23.1, read
+  2026-12-08). Until the bump, which ADR-0004's real-VM gate admits, DEBUG and TRACE for `sspi`
+  are not safe in a host's logs.
   - Under NLA the adapter makes one copy: `to_sspi` clones the password into the
     `sspi::Secret` of the auth identity, and `Secret` derives `ZeroizeOnDrop` (`sspi` 0.23.1,
     `src/secret.rs`). `ClientInfo.password` is sent empty (`connect.rs`).
