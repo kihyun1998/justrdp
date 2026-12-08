@@ -148,6 +148,11 @@ dependency at all; the four crates depend only downward).
 | `docs/adr/NNNN-<kebab>.md` · `docs/agents/*.md` · `docs/map/territory/<area>.md` · `docs/map/invariant/<claim>.md` | decision records · agent contracts · the wiring map | — |
 | `logo/<kind>/` | brand assets. Read by `README.md` and by each crate root's `#![doc(html_logo_url, html_favicon_url)]` through `raw.githubusercontent.com/…/master/logo/…`, so a rename breaks rustdoc silently | — |
 
+**Note (2026-12-08, #677): the adapter row names `ring`, which has left the build graph.**
+[ADR-0022](0022-the-tls-crypto-provider-is-the-hosts-and-prefers-hybrid-post-quantum-key-exchange.md) put `aws-lc-rs` in its place in `justrdp-tokio`: rustls's provider, the pin
+fingerprint, the RD Gateway's random bytes and the WebSocket accept key. Read `aws-lc-rs` where the
+row says `ring`. The row's point, the one directory where these may appear, is unchanged.
+
 **Note (2026-10-07, #386): the codecs row says "pixel and sample math only".** Audio codecs are
 owned in `justrdp-codecs` too, as epic #11's grilling decided (2026-10-06); `pcm.rs` is the first.
 The row's point, codec math with no protocol state, is unchanged.

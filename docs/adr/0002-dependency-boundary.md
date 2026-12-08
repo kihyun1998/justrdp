@@ -138,3 +138,15 @@ the one copy the adapter left unzeroed. What is zeroed on that path is in
 What it did not cover: the secrets below the adapter (the PAA cookie, `ClientInfo.password` under
 Standard RDP Security, `justrdp-security`'s key material) need a decision on those crates' rule
 of no dependency, and are #658's.
+
+## Amendment (2026-12-08, #677): `aws-lc-rs` takes `ring`'s place in the adapter
+
+- Kind: **judgement**, the maintainer's in #676 and at #677's stops ([ADR-0022](0022-the-tls-crypto-provider-is-the-hosts-and-prefers-hybrid-post-quantum-key-exchange.md)).
+
+The 2026-09-04 Amendment lists `ring` among the crates that appear only in `crates/justrdp-tokio/`,
+and the 2026-11-16 Amendment takes the WebSocket SHA-1 and random bytes from `ring`. Since #677
+`ring` is in no build graph of the workspace: `aws-lc-rs` is rustls's provider and a direct
+dependency of `justrdp-tokio`, and it computes the pin fingerprint, the RD Gateway's random bytes
+and the WebSocket accept key. Read `aws-lc-rs` for `ring` in both. `Cargo.lock` still lists `ring`
+through `rustls-webpki`'s weak `ring?/alloc` feature, which nothing in the graph enables. Why the
+provider changed, and what it costs a build, is ADR-0022.
