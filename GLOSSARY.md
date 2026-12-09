@@ -71,7 +71,9 @@ _Avoid_: feature flag, policy-bearing field
 A host that is the server to an unmodified RDP client, such as `mstsc.exe`, and the client to the
 target. `justrdp-pdu` decodes what such a client sends and encodes the answers for the
 connection-setup PDUs it relays; that is wire codecs, not a server role
-([ADR-0021](docs/adr/0021-a-relay-host-reads-what-a-client-sends.md)).
+([ADR-0021](docs/adr/0021-a-relay-host-reads-what-a-client-sends.md)). A host whose own tests run
+an RDP server in its process uses the same codecs in both directions, and is not a server role
+either (ADR-0021 Amendment 2026-12-09).
 _Avoid_: server, acceptor (no state machine accepts a connection)
 
 **Implementation flag**:
