@@ -92,6 +92,12 @@ A frame the server started and has not yet ended: a drawing-order Frame Marker s
 Pipeline `StartFrame`. It holds back the Frame Updates of what it painted until its end, or until
 the host releases it.
 
+**Frame acknowledgement**:
+The client's report that a Graphics Pipeline frame has ended, by the frame's ID. The server keeps
+the frames it sent and has not had acknowledged, and that list is its flow control. By default
+justrdp acknowledges a frame as it ends; a host that takes acknowledgement over acknowledges each
+frame once it has presented it.
+
 **Offscreen bitmap**:
 A surface the server creates on the client and draws on out of sight, then copies onto the screen
 with a MemBlt. Drawing orders paint the current target, the screen or one offscreen bitmap, and
