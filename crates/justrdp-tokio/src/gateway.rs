@@ -57,7 +57,8 @@ const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 #[derive(Debug, Clone)]
 pub struct GatewayOptions {
     /// The TCP dial timeout, and the timeout of each stage after it. The host's answer to a
-    /// consent message is under neither.
+    /// consent message, and a [`TrustPolicy::Decider`] answer on the gateway's certificate, are
+    /// under neither.
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
