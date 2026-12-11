@@ -867,12 +867,7 @@ fn put_u32(out: &mut Vec<u8>, v: u32) {
 
 /// Write `bytes` behind its `u16` length.
 fn put_blob(out: &mut Vec<u8>, field: &'static str, bytes: &[u8]) -> Result<(), EncodeError> {
-    let len = u16::try_from(bytes.len()).map_err(|_| EncodeError::TooLong {
-        field,
-        len: bytes.len(),
-        max: usize::from(u16::MAX),
-    })?;
-    put_u16(out, len);
+    put_u16(out, crate::error::u16_length(field, bytes.len())?);
     out.extend_from_slice(bytes);
     Ok(())
 }

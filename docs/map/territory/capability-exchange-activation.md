@@ -185,7 +185,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
 - `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,
-  `encode_share_control`, `encode_share_data`
+  `encode_share_control`, `encode_share_data`, `encode_deactivate_all` (#688)
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
   `Control::check_server_action`, `encode_font_list`
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671)

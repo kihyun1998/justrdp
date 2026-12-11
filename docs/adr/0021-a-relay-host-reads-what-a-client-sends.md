@@ -70,6 +70,8 @@ dependency must be kept out or a consumer needs a part alone, and neither holds.
 - **The in-repo test helpers that encode server PDUs with `ironrdp`** (ADR-0011's R2 role).
   `server_io_frame` in `justrdp/src/connect.rs` encodes a Send Data Indication, which now has an
   encoder of ours; the other three helpers encode PDUs this record does not add. None was moved.
+  **Note (2026-12-11, #688):** under the amendment's decision 5, `server_io_frame` now encodes with
+  `mcs::encode_send_data_indication`, after a test asserted its bytes equal `ironrdp`'s.
 - **The relay host's own migration.**
 
 ## Amendment (2026-12-09, #684): a host's in-process test server is the second consumer

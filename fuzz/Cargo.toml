@@ -437,3 +437,10 @@ path = "fuzz_targets/client_info.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "output_control"
+path = "fuzz_targets/output_control.rs"
+test = false
+doc = false
+bench = false

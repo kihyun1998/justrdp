@@ -166,6 +166,10 @@ down is indistinguishable from an absence of one.
   **Note (2026-11-30, #668):** ADR-0021 added the crate's first server-direction encoders, the
   Connection Confirm and the Send Data Indication a relay host writes. None of them encodes a
   PDU `tests/fixtures/connect/` holds, so those decoders are still reached only by obtained bytes.
+  **Note (2026-12-11, #688):** ADR-0021's 2026-12-09 amendment added server-direction session
+  encoders (the Bitmap Update, the New Pointer, Set Error Info and Deactivate All), so
+  `BitmapUpdate::decode`, `PointerUpdate::decode_fastpath` and `decode_set_error_info` now have
+  round trips. The connect-sequence decoders still have no encoder of ours.
 - **`justrdp-tokio` — a demo or a fake is a smoke test, not proof.** Its integration tests are
   `#[ignore]`d in CI by design (they need the VM), and `coverage.yml` excludes the crate.
   **Coverage silence here is expected, so it cannot be read as a signal either way.**

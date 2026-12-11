@@ -45,7 +45,8 @@ pixels in the frame — but nothing records that as a decision.
 
 - `justrdp/src/cursor.rs` — `CursorEvent`, `CursorImage`
 - `justrdp-codecs/src/pointer.rs` — `decode_pointer`, `PointerError`
-- `justrdp-pdu/src/pointer.rs` — `PointerUpdate`, `ColorPointerAttribute`
+- `justrdp-pdu/src/pointer.rs` — `PointerUpdate`, `ColorPointerAttribute`,
+  `encode_pointer_attribute` (#688)
 - `justrdp/src/session.rs` — `cursor_event_for`, `SessionOutput::Cursor`
 - Spec sections cited inline: `[MS-RDPBCGR]` 2.2.9.1.1.4, 2.2.9.1.1.4.4
 

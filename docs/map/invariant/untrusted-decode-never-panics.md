@@ -39,7 +39,11 @@ property of the whole untrusted surface.
   server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest (#336).
 - [Virtual channels](../territory/virtual-channels.md) — chunk reassembly lengths.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md) — the
-  dispatcher that hands bytes to all of the above.
+  dispatcher that hands bytes to all of the above. `output_control::decode_refresh_rect` reads a
+  client's Refresh Rect for a host's test server (ADR-0021's 2026-12-09 amendment); its proptest
+  and the `output_control` fuzz target came with it (#688). The proptest weights `numberOfAreas`
+  onto counts its generated tail can back, so the rectangle reads are reached and a short tail
+  still truncates them.
 - [Pointer & cursor](../territory/pointer-cursor.md) — mask/stride arithmetic.
 - [Licensing](../territory/licensing.md) — five server parses off one cursor, every length
   server-supplied. Added by #230, which is also when four of the five acquired their first
@@ -56,6 +60,11 @@ property of the whole untrusted surface.
   #304, whose artifact was a captured fixture; the proptest and fuzz target came with #354.
 - [Input & platform scancode tables](../territory/input-scancodes.md) — `KeyboardIndicators`,
   the one server-to-client parser in `input`. Edge and both artifacts added by #354.
+  `decode_fastpath_input` reads a client's fast-path input for a host's test server; its
+  proptest and its arm of the `input` fuzz target came with it (#688). Undirected bytes almost
+  never carry a length equal to their own size, so the proptest builds the frame header, length,
+  count and events, the length right in most cases and an `any` arm on each part, and weights
+  each event's code onto the five the decoder reads.
 - [Drawing orders](../territory/drawing-orders.md) — a primary order is decoded against state
   the previous orders left, so the properties drive sequences, not single orders:
   `orders_never_panic` in both `orders` modules, and the `orders` and `session_orders` fuzz
@@ -200,7 +209,10 @@ that trusts its server too much) rather than as memory safety.
   carries the receive path alone, and why #98 could give `decode_connect_response` a no-panic
   property but no round-trip. #668 (ADR-0021) added the first server-direction encoders, the
   Connection Confirm and the Send Data Indication a relay host writes, and the first wire paths
-  into the decoders of a client's bytes; neither reaches `decode_connect_response`. With it each
+  into the decoders of a client's bytes; neither reaches `decode_connect_response`. #688 added
+  encoders for the Bitmap Update, the New Pointer and Set Error Info, so `BitmapUpdate::decode`,
+  `PointerUpdate::decode_fastpath` and `decode_set_error_info` are the first server-to-client
+  session decoders with a round trip. With it each
   of `gcc`'s two trees has a wire root: `decode_conference_create_request`, which
   `mcs::decode_connect_initial` calls, heads the `Client*` tree as `ConferenceCreateResponse::decode`
   heads the `Server*` one. Two of its no-panic properties needed weighting, the vacuous window of

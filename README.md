@@ -63,6 +63,10 @@ and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
   Connection Request, MCS Connect-Initial, Send Data Request and Client Info, and encoding the
   Connection Confirm and Send Data Indication it answers with. This is not a server role
   (ADR-0021)
+- For a host whose own tests run an RDP server in its process: encoding the session PDUs that
+  server sends (Bitmap Update, pointer updates, Set Error Info, Deactivate All, Shutdown Denied)
+  and decoding the client's fast-path input, Refresh Rect and Shutdown Request (ADR-0021
+  Amendment)
 
 **Graphics**
 - Slow-path and fast-path bitmap updates (interleaved RLE, Planar)

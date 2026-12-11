@@ -62,7 +62,7 @@ crate is pulled in — neither decides the mapping itself.
 - `justrdp/src/input.rs` — `Scancode`, `scancode_from_windows_vk`,
   `scancode_from_macos_keycode`, `scancode_from_linux_evdev`, `pause_sequence`
 - `justrdp-pdu/src/input.rs` — `InputEvent`, `encode_fastpath_input`,
-  `encode_slowpath_input_body`, `KeyboardIndicators`, `SYNC_*`
+  `encode_slowpath_input_body`, `KeyboardIndicators`, `SYNC_*`, `decode_fastpath_input` (#688)
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SET_KEYBOARD_INDICATORS`
 - `justrdp/src/session.rs` — `SessionOutput::KeyboardIndicators`
 - `justrdp-tokio/src/lib.rs` — `keyboard_toggle_flags` (two `cfg` variants),
@@ -133,3 +133,10 @@ advisory by the maintainer's call, made when no justrdp stimulus had produced a 
   hosts the initial Caps/Num/Scroll sync silently reports "no toggles set" and the
   server's modifier state starts out disagreeing with the host's. The doc-comment
   says a X11/evdev reader can replace it; nothing tracks that as work.
+- **A mouse event's `wheel_units` reach the wire without a wheel flag** (#688, check-it finding
+  15, left unfixed by the maintainer): `mouse_wire_flags` ORs them into `pointerFlags` whatever
+  the flags say, against the field's doc ("Ignored unless a wheel flag is set"), and
+  `decode_fastpath_input` reads those bits back as flags. So `fastpath_input_round_trips`
+  generates `wheel_units` of 0 without a wheel flag, a 9-bit rotation with one, and sync toggles
+  within the five `eventFlags` bits: the domain on which encode and decode are each other's
+  inverse.

@@ -3,7 +3,11 @@
 //! the body of [`crate::share::PDU_TYPE2_SUPPRESS_OUTPUT`]. A server announces each in its
 //! General capability set (`refreshRectSupport` / `suppressOutputSupport`, 2.2.7.1.1).
 //!
-//! Encode only: justrdp is a client and both PDUs are client-to-server.
+//! Both PDUs are client-to-server: the client encodes both, and a host's test server decodes the
+//! Refresh Rect ([`decode_refresh_rect`]).
+
+use crate::DecodeError;
+use crate::cursor::ReadCursor;
 
 /// Inclusive Rectangle (`TS_RECTANGLE16`, 2.2.11.1): `right` and `bottom` are the last
 /// column and row inside the rectangle, not one past it.
@@ -25,6 +29,15 @@ impl InclusiveRect {
             out.extend_from_slice(&v.to_le_bytes());
         }
     }
+
+    fn read(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            left: cur.read_u16_le()?,
+            top: cur.read_u16_le()?,
+            right: cur.read_u16_le()?,
+            bottom: cur.read_u16_le()?,
+        })
+    }
 }
 
 /// `allowDisplayUpdates`: `SUPPRESS_DISPLAY_UPDATES` (2.2.11.3.1).
@@ -44,6 +57,15 @@ pub fn encode_refresh_rect(areas: &[InclusiveRect]) -> Option<Vec<u8>> {
         area.write(&mut out);
     }
     Some(out)
+}
+
+/// Decode a Refresh Rect PDU body (`TS_REFRESH_RECT_PDU`, 2.2.11.2.1), the pair of
+/// [`encode_refresh_rect`]: `numberOfAreas` rectangles after three pad bytes, whose values are not
+/// checked.
+pub fn decode_refresh_rect(cur: &mut ReadCursor<'_>) -> Result<Vec<InclusiveRect>, DecodeError> {
+    let count = cur.read_u8()?;
+    let _pad3_octets = cur.read_slice(3)?;
+    (0..count).map(|_| InclusiveRect::read(cur)).collect()
 }
 
 /// Encode a Suppress Output PDU body (`TS_SUPPRESS_OUTPUT_PDU`, 2.2.11.3.1). `None` suppresses
@@ -68,6 +90,39 @@ pub fn encode_suppress_output(desktop: Option<InclusiveRect>) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn arb_rect() -> impl Strategy<Value = InclusiveRect> {
+        (any::<u16>(), any::<u16>(), any::<u16>(), any::<u16>()).prop_map(
+            |(left, top, right, bottom)| InclusiveRect {
+                left,
+                top,
+                right,
+                bottom,
+            },
+        )
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #[test]
+        fn decode_refresh_rect_never_panics_on_arbitrary_input(
+            count in prop_oneof![3 => 0u8..=8, 1 => any::<u8>()],
+            rest in proptest::collection::vec(any::<u8>(), 0..=80),
+        ) {
+            let mut body = vec![count];
+            body.extend_from_slice(&rest);
+            let _ = decode_refresh_rect(&mut ReadCursor::new(&body, "proptest refresh rect"));
+        }
+
+        #[test]
+        fn refresh_rect_round_trips(areas in proptest::collection::vec(arb_rect(), 0..=255)) {
+            let body = encode_refresh_rect(&areas).unwrap();
+            let mut cur = ReadCursor::new(&body, "proptest refresh rect round trip");
+            prop_assert_eq!(decode_refresh_rect(&mut cur).unwrap(), areas);
+            prop_assert_eq!(cur.remaining(), 0);
+        }
+    }
 
     #[test]
     fn refresh_rect_is_count_pad_then_inclusive_rectangles() {
@@ -106,6 +161,54 @@ mod tests {
         let body = encode_refresh_rect(&[area; 255]).expect("255 fits numberOfAreas");
         assert_eq!((body[0], body.len()), (255, 4 + 255 * 8));
         assert_eq!(encode_refresh_rect(&[area; 256]), None);
+    }
+
+    #[test]
+    fn a_refresh_rect_decodes_the_count_skips_the_pad_and_reads_inclusive_rectangles() {
+        let count_and_unchecked_pad = [0x01, 0xEE, 0xEE, 0xEE];
+        let little_endian_rect = [0x02, 0x01, 0x04, 0x03, 0x06, 0x05, 0x08, 0x07];
+        let past_the_body = [0x99];
+        let body = [
+            count_and_unchecked_pad.as_slice(),
+            &little_endian_rect,
+            &past_the_body,
+        ]
+        .concat();
+        let mut cur = ReadCursor::new(&body, "test");
+        assert_eq!(
+            decode_refresh_rect(&mut cur).unwrap(),
+            [InclusiveRect {
+                left: 0x0102,
+                top: 0x0304,
+                right: 0x0506,
+                bottom: 0x0708,
+            }]
+        );
+        assert_eq!(cur.remaining(), 1);
+    }
+
+    #[test]
+    fn a_refresh_rect_shorter_than_its_count_is_a_typed_error() {
+        let mut body = encode_refresh_rect(
+            &[InclusiveRect {
+                left: 0,
+                top: 0,
+                right: 1,
+                bottom: 1,
+            }; 2],
+        )
+        .unwrap();
+        body.pop();
+        let mut cur = ReadCursor::new(&body, "test");
+        assert!(matches!(
+            decode_refresh_rect(&mut cur),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+        let mut cur = ReadCursor::new(&[0x00, 0x00], "test");
+        assert!(matches!(
+            decode_refresh_rect(&mut cur),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
     }
 
     #[test]

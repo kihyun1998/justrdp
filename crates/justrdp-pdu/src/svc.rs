@@ -51,8 +51,10 @@ impl<'a> ChannelChunk<'a> {
 }
 
 /// Split `message` into SVC chunk payloads (header + data each), FIRST/LAST flags set per
-/// chunk and SHOW_PROTOCOL on none. Each returned payload is ready to be wrapped in an MCS Send
-/// Data Request and holds at most [`CHANNEL_CHUNK_LENGTH`] data bytes after its header.
+/// chunk and SHOW_PROTOCOL on none. Each returned payload holds at most [`CHANNEL_CHUNK_LENGTH`]
+/// data bytes after its header and is ready to be wrapped in an MCS Send Data Request by a client,
+/// or in a Send Data Indication ([`crate::mcs::encode_send_data_indication`]) by a host's test
+/// server sending toward the client.
 pub fn encode_chunks(message: &[u8]) -> Vec<Vec<u8>> {
     chunk_message(message, false)
 }

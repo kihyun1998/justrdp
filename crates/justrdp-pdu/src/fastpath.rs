@@ -58,11 +58,17 @@ pub fn is_fastpath(first_byte: u8) -> bool {
 pub fn split_protected(frame: &[u8]) -> Result<(u8, &[u8]), DecodeError> {
     let mut cur = ReadCursor::new(frame, "fast-path pdu");
     let header = cur.read_u8()?;
-    let length1 = cur.read_u8()?;
-    if length1 & 0x80 != 0 {
-        cur.read_u8()?; // length2
-    }
+    read_length(&mut cur)?;
     Ok((header >> 6, cur.read_slice(cur.remaining())?))
+}
+
+pub(crate) fn read_length(cur: &mut ReadCursor<'_>) -> Result<usize, DecodeError> {
+    let length1 = cur.read_u8()?;
+    if length1 & 0x80 == 0 {
+        Ok(usize::from(length1))
+    } else {
+        Ok(usize::from(length1 & 0x7F) << 8 | usize::from(cur.read_u8()?))
+    }
 }
 
 /// Total length of the fast-path PDU at the start of `buf` (header included), or
@@ -84,13 +90,7 @@ pub fn frame_len(buf: &[u8]) -> Result<usize, DecodeError> {
 pub fn frame_len_under_standard_security(buf: &[u8]) -> Result<usize, DecodeError> {
     let mut cur = ReadCursor::new(buf, "fast-path header");
     cur.read_u8()?;
-    let length1 = cur.read_u8()?;
-    if length1 & 0x80 == 0 {
-        Ok(length1 as usize)
-    } else {
-        let length2 = cur.read_u8()?;
-        Ok(((length1 & 0x7F) as usize) << 8 | length2 as usize)
-    }
+    read_length(&mut cur)
 }
 
 /// One update section of a fast-path PDU (a whole update or one fragment of it).
@@ -112,10 +112,7 @@ pub struct FastPathUpdate<'a> {
 pub fn decode_updates(frame: &[u8]) -> Result<Vec<FastPathUpdate<'_>>, DecodeError> {
     let mut cur = ReadCursor::new(frame, "fast-path pdu");
     cur.read_u8()?; // fpOutputHeader (validated by frame_len)
-    let length1 = cur.read_u8()?;
-    if length1 & 0x80 != 0 {
-        cur.read_u8()?; // length2
-    }
+    read_length(&mut cur)?;
     let mut updates = Vec::new();
     while cur.remaining() > 0 {
         let update_header = cur.read_u8()?;

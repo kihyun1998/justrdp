@@ -867,8 +867,9 @@ const CONNECT_CAPTURE_FILE: &str = "JUSTRDP_CONNECT_CAPTURE_FILE";
 ///
 /// Sibling of `justrdp_codecs::capture`, and it exists for the reason that survived #203's
 /// measurements: this repo has **no encoder for the server PDUs the connect sequence reads** —
-/// `justrdp-pdu`'s only server-direction encoders are the Connection Confirm and the Send Data
-/// Indication framing a relay host writes (ADR-0021) — so a server PDU can only be obtained, never
+/// `justrdp-pdu`'s server-direction encoders are the Connection Confirm, the Send Data Indication
+/// framing and the session PDUs a host's test server sends (ADR-0021), none of them a
+/// Connect-Response — so a server PDU of the connect sequence can only be obtained, never
 /// synthesised. Everything downstream that wants real server bytes (the fuzz
 /// seed, the acceptance test, the truncation and bit-corruption sweeps) comes through here.
 ///
@@ -17478,9 +17479,9 @@ mod tests {
     /// measures proptest's half of ADR-0008, not this one.
     ///
     /// The seed has to come from a **real server**, and that is a structural fact rather than a
-    /// preference: `justrdp-pdu` contains no encoder that could synthesise one, since its only
-    /// server-direction encoders are the Connection Confirm and the Send Data Indication framing a
-    /// relay host writes (ADR-0021). The Connect-Response decoders are precisely the half a
+    /// preference: `justrdp-pdu` contains no encoder that could synthesise one, since its
+    /// server-direction encoders are the Connection Confirm, the Send Data Indication framing and
+    /// the session PDUs a host's test server sends (ADR-0021), none of them a Connect-Response. The Connect-Response decoders are precisely the half a
     /// round-trip test can never reach -- which is
     /// the same asymmetry that left #98 able to give `decode_connect_response` a no-panic
     /// property but no round-trip.

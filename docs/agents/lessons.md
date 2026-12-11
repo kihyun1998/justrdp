@@ -567,7 +567,8 @@ Read this before starting so the graph does not read as abstractions.
     for that reason rather than merged.
   - **A round-trip cannot reach a decoder whose encoder does not exist.** Every encoder
     in `justrdp-pdu` writes client-to-server, because justrdp is a client (true until #668:
-    ADR-0021 added the server-direction encoders a relay host needs) — so the seed
+    ADR-0021 added the server-direction encoders a relay host needs, and #688 those of the
+    session PDUs a host's test server sends; none of them is a Connect-Response) — so the seed
     had to be captured off the VM, and no amount of test-writing substitutes. It is also
     why #98 gave `decode_connect_response` a no-panic property and no round-trip.
   - **The derivations match by name, and a name can be taken by a covered sibling in

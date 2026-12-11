@@ -274,6 +274,13 @@ impl ErrorInfo {
     }
 }
 
+/// Encode the body of a server's Set Error Info PDU: `info`'s code as one u32 LE `errorInfo`.
+/// Wrap it with [`crate::share::encode_share_data`] under
+/// [`crate::share::PDU_TYPE2_SET_ERROR_INFO`].
+pub fn encode_set_error_info(info: ErrorInfo) -> Vec<u8> {
+    info.as_u32().to_le_bytes().to_vec()
+}
+
 /// Decode the body of a Set Error Info PDU (the Share Data payload: one u32 LE `errorInfo`).
 pub fn decode_set_error_info(cur: &mut ReadCursor<'_>) -> Result<ErrorInfo, DecodeError> {
     Ok(ErrorInfo::from_u32(cur.read_u32_le()?))
@@ -294,6 +301,16 @@ mod tests {
             data in proptest::collection::vec(any::<u8>(), 0..=8),
         ) {
             let _ = decode_set_error_info(&mut ReadCursor::new(&data, "proptest error info"));
+        }
+
+        #[test]
+        fn set_error_info_round_trips(code in any::<u32>()) {
+            let info = ErrorInfo::from_u32(code);
+            let body = encode_set_error_info(info);
+            prop_assert_eq!(&body[..], &code.to_le_bytes()[..]);
+            let mut cur = ReadCursor::new(&body, "proptest error info round trip");
+            prop_assert_eq!(decode_set_error_info(&mut cur).unwrap(), info);
+            prop_assert_eq!(cur.remaining(), 0);
         }
     }
 

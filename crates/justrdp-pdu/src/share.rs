@@ -97,7 +97,7 @@ pub struct ShareControlHeader {
     pub total_length: u16,
     /// The PDU type nibble (one of the `PDU_TYPE_*` constants), version bits stripped.
     pub pdu_type: u16,
-    /// `PDUSource` — the sender's MCS channel ID (the server's user channel for inbound PDUs).
+    /// `PDUSource` — the sender's MCS channel ID.
     pub pdu_source: u16,
     /// `shareID` — the share identifier assigned by the server at Demand Active, or **0 when
     /// the PDU ends before one**.
@@ -110,7 +110,8 @@ pub struct ShareControlHeader {
 
 impl ShareControlHeader {
     /// Bytes this header occupies when **we** encode it (6-byte control header + 4-byte
-    /// `shareID`) — every PDU the client sends carries a share ID. Decode does not require it.
+    /// `shareID`) — every PDU [`encode_share_control`] writes carries a share ID. Decode does not
+    /// require it.
     pub const ENCODED_LEN: usize = 10;
 
     /// Decode from the start of an MCS user-data payload. Tolerates the version bits being
@@ -163,6 +164,15 @@ pub fn encode_share_control(pdu_type: u16, pdu_source: u16, share_id: u32, body:
     out.extend_from_slice(&share_id.to_le_bytes());
     out.extend_from_slice(body);
     out
+}
+
+/// Encode a server's Deactivate All PDU (`[MS-RDPBCGR]` 2.2.3.1.1, `TS_DEACTIVATE_ALL_PDU`): the
+/// Share Control header and `shareID`, then a `lengthSourceDescriptor` of 1 and a
+/// `sourceDescriptor` of `0x00`, the value 2.2.3.1.1 says it SHOULD hold. A host sends it to start a
+/// Deactivation-Reactivation Sequence; the client reads only the header
+/// ([`ShareControlHeader::decode`]).
+pub fn encode_deactivate_all(pdu_source: u16, share_id: u32) -> Vec<u8> {
+    encode_share_control(PDU_TYPE_DEACTIVATE_ALL, pdu_source, share_id, &[1, 0, 0])
 }
 
 /// The `TS_SHAREDATAHEADER` tail that follows [`ShareControlHeader`] in a Data PDU
@@ -261,6 +271,56 @@ mod tests {
             data in proptest::collection::vec(any::<u8>(), 0..=16),
         ) {
             let _ = ShareDataHeader::decode(&mut ReadCursor::new(&data, "proptest share data"));
+        }
+
+        #[test]
+        fn share_data_round_trips(
+            pdu_source in any::<u16>(),
+            share_id in any::<u32>(),
+            stream_id in any::<u8>(),
+            pdu_type2 in any::<u8>(),
+            body in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let frame = encode_share_data(pdu_source, share_id, stream_id, pdu_type2, &body);
+            let mut cur = ReadCursor::new(&frame, "proptest share data round trip");
+            let control = ShareControlHeader::decode(&mut cur).unwrap();
+            prop_assert_eq!(
+                control,
+                ShareControlHeader {
+                    total_length: frame.len() as u16,
+                    pdu_type: PDU_TYPE_DATA,
+                    pdu_source,
+                    share_id,
+                }
+            );
+            let data = ShareDataHeader::decode(&mut cur).unwrap();
+            prop_assert_eq!(
+                data,
+                ShareDataHeader {
+                    stream_id,
+                    uncompressed_length: body.len() as u16,
+                    pdu_type2,
+                    compressed_type: 0,
+                    compressed_length: 0,
+                }
+            );
+            prop_assert_eq!(cur.read_slice(cur.remaining()).unwrap(), &body[..]);
+        }
+
+        #[test]
+        fn deactivate_all_round_trips(pdu_source in any::<u16>(), share_id in any::<u32>()) {
+            let frame = encode_deactivate_all(pdu_source, share_id);
+            let mut cur = ReadCursor::new(&frame, "proptest deactivate all round trip");
+            prop_assert_eq!(
+                ShareControlHeader::decode(&mut cur).unwrap(),
+                ShareControlHeader {
+                    total_length: frame.len() as u16,
+                    pdu_type: PDU_TYPE_DEACTIVATE_ALL,
+                    pdu_source,
+                    share_id,
+                }
+            );
+            prop_assert_eq!(cur.read_slice(cur.remaining()).unwrap(), &[1, 0, 0]);
         }
     }
 
