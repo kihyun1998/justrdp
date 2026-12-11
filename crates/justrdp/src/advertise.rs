@@ -10,7 +10,7 @@ use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::{self, ClientInfoFlags};
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
-use justrdp_pdu::per;
+use justrdp_pdu::{EncodeError, per};
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
 
 /// The `earlyCapabilityFlags` the core honours.
@@ -537,8 +537,12 @@ pub(crate) fn check_confirm_active(
     capabilities: &[CapabilitySet],
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
-    let confirm_active = crate::connect::confirm_active_pdu(0, 0, 0, capabilities, (0, 0));
-    let length = security_header + confirm_active.len();
+    let confirm_active = match crate::connect::confirm_active_pdu(0, 0, 0, capabilities, (0, 0)) {
+        Ok(confirm_active) => confirm_active.len(),
+        Err(EncodeError::TooLong { len, .. }) => len,
+        Err(other) => unreachable!("a Share Control PDU is refused only for its length: {other}"),
+    };
+    let length = security_header + confirm_active;
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
         return Err(ConnectConfigError::TooLong {
@@ -956,6 +960,8 @@ mod tests {
         assert_eq!(check(&tls), Ok(()));
         tls.capabilities = sized(0x8000);
         assert_eq!(check(&tls), refused(0x8000));
+        tls.capabilities = sized(0x1_0000);
+        assert_eq!(check(&tls), refused(0x1_0000));
 
         let mut standard = config();
         standard.requested = justrdp_pdu::nego::SecurityProtocol::from_bits(0);

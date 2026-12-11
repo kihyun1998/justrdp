@@ -10,7 +10,7 @@
 //! Wire-format reference: ironrdp-pdu `mcs.rs` (the differential oracle).
 
 use crate::cursor::ReadCursor;
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, per_length};
 use crate::gcc::{
     ClientGccBlocks, ConferenceCreateResponse, decode_conference_create_request,
     encode_conference_create_request,
@@ -353,14 +353,7 @@ fn encode_send_data(
     channel_id: u16,
     user_data: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    let length = u16::try_from(user_data.len())
-        .ok()
-        .filter(|&length| length <= per::MAX_LENGTH)
-        .ok_or(EncodeError::TooLong {
-            field: user_data_field,
-            len: user_data.len(),
-            max: usize::from(per::MAX_LENGTH),
-        })?;
+    let length = per_length(user_data_field, user_data.len())?;
     let mut out = Vec::with_capacity(8 + user_data.len());
     per::write_choice(&mut out, choice << 2);
     per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE, initiator_field)?;

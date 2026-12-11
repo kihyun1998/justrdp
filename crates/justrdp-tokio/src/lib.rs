@@ -3564,6 +3564,7 @@ mod tests {
                 pdu_type2,
                 body,
             )
+            .unwrap()
         };
         let granted = finalization::Control {
             action: finalization::CTRLACTION_GRANTED_CONTROL,
@@ -3579,7 +3580,8 @@ mod tests {
                     1002,
                     SESSION_ACTIVE_SHARE_ID,
                     &demand,
-                ),
+                )
+                .unwrap(),
             ),
             (
                 0,
@@ -14894,7 +14896,8 @@ mod tests {
                 justrdp_pdu::fastpath::FP_UPDATE_NEW_POINTER,
                 justrdp_pdu::fastpath::FP_FRAGMENT_SINGLE,
                 &body,
-            )]);
+            )])
+            .unwrap();
             tls.write_all(&pdu).await.unwrap();
             // Orderly TLS close (close_notify) → run_session returns Ok after draining.
             let _ = tls.shutdown().await;
@@ -15022,7 +15025,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let target = mock_session_server(vec![server_io_frame(1003, &error_info)]).await;
         let tunnel = open_gateway(
             relay_gateway().await,
@@ -15154,7 +15158,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let mut packets = justrdp_pdu::tsgu::Packet::Data(&server_io_frame(1003, &error_info))
             .encode()
             .unwrap();
@@ -15200,7 +15205,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let mut packets = justrdp_pdu::tsgu::Packet::Data(&server_io_frame(1003, &error_info))
             .encode()
             .unwrap();
@@ -15512,6 +15518,7 @@ mod tests {
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
         )])
+        .unwrap()
     }
 
     /// A Frame Marker of `action`.
@@ -15660,6 +15667,7 @@ mod tests {
             );
             sections
         ])
+        .unwrap()
     }
 
     /// Issue #496: a burst past one call's budget still reaches the frame sink whole: the
@@ -17239,7 +17247,8 @@ mod tests {
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SET_ERROR_INFO,
             &0x0000_000Cu32.to_le_bytes(),
-        );
+        )
+        .unwrap();
         let addr = mock_session_server(vec![server_io_frame(1003, &error_info)]).await;
 
         let reason = session_terminal_value(addr).await.unwrap();

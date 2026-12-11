@@ -104,6 +104,17 @@ impl core::fmt::Display for EncodeError {
 
 impl core::error::Error for EncodeError {}
 
+pub(crate) fn per_length(field: &'static str, len: usize) -> Result<u16, EncodeError> {
+    u16::try_from(len)
+        .ok()
+        .filter(|&length| length <= crate::per::MAX_LENGTH)
+        .ok_or(EncodeError::TooLong {
+            field,
+            len,
+            max: usize::from(crate::per::MAX_LENGTH),
+        })
+}
+
 pub(crate) fn u16_length(field: &'static str, len: usize) -> Result<u16, EncodeError> {
     u16::try_from(len).map_err(|_| EncodeError::TooLong {
         field,

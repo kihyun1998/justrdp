@@ -1807,7 +1807,7 @@ impl SessionStateMachine {
             &self.config.capabilities,
             (width, height),
         );
-        outputs.push(self.send_io(&confirm));
+        outputs.push(self.send_io(confirm));
         let batch = [
             (
                 share::PDU_TYPE2_SYNCHRONIZE,
@@ -1827,7 +1827,7 @@ impl SessionStateMachine {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            outputs.push(self.send_io(&share::encode_share_data(
+            outputs.push(self.send_io(share::encode_share_data(
                 self.config.user_channel_id,
                 header.share_id,
                 share::STREAM_MED,
@@ -1936,7 +1936,7 @@ impl SessionStateMachine {
             events
                 .chunks(255)
                 .map(|chunk| {
-                    self.wrap_io(&share::encode_share_data(
+                    self.wrap_io(share::encode_share_data(
                         self.config.user_channel_id,
                         self.config.share_id,
                         share::STREAM_HI,
@@ -2216,7 +2216,7 @@ impl SessionStateMachine {
             );
             return Vec::new();
         }
-        vec![self.wrap_io(&share::encode_share_data(
+        vec![self.wrap_io(share::encode_share_data(
             self.config.user_channel_id,
             self.config.share_id,
             share::STREAM_MED,
@@ -2341,7 +2341,7 @@ impl SessionStateMachine {
 
     /// One Share Data PDU on the I/O channel, as a frame for the socket.
     fn send_data(&mut self, pdu_type2: u8, body: &[u8]) -> Vec<u8> {
-        self.wrap_io(&share::encode_share_data(
+        self.wrap_io(share::encode_share_data(
             self.config.user_channel_id,
             self.config.share_id,
             share::STREAM_MED,
@@ -2509,9 +2509,8 @@ impl SessionStateMachine {
             .expect("a virtual channel chunk is its header and at most 1600 data bytes")
     }
 
-    /// Wrap an I/O-channel payload into a complete outbound frame.
-    fn wrap_io(&mut self, payload: &[u8]) -> Vec<u8> {
-        self.wrap_channel(self.config.io_channel_id, payload).expect(
+    fn wrap_io(&mut self, pdu: Result<Vec<u8>, EncodeError>) -> Vec<u8> {
+        pdu.and_then(|pdu| self.wrap_channel(self.config.io_channel_id, &pdu)).expect(
             "the session's I/O PDUs fit 0x7FFF bytes: finalization, Shutdown and Suppress Output \
              are fixed-size, Input and Refresh Rect hold at most 255 entries, and the reactivation \
              Confirm Active fits because SessionStateMachine::new measured its capability sets \
@@ -2519,9 +2518,8 @@ impl SessionStateMachine {
         )
     }
 
-    /// Wrap an I/O-channel payload into an outbound [`SessionOutput`].
-    fn send_io(&mut self, payload: &[u8]) -> SessionOutput {
-        SessionOutput::WriteBytes(self.wrap_io(payload))
+    fn send_io(&mut self, pdu: Result<Vec<u8>, EncodeError>) -> SessionOutput {
+        SessionOutput::WriteBytes(self.wrap_io(pdu))
     }
 }
 
@@ -2555,6 +2553,28 @@ mod tests {
             fastpath::FP_FRAGMENT_SINGLE,
             body,
         )])
+        .unwrap()
+    }
+
+    fn surface_commands_fragments(body: &[u8]) -> Vec<Vec<u8>> {
+        let chunks: Vec<&[u8]> = body.chunks(0x7FFF - 6).collect();
+        if chunks.len() <= 1 {
+            return vec![surface_commands_pdu(body)];
+        }
+        let last = chunks.len() - 1;
+        chunks
+            .iter()
+            .enumerate()
+            .map(|(i, chunk)| {
+                let fragmentation = match i {
+                    0 => fastpath::FP_FRAGMENT_FIRST,
+                    i if i == last => fastpath::FP_FRAGMENT_LAST,
+                    _ => fastpath::FP_FRAGMENT_NEXT,
+                };
+                fastpath::encode_pdu(&[(fastpath::FP_UPDATE_SURFCMDS, fragmentation, chunk)])
+                    .unwrap()
+            })
+            .collect()
     }
 
     /// A Set Surface Bits command at `(x, y)` whose bitmap is `w`×`h` in `codec_id`.
@@ -2822,7 +2842,8 @@ mod tests {
             fastpath::FP_UPDATE_BITMAP,
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
-        )]);
+        )])
+        .unwrap();
         let outputs = sm.process_bytes(&pdu).unwrap();
         assert_eq!(outputs.len(), PAINT_BUDGET_FRAMEBUFFERS, "{outputs:?}");
     }
@@ -2871,7 +2892,9 @@ mod tests {
             let mut cfg = config();
             cfg.desktop_size = (64, 48);
             let mut sm = SessionStateMachine::new(cfg, Vec::new()).unwrap();
-            let _ = sm.process_bytes(&surface_commands_pdu(&commands.concat()));
+            for pdu in surface_commands_fragments(&commands.concat()) {
+                let _ = sm.process_bytes(&pdu);
+            }
         }
     }
 
@@ -2888,9 +2911,11 @@ mod tests {
                 fastpath::FP_UPDATE_BITMAP,
                 fastpath::FP_FRAGMENT_FIRST,
                 head,
-            )]);
+            )])
+            .unwrap();
             assert_eq!(sm.process_bytes(&first), Ok(Vec::new()));
-            let next = fastpath::encode_pdu(&[(fastpath::FP_UPDATE_BITMAP, interrupting, &body)]);
+            let next =
+                fastpath::encode_pdu(&[(fastpath::FP_UPDATE_BITMAP, interrupting, &body)]).unwrap();
             assert_eq!(
                 sm.process_bytes(&next),
                 Err(SessionError::Decode(
@@ -3793,12 +3818,9 @@ mod tests {
 
     /// Feed the server's DeactivateAll.
     fn deactivate_all(sm: &mut SessionStateMachine) -> Vec<SessionOutput> {
-        let deactivate = server_io_frame(&share::encode_share_control(
-            share::PDU_TYPE_DEACTIVATE_ALL,
-            1002,
-            SHARE,
-            &[],
-        ));
+        let deactivate = server_io_frame(
+            &share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]).unwrap(),
+        );
         sm.process_bytes(&deactivate).unwrap()
     }
 
@@ -3830,7 +3852,7 @@ mod tests {
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&caps);
         body.extend_from_slice(&0u32.to_le_bytes());
-        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE + 1, &body)
+        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE + 1, &body).unwrap()
     }
 
     /// The General set [`output_control_machine`]'s server announced, so a reactivation keeps
@@ -3969,11 +3991,9 @@ mod tests {
     fn unpaused(config: SessionConfig, code: u8, sections: &[&[u8]]) -> Framebuffer {
         let mut sm = SessionStateMachine::new(config, Vec::new()).unwrap();
         for section in sections {
-            sm.process_bytes(&fastpath::encode_pdu(&[(
-                code,
-                fastpath::FP_FRAGMENT_SINGLE,
-                section,
-            )]))
+            sm.process_bytes(
+                &fastpath::encode_pdu(&[(code, fastpath::FP_FRAGMENT_SINGLE, section)]).unwrap(),
+            )
             .unwrap();
             assert!(!sm.has_pending_input());
         }
@@ -3992,7 +4012,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &section[..],
-        )]);
+        )])
+        .unwrap();
         assert_eq!(frames_per_call(&mut sm, &pdu.repeat(3)).len(), 6);
     }
 
@@ -4023,7 +4044,8 @@ mod tests {
                 .iter()
                 .map(|s| (fastpath::FP_UPDATE_ORDERS, fastpath::FP_FRAGMENT_SINGLE, *s))
                 .collect::<Vec<_>>(),
-        );
+        )
+        .unwrap();
         assert_eq!(frames_per_call(&mut sm, &pdu), [9, 9, 9, 9, 9, 3]);
         assert_eq!(
             sm.framebuffer(),
@@ -4036,7 +4058,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &small[..],
-        )]);
+        )])
+        .unwrap();
         assert_eq!(
             frames_per_call(&mut sm, &[pdu, next].concat()),
             [9, 9, 9, 9, 9, 6]
@@ -4060,7 +4083,8 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &body[..],
             ); 12],
-        );
+        )
+        .unwrap();
         assert_eq!(frames_per_call(&mut sm, &pdu), [8, 4]);
     }
 
@@ -4074,7 +4098,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &section[..],
-        )]);
+        )])
+        .unwrap();
         let burst = pdu.repeat(4);
         let first = sm.process_bytes(&burst).unwrap();
         assert_eq!(first.len(), 8);
@@ -4103,7 +4128,8 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &nscodec[..],
             ); 728],
-        );
+        )
+        .unwrap();
         let calls = frames_per_call(&mut sm, &pdu);
         assert_eq!(calls.iter().sum::<usize>(), 728);
         assert!(
@@ -4129,7 +4155,7 @@ mod tests {
                 &fills[..],
             ); 100],
         );
-        let calls = frames_per_call(&mut sm, &fastpath::encode_pdu(&sections));
+        let calls = frames_per_call(&mut sm, &fastpath::encode_pdu(&sections).unwrap());
         assert_eq!(calls.iter().sum::<usize>(), 801);
         assert!(
             calls.iter().all(|&n| n <= PAINT_BUDGET_FRAMEBUFFERS + 1),
@@ -4148,7 +4174,8 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &section[..],
             ); 2],
-        );
+        )
+        .unwrap();
         assert_eq!(frames_per_call(&mut sm, &pdu), [6]);
         assert!(!sm.has_pending_input());
     }
@@ -4164,7 +4191,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &section[..],
-        )]);
+        )])
+        .unwrap();
         assert_eq!(frames_per_call(&mut sm, &pdu), [8, 8, 4]);
         let rgba = crate::orders::tests::rgba;
         let fb = sm.framebuffer().pixels();
@@ -4220,11 +4248,14 @@ mod tests {
             memblt((0, 1), [0, 0, 1, 1], 0xCC, [0, 0]),
         ]);
         let outputs = sm
-            .process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_ORDERS,
-                fastpath::FP_FRAGMENT_SINGLE,
-                &section[..],
-            )]))
+            .process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_ORDERS,
+                    fastpath::FP_FRAGMENT_SINGLE,
+                    &section[..],
+                )])
+                .unwrap(),
+            )
             .unwrap();
         assert!(matches!(outputs[0], SessionOutput::Frame(_)));
         assert_eq!(
@@ -4261,11 +4292,14 @@ mod tests {
         }
         let mut sm = SessionStateMachine::new(config, Vec::new()).unwrap();
         let section = orders_body(&[memblt((1, 0), [2, 1, 1, 1], 0xCC, [0, 0])]);
-        sm.process_bytes(&fastpath::encode_pdu(&[(
-            fastpath::FP_UPDATE_ORDERS,
-            fastpath::FP_FRAGMENT_SINGLE,
-            &section[..],
-        )]))
+        sm.process_bytes(
+            &fastpath::encode_pdu(&[(
+                fastpath::FP_UPDATE_ORDERS,
+                fastpath::FP_FRAGMENT_SINGLE,
+                &section[..],
+            )])
+            .unwrap(),
+        )
         .unwrap();
         let at = (usize::from(sm.framebuffer().width()) + 2) * 4;
         assert_eq!(sm.framebuffer().pixels()[at..at + 4], rgba(BLUE));
@@ -4413,6 +4447,7 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &orders_body(orders),
             )])
+            .unwrap()
         };
         // 1 KB at 16 bpp is 512 pixels; one update's budget on this 16 x 8 desktop buys 1024.
         for id in [0, 1] {
@@ -4435,7 +4470,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &orders_body(&red_at(5)),
-        )]);
+        )])
+        .unwrap();
         let outputs = sm.process_bytes(&pdu).unwrap();
         assert!(
             matches!(
@@ -4457,6 +4493,7 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &orders_body(orders),
             )])
+            .unwrap()
         };
         sm.process_bytes(&fast(&red_at(0))).unwrap();
         // The same MemBlt again, as a delta order: no TS_TYPE_CHANGE, only nLeftRect.
@@ -4546,19 +4583,15 @@ mod tests {
     }
 
     fn server_data_pdu(pdu_type2: u8, body: &[u8]) -> Vec<u8> {
-        server_io_frame(&share::encode_share_data(
-            1002,
-            SHARE,
-            share::STREAM_MED,
-            pdu_type2,
-            body,
-        ))
+        server_io_frame(
+            &share::encode_share_data(1002, SHARE, share::STREAM_MED, pdu_type2, body).unwrap(),
+        )
     }
 
     /// [`server_data_pdu`] with the Share Data header's `compressedType` byte replaced.
     fn server_data_pdu_compressed_type(pdu_type2: u8, compressed_type: u8, body: &[u8]) -> Vec<u8> {
         let mut user_data =
-            share::encode_share_data(1002, SHARE, share::STREAM_MED, pdu_type2, body);
+            share::encode_share_data(1002, SHARE, share::STREAM_MED, pdu_type2, body).unwrap();
         // shareControlHeader (6) + shareId (4) + pad (1) + streamId (1) + uncompressedLength (2)
         // + pduType2 (1) puts compressedType at 15.
         assert_eq!((user_data[14], user_data[15]), (pdu_type2, 0));
@@ -4596,7 +4629,7 @@ mod tests {
     }
 
     fn fastpath_pointer_pdu(code: u8, body: &[u8]) -> Vec<u8> {
-        fastpath::encode_pdu(&[(code, fastpath::FP_FRAGMENT_SINGLE, body)])
+        fastpath::encode_pdu(&[(code, fastpath::FP_FRAGMENT_SINGLE, body)]).unwrap()
     }
 
     #[test]
@@ -4688,7 +4721,8 @@ mod tests {
         compressed: &[u8],
     ) -> Vec<u8> {
         let mut user_data =
-            share::encode_share_data(1002, SHARE, share::STREAM_MED, pdu_type2, compressed);
+            share::encode_share_data(1002, SHARE, share::STREAM_MED, pdu_type2, compressed)
+                .unwrap();
         user_data[15] = compressed_type;
         user_data[16..18].copy_from_slice(&((18 + compressed.len()) as u16).to_le_bytes());
         server_io_frame(&user_data)
@@ -4820,7 +4854,8 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &cached,
             ),
-        ]);
+        ])
+        .unwrap();
         let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
         let calls = outputs_per_call(&mut sm, &pdu);
         assert_eq!(calls.len(), 3);
@@ -5426,12 +5461,9 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
 
         // DeactivateAll: graphics stop, no output.
-        let deactivate = server_io_frame(&share::encode_share_control(
-            share::PDU_TYPE_DEACTIVATE_ALL,
-            1002,
-            SHARE,
-            &[],
-        ));
+        let deactivate = server_io_frame(
+            &share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]).unwrap(),
+        );
         assert_eq!(
             sm.process_bytes(&deactivate).unwrap(),
             vec![SessionOutput::Deactivated]
@@ -5457,12 +5489,10 @@ mod tests {
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&caps);
         body.extend_from_slice(&0u32.to_le_bytes());
-        let demand = server_io_frame(&share::encode_share_control(
-            share::PDU_TYPE_DEMAND_ACTIVE,
-            1002,
-            SHARE + 1,
-            &body,
-        ));
+        let demand = server_io_frame(
+            &share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE + 1, &body)
+                .unwrap(),
+        );
         let outputs = sm.process_bytes(&demand).unwrap();
         // Confirm Active + 4 finalization frames, all outbound writes.
         assert_eq!(outputs.len(), 5);
@@ -5521,7 +5551,8 @@ mod tests {
             fastpath::FP_UPDATE_BITMAP,
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
-        )]);
+        )])
+        .unwrap();
         let outputs = sm.process_bytes(&pdu).unwrap();
         let [SessionOutput::Frame(frame)] = outputs.as_slice() else {
             panic!("expected one frame, got {outputs:?}");
@@ -5539,11 +5570,14 @@ mod tests {
         let (b, c) = rest.split_at(15);
         // Three PDUs carrying FIRST / NEXT / LAST fragments, mixed with TPKT traffic between.
         let outputs = sm
-            .process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_FIRST,
-                a,
-            )]))
+            .process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_FIRST,
+                    a,
+                )])
+                .unwrap(),
+            )
             .unwrap();
         assert!(outputs.is_empty());
         // A slow-path PDU between two fast-path fragments, and since #304 a *handled* one:
@@ -5557,20 +5591,26 @@ mod tests {
             )]
         );
         assert!(
-            sm.process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_NEXT,
-                b,
-            )]))
+            sm.process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_NEXT,
+                    b,
+                )])
+                .unwrap()
+            )
             .unwrap()
             .is_empty()
         );
         let outputs = sm
-            .process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_LAST,
-                c,
-            )]))
+            .process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_LAST,
+                    c,
+                )])
+                .unwrap(),
+            )
             .unwrap();
         let [SessionOutput::Frame(frame)] = outputs.as_slice() else {
             panic!("expected the reassembled frame, got {outputs:?}");
@@ -5616,21 +5656,27 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let chunk = vec![0u8; 16 << 10];
         assert!(
-            sm.process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_FIRST,
-                &chunk,
-            )]))
+            sm.process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_FIRST,
+                    &chunk,
+                )])
+                .unwrap()
+            )
             .unwrap()
             .is_empty()
         );
         let mut result = Ok(Vec::new());
         for _ in 0..80 {
-            result = sm.process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_NEXT,
-                &chunk,
-            )]));
+            result = sm.process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_NEXT,
+                    &chunk,
+                )])
+                .unwrap(),
+            );
             if result.is_err() {
                 break;
             }
@@ -5646,11 +5692,14 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let err = sm
-            .process_bytes(&fastpath::encode_pdu(&[(
-                fastpath::FP_UPDATE_BITMAP,
-                fastpath::FP_FRAGMENT_LAST,
-                &[0; 4],
-            )]))
+            .process_bytes(
+                &fastpath::encode_pdu(&[(
+                    fastpath::FP_UPDATE_BITMAP,
+                    fastpath::FP_FRAGMENT_LAST,
+                    &[0; 4],
+                )])
+                .unwrap(),
+            )
             .unwrap_err();
         assert!(matches!(err, SessionError::Decode(_)), "got {err:?}");
     }
@@ -6571,6 +6620,7 @@ mod tests {
                 fastpath::FP_FRAGMENT_SINGLE,
                 &orders_body(orders),
             )])
+            .unwrap()
         };
         use crate::orders::tests::{frame_marker, scrblt};
         let held = sm
@@ -6643,7 +6693,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &orders_body(&[opaque_rect([0, 0, 1, 1], GREEN)]),
-        )]);
+        )])
+        .unwrap();
         bytes.extend(&update);
         let mut alone = SessionStateMachine::new(config(), Vec::new()).unwrap();
         alone.process_bytes(&update).unwrap();
@@ -6699,7 +6750,8 @@ mod tests {
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
             &orders_body(&[opaque_rect([0, 0, 1, 1], GREEN)]),
-        )]);
+        )])
+        .unwrap();
         bytes.extend(&update);
         let mut alone = SessionStateMachine::new(config(), Vec::new()).unwrap();
         alone.process_bytes(&update).unwrap();
@@ -6757,7 +6809,8 @@ mod tests {
                 frame_marker(TS_FRAME_START),
                 scrblt([12, 0, 2, 1], 0xCC, [0, 0]),
             ]),
-        )]);
+        )])
+        .unwrap();
         graphics.extend(sm.process_bytes(&orders).unwrap());
         assert_eq!(graphics, [], "both frames hold what they painted");
         assert!(sm.has_open_frame());
@@ -6794,11 +6847,14 @@ mod tests {
         }
         assert_eq!(sm.frames_ended(), 1, "the Graphics Pipeline frame ended");
         assert!(sm.has_open_frame(), "the order frame is still open");
-        sm.process_bytes(&fastpath::encode_pdu(&[(
-            fastpath::FP_UPDATE_ORDERS,
-            fastpath::FP_FRAGMENT_SINGLE,
-            &orders_body(&[scrblt([12, 0, 2, 1], 0xCC, [0, 0])]),
-        )]))
+        sm.process_bytes(
+            &fastpath::encode_pdu(&[(
+                fastpath::FP_UPDATE_ORDERS,
+                fastpath::FP_FRAGMENT_SINGLE,
+                &orders_body(&[scrblt([12, 0, 2, 1], 0xCC, [0, 0])]),
+            )])
+            .unwrap(),
+        )
         .unwrap();
         deactivate_all(&mut sm);
         assert_eq!(
@@ -7286,12 +7342,9 @@ mod tests {
         // The server answers with the Deactivation–Reactivation cycle (already covered by
         // deactivate_reactivate_resizes_and_reemits_full_screen); here we assert the
         // drdynvc state survives it: Display Control stays ready afterwards.
-        let deactivate = server_io_frame(&share::encode_share_control(
-            share::PDU_TYPE_DEACTIVATE_ALL,
-            1002,
-            SHARE,
-            &[],
-        ));
+        let deactivate = server_io_frame(
+            &share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]).unwrap(),
+        );
         assert_eq!(
             sm.process_bytes(&deactivate).unwrap(),
             vec![SessionOutput::Deactivated]
@@ -7766,7 +7819,7 @@ mod tests {
         server: &mut justrdp_security::standard::StandardSecurity,
         updates: &[(u8, u8, &[u8])],
     ) -> Vec<u8> {
-        let plain = fastpath::encode_pdu(updates);
+        let plain = fastpath::encode_pdu(updates).unwrap();
         let (_, body) = fastpath::split_protected(&plain).unwrap();
         let protected = server.protect_fast_path(body);
         let total = 3 + protected.body.len();
@@ -7885,7 +7938,8 @@ mod tests {
             fastpath::FP_UPDATE_BITMAP,
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
-        )]);
+        )])
+        .unwrap();
         assert_eq!(
             sm.process_bytes(&frame).unwrap_err(),
             SessionError::StandardSecurity(
@@ -7943,7 +7997,8 @@ mod tests {
     fn protected_deactivate_all(
         server: &mut justrdp_security::standard::StandardSecurity,
     ) -> Vec<u8> {
-        let pdu = share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]);
+        let pdu =
+            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE, &[]).unwrap();
         server_io_frame(&server.protect_slow_path(0, &pdu))
     }
 

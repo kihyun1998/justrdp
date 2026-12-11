@@ -585,7 +585,7 @@ pub(crate) fn confirm_active_pdu(
     pdu_source: u16,
     capabilities: &[CapabilitySet],
     (desktop_width, desktop_height): (u16, u16),
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let mut caps = capabilities.to_vec();
     for set in &mut caps {
         if let CapabilitySet::Bitmap(bitmap) = set {
@@ -1580,19 +1580,20 @@ impl ConnectStateMachine {
                     self.announced_bitmaps = bitmaps;
                 }
                 batch.push((share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()));
-                let mut actions = vec![self.send_io(&confirm).expect(
+                let mut actions = vec![confirm.and_then(|confirm| self.send_io(&confirm)).expect(
                     "advertise::check measured this Confirm Active, security header \
                          included, against 0x7FFF bytes",
                 )];
                 for (pdu_type2, body) in batch {
                     actions.push(
-                        self.send_io(&share::encode_share_data(
+                        share::encode_share_data(
                             self.user_channel_id,
                             header.share_id,
                             share::STREAM_MED,
                             pdu_type2,
                             &body,
-                        ))
+                        )
+                        .and_then(|pdu| self.send_io(&pdu))
                         .expect(
                             "finalization PDUs are fixed-size and a persistent key list PDU holds \
                              at most 169 keys",
@@ -3103,7 +3104,7 @@ pub(crate) mod tests {
         body.extend_from_slice(&0u16.to_le_bytes());
         body.extend_from_slice(&caps);
         body.extend_from_slice(&0u32.to_le_bytes()); // sessionId
-        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body)
+        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body).unwrap()
     }
 
     /// The five outbound frames the machine must emit in response to Demand Active:
@@ -3121,7 +3122,8 @@ pub(crate) mod tests {
             1007,
             SHARE_ID,
             &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
-        );
+        )
+        .unwrap();
         let mut expected = vec![Action::WriteBytes(frame_io(&confirm))];
         let batch = [
             (
@@ -3139,13 +3141,10 @@ pub(crate) mod tests {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            expected.push(Action::WriteBytes(frame_io(&share::encode_share_data(
-                1007,
-                SHARE_ID,
-                share::STREAM_MED,
-                pdu_type2,
-                &body,
-            ))));
+            expected.push(Action::WriteBytes(frame_io(
+                &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, &body)
+                    .unwrap(),
+            )));
         }
         expected
     }
@@ -3159,7 +3158,7 @@ pub(crate) mod tests {
 
     /// A server Share Data PDU on the synthetic share.
     fn server_share_data(pdu_type2: u8, body: &[u8]) -> Vec<u8> {
-        share::encode_share_data(1002, SHARE_ID, share::STREAM_MED, pdu_type2, body)
+        share::encode_share_data(1002, SHARE_ID, share::STREAM_MED, pdu_type2, body).unwrap()
     }
 
     /// Past licensing (short-circuit), awaiting Demand Active.
@@ -3202,13 +3201,10 @@ pub(crate) mod tests {
             rgba: vec![1, 2, 3, 255],
         };
         let data = |pdu_type2: u8, body: &[u8]| {
-            Action::WriteBytes(frame_io(&share::encode_share_data(
-                1007,
-                SHARE_ID,
-                share::STREAM_MED,
-                pdu_type2,
-                body,
-            )))
+            Action::WriteBytes(frame_io(
+                &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, body)
+                    .unwrap(),
+            ))
         };
         let request_control = data(
             share::PDU_TYPE2_CONTROL,
@@ -3615,7 +3611,8 @@ pub(crate) mod tests {
     fn deactivate_all_before_demand_active_is_discarded() {
         let mut sm = capability_waiting();
         let deactivate =
-            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[]);
+            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[])
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&deactivate)));
         assert!(actions.is_empty(), "DeactivateAll is decoded and discarded");
         assert_eq!(sm.stage(), "capability-exchange");
@@ -3920,7 +3917,8 @@ pub(crate) mod tests {
     fn deactivate_during_finalization_reruns_capability_exchange() {
         let mut sm = finalizing();
         let deactivate =
-            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[]);
+            share::encode_share_control(share::PDU_TYPE_DEACTIVATE_ALL, 1002, SHARE_ID, &[])
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&deactivate)));
         assert!(actions.is_empty());
         assert_eq!(sm.stage(), "capability-exchange");
@@ -3942,7 +3940,8 @@ pub(crate) mod tests {
         body.extend_from_slice(&9u16.to_le_bytes()); // 9 capsets, none present
         body.extend_from_slice(&0u16.to_le_bytes());
         let frame =
-            share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body);
+            share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, SHARE_ID, &body)
+                .unwrap();
         let actions = sm.process(Event::Received(&server_io_frame(&frame)));
         assert!(
             matches!(

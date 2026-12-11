@@ -115,11 +115,14 @@ fuzz_target!(|input: &[u8]| {
         if body.len() > 32_000 {
             continue;
         }
-        let _ = sm.process_bytes(&fastpath::encode_pdu(&[(
-            fastpath::FP_UPDATE_ORDERS,
-            fastpath::FP_FRAGMENT_SINGLE,
-            &body,
-        )]));
+        let _ = sm.process_bytes(
+            &fastpath::encode_pdu(&[(
+                fastpath::FP_UPDATE_ORDERS,
+                fastpath::FP_FRAGMENT_SINGLE,
+                &body,
+            )])
+            .unwrap(),
+        );
         while sm.has_pending_input() {
             let _ = sm.process_bytes(&[]);
         }

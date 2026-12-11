@@ -93,11 +93,14 @@ fuzz_target!(|input: &[u8]| {
     };
     // One update per command, each within a single fast-path PDU.
     for body in commands.iter().filter(|b| b.len() <= 32_000) {
-        let _ = sm.process_bytes(&fastpath::encode_pdu(&[(
-            fastpath::FP_UPDATE_SURFCMDS,
-            fastpath::FP_FRAGMENT_SINGLE,
-            body,
-        )]));
+        let _ = sm.process_bytes(
+            &fastpath::encode_pdu(&[(
+                fastpath::FP_UPDATE_SURFCMDS,
+                fastpath::FP_FRAGMENT_SINGLE,
+                body,
+            )])
+            .unwrap(),
+        );
         while sm.has_pending_input() {
             let _ = sm.process_bytes(&[]);
         }

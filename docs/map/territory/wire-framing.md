@@ -27,6 +27,16 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - **`ReadCursor` is the single read primitive**, and it is read-side only for now —
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
   build `Vec<u8>` directly.
+- **`fastpath::encode_pdu`, `share::encode_share_control` and `share::encode_share_data`
+  refuse what their length fields cannot carry; they never truncate.** `encode_pdu` refuses an update past its 16-bit `size` and a PDU past the
+  15-bit header length (0x7FFF bytes); `share::encode_share_control` and
+  `encode_share_data` refuse a `totalLength` or `uncompressedLength` past 65535. Each
+  is an `EncodeError::TooLong` (#700). A fast-path update too large for one PDU is
+  refused, not split into `FP_FRAGMENT_FIRST/NEXT/LAST` sections: no consumer needs
+  fragmentation (a host's test server sends 64×64 tiles, which fit). ironrdp-pdu 0.11.0
+  does not split either; its `FastPathHeader` refuses only a length past `u16::MAX`
+  and writes one in 0x8000..=0xFFFF as `length | 0x8000` (`per::write_long_length`),
+  dropping the top bit.
 - **BER and PER are implemented only as far as the connect sequence needs.** They
   are not general codecs, and nothing says so at their module boundary.
 

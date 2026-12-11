@@ -7,8 +7,9 @@
 //! DeactivateAll, and the Share Data header alike. We fold `share_id` into
 //! [`ShareControlHeader`] so all of them share one decode path (ironrdp models it the same way).
 
-use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `pduType` low nibble: Demand Active PDU (server → client).
 pub const PDU_TYPE_DEMAND_ACTIVE: u16 = 0x1;
@@ -155,15 +156,24 @@ impl ShareControlHeader {
 
 /// Encode a complete Share Control PDU: header (with computed `totalLength`) + `shareID` +
 /// `body`. `pdu_type` is one of the `PDU_TYPE_*` constants; the version bits are added here.
-pub fn encode_share_control(pdu_type: u16, pdu_source: u16, share_id: u32, body: &[u8]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU is longer than its 16-bit `totalLength`
+/// carries.
+pub fn encode_share_control(
+    pdu_type: u16,
+    pdu_source: u16,
+    share_id: u32,
+    body: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
     let total = ShareControlHeader::ENCODED_LEN + body.len();
+    let total_length = u16_length("TS_SHARECONTROLHEADER.totalLength", total)?;
     let mut out = Vec::with_capacity(total);
-    out.extend_from_slice(&(total as u16).to_le_bytes());
+    out.extend_from_slice(&total_length.to_le_bytes());
     out.extend_from_slice(&(PROTOCOL_VERSION | pdu_type).to_le_bytes());
     out.extend_from_slice(&pdu_source.to_le_bytes());
     out.extend_from_slice(&share_id.to_le_bytes());
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 /// Encode a server's Deactivate All PDU (`[MS-RDPBCGR]` 2.2.3.1.1, `TS_DEACTIVATE_ALL_PDU`): the
@@ -171,7 +181,7 @@ pub fn encode_share_control(pdu_type: u16, pdu_source: u16, share_id: u32, body:
 /// `sourceDescriptor` of `0x00`, the value 2.2.3.1.1 says it SHOULD hold. A host sends it to start a
 /// Deactivation-Reactivation Sequence; the client reads only the header
 /// ([`ShareControlHeader::decode`]).
-pub fn encode_deactivate_all(pdu_source: u16, share_id: u32) -> Vec<u8> {
+pub fn encode_deactivate_all(pdu_source: u16, share_id: u32) -> Result<Vec<u8>, EncodeError> {
     encode_share_control(PDU_TYPE_DEACTIVATE_ALL, pdu_source, share_id, &[1, 0, 0])
 }
 
@@ -222,17 +232,21 @@ impl ShareDataHeader {
 /// Encode a complete Share Data PDU (control header + data tail + `body`). The
 /// `uncompressedLength` field is set to the body length (mirroring ironrdp, which interops
 /// against Windows with that convention).
+///
+/// Refused with [`EncodeError::TooLong`] when the body is longer than `uncompressedLength` carries
+/// or the PDU longer than `totalLength` carries.
 pub fn encode_share_data(
     pdu_source: u16,
     share_id: u32,
     stream_id: u8,
     pdu_type2: u8,
     body: &[u8],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
+    let uncompressed_length = u16_length("TS_SHAREDATAHEADER.uncompressedLength", body.len())?;
     let mut tail = Vec::with_capacity(ShareDataHeader::ENCODED_LEN + body.len());
     tail.push(0); // pad1octet
     tail.push(stream_id);
-    tail.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    tail.extend_from_slice(&uncompressed_length.to_le_bytes());
     tail.push(pdu_type2);
     tail.push(0); // compressedType: no compression
     tail.extend_from_slice(&0u16.to_le_bytes()); // compressedLength
@@ -281,7 +295,7 @@ mod tests {
             pdu_type2 in any::<u8>(),
             body in proptest::collection::vec(any::<u8>(), 0..=64),
         ) {
-            let frame = encode_share_data(pdu_source, share_id, stream_id, pdu_type2, &body);
+            let frame = encode_share_data(pdu_source, share_id, stream_id, pdu_type2, &body).unwrap();
             let mut cur = ReadCursor::new(&frame, "proptest share data round trip");
             let control = ShareControlHeader::decode(&mut cur).unwrap();
             prop_assert_eq!(
@@ -309,7 +323,7 @@ mod tests {
 
         #[test]
         fn deactivate_all_round_trips(pdu_source in any::<u16>(), share_id in any::<u32>()) {
-            let frame = encode_deactivate_all(pdu_source, share_id);
+            let frame = encode_deactivate_all(pdu_source, share_id).unwrap();
             let mut cur = ReadCursor::new(&frame, "proptest deactivate all round trip");
             prop_assert_eq!(
                 ShareControlHeader::decode(&mut cur).unwrap(),
@@ -324,9 +338,103 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn a_share_control_pdu_is_framed_to_its_own_length_or_refused(len in 65_500usize..=65_560) {
+            match encode_share_control(PDU_TYPE_DATA, 1004, 7, &vec![0xAB; len]) {
+                Ok(frame) => {
+                    prop_assert_eq!(frame.len(), ShareControlHeader::ENCODED_LEN + len);
+                    let mut cur = ReadCursor::new(&frame, "proptest share control length");
+                    let header = ShareControlHeader::decode(&mut cur).unwrap();
+                    prop_assert_eq!(usize::from(header.total_length), frame.len());
+                }
+                Err(error) => prop_assert_eq!(
+                    error,
+                    EncodeError::TooLong {
+                        field: "TS_SHARECONTROLHEADER.totalLength",
+                        len: ShareControlHeader::ENCODED_LEN + len,
+                        max: 0xFFFF,
+                    }
+                ),
+            }
+        }
+
+        #[test]
+        fn a_share_data_pdu_is_framed_to_its_own_lengths_or_refused(len in 65_500usize..=65_560) {
+            match encode_share_data(1004, 7, STREAM_MED, PDU_TYPE2_FONT_LIST, &vec![0xAB; len]) {
+                Ok(frame) => {
+                    prop_assert_eq!(frame.len(), 18 + len);
+                    let mut cur = ReadCursor::new(&frame, "proptest share data length");
+                    let control = ShareControlHeader::decode(&mut cur).unwrap();
+                    prop_assert_eq!(usize::from(control.total_length), frame.len());
+                    let data = ShareDataHeader::decode(&mut cur).unwrap();
+                    prop_assert_eq!(usize::from(data.uncompressed_length), len);
+                }
+                Err(error) if len > 0xFFFF => prop_assert_eq!(
+                    error,
+                    EncodeError::TooLong {
+                        field: "TS_SHAREDATAHEADER.uncompressedLength",
+                        len,
+                        max: 0xFFFF,
+                    }
+                ),
+                Err(error) => prop_assert_eq!(
+                    error,
+                    EncodeError::TooLong {
+                        field: "TS_SHARECONTROLHEADER.totalLength",
+                        len: 18 + len,
+                        max: 0xFFFF,
+                    }
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_share_control_pdu_of_exactly_65535_bytes_encodes_and_one_byte_more_is_refused() {
+        let fits = encode_share_control(PDU_TYPE_DATA, 1004, 7, &vec![0xAB; 65_535 - 10]).unwrap();
+        assert_eq!(fits.len(), 65_535);
+        assert_eq!(&fits[0..2], &[0xFF, 0xFF]);
+        assert_eq!(
+            encode_share_control(PDU_TYPE_DATA, 1004, 7, &vec![0xAB; 65_535 - 9]),
+            Err(EncodeError::TooLong {
+                field: "TS_SHARECONTROLHEADER.totalLength",
+                len: 65_536,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_share_data_body_longer_than_uncompressed_length_carries_is_refused_by_that_field() {
+        let fits = encode_share_data(
+            1004,
+            7,
+            STREAM_MED,
+            PDU_TYPE2_FONT_LIST,
+            &vec![0xAB; 65_517],
+        );
+        assert_eq!(fits.map(|frame| frame.len()), Ok(65_535));
+        assert_eq!(
+            encode_share_data(
+                1004,
+                7,
+                STREAM_MED,
+                PDU_TYPE2_FONT_LIST,
+                &vec![0xAB; 65_536]
+            ),
+            Err(EncodeError::TooLong {
+                field: "TS_SHAREDATAHEADER.uncompressedLength",
+                len: 65_536,
+                max: 0xFFFF,
+            })
+        );
+    }
+
     #[test]
     fn share_control_round_trip_pins_layout() {
-        let frame = encode_share_control(PDU_TYPE_CONFIRM_ACTIVE, 1004, 0x0001_03EA, &[0xAB; 5]);
+        let frame =
+            encode_share_control(PDU_TYPE_CONFIRM_ACTIVE, 1004, 0x0001_03EA, &[0xAB; 5]).unwrap();
         // totalLength = 10 header bytes + 5 body bytes.
         assert_eq!(&frame[0..2], &15u16.to_le_bytes());
         // pduType = version 0x0010 | type 0x3.
@@ -345,7 +453,8 @@ mod tests {
 
     #[test]
     fn share_data_round_trip_pins_layout() {
-        let frame = encode_share_data(1004, 7, STREAM_MED, PDU_TYPE2_FONT_LIST, &[1, 2, 3, 4]);
+        let frame =
+            encode_share_data(1004, 7, STREAM_MED, PDU_TYPE2_FONT_LIST, &[1, 2, 3, 4]).unwrap();
         let mut cur = ReadCursor::new(&frame, "test");
         let hdr = ShareControlHeader::decode(&mut cur).unwrap();
         assert_eq!(hdr.pdu_type, PDU_TYPE_DATA);
@@ -417,7 +526,7 @@ mod tests {
     #[test]
     fn version_bits_are_ignored_on_decode() {
         // Some servers send pduType with version bits 0 — the type nibble must still decode.
-        let mut frame = encode_share_control(PDU_TYPE_DEACTIVATE_ALL, 1002, 1, &[]);
+        let mut frame = encode_share_control(PDU_TYPE_DEACTIVATE_ALL, 1002, 1, &[]).unwrap();
         frame[2..4].copy_from_slice(&PDU_TYPE_DEACTIVATE_ALL.to_le_bytes());
         let mut cur = ReadCursor::new(&frame, "test");
         let hdr = ShareControlHeader::decode(&mut cur).unwrap();

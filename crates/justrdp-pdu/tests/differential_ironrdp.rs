@@ -597,7 +597,8 @@ mod server_session {
             share::STREAM_LOW,
             share::PDU_TYPE2_SHUTDOWN_DENIED,
             &[],
-        );
+        )
+        .unwrap();
         assert!(matches!(
             iron_share_data(&frame),
             ShareDataPdu::ShutdownDenied
@@ -615,7 +616,8 @@ mod server_session {
                 share::STREAM_LOW,
                 share::PDU_TYPE2_SET_ERROR_INFO,
                 &body,
-            );
+            )
+            .unwrap();
             match iron_share_data(&frame) {
                 // ironrdp keeps its code-to-u32 mapping private; its encoder writes the code back.
                 ShareDataPdu::ServerSetErrorInfo(pdu) => {
@@ -628,7 +630,7 @@ mod server_session {
 
     #[test]
     fn ironrdp_decodes_our_deactivate_all() {
-        let frame = share::encode_deactivate_all(SOURCE, SHARE_ID);
+        let frame = share::encode_deactivate_all(SOURCE, SHARE_ID).unwrap();
         assert!(matches!(
             iron_share(&frame).share_control_pdu,
             ShareControlPdu::ServerDeactivateAll(_)
@@ -670,7 +672,8 @@ mod server_session {
                 fastpath::FP_UPDATE_BITMAP,
                 fastpath::FP_FRAGMENT_SINGLE,
                 &body,
-            )]);
+            )])
+            .unwrap();
             let FastPathUpdate::Bitmap(bitmap) = iron_fast_path(&frame) else {
                 panic!("expected a bitmap update");
             };
@@ -710,7 +713,8 @@ mod server_session {
             fastpath::FP_UPDATE_PTR_NULL,
             fastpath::FP_FRAGMENT_SINGLE,
             &[],
-        )]);
+        )])
+        .unwrap();
         assert!(matches!(
             iron_fast_path(&hidden),
             FastPathUpdate::Pointer(PointerUpdateData::SetHidden)
@@ -719,7 +723,8 @@ mod server_session {
             fastpath::FP_UPDATE_PTR_DEFAULT,
             fastpath::FP_FRAGMENT_SINGLE,
             &[],
-        )]);
+        )])
+        .unwrap();
         assert!(matches!(
             iron_fast_path(&default),
             FastPathUpdate::Pointer(PointerUpdateData::SetDefault)
@@ -740,7 +745,8 @@ mod server_session {
             fastpath::FP_UPDATE_NEW_POINTER,
             fastpath::FP_FRAGMENT_SINGLE,
             &body,
-        )]);
+        )])
+        .unwrap();
         let FastPathUpdate::Pointer(PointerUpdateData::New(attribute)) = iron_fast_path(&new)
         else {
             panic!("expected a new pointer");

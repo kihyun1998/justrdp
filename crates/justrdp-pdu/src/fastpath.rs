@@ -7,8 +7,10 @@
 //! Demultiplexing: the first byte of a TPKT frame is always `0x03`, while a fast-path output
 //! header has `action = 0` in its two low bits — `byte & 0x03 == 0` identifies fast-path.
 
-use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::error::{per_length, u16_length};
+use crate::per;
+use crate::{DecodeError, EncodeError};
 
 /// `updateCode`: orders.
 pub const FP_UPDATE_ORDERS: u8 = 0x0;
@@ -137,25 +139,27 @@ pub fn decode_updates(frame: &[u8]) -> Result<Vec<FastPathUpdate<'_>>, DecodeErr
 }
 
 /// Encode a fast-path output PDU around already-encoded update sections (test/server use).
-pub fn encode_pdu(updates: &[(u8, u8, &[u8])]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when an update is longer than its 16-bit `size` carries,
+/// or when the PDU is longer than the 15-bit length of its header carries (0x7FFF bytes). An
+/// update that does not fit is refused, not split into `FP_FRAGMENT_*` sections.
+pub fn encode_pdu(updates: &[(u8, u8, &[u8])]) -> Result<Vec<u8>, EncodeError> {
     let mut body = Vec::new();
     for &(code, fragmentation, data) in updates {
         body.push(code & 0x0F | (fragmentation & 0x03) << 4);
-        body.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        body.extend_from_slice(&u16_length("TS_FP_UPDATE.size", data.len())?.to_le_bytes());
         body.extend_from_slice(data);
     }
-    let total_short = 2 + body.len();
-    let mut out = Vec::with_capacity(total_short + 1);
-    out.push(0x00); // action fast-path, no flags
-    if total_short <= 0x7F {
-        out.push(total_short as u8);
+    let total = if 2 + body.len() <= 0x7F {
+        2 + body.len()
     } else {
-        let total = total_short + 1; // the length itself takes two bytes
-        out.push(0x80 | (total >> 8) as u8);
-        out.push(total as u8);
-    }
+        3 + body.len()
+    };
+    let mut out = Vec::with_capacity(total);
+    out.push(0x00); // action fast-path, no flags
+    per::write_length(&mut out, per_length("TS_FP_UPDATE_PDU.length", total)?);
     out.extend_from_slice(&body);
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -219,6 +223,88 @@ mod tests {
         }
     }
 
+    proptest! {
+        #[test]
+        fn an_encoded_pdu_is_framed_to_its_own_length_or_refused(
+            sections in proptest::collection::vec((0u8..=0x0F, 0u8..=3, 0usize..=12_000), 1..=4),
+        ) {
+            let bodies: Vec<Vec<u8>> = (0u8..)
+                .zip(&sections)
+                .map(|(fill, &(_, _, len))| vec![fill; len])
+                .collect();
+            let updates: Vec<(u8, u8, &[u8])> = sections
+                .iter()
+                .zip(&bodies)
+                .map(|(&(code, fragmentation, _), body)| (code, fragmentation, body.as_slice()))
+                .collect();
+            let long_form_length = 3 + bodies.iter().map(|body| 3 + body.len()).sum::<usize>();
+            match encode_pdu(&updates) {
+                Ok(frame) => {
+                    prop_assert!(long_form_length <= 0x7FFF);
+                    prop_assert_eq!(frame_len(&frame), Ok(frame.len()));
+                    let decoded = decode_updates(&frame).unwrap();
+                    prop_assert_eq!(decoded.len(), updates.len());
+                    for (got, &(code, fragmentation, data)) in decoded.iter().zip(&updates) {
+                        prop_assert_eq!((got.code, got.fragmentation, got.data), (code, fragmentation, data));
+                    }
+                }
+                Err(error) => prop_assert_eq!(
+                    error,
+                    EncodeError::TooLong {
+                        field: "TS_FP_UPDATE_PDU.length",
+                        len: long_form_length,
+                        max: 0x7FFF,
+                    }
+                ),
+            }
+        }
+    }
+
+    #[test]
+    fn a_pdu_of_exactly_0x7fff_bytes_encodes_and_one_byte_more_is_refused() {
+        let fits = vec![0xCC; 0x7FFF - 6];
+        let pdu = encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &fits)]).unwrap();
+        assert_eq!(pdu.len(), 0x7FFF);
+        assert_eq!(&pdu[1..3], &[0xFF, 0xFF]);
+        assert_eq!(frame_len(&pdu), Ok(0x7FFF));
+        assert_eq!(decode_updates(&pdu).unwrap()[0].data, &fits[..]);
+
+        let over = vec![0xCC; 0x7FFF - 5];
+        assert_eq!(
+            encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &over)]),
+            Err(EncodeError::TooLong {
+                field: "TS_FP_UPDATE_PDU.length",
+                len: 0x8000,
+                max: 0x7FFF,
+            })
+        );
+    }
+
+    #[test]
+    fn the_one_byte_length_ends_at_0x7f() {
+        let short =
+            encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &[0xCC; 0x7F - 5])]).unwrap();
+        assert_eq!((short.len(), short[1]), (0x7F, 0x7F));
+        assert_eq!(frame_len(&short), Ok(0x7F));
+        let long =
+            encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &[0xCC; 0x7F - 4])]).unwrap();
+        assert_eq!((long.len(), &long[1..3]), (0x81, &[0x80, 0x81][..]));
+        assert_eq!(frame_len(&long), Ok(0x81));
+    }
+
+    #[test]
+    fn an_update_longer_than_its_size_field_is_refused_by_that_field() {
+        let over = vec![0xCC; 0x1_0000];
+        assert_eq!(
+            encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &over)]),
+            Err(EncodeError::TooLong {
+                field: "TS_FP_UPDATE.size",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
     #[test]
     fn demux_distinguishes_tpkt_from_fastpath() {
         assert!(!is_fastpath(0x03)); // TPKT version byte
@@ -228,14 +314,14 @@ mod tests {
 
     #[test]
     fn short_and_long_lengths_round_trip() {
-        let small = encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &[0xAA; 10])]);
+        let small = encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &[0xAA; 10])]).unwrap();
         assert_eq!(frame_len(&small).unwrap(), small.len());
         let updates = decode_updates(&small).unwrap();
         assert_eq!(updates.len(), 1);
         assert_eq!(updates[0].code, FP_UPDATE_BITMAP);
         assert_eq!(updates[0].data, &[0xAA; 10]);
 
-        let big = encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &vec![0xBB; 500])]);
+        let big = encode_pdu(&[(FP_UPDATE_BITMAP, FP_FRAGMENT_SINGLE, &vec![0xBB; 500])]).unwrap();
         assert_eq!(frame_len(&big).unwrap(), big.len());
         let updates = decode_updates(&big).unwrap();
         assert_eq!(updates[0].data.len(), 500);
@@ -246,7 +332,8 @@ mod tests {
         let pdu = encode_pdu(&[
             (FP_UPDATE_SYNCHRONIZE, FP_FRAGMENT_SINGLE, &[]),
             (FP_UPDATE_PALETTE, FP_FRAGMENT_SINGLE, &[1, 2, 3]),
-        ]);
+        ])
+        .unwrap();
         let updates = decode_updates(&pdu).unwrap();
         assert_eq!(updates.len(), 2);
         assert_eq!(updates[1].data, &[1, 2, 3]);

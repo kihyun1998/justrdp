@@ -116,7 +116,9 @@ Deactivation–Reactivation, which is how a resize actually happens.
   (read by #674's `lens` review), so a change to the encoders would move those three to 32. The
   Confirm Active bound is measured
   by encoding: `connect::confirm_active_pdu`, the encoder the connect and the reactivation send
-  with, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security. Strings count UTF-16 code units,
+  with, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security; past 65535 bytes its Share Control
+  `totalLength` is refused (`EncodeError::TooLong`, #700), whose `len` is the length measured.
+  Strings count UTF-16 code units,
   the unit the wire writes, so a surrogate pair counts two. The lower maxima 2.2.1.11.1.1 and
   2.2.1.11.1.1.1 give RDP 4.0 to 6.0 servers are not held. The password has no field to bound:
   `ClientInfoConfig` holds none. The PDU encoders still cut and wrap; the refusal lives in

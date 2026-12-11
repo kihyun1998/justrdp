@@ -345,7 +345,8 @@ fn our_confirm_active_with_default_capabilities_decodes_in_ironrdp() {
         1007,
         0x0001_03EA,
         &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
-    );
+    )
+    .unwrap();
 
     let theirs: iron_headers::ShareControlHeader =
         ironrdp_decode(&frame).expect("ironrdp decodes our Confirm Active");
@@ -423,7 +424,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_SYNCHRONIZE,
                 &finalization::Synchronize { target_user: 1002 }.encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Synchronize(sync) = pdu else {
                     panic!("expected Synchronize, got {pdu:?}");
@@ -438,7 +440,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_CONTROL,
                 &finalization::Control::new(finalization::CTRLACTION_COOPERATE).encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Control(control) = pdu else {
                     panic!("expected Control, got {pdu:?}");
@@ -456,7 +459,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_CONTROL,
                 &finalization::Control::new(finalization::CTRLACTION_REQUEST_CONTROL).encode(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::Control(control) = pdu else {
                     panic!("expected Control, got {pdu:?}");
@@ -474,7 +478,8 @@ fn our_finalization_batch_decodes_identically_in_ironrdp() {
                 share::STREAM_MED,
                 share::PDU_TYPE2_FONT_LIST,
                 &finalization::encode_font_list(),
-            ),
+            )
+            .unwrap(),
             |pdu| {
                 let iron_headers::ShareDataPdu::FontList(fonts) = pdu else {
                     panic!("expected FontList, got {pdu:?}");
