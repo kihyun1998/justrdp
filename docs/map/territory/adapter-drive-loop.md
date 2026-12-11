@@ -111,7 +111,10 @@ growing a third of its size.
 - **With host acknowledgement the release also announces frames** (#683). A frame that ends in
   the same read that opens the next one keeps its pixels, and so its `GraphicsFrameEnded`, until
   a later flush or this release, so on such a server the host's acknowledgements wait on
-  `OPEN_FRAME_RELEASE` ([Graphics Pipeline](egfx-graphics-pipeline.md)). Only
+  `OPEN_FRAME_RELEASE` ([Graphics Pipeline](egfx-graphics-pipeline.md)). WS2019 (.136) did not
+  send that shape: with the host acknowledging each notice at once and the Start button clicked
+  every 300 ms for 30 s, 220 frames ended, the release announced none of them, and no two
+  notices were more than 662 ms apart (2026-12-11, a throwaway probe). Only
   `run_session_with_commands` can answer them; the other two runners log each and let the server
   stop.
 - **Tokio's paused clock does not wait for a loopback socket.** It jumps to the next timer
