@@ -7,18 +7,27 @@
 //! handshake itself still runs in the adapter loop.
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
 use rustls_platform_verifier::BuilderVerifierExt;
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::client::TlsStream;
+
+use crate::ServerAddr;
 
 /// How the connect decides whether to trust the server's TLS certificate.
 ///
 /// The default is [`TrustPolicy::Chain`] — never accept-any. An untrusted, name-mismatched, or
-/// (for TOFU) changed certificate fails the `tls-handshake` stage with
+/// (for TOFU) changed certificate, or one the host's [`TrustDecider`] refuses, fails the
+/// `tls-handshake` stage with
 /// [`ConnectFailure::TlsHandshake`](crate::ConnectFailure::TlsHandshake); the connect never
 /// reaches NLA, so credentials are never exposed to an unauthenticated peer.
 #[derive(Debug, Clone, Default)]
@@ -38,6 +47,120 @@ pub enum TrustPolicy {
     /// Accept **any** certificate, with no validation of any kind — the connection is open to
     /// man-in-the-middle interception. Lab and test use only; never reachable via `Default`.
     DangerAcceptAny,
+    /// The host decides, taking as long as it needs: once the handshake has completed, and
+    /// before anything else is sent, the [`TrustDecider`] is handed the presented certificate
+    /// and the [`ChainVerdict`] [`TrustPolicy::Chain`] reaches for the host as dialed, and
+    /// accepts or refuses it. A certificate the operating system trusts is not accepted on the
+    /// library's own: it reaches the decider with [`ChainVerdict::Trusted`].
+    ///
+    /// The handshake still verifies the server's signatures with the leaf certificate's key, as
+    /// [`TrustPolicy::Tofu`] does, so a peer that does not hold that key fails the handshake
+    /// before the decider is asked. Under Standard RDP Security (ADR-0020) the server's
+    /// certificate reaches the same decider as [`CertificateKind::StandardRdpSecurity`].
+    ///
+    /// No stage timeout runs while the decider is deciding, and the library sets no timer of its
+    /// own on it: a host cancels by dropping the connect future. Through an RD Gateway nothing
+    /// is read from the tunnel while the target's decider decides, so a keep-alive or a WebSocket
+    /// ping the gateway sends meanwhile goes unanswered, as while `open_gateway` awaits a consent
+    /// answer. A refusal fails the
+    /// `tls-handshake` stage with `ConnectFailure::TlsHandshake` whose `refused_by_host` is
+    /// `true` (`gateway-tls-handshake` with `GatewayFailureKind::Tls` for an RD Gateway's own
+    /// certificate), or, under Standard RDP Security,
+    /// [`ConnectFailure::ServerCertificateRefused`](crate::ConnectFailure::ServerCertificateRefused).
+    Decider(Arc<dyn TrustDecider>),
+}
+
+/// The host's side of [`TrustPolicy::Decider`]: whether to trust the certificate a server
+/// presented. The decision is a future, so it may wait for a person; nothing in the connect
+/// bounds how long it takes.
+pub trait TrustDecider: Send + Sync + std::fmt::Debug {
+    /// Accept or refuse `certificate`.
+    fn decide(&self, certificate: PresentedCertificate) -> DecisionFuture<'_>;
+}
+
+/// The future a [`TrustDecider`] answers with.
+pub type DecisionFuture<'a> = Pin<Box<dyn Future<Output = TrustDecision> + Send + 'a>>;
+
+/// A [`TrustDecider`]'s answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustDecision {
+    /// Trust the certificate: the connect carries on.
+    Accept,
+    /// Do not trust it: the connect ends.
+    Refuse,
+}
+
+/// What a [`TrustDecider`] is asked about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PresentedCertificate {
+    /// The host as the caller dialed it: the name TLS SNI carries and
+    /// [`ChainVerdict`] was reached for.
+    pub host: String,
+    /// The port as the caller gave it. Through an RD Gateway the target's port is not dialed
+    /// (`connect_over_gateway`), and this is the one its `ServerAddr` holds.
+    pub port: u16,
+    /// Which certificate, with what comes with it.
+    pub kind: CertificateKind,
+}
+
+impl PresentedCertificate {
+    /// A presented certificate, for a host that tests its own [`TrustDecider`].
+    ///
+    /// ```
+    /// use justrdp_tokio::{CertificateKind, ChainVerdict, PresentedCertificate};
+    ///
+    /// let certificate = PresentedCertificate::new(
+    ///     "rdp.example.test",
+    ///     3389,
+    ///     CertificateKind::Tls {
+    ///         chain: vec![vec![0x30, 0x82]],
+    ///         verdict: ChainVerdict::Trusted,
+    ///     },
+    /// );
+    /// assert_eq!((certificate.host.as_str(), certificate.port), ("rdp.example.test", 3389));
+    /// ```
+    pub fn new(host: impl Into<String>, port: u16, kind: CertificateKind) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            kind,
+        }
+    }
+}
+
+/// Which certificate a [`PresentedCertificate`] carries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CertificateKind {
+    /// The server's TLS certificate.
+    Tls {
+        /// The chain the server presented, each certificate DER-encoded, its leaf first.
+        chain: Vec<Vec<u8>>,
+        /// What [`TrustPolicy::Chain`] reached for this chain and [`PresentedCertificate::host`].
+        verdict: ChainVerdict,
+    },
+    /// The certificate a server sends under Standard RDP Security (ADR-0020), where no chain
+    /// validation applies.
+    StandardRdpSecurity {
+        /// The `serverCertificate` field as the server sent it (`[MS-RDPBCGR]` 2.2.1.4.3): a
+        /// proprietary certificate or an X.509 certificate chain in that field's own encoding,
+        /// not DER.
+        certificate: Vec<u8>,
+    },
+}
+
+/// What chain validation against the operating-system trust store, [`TrustPolicy::Chain`]'s
+/// check, reached for a presented certificate and the host as dialed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ChainVerdict {
+    /// `Chain` would have accepted it.
+    Trusted,
+    /// `Chain` would have refused it.
+    Refused {
+        /// The platform verifier's reason.
+        reason: String,
+    },
 }
 
 /// Where TOFU pins live, keyed by the host **as the caller dialed it** (the same string that
@@ -53,17 +176,29 @@ pub trait PinStore: Send + Sync + std::fmt::Debug {
     fn store(&self, host: &str, pin: &[u8]) -> io::Result<()>;
 }
 
-/// Apply `policy` to the certificate a server sent under Standard RDP Security (ADR-0020). `Chain`
-/// refuses: no CA chain stands behind a proprietary certificate, and this protection authenticates
-/// nothing by itself. `Tofu` pins the certificate's bytes, under a key of its own so a host's TLS
-/// pin stays apart. The error is the reason, with both fingerprints on a mismatch.
-pub(crate) fn evaluate_standard_security_certificate(
+pub(crate) async fn evaluate_standard_security_certificate(
     policy: &TrustPolicy,
-    host: &str,
+    server: &ServerAddr,
     certificate: &[u8],
 ) -> Result<(), String> {
+    let host = server.host.as_str();
     match policy {
         TrustPolicy::DangerAcceptAny => Ok(()),
+        TrustPolicy::Decider(decider) => {
+            let presented = PresentedCertificate {
+                host: server.host.clone(),
+                port: server.port,
+                kind: CertificateKind::StandardRdpSecurity {
+                    certificate: certificate.to_vec(),
+                },
+            };
+            match decider.decide(presented).await {
+                TrustDecision::Accept => Ok(()),
+                TrustDecision::Refuse => Err(format!(
+                    "the host refused Standard RDP Security's certificate from {host}"
+                )),
+            }
+        }
         TrustPolicy::Chain => Err(format!(
             "chain validation cannot apply to Standard RDP Security's certificate from {host}: \
              use TrustPolicy::Tofu, or TrustPolicy::DangerAcceptAny in a lab"
@@ -224,20 +359,114 @@ pub(crate) fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
 
+#[derive(Debug)]
+pub(crate) enum TlsFailure {
+    Handshake(String),
+    Timeout,
+    RefusedByHost,
+}
+
+impl TlsFailure {
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            TlsFailure::Handshake(reason) => reason.clone(),
+            TlsFailure::Timeout => "timed out".to_string(),
+            TlsFailure::RefusedByHost => "the host refused the server's certificate".to_string(),
+        }
+    }
+}
+
+pub(crate) async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
+    trust: &TrustPolicy,
+    server: &ServerAddr,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+    stream: IO,
+    stage: Duration,
+) -> Result<TlsStream<IO>, TlsFailure> {
+    let (config, verdict) = verified_config(trust, &server.host, provider)
+        .map_err(|e| TlsFailure::Handshake(format!("building the TLS configuration: {e}")))?;
+    let decider = match (trust, verdict) {
+        (TrustPolicy::Decider(decider), Some(verdict)) => Some((decider.as_ref(), verdict)),
+        _ => None,
+    };
+    handshake_then_decide(config, decider, server, stream, stage).await
+}
+
+type VerdictSlot = Arc<OnceLock<ChainVerdict>>;
+
+async fn handshake_then_decide<IO: AsyncRead + AsyncWrite + Unpin>(
+    config: rustls::ClientConfig,
+    decider: Option<(&dyn TrustDecider, VerdictSlot)>,
+    server: &ServerAddr,
+    stream: IO,
+    stage: Duration,
+) -> Result<TlsStream<IO>, TlsFailure> {
+    let server_name = ServerName::try_from(server.host.clone()).map_err(|e| {
+        TlsFailure::Handshake(format!(
+            "invalid server name {:?} for SNI: {e}",
+            server.host
+        ))
+    })?;
+    let connector = TlsConnector::from(Arc::new(config));
+    let tls = match tokio::time::timeout(stage, connector.connect(server_name, stream)).await {
+        Ok(Ok(tls)) => tls,
+        Ok(Err(e)) => return Err(TlsFailure::Handshake(e.to_string())),
+        Err(_) => return Err(TlsFailure::Timeout),
+    };
+    let Some((decider, verdict)) = decider else {
+        return Ok(tls);
+    };
+    let chain = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .unwrap_or_default()
+        .iter()
+        .map(|certificate| certificate.as_ref().to_vec())
+        .collect();
+    let verdict = verdict.get().cloned().ok_or_else(|| {
+        TlsFailure::Handshake("the server's certificate was never verified".to_string())
+    })?;
+    let presented = PresentedCertificate {
+        host: server.host.clone(),
+        port: server.port,
+        kind: CertificateKind::Tls { chain, verdict },
+    };
+    match decider.decide(presented).await {
+        TrustDecision::Accept => Ok(tls),
+        TrustDecision::Refuse => Err(TlsFailure::RefusedByHost),
+    }
+}
+
+#[cfg(test)]
 pub(crate) fn client_config(
     trust: &TrustPolicy,
     host: &str,
     provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
+    Ok(verified_config(trust, host, provider)?.0)
+}
+
+fn verified_config(
+    trust: &TrustPolicy,
+    host: &str,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<(rustls::ClientConfig, Option<VerdictSlot>), rustls::Error> {
+    if let TrustPolicy::Decider(_) = trust {
+        let chain = rustls_platform_verifier::Verifier::new(provider.clone())?;
+        let (config, verdict) = decider_config(Arc::new(chain), provider)?;
+        return Ok((config, Some(verdict)));
+    }
     let provider = provider.clone();
     let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?;
     let config = match trust {
+        TrustPolicy::Decider(_) => unreachable!("handled above"),
         TrustPolicy::Chain => builder.with_platform_verifier()?.with_no_client_auth(),
         TrustPolicy::Tofu(store) => builder
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(TofuVerifier {
-                provider,
+                signatures: HandshakeSignatures(provider),
                 store: store.clone(),
                 host: host.to_string(),
             }))
@@ -247,7 +476,116 @@ pub(crate) fn client_config(
             .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
             .with_no_client_auth(),
     };
-    Ok(config)
+    Ok((config, None))
+}
+
+fn decider_config(
+    chain: Arc<dyn ServerCertVerifier>,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Result<(rustls::ClientConfig, VerdictSlot), rustls::Error> {
+    let verdict = VerdictSlot::default();
+    let config = rustls::ClientConfig::builder_with_provider(provider.clone())
+        .with_safe_default_protocol_versions()?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(DeciderVerifier {
+            chain,
+            signatures: HandshakeSignatures(provider.clone()),
+            verdict: verdict.clone(),
+        }))
+        .with_no_client_auth();
+    Ok((config, verdict))
+}
+
+#[derive(Debug)]
+struct DeciderVerifier {
+    chain: Arc<dyn ServerCertVerifier>,
+    signatures: HandshakeSignatures,
+    verdict: VerdictSlot,
+}
+
+#[derive(Debug)]
+struct HandshakeSignatures(Arc<rustls::crypto::CryptoProvider>);
+
+impl HandshakeSignatures {
+    fn tls12(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn tls13(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.0.signature_verification_algorithms,
+        )
+    }
+
+    fn schemes(&self) -> Vec<SignatureScheme> {
+        self.0.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+impl ServerCertVerifier for DeciderVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let verdict = match self.chain.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(_) => ChainVerdict::Trusted,
+            Err(e) => ChainVerdict::Refused {
+                reason: e.to_string(),
+            },
+        };
+        let _ = self.verdict.set(verdict);
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.tls12(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.schemes()
+    }
 }
 
 /// The TOFU `ServerCertVerifier`: compares the presented certificate's `subjectPublicKey`
@@ -256,7 +594,7 @@ pub(crate) fn client_config(
 /// of the pinned key.
 #[derive(Debug)]
 struct TofuVerifier {
-    provider: Arc<rustls::crypto::CryptoProvider>,
+    signatures: HandshakeSignatures,
     store: Arc<dyn PinStore>,
     /// The host as dialed — the pin-store key (kept verbatim rather than re-derived from the
     /// rustls `ServerName`, so the store key always matches what the caller wrote).
@@ -307,12 +645,7 @@ impl ServerCertVerifier for TofuVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.signatures.tls12(message, cert, dss)
     }
 
     fn verify_tls13_signature(
@@ -321,18 +654,11 @@ impl ServerCertVerifier for TofuVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(
-            message,
-            cert,
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.signatures.tls13(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        self.signatures.schemes()
     }
 }
 
@@ -340,21 +666,31 @@ impl ServerCertVerifier for TofuVerifier {
 mod tests {
     use super::*;
 
-    #[test]
-    fn standard_security_certificates_follow_the_trust_policy() {
-        use super::evaluate_standard_security_certificate as evaluate;
-        let chain = evaluate(&TrustPolicy::Chain, "h", b"cert").unwrap_err();
+    async fn evaluate(policy: &TrustPolicy, host: &str, certificate: &[u8]) -> Result<(), String> {
+        let server = ServerAddr::new(host, 3389);
+        super::evaluate_standard_security_certificate(policy, &server, certificate).await
+    }
+
+    #[tokio::test]
+    async fn standard_security_certificates_follow_the_trust_policy() {
+        let chain = evaluate(&TrustPolicy::Chain, "h", b"cert")
+            .await
+            .unwrap_err();
         assert!(chain.contains("h"), "{chain}");
         assert_eq!(
-            evaluate(&TrustPolicy::DangerAcceptAny, "h", b"cert"),
+            evaluate(&TrustPolicy::DangerAcceptAny, "h", b"cert").await,
             Ok(())
         );
 
         let store = Arc::new(MemoryPinStore::default());
         let tofu = TrustPolicy::Tofu(store.clone());
-        assert_eq!(evaluate(&tofu, "h", b"cert"), Ok(()), "first use pins");
-        assert_eq!(evaluate(&tofu, "h", b"cert"), Ok(()), "unchanged");
-        let changed = evaluate(&tofu, "h", b"other").unwrap_err();
+        assert_eq!(
+            evaluate(&tofu, "h", b"cert").await,
+            Ok(()),
+            "first use pins"
+        );
+        assert_eq!(evaluate(&tofu, "h", b"cert").await, Ok(()), "unchanged");
+        let changed = evaluate(&tofu, "h", b"other").await.unwrap_err();
         assert!(changed.contains(&pin_fingerprint(b"cert")), "{changed}");
         assert!(changed.contains(&pin_fingerprint(b"other")), "{changed}");
         assert_eq!(
@@ -362,6 +698,99 @@ mod tests {
             None,
             "a TLS pin for the host stays apart"
         );
+    }
+
+    #[derive(Debug, Default)]
+    struct Recorder(Mutex<Vec<PresentedCertificate>>);
+
+    impl TrustDecider for Recorder {
+        fn decide(&self, certificate: PresentedCertificate) -> DecisionFuture<'_> {
+            self.0.lock().unwrap().push(certificate);
+            Box::pin(std::future::ready(TrustDecision::Accept))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_certificate_the_verifier_trusts_reaches_the_decider_trusted() {
+        use rcgen::{
+            BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
+            KeyPair, KeyUsagePurpose,
+        };
+        let mut root = CertificateParams::new(Vec::<String>::new()).unwrap();
+        root.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        root.distinguished_name
+            .push(DnType::CommonName, "justrdp test root");
+        root.key_usages = vec![
+            KeyUsagePurpose::KeyCertSign,
+            KeyUsagePurpose::CrlSign,
+            KeyUsagePurpose::DigitalSignature,
+        ];
+        let root_key = KeyPair::generate().unwrap();
+        let root_der = root.self_signed(&root_key).unwrap().der().clone();
+        let issuer = Issuer::new(root, root_key);
+        let mut leaf = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
+        leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+        leaf.use_authority_key_identifier_extension = true;
+        let leaf_key = KeyPair::generate().unwrap();
+        let leaf_der = leaf.signed_by(&leaf_key, &issuer).unwrap().der().clone();
+        let server_config = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![leaf_der.clone()],
+                rustls::pki_types::PrivateKeyDer::Pkcs8(leaf_key.serialize_der().into()),
+            )
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+
+        for with_root in [true, false] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                let _ = acceptor.accept(sock).await;
+            });
+            let provider = default_crypto_provider();
+            let chain = if with_root {
+                rustls_platform_verifier::Verifier::new_with_extra_roots(
+                    [root_der.clone()],
+                    provider.clone(),
+                )
+            } else {
+                rustls_platform_verifier::Verifier::new(provider.clone())
+            }
+            .unwrap();
+            let (config, verdict) = decider_config(Arc::new(chain), &provider).unwrap();
+            let recorder = Recorder::default();
+            let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let server = ServerAddr::new("localhost", addr.port());
+            handshake_then_decide(
+                config,
+                Some((&recorder, verdict)),
+                &server,
+                stream,
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+
+            let seen = recorder.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            let CertificateKind::Tls { chain, verdict } = &seen[0].kind else {
+                panic!("a TLS certificate: {seen:?}");
+            };
+            assert_eq!(chain, &[leaf_der.as_ref().to_vec()]);
+            if with_root {
+                assert_eq!(verdict, &ChainVerdict::Trusted);
+            } else {
+                assert!(
+                    matches!(verdict, ChainVerdict::Refused { .. }),
+                    "{verdict:?}"
+                );
+            }
+        }
     }
 
     #[test]

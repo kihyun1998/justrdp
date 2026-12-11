@@ -242,7 +242,10 @@ point to compare it with.
 - **Workload.** The VM account `rdpbench` runs `run.ps1` at every logon: 5 s idle, then Notepad
   typing and 50 page-downs through a 2000-line file (office), then a maximized WinForms form
   repainting 12 ellipses every 16 ms for 30 s (heavy), then `shutdown /l /f`. The server ends
-  every session, so both clients see the same stream and need no input. The CPU windows are cut
+  every session, so both clients see the same stream and need no input. The test takes the suite
+  lock through `with_self_ending_vm_session`, which skips the teardown, since a tidying
+  connection would log on and start the workload again. A probe that never passes CredSSP
+  (#682) uses it too: it opens no session to tidy. The CPU windows are cut
   where the median per-second series shows the animation start (`parse.py`'s `HEAVY_FROM_S`).
 - **Both clients from the same WSL install**, alternating justrdp and FreeRDP, 10 s apart.
   `campaign.sh` runs the 20 timing sessions, then the 20 CPU sessions; timing and CPU are

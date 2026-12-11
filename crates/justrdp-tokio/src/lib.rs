@@ -30,7 +30,6 @@ use justrdp::{
     McsConnectResult, ResizeRequest, SessionError, SessionOutput, SessionStateMachine,
 };
 use justrdp_security::standard::{ClientRandom, StandardSecurity};
-use rustls::pki_types::ServerName;
 use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
 use sspi::generator::GeneratorState;
 use sspi::negotiate::NegotiateConfig;
@@ -38,7 +37,6 @@ use sspi::ntlm::NtlmConfig;
 use sspi::{AuthIdentity, Credentials as SspiCredentials, Secret, Username};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 // Re-exported so hosts cancel sessions without naming tokio-util themselves.
 pub use tokio_util::sync::CancellationToken;
@@ -59,8 +57,10 @@ pub use websocket::{FrameError, UpgradeError};
 pub mod fuzzing {
     pub use crate::websocket::{Control, FrameDecoder, FrameError, parse_upgrade_response};
 }
-use trust::client_config;
-pub use trust::{FilePinStore, MemoryPinStore, PinStore, TrustPolicy, pin_fingerprint};
+pub use trust::{
+    CertificateKind, ChainVerdict, DecisionFuture, FilePinStore, MemoryPinStore, PinStore,
+    PresentedCertificate, TrustDecider, TrustDecision, TrustPolicy, pin_fingerprint,
+};
 
 /// Timeout for the TCP dial.
 const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -386,10 +386,15 @@ pub enum ConnectFailure {
     /// surfaced as [`ConnectError::TlsHandshake`]).
     Protocol(ConnectError),
     /// The rustls TLS handshake itself failed (e.g. the peer did not speak TLS, or no certificate
-    /// was presented). Cert *parsing* failures arrive via [`ConnectFailure::Protocol`] instead.
+    /// was presented), or the trust policy refused the server's certificate. Cert *parsing*
+    /// failures arrive via [`ConnectFailure::Protocol`] instead.
     TlsHandshake {
         /// A human-readable description of the handshake failure.
         reason: String,
+        /// `true` when the handshake completed and the host's [`TrustDecider`] refused the
+        /// certificate ([`TrustPolicy::Decider`]); `false` for every other failure, a chain or
+        /// pin refusal included.
+        refused_by_host: bool,
     },
     /// A connect stage exceeded its timeout; carries the stage name.
     Timeout {
@@ -426,7 +431,9 @@ impl std::fmt::Display for ConnectFailure {
             ConnectFailure::Config(e) => write!(f, "refused before connecting: {e}"),
             ConnectFailure::Io(e) => write!(f, "i/o error: {e}"),
             ConnectFailure::Protocol(e) => write!(f, "protocol error: {e:?}"),
-            ConnectFailure::TlsHandshake { reason } => write!(f, "TLS handshake failed: {reason}"),
+            ConnectFailure::TlsHandshake { reason, .. } => {
+                write!(f, "TLS handshake failed: {reason}")
+            }
             ConnectFailure::Timeout { stage } => write!(f, "timed out during stage {stage}"),
             ConnectFailure::Nla { reason, .. } => write!(f, "NLA authentication failed: {reason}"),
         }
@@ -537,10 +544,10 @@ pub struct ConnectOptions {
     /// The rustls crypto provider of the server's TLS handshake: its key-exchange groups, cipher
     /// suites, signature schemes and randomness. The adapter takes it verbatim: it builds the
     /// handshake on it, offers its signature schemes, and does not filter or reorder its groups.
-    /// [`TrustPolicy::Tofu`] and [`TrustPolicy::Chain`] verify the server's handshake signature
-    /// with it; `Chain`'s certificate-chain validation is the platform verifier's, which on
-    /// Windows, Apple platforms and Android is the operating system's own and not this
-    /// provider's (ADR-0005); [`TrustPolicy::DangerAcceptAny`] verifies nothing. A provider that
+    /// [`TrustPolicy::Tofu`], [`TrustPolicy::Decider`] and [`TrustPolicy::Chain`] verify the
+    /// server's handshake signature with it; `Chain`'s certificate-chain validation is the
+    /// platform verifier's, which on Windows, Apple platforms and Android is the operating
+    /// system's own and not this provider's (ADR-0005); [`TrustPolicy::DangerAcceptAny`] verifies nothing. A provider that
     /// shares no group, cipher suite or signature scheme with the server, or that has none, fails
     /// the connect with [`ConnectFailure::TlsHandshake`] in the `tls-handshake` stage.
     ///
@@ -670,9 +677,10 @@ async fn connect_inner<W: ConnectWire>(
                 Action::ServerCertificate { certificate } => {
                     trust::evaluate_standard_security_certificate(
                         &options.trust,
-                        &server.host,
+                        &server,
                         &certificate,
                     )
+                    .await
                     .map_err(|reason| ConnectFailure::ServerCertificateRefused { reason })?;
                 }
                 Action::WriteBytes(bytes) => {
@@ -695,39 +703,24 @@ async fn connect_inner<W: ConnectWire>(
                     };
                     // The trust policy decides the verifier: Chain fails *here*, inside the
                     // handshake, when the cert is untrusted — nothing after it is reached.
-                    let tls_config =
-                        client_config(&options.trust, &server.host, &options.crypto_provider)
-                            .map_err(|e| ConnectFailure::TlsHandshake {
-                                reason: format!("building the TLS configuration: {e}"),
-                            })?;
-                    let connector = TlsConnector::from(Arc::new(tls_config));
-                    // SNI carries the host exactly as dialed: `ServerName` parses both DNS names
-                    // and IP literals, so a hostname reaches the server (and #36's validation)
-                    // instead of being flattened to whatever it resolved to.
-                    let server_name = ServerName::try_from(server.host.clone()).map_err(|e| {
-                        ConnectFailure::TlsHandshake {
-                            reason: format!("invalid server name {:?} for SNI: {e}", server.host),
-                        }
-                    })?;
                     tracing::debug!(?selected, "starting TLS handshake");
-                    let established = match tokio::time::timeout(
+                    let established = trust::tls_handshake(
+                        &options.trust,
+                        &server,
+                        &options.crypto_provider,
+                        stream,
                         timeouts.stage,
-                        connector.connect(server_name, stream),
                     )
                     .await
-                    {
-                        Ok(Ok(s)) => s,
-                        Ok(Err(e)) => {
-                            return Err(ConnectFailure::TlsHandshake {
-                                reason: e.to_string(),
-                            });
-                        }
-                        Err(_) => {
-                            return Err(ConnectFailure::Timeout {
-                                stage: "tls-handshake",
-                            });
-                        }
-                    };
+                    .map_err(|failure| match failure {
+                        trust::TlsFailure::Timeout => ConnectFailure::Timeout {
+                            stage: "tls-handshake",
+                        },
+                        failure => ConnectFailure::TlsHandshake {
+                            reason: failure.reason(),
+                            refused_by_host: matches!(failure, trust::TlsFailure::RefusedByHost),
+                        },
+                    })?;
                     let cert = peer_certificate(&established)?.clone();
                     tracing::debug!("tls handshake complete; extracting server public key");
                     queue.extend(sm.process(Event::TlsEstablished(cert.as_ref())));
@@ -1747,6 +1740,7 @@ fn peer_certificate<IO>(
         .and_then(|certs| certs.first())
         .ok_or_else(|| ConnectFailure::TlsHandshake {
             reason: "server presented no certificate".to_string(),
+            refused_by_host: false,
         })
 }
 
@@ -1955,10 +1949,11 @@ async fn read_ts_request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use tokio::net::TcpListener;
-    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tracing_test::traced_test;
+    use trust::client_config;
 
     use justrdp::ClientInfoConfig;
     use justrdp_pdu::nego::SecurityProtocol;
@@ -2520,7 +2515,7 @@ mod tests {
         .await
         .unwrap_err();
 
-        let ConnectFailure::TlsHandshake { reason } = &err else {
+        let ConnectFailure::TlsHandshake { reason, .. } = &err else {
             panic!("expected a TLS trust failure, got {err:?}");
         };
         // The error names the host and both SHA-256 fingerprints, so a host application can
@@ -2542,6 +2537,513 @@ mod tests {
         // And the pin is NOT silently overwritten — the stored key stays the old one.
         assert_eq!(store.lookup("127.0.0.1").unwrap(), Some(pinned.to_vec()));
     }
+
+    #[derive(Debug)]
+    struct RecordingDecider {
+        decision: TrustDecision,
+        wait: Option<Duration>,
+        seen: std::sync::Mutex<Vec<PresentedCertificate>>,
+    }
+
+    impl RecordingDecider {
+        fn new(decision: TrustDecision) -> Arc<Self> {
+            Arc::new(Self {
+                decision,
+                wait: None,
+                seen: std::sync::Mutex::new(Vec::new()),
+            })
+        }
+
+        fn seen(&self) -> Vec<PresentedCertificate> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    impl TrustDecider for RecordingDecider {
+        fn decide(&self, certificate: PresentedCertificate) -> DecisionFuture<'_> {
+            Box::pin(async move {
+                self.seen.lock().unwrap().push(certificate);
+                if let Some(wait) = self.wait {
+                    tokio::time::pause();
+                    tokio::time::sleep(wait).await;
+                    tokio::time::resume();
+                }
+                self.decision
+            })
+        }
+    }
+
+    fn decider_options(decider: Arc<RecordingDecider>) -> ConnectOptions {
+        ConnectOptions {
+            trust: TrustPolicy::Decider(decider),
+            ..ConnectOptions::default()
+        }
+    }
+
+    async fn mock_tls_server_first_read(
+        config: rustls::ServerConfig,
+        nego: [u8; 8],
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<usize>) {
+        let acceptor = TlsAcceptor::from(Arc::new(config));
+        let (read_tx, read_rx) = tokio::sync::oneshot::channel();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 64];
+            let _ = sock.read(&mut scratch).await.unwrap();
+            sock.write_all(&confirm_frame(nego)).await.unwrap();
+            let Ok(mut tls) = acceptor.accept(sock).await else {
+                return;
+            };
+            let mut buf = [0u8; 1];
+            let _ = read_tx.send(tls.read(&mut buf).await.unwrap_or(0));
+        });
+        (addr, read_rx)
+    }
+
+    const HYBRID_EX_CONFIRM: [u8; 8] = [0x02, 0x00, 0x08, 0x00, 0x08, 0x00, 0x00, 0x00];
+
+    #[tokio::test]
+    async fn a_host_that_accepts_a_self_signed_certificate_reaches_nla() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let cert_der = ck.cert.der().as_ref().to_vec();
+        let config = server_config(ck.cert.der().clone(), ck.signing_key.serialize_der());
+        let (addr, first_read) = mock_tls_server_first_read(config, HYBRID_EX_CONFIRM).await;
+        let decider = RecordingDecider::new(TrustDecision::Accept);
+
+        let mut stages = Vec::new();
+        let _ = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            decider_options(decider.clone()),
+        )
+        .await;
+
+        assert_eq!(
+            stages,
+            [
+                "tcp-connect",
+                "x224-negotiate",
+                "tls-handshake",
+                "nla-credssp"
+            ]
+        );
+        assert!(first_read.await.unwrap() > 0, "CredSSP wrote to the server");
+        let seen = decider.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].host, "127.0.0.1");
+        assert_eq!(seen[0].port, addr.port());
+        let CertificateKind::Tls { chain, verdict } = &seen[0].kind else {
+            panic!("a TLS certificate: {seen:?}");
+        };
+        assert_eq!(chain, &[cert_der]);
+        assert!(
+            matches!(verdict, ChainVerdict::Refused { reason } if !reason.is_empty()),
+            "{verdict:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_host_that_refuses_ends_the_connect_in_tls_handshake() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let config = server_config(ck.cert.der().clone(), ck.signing_key.serialize_der());
+        let (addr, first_read) = mock_tls_server_first_read(config, HYBRID_EX_CONFIRM).await;
+        let decider = RecordingDecider::new(TrustDecision::Refuse);
+
+        let mut stages = Vec::new();
+        let err = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            decider_options(decider.clone()),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+
+        let ConnectFailure::TlsHandshake {
+            reason,
+            refused_by_host: true,
+        } = &err
+        else {
+            panic!("a refusal by the host: {err:?}");
+        };
+        assert!(reason.contains("host refused"), "{reason}");
+        assert_eq!(stages.last().map(String::as_str), Some("tls-handshake"));
+        assert_eq!(decider.seen().len(), 1);
+        assert_eq!(first_read.await.unwrap(), 0, "nothing was written over TLS");
+
+        let chain = connect(
+            mock_tls_server(HYBRID_EX_CONFIRM).await,
+            test_config(),
+            test_credentials(),
+            |_| {},
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(
+                chain,
+                ConnectFailure::TlsHandshake {
+                    refused_by_host: false,
+                    ..
+                }
+            ),
+            "{chain:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_certificates_key_fails_before_the_host_is_asked() {
+        let presented = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let other = rcgen::KeyPair::generate().unwrap();
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let signing_key = provider
+            .key_provider
+            .load_private_key(PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                other.serialize_der(),
+            )))
+            .unwrap();
+        let certified =
+            rustls::sign::CertifiedKey::new(vec![presented.cert.der().clone()], signing_key);
+        assert!(certified.keys_match().is_err(), "the key is not the cert's");
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(Arc::new(
+                certified,
+            ))));
+        let (addr, _) = mock_tls_server_first_read(config, HYBRID_EX_CONFIRM).await;
+        let decider = RecordingDecider::new(TrustDecision::Accept);
+
+        let err = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |_| {},
+            decider_options(decider.clone()),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+
+        assert!(
+            matches!(
+                &err,
+                ConnectFailure::TlsHandshake {
+                    refused_by_host: false,
+                    ..
+                }
+            ),
+            "{err:?}"
+        );
+        assert_eq!(decider.seen(), [], "the host was not asked");
+    }
+
+    #[tokio::test]
+    async fn a_decider_slower_than_the_stage_timeout_does_not_time_the_stage_out() {
+        let addr = mock_tls_server(HYBRID_EX_CONFIRM).await;
+        let stage = ConnectTimeouts::default().stage;
+        let decider = Arc::new(RecordingDecider {
+            decision: TrustDecision::Accept,
+            wait: Some(stage * 10),
+            seen: std::sync::Mutex::new(Vec::new()),
+        });
+
+        let mut stages = Vec::new();
+        let result = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            decider_options(decider.clone()),
+        )
+        .await
+        .map(|_| ());
+
+        assert_eq!(decider.seen().len(), 1);
+        assert!(
+            !matches!(result, Err(ConnectFailure::Timeout { .. })),
+            "{result:?}"
+        );
+        assert_eq!(stages.last().map(String::as_str), Some("nla-credssp"));
+    }
+
+    #[tokio::test]
+    async fn a_host_that_accepts_after_the_server_dropped_fails_in_nla() {
+        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(server_config(
+            ck.cert.der().clone(),
+            ck.signing_key.serialize_der(),
+        )));
+        let dropped = Arc::new(tokio::sync::Notify::new());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notify = dropped.clone();
+        tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 64];
+            let _ = sock.read(&mut scratch).await.unwrap();
+            sock.write_all(&confirm_frame(HYBRID_EX_CONFIRM))
+                .await
+                .unwrap();
+            let tls = acceptor.accept(sock).await.unwrap();
+            drop(tls);
+            notify.notify_one();
+        });
+
+        #[derive(Debug)]
+        struct AfterDrop(Arc<tokio::sync::Notify>);
+        impl TrustDecider for AfterDrop {
+            fn decide(&self, _: PresentedCertificate) -> DecisionFuture<'_> {
+                Box::pin(async move {
+                    self.0.notified().await;
+                    TrustDecision::Accept
+                })
+            }
+        }
+
+        let mut stages = Vec::new();
+        let err = connect_with_options(
+            addr,
+            test_config(),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            ConnectOptions {
+                trust: TrustPolicy::Decider(Arc::new(AfterDrop(dropped))),
+                ..ConnectOptions::default()
+            },
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+
+        assert_eq!(stages.last().map(String::as_str), Some("nla-credssp"));
+        assert!(matches!(err, ConnectFailure::Io(_)), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_host_decides_standard_rdp_securitys_certificate() {
+        let (addr, _) = session_active_server(None).await;
+        let accept = RecordingDecider::new(TrustDecision::Accept);
+        let mut stages = Vec::new();
+        connect_with_options(
+            addr,
+            session_active_config(true),
+            test_credentials(),
+            |s| stages.push(s.to_string()),
+            decider_options(accept.clone()),
+        )
+        .await
+        .unwrap();
+        assert_eq!(stages.last().map(String::as_str), Some("session-active"));
+        let seen = accept.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            (seen[0].host.as_str(), seen[0].port),
+            ("127.0.0.1", addr.port())
+        );
+        assert_eq!(
+            seen[0].kind,
+            CertificateKind::StandardRdpSecurity {
+                certificate: session_active_certificate(),
+            }
+        );
+
+        let (addr, _) = session_active_server(None).await;
+        let refuse = RecordingDecider::new(TrustDecision::Refuse);
+        let err = connect_with_options(
+            addr,
+            session_active_config(true),
+            test_credentials(),
+            |_| {},
+            decider_options(refuse.clone()),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        let ConnectFailure::ServerCertificateRefused { reason } = &err else {
+            panic!("the certificate refused: {err:?}");
+        };
+        assert!(reason.contains("host refused"), "{reason}");
+        assert_eq!(refuse.seen().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_host_decides_the_gateways_certificate() {
+        let (target, _) = mock_credssp_server("test", "test", Duration::ZERO).await;
+        let gateway = relay_gateway().await;
+        let accept = RecordingDecider::new(TrustDecision::Accept);
+        let tunnel = open_gateway(
+            gateway,
+            gateway_config(target),
+            |_| {},
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::Decider(accept.clone()),
+                ..GatewayOptions::default()
+            },
+        )
+        .await;
+        assert!(tunnel.is_ok(), "{:?}", tunnel.map(|_| ()));
+        let seen = accept.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            (seen[0].host.as_str(), seen[0].port),
+            ("127.0.0.1", gateway.port())
+        );
+        assert!(
+            matches!(
+                &seen[0].kind,
+                CertificateKind::Tls {
+                    verdict: ChainVerdict::Refused { .. },
+                    chain,
+                } if chain.len() == 1
+            ),
+            "{seen:?}"
+        );
+
+        let gateway = relay_gateway().await;
+        let refuse = RecordingDecider::new(TrustDecision::Refuse);
+        let failure = open_gateway(
+            gateway,
+            gateway_config(target),
+            |_| {},
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::Decider(refuse.clone()),
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert_eq!(failure.stage, "gateway-tls-handshake");
+        assert!(
+            matches!(
+                &failure.kind,
+                GatewayFailureKind::Tls {
+                    refused_by_host: true,
+                    reason,
+                } if reason.contains("host refused")
+            ),
+            "{failure:?}"
+        );
+        assert_eq!(refuse.seen().len(), 1);
+
+        let chain = open_gateway(
+            relay_gateway().await,
+            gateway_config(target),
+            |_| {},
+            async |_: &str| false,
+            GatewayOptions::default(),
+        )
+        .await
+        .map(|_| ())
+        .unwrap_err();
+        assert!(
+            matches!(
+                chain.kind,
+                GatewayFailureKind::Tls {
+                    refused_by_host: false,
+                    ..
+                }
+            ),
+            "{chain:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389"]
+    async fn the_vm_drops_a_connection_left_idle_after_tls() {
+        vm::with_self_ending_vm_session(|vm| async move {
+            let mut tcp = TcpStream::connect(vm.addr()).await.unwrap();
+            let mut machine = ConnectStateMachine::new(test_config()).unwrap();
+            let mut queue: VecDeque<Action> = machine.start().into();
+            let mut buf = [0u8; 4096];
+            'x224: loop {
+                while let Some(action) = queue.pop_front() {
+                    match action {
+                        Action::Connect => queue.extend(machine.process(Event::Connected)),
+                        Action::WriteBytes(bytes) => tcp.write_all(&bytes).await.unwrap(),
+                        Action::StartTls { .. } => break 'x224,
+                        other => panic!("before TLS: {other:?}"),
+                    }
+                }
+                let n = tcp.read(&mut buf).await.unwrap();
+                assert!(n > 0, "the VM closed during X.224");
+                queue.extend(machine.process(Event::Received(&buf[..n])));
+            }
+            let host = vm.addr().ip().to_string();
+            let connector = TlsConnector::from(Arc::new(
+                client_config(
+                    &TrustPolicy::DangerAcceptAny,
+                    &host,
+                    &trust::default_crypto_provider(),
+                )
+                .unwrap(),
+            ));
+            let mut tls = connector
+                .connect(ServerName::try_from(host).unwrap(), tcp)
+                .await
+                .unwrap();
+            let bound = Duration::from_secs(600);
+            let started = tokio::time::Instant::now();
+            let read = tokio::time::timeout(bound, tls.read(&mut buf)).await;
+            let elapsed = started.elapsed();
+            eprintln!("after TLS, before CredSSP: {read:?} after {elapsed:?}");
+            let Ok(read) = read else {
+                panic!("the VM kept the connection past {bound:?}");
+            };
+            assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_host_that_accepts_after_the_vm_dropped_the_connection_fails_in_nla() {
+        #[derive(Debug)]
+        struct Late(Duration);
+        impl TrustDecider for Late {
+            fn decide(&self, _: PresentedCertificate) -> DecisionFuture<'_> {
+                Box::pin(async move {
+                    tokio::time::sleep(self.0).await;
+                    TrustDecision::Accept
+                })
+            }
+        }
+        let wait = std::env::var("JUSTRDP_TLS_IDLE_WAIT_SECS")
+            .map(|secs| Duration::from_secs(secs.parse().expect("whole seconds")))
+            .unwrap_or(VM_KEEPS_AN_IDLE_TLS_CONNECTION_FOR + Duration::from_secs(15));
+        with_vm_session(|vm| async move {
+            let mut stages = Vec::new();
+            let err = vm
+                .try_connect_with_options(
+                    test_config(),
+                    |s| stages.push(s.to_string()),
+                    ConnectOptions {
+                        trust: TrustPolicy::Decider(Arc::new(Late(wait))),
+                        ..ConnectOptions::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+                .unwrap_err();
+            eprintln!("stages: {stages:?}; failure: {err:?}");
+            assert_eq!(stages.last().map(String::as_str), Some("nla-credssp"));
+            assert!(matches!(err, ConnectFailure::Io(_)), "{err:?}");
+        })
+        .await;
+    }
+
+    const VM_KEEPS_AN_IDLE_TLS_CONNECTION_FOR: Duration = Duration::from_secs(90);
 
     #[test]
     fn server_addr_from_socket_addr_is_the_ip_literal() {
@@ -2736,7 +3238,7 @@ mod tests {
         )
         .await;
         assert!(
-            matches!(&result, Err(ConnectFailure::TlsHandshake { reason }) if reason.contains("no kx groups")),
+            matches!(&result, Err(ConnectFailure::TlsHandshake { reason, .. }) if reason.contains("no kx groups")),
             "{result:?}"
         );
         assert_eq!(stages.last().map(String::as_str), Some("tls-handshake"));
@@ -2809,7 +3311,7 @@ mod tests {
                 },
             )
             .await;
-            let Err(ConnectFailure::TlsHandshake { reason }) = &result else {
+            let Err(ConnectFailure::TlsHandshake { reason, .. }) = &result else {
                 panic!("{versions:?}: {result:?}");
             };
             assert!(reason.contains("BadSignature"), "{versions:?}: {reason}");
@@ -2841,7 +3343,7 @@ mod tests {
                 },
             )
             .await;
-            let Err(ConnectFailure::TlsHandshake { reason }) = &result else {
+            let Err(ConnectFailure::TlsHandshake { reason, .. }) = &result else {
                 panic!("{policy:?}: {result:?}");
             };
             assert!(
@@ -12924,6 +13426,15 @@ mod tests {
                     .await
             }
 
+            pub(super) async fn try_connect_with_options(
+                &self,
+                config: ConnectConfig,
+                on_stage: impl FnMut(&str),
+                options: ConnectOptions,
+            ) -> Result<ConnectOutcome, ConnectFailure> {
+                connect_with_options(self.addr(), config, credentials(), on_stage, options).await
+            }
+
             async fn try_connect_through(
                 &self,
                 addr: SocketAddr,
@@ -13417,9 +13928,6 @@ mod tests {
             }
         }
 
-        /// [`with_vm_session_on`] without the teardown, for a session the server signs out itself:
-        /// #556's `rdpbench` account runs its workload at logon and then logs off, so a tidying
-        /// connection would only start that workload again.
         pub(super) async fn with_self_ending_vm_session<F, Fut, T>(body: F) -> T
         where
             F: FnOnce(Vm) -> Fut,

@@ -20,12 +20,10 @@ use justrdp::gateway::{
     GatewayStateMachine, MAX_DATA_LEN, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN, STAGE_HANDSHAKE,
     STAGE_TUNNEL_AUTH, STAGE_TUNNEL_CREATE,
 };
-use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
-use tokio_rustls::TlsConnector;
 
-use crate::trust::client_config;
+use crate::trust::{TlsFailure, tls_handshake};
 use crate::websocket::{
     self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, UpgradeError,
 };
@@ -59,7 +57,8 @@ const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 #[derive(Debug, Clone)]
 pub struct GatewayOptions {
     /// The TCP dial timeout, and the timeout of each stage after it. The host's answer to a
-    /// consent message is under neither.
+    /// consent message, and a [`TrustPolicy::Decider`] answer on the gateway's certificate, are
+    /// under neither.
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
@@ -124,6 +123,11 @@ pub enum GatewayFailureKind {
     Tls {
         /// A description of the failure.
         reason: String,
+        /// `true` when the handshake completed and the host's
+        /// [`TrustDecider`](crate::TrustDecider) refused the gateway's certificate
+        /// ([`TrustPolicy::Decider`]); `false` for every other failure, a chain or pin refusal
+        /// included.
+        refused_by_host: bool,
     },
     /// The gateway did not answer the upgrade request with a WebSocket upgrade.
     Upgrade(UpgradeError),
@@ -153,7 +157,7 @@ impl std::fmt::Display for GatewayFailureKind {
             }
             GatewayFailureKind::Io(e) => write!(f, "i/o error: {e}"),
             GatewayFailureKind::Timeout => f.write_str("timed out"),
-            GatewayFailureKind::Tls { reason } => write!(f, "TLS handshake failed: {reason}"),
+            GatewayFailureKind::Tls { reason, .. } => write!(f, "TLS handshake failed: {reason}"),
             GatewayFailureKind::Upgrade(e) => write!(f, "{e}"),
             GatewayFailureKind::WebSocket(e) => write!(f, "{e}"),
             GatewayFailureKind::Protocol(kind) => write!(f, "{kind}"),
@@ -619,26 +623,24 @@ pub async fn open_gateway(
     .await?;
 
     on_stage(STAGE_TLS_HANDSHAKE);
-    let tls_failure = |reason: String| GatewayFailure {
+    let tls = tls_handshake(
+        &options.trust,
+        &gateway,
+        &options.crypto_provider,
+        tcp,
+        timeouts.stage,
+    )
+    .await
+    .map_err(|failure| GatewayFailure {
         stage: STAGE_TLS_HANDSHAKE,
-        kind: GatewayFailureKind::Tls { reason },
-    };
-    let tls_config = client_config(&options.trust, &gateway.host, &options.crypto_provider)
-        .map_err(|e| tls_failure(format!("building the TLS configuration: {e}")))?;
-    let server_name = ServerName::try_from(gateway.host.clone())
-        .map_err(|e| tls_failure(format!("invalid gateway name {:?}: {e}", gateway.host)))?;
-    let connector = TlsConnector::from(Arc::new(tls_config));
-    let tls = match tokio::time::timeout(timeouts.stage, connector.connect(server_name, tcp)).await
-    {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => return Err(tls_failure(e.to_string())),
-        Err(_) => {
-            return Err(GatewayFailure {
-                stage: STAGE_TLS_HANDSHAKE,
-                kind: GatewayFailureKind::Timeout,
-            });
-        }
-    };
+        kind: match failure {
+            TlsFailure::Timeout => GatewayFailureKind::Timeout,
+            failure => GatewayFailureKind::Tls {
+                reason: failure.reason(),
+                refused_by_host: matches!(failure, TlsFailure::RefusedByHost),
+            },
+        },
+    })?;
 
     let group = crate::tls_key_exchange_group(&tls);
     let mut stream = open_over(

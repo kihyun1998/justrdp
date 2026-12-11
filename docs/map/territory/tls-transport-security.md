@@ -12,7 +12,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 
 - [ADR-0005](../../adr/0005-tls-trust-policy.md) — chain validation against the OS
   trust store by default (`rustls-platform-verifier`), with TOFU and accept-any as
-  **explicit opt-ins**; the host chooses, the core never does.
+  **explicit opt-ins**; the host chooses, the core never does. Its 2026-12-11 amendment (#682)
+  adds a third opt-in, the host's own decider.
 - [ADR-0002](../../adr/0002-dependency-boundary.md) — `rustls` is a leaf,
   security-critical, non-RDP dependency used verbatim, and therefore lives in the
   adapter.
@@ -25,8 +26,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - **The trust decision is policy, so it lives in the adapter** — the sans-IO core
   emits `Action::StartTls` and receives `Event::TlsEstablished` with the extracted
   public key. It never sees a certificate chain.
-- Three policies, one of which is the default and two of which are opt-ins the host
-  must name: OS-store chain validation · TOFU pinning (a pin store) · accept-any.
+- Four policies, one of which is the default and three of which are opt-ins the host
+  must name: OS-store chain validation · TOFU pinning (a pin store) · the host's decider ·
+  accept-any.
   A pin mismatch reports a SHA-256 fingerprint, which is why `aws-lc-rs` is a direct
   dependency of the adapter.
 - **aws-lc-rs with `prefer-post-quantum` is the rustls provider** (ADR-0022, #677). The
@@ -36,7 +38,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   the server side negotiated: `X25519MLKEM768` against a server offering it, `X25519` against a
   classical one and against a TLS 1.2 one, since the hybrid groups are TLS 1.3 only. Without
   `prefer-post-quantum` the hybrid group is offered last and the loopback server takes `X25519`
-  (measured). `client_config` builds every config on the provider it is given, so no
+  (measured). `verified_config` builds every config on the provider it is given, so no
   process-default provider needs installing, and keeps rustls's default protocol versions, TLS 1.2
   and 1.3 (CredSSP/NLA over TLS 1.3 was verified against the real VM in slice-3). The adapter's
   direct `aws-lc-rs` dependency takes the features rustls's `aws_lc_rs` turns on (`aws-lc-sys`,
@@ -53,11 +55,38 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   certificate's key and nothing after the handshake checks the server again. Whatever the
   `TrustPolicy` accepts is the server. The machine does not parse the certificate on this path.
 
+- **`Decider` hands the decision to the host, after the handshake** (#682, ADR-0005's 2026-12-11
+  amendment). `DeciderVerifier` asks the platform verifier, `Chain`'s own, for its verdict on the
+  host as dialed and records it in a slot instead of failing the handshake, and verifies the
+  handshake signatures with the provider through `HandshakeSignatures`, the piece `TofuVerifier`
+  shares, since the host's decision means something only if the peer holds the leaf's key.
+  `tls_handshake`, the one place
+  both the target's and the gateway's handshake run, then hands the decider the chain from
+  `peer_certificates` and that verdict, outside `timeout(stage, …)`, before `Event::TlsEstablished`
+  reaches the core. Standard RDP Security asks the same decider from the `Action::ServerCertificate`
+  arm. The loopback tests prove each edge: an accept reaches `nla-credssp` and CredSSP writes; a
+  refusal ends in `tls-handshake` with `refused_by_host` and the server reads nothing over TLS,
+  while `Chain`'s refusal of the same certificate carries `false`; a server presenting a
+  certificate whose key it does not hold fails with `BadSignature` and the decider is not asked; a
+  decider sleeping ten stage timeouts on a paused clock does not time the stage out. The
+  `Trusted` verdict is proved at the verifier seam, the platform verifier given the test's root as
+  an extra root (`Verifier::new_with_extra_roots`, rustls-platform-verifier 0.7.1), so nothing is
+  installed on the machine.
+- **WS2019 gives a decider about 90 s** (#682). The VM resets (RST, `ConnectionReset`) a
+  connection that finished TLS under `HYBRID_EX` and sent nothing after it at 90.08 s and 89.88 s
+  (two runs, 2026-12-11, `the_vm_drops_a_connection_left_idle_after_tls`). A host that accepts
+  after that takes the connect into `nla-credssp`, where the first CredSSP exchange meets the
+  reset and the connect ends as `ConnectFailure::Io` (`ConnectionReset`), measured with a decider
+  waiting 105 s (`a_host_that_accepts_after_the_vm_dropped_the_connection_fails_in_nla`); the
+  loopback test `a_host_that_accepts_after_the_server_dropped_fails_in_nla` fixes the same ending
+  without the VM. The library does not shorten or extend that window: a host showing a dialog
+  has about a minute and a half on this server before its accept can only fail. Other server
+  versions are unmeasured.
 - **The host supplies the provider** (ADR-0022 Decision 2, #678): `ConnectOptions::crypto_provider`
   and `GatewayOptions::crypto_provider`, both defaulting to the aws-lc-rs provider above. The
   adapter takes it verbatim: the `ClientConfig` is built on it, and every `TrustPolicy` offers its
-  signature schemes. `Tofu` verifies the server's handshake signature with it, and so does `Chain`
-  through `rustls-platform-verifier`, which builds its verifier from the builder's provider.
+  signature schemes. `Tofu` and `Decider` verify the server's handshake signature with it, and so
+  does `Chain` through `rustls-platform-verifier`, which builds its verifier from the builder's provider.
   `Chain`'s certificate-chain validation, though, is the operating system's on Windows, Apple
   platforms and Android, not the provider's; only rustls-platform-verifier 0.7.1's backend for
   platforms without a native verifier (`verification/others.rs`, Linux among them) validates the
@@ -75,7 +104,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - **A connection through an RD Gateway has two handshakes and two policies** (#613, ADR-0005's
   2026-11-16 amendment): `GatewayOptions::trust` and `GatewayOptions::crypto_provider` for the
   gateway's handshake, `ConnectOptions::trust` and `ConnectOptions::crypto_provider` for the
-  target's, inside the tunnel. `client_config` builds both. Each reports the key-exchange group
+  target's, inside the tunnel. `tls_handshake` runs both. Each reports the key-exchange group
   its own handshake negotiated (#679): `GatewayStream::tls_key_exchange_group` the gateway's,
   `ConnectOutcome::tls_key_exchange_group` the target's, which is `None` under Standard RDP
   Security. Against the WS2019 VM the target's is `secp384r1`, on TLS 1.2 with
@@ -100,7 +129,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 ## Code
 
 - `justrdp-tokio/src/trust.rs` — `TrustPolicy`, `FilePinStore`, `MemoryPinStore`,
-  `pin_fingerprint`, `client_config`
+  `pin_fingerprint`, `verified_config` (the config each policy asks for; `client_config` is its
+  test-only wrapper), `TrustDecider` and what it is handed, `tls_handshake` (the
+  handshake of the target and of the gateway, and the decider after it), `DeciderVerifier`
 - `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`
 - `justrdp-tokio/src/lib.rs` — `Transport`, the `Action::StartTls` arm, `peer_certificate`,
   `tls_server_public_key` (the key for a host running `run_credssp` itself; it verifies nothing),

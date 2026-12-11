@@ -44,3 +44,36 @@ upgrade request, so the PAA cookie is never sent to it.
 
 What it did not cover: pin-store keys. `Tofu` keys a pin by host name, so one store shared by
 both policies holds one pin for a name the gateway and a target share.
+
+## Amendment (2026-12-11, #682): the host may decide, as long as a person takes
+
+- Kind: **judgement**. The maintainer chose the shape at #682's triage (2026-12-09); the maintainer
+  reopens it.
+
+A desktop host that shows its user the target's certificate could not do it through any policy:
+`Chain` refuses what the user would accept, `Tofu` pins without asking, and each decides inside
+rustls' synchronous verifier, which cannot wait for a person. `TrustPolicy::Decider` holds the
+host's `TrustDecider`, whose decision is a boxed future. The handshake records `Chain`'s verdict for
+the host as dialed without failing on it, still verifies the server's signatures with the leaf's
+key, and once it completes the decider is handed the host and port as dialed, the chain the server
+presented (DER, leaf first) and that verdict. Nothing is sent over TLS before it answers, so
+credentials still never reach a peer the host has not accepted. Under Standard RDP Security the
+same decider gets the server's certificate, marked as such, with no verdict.
+
+Why a policy variant, over a connect that pauses with the certificate or the host driving the core
+itself (`Action::StartTls`, then `run_credssp`): `TrustPolicy` is the type of both
+`ConnectOptions::trust` and `GatewayOptions::trust`, so one variant reaches `connect`,
+`connect_over_gateway`, the gateway's own handshake and Standard RDP Security alike, and the stage
+timeouts, stage reporting and the gateway and Standard RDP Security paths stay in `connect` instead
+of being rewritten by every host that wants to ask. The decider's time is under no stage timeout
+and the library sets no timer on it; a host cancels by dropping the connect future.
+
+A refusal is `ConnectFailure::TlsHandshake` with `refused_by_host` set (`GatewayFailureKind::Tls`
+for the gateway, in `gateway-tls-handshake`), and `ServerCertificateRefused` under Standard RDP
+Security, so a host tells its own refusal from a chain or pin refusal. The interactive experience
+stays the host's, as Consequences says: what to show, how to word it, and where an accepted
+certificate is remembered.
+
+What it did not cover: the decider is not told which hop a certificate belongs to, so a host that
+judges the gateway and the target differently gives each its own decider; revocation (#425); and
+what `Tofu` pins.
