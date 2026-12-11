@@ -36,7 +36,10 @@ growing a third of its size.
 - **A session may run over the plain socket** (#599): under Standard RDP Security `connect` returns
   `SessionStream::Tcp`, and the session runners take any `AsyncRead + AsyncWrite`. `TrustPolicy`
   applies to the certificate the server sent: `Chain` refuses it, `Tofu` pins its bytes under a key of
-  its own, `DangerAcceptAny` passes.
+  its own, `Decider` asks the host's `TrustDecider` (#682), `DangerAcceptAny` passes. `Chain` refuses
+  because no CA chain stands behind a proprietary certificate and Standard RDP Security
+  authenticates nothing by itself; `Tofu`'s pin is keyed `standard-rdp-security:<host>`, so it
+  stays apart from the host's TLS pin, and a mismatch reports both SHA-256 fingerprints.
 
 - **A connect may run inside an RD Gateway tunnel** (#613): `connect_inner` is generic over the
   wire it dials (`ConnectWire`), a `TcpStream` or a `GatewayStream`. `connect_over_gateway` hands
@@ -56,9 +59,10 @@ growing a third of its size.
   time, and would not match what `ConnectTimeouts` promises. Writes in those stages are not
   bounded. The TLS handshake and each gateway-opening stage are bounded as a whole, their writes
   included. No bound covers the whole connect; a host that wants one wraps the `connect` future. Opening an
-  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. One wait
-  is under no timeout: the host's answer to a gateway's consent message
-  ([RD Gateway](rd-gateway.md)).
+  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. Two waits
+  are under no timeout: the host's answer to a gateway's consent message
+  ([RD Gateway](rd-gateway.md)), and a `TrustDecider`'s decision on a certificate
+  ([TLS transport security](tls-transport-security.md), #682).
 - **Three entry points, increasing in capability**: `connect`,
   `connect_with_timeouts`, `connect_with_options`; `open_gateway` and `connect_over_gateway`
   for a server behind an RD Gateway; `run_credssp` for a host that needs only

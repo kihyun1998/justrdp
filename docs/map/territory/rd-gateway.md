@@ -187,7 +187,11 @@ already holds. See `## Known holes / open` for the rest.
   `GatewayOptions::trust` is applied to the gateway's certificate, `ConnectOptions::trust` to
   the target's inside the tunnel; `GatewayOptions::crypto_provider` and
   `ConnectOptions::crypto_provider` split the same way (#678). A TOFU pin store keys by host
-  name, so a host that pins both gives each its own store when the two names could collide.
+  name, so a host that pins both gives each its own store when the two names could collide. A
+  `TrustDecider` is not told which hop it is judging (#682): a host that judges the two
+  differently gives each policy its own decider. While the target's decider decides, nothing
+  reads the tunnel, so the gateway's keep-alives and pings go unanswered as during a consent
+  answer; how long a gateway waits then is not measured.
 - **Replies go out while the stream is read.** A keep-alive or a WebSocket ping is answered from
   `poll_read`, ahead of the bytes it returns, and flushed, since a TLS stream can hold a write
   until the next one. The answer to the gateway's close goes out the same way, with the read
@@ -446,7 +450,7 @@ presents neither.
 
 ## Blast radius
 
-- [TLS transport security & server trust](tls-transport-security.md) — `client_config` and
+- [TLS transport security & server trust](tls-transport-security.md) — `tls_handshake` and
   `TrustPolicy` now serve two handshakes, the gateway's and the target's.
 - [Adapter drive loop](adapter-drive-loop.md) — `connect_inner` is generic over the wire it
   dials, and `SessionStream` has two variants for a session inside a tunnel.
