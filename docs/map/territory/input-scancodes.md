@@ -133,10 +133,3 @@ advisory by the maintainer's call, made when no justrdp stimulus had produced a 
   hosts the initial Caps/Num/Scroll sync silently reports "no toggles set" and the
   server's modifier state starts out disagreeing with the host's. The doc-comment
   says a X11/evdev reader can replace it; nothing tracks that as work.
-- **A mouse event's `wheel_units` reach the wire without a wheel flag** (#688, check-it finding
-  15, left unfixed by the maintainer): `mouse_wire_flags` ORs them into `pointerFlags` whatever
-  the flags say, against the field's doc ("Ignored unless a wheel flag is set"), and
-  `decode_fastpath_input` reads those bits back as flags. So `fastpath_input_round_trips`
-  generates `wheel_units` of 0 without a wheel flag, a 9-bit rotation with one, and sync toggles
-  within the five `eventFlags` bits: the domain on which encode and decode are each other's
-  inverse.

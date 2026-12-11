@@ -192,6 +192,9 @@ impl InputEvent {
     /// The on-wire `pointerFlags` of a mouse event: caller flags plus the wheel rotation
     /// folded into the low 9 bits (magnitude truncated to a byte, sign bit separate).
     fn mouse_wire_flags(flags: u16, wheel_units: i16) -> u16 {
+        if flags & (PTRFLAGS_WHEEL | PTRFLAGS_HWHEEL) == 0 {
+            return flags;
+        }
         let negative = if wheel_units < 0 {
             PTRFLAGS_WHEEL_NEGATIVE
         } else {
@@ -684,6 +687,26 @@ mod tests {
         }]);
         // eventCode 3 << 5 | 0x06.
         assert_eq!(pdu, vec![0x04, 0x03, 0x66]);
+    }
+
+    #[test]
+    fn wheel_units_without_a_wheel_flag_stay_off_the_wire() {
+        let pdu = encode_fastpath_input(&[InputEvent::Mouse {
+            flags: PTRFLAGS_MOVE,
+            wheel_units: 5,
+            x: 10,
+            y: 20,
+        }]);
+        assert_eq!(u16::from_le_bytes([pdu[3], pdu[4]]), PTRFLAGS_MOVE);
+        assert_eq!(
+            decode_fastpath_input(&pdu).unwrap(),
+            [InputEvent::Mouse {
+                flags: PTRFLAGS_MOVE,
+                wheel_units: 0,
+                x: 10,
+                y: 20,
+            }]
+        );
     }
 
     #[test]
