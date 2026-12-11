@@ -436,7 +436,6 @@ impl Drdynvc {
         frames
     }
 
-    /// Every processor's [`DvcProcessor::take_ended_frames`], in order.
     pub(crate) fn take_ended_frames(&mut self) -> Vec<u32> {
         let mut ended = Vec::new();
         for processor in &mut self.processors {
@@ -445,7 +444,6 @@ impl Drdynvc {
         ended
     }
 
-    /// The drdynvc PDUs acknowledging `frame_id` on the binding its frame came on.
     pub(crate) fn acknowledge_frame(
         &mut self,
         frame_id: u32,
