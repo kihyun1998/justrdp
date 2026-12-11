@@ -26,6 +26,9 @@ acknowledge frames. It is server→client only, and it is reachable only if
 - [ADR-0015](../../adr/0015-host-chosen-egfx-capabilities.md) — the host picks which honoured
   versions and which cache are advertised (`EgfxConfig`); the core derives each version's flags
   and refuses a version it cannot honour (#273).
+- [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) — who acknowledges frames is a host
+  policy flag (`EgfxConfig::frame_acknowledgement`, #683); `queueDepth` stays an implementation
+  flag, the core's, and stays `QUEUE_DEPTH_UNAVAILABLE`.
 - [ADR-0019](../../adr/0019-avc-decode-behind-a-host-supplied-decoder.md) — H.264 is decoded
   behind a host-supplied decoder, never owned; until that seam exists (#21) AVC is never
   advertised, which is why 10.1 is not offered (#296).
@@ -105,6 +108,43 @@ acknowledge frames. It is server→client only, and it is reachable only if
 - **Frame acknowledgement is flow control, not bookkeeping.** A server that
   advertises frame-ack expects it; not sending it stalls the stream rather than
   producing an error.
+- **A host can take acknowledgement over (`EgfxFrameAcknowledgement::Host`, #683).** An
+  `EndFrame` then sends nothing: the frame waits, with the frames decoded when it ended, until
+  `SessionStateMachine::acknowledge_frame` writes its Frame Acknowledge, on the binding the frame
+  came on: one processor serves every binding of the channel name, so each waiting frame keeps
+  the channel its message arrived on (`DvcProcessor::arriving_on`). The session names the frame
+  in `SessionOutput::GraphicsFrameEnded`, after the `Frame` updates of the flush or release that
+  blits its pixels and never at the `EndFrame` itself. `flush_frames` does not blit while a frame
+  is open, so a frame that ends while the next one opens in the same message has its pixels held
+  until a later flush or release. Announced at its `EndFrame`, it could be acknowledged before the
+  host had it. A channel close or a 3.3.5.19 reset drops the waiting frames, because the IDs belong
+  to that channel's life. Deactivation–Reactivation keeps them: fast-path graphics pause across it,
+  but the dynamic channel and this processor keep running.
+  - **`totalFramesDecoded` is the count when the frame ended, not when the host acknowledges.**
+    2.2.2.13 says only *"the number of frames that have been decoded by the client since the
+    connection was initiated"*, not at which moment, so this rule was measured, not read. **WS2019
+    .136, 2026-12-09:** acknowledging 11 withheld frames with the count at acknowledgement (11 for
+    every ID) made the server reset the TCP connection (`WSAECONNRESET`, 10054) within a second,
+    in 2 of 2 runs (withheld 10 s and 40 s). With each frame's own count, the server resumed in 2 of
+    2 runs (296 and 39 frames ended in the next 15 s). The automatic acknowledgement sends the count
+    at the `EndFrame`, which is the same value, so it never met this.
+  - **The server stops at 11 unacknowledged frames.** Measured on WS2019 .136 (1280x800, Start
+    clicked every second, so a quiet stream is the server waiting, not an idle desktop) by `withheld_frame_acknowledgements_stop_the_server_on_the_real_vm`: 11
+    in 6 of 6 runs, 2026-12-09 to 2026-12-11, then no frame and no pixels in the next 10 s. The 11
+    include frame 1, which the server sends before `CreateSurface`. Its frame IDs are not
+    contiguous (`1 2 4 7 8 9 10 11 12 13 15` in one run), so a host counts frames, not IDs.
+    `MAX_PENDING_FRAMES` (65 536) is an allocation cap (#86), not a window: past it the
+    `EndFrame` ends the session with a typed error, which a server stopping at 11 never reaches.
+  - **`queueDepth` stays `QUEUE_DEPTH_UNAVAILABLE`.** 2.2.2.13 defines it as *"the number of
+    unprocessed bytes buffered at the client"*. The core holds no graphics message once it has
+    processed it, and a host's presentation queue holds pixels, not those bytes, so there is no
+    true number to send.
+  - **`SUSPEND_FRAME_ACKNOWLEDGEMENT` is not used.** By 3.2.5.13 the server then *"MUST clear the
+    Unacknowledged Frames"* and *"MUST NOT wait or block on unacknowledged frames"*: it frees the
+    server from the flow control that a slow host is taking over to keep.
+  - `run_session` and `run_session_with_input` cannot acknowledge; with `Host` set their server
+    stops at the window above. `run_session_with_commands` turns the notice into
+    `SessionEvent::GraphicsFrameEnded` and takes `SessionCommand::AcknowledgeFrame`.
 - **The cache belongs to the connection, not the share** — it survives
   Deactivation–Reactivation, which is stated in the session code and matters here.
 - **The EGFX channel is a DVC**, so its framing is the dynamic-channel layer's
@@ -312,7 +352,8 @@ acknowledge frames. It is server→client only, and it is reachable only if
   `dirty`, `frame_paint`), `MAX_SURFACE_DIM`, `MAX_TOTAL_SURFACE_BYTES`, `note_budget`,
   `Failure`, `can_reset`, `reset_channel`, `caps_advertise`, `small_cache`, `cache_budget`,
   `max_cache_slot`, `cache_slot_out_of_range`, `MAX_CACHE_SLOTS`, `SMALL_CACHE_SLOTS`,
-  `EgfxConfig`, `EgfxCacheMode`, `EgfxConfigError`, `HONOURED_VERSIONS`, `ladder`, `capset`
+  `EgfxConfig`, `EgfxCacheMode`, `EgfxConfigError`, `HONOURED_VERSIONS`, `ladder`, `capset`,
+  `EgfxFrameAcknowledgement`, `FrameAcknowledgeError`, `MAX_PENDING_FRAMES`, `PendingFrame`
 - `justrdp-pdu/src/egfx.rs` — `EgfxPdu`, `Rect16`, `Point16`, `decode_all`,
   `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`
 - `justrdp-codecs/src/zgfx.rs` — `Zgfx`, `ZgfxError`, `History`, `BitReader`,
@@ -323,7 +364,7 @@ acknowledge frames. It is server→client only, and it is reachable only if
 - `justrdp-codecs/src/capture.rs` — `progressive_capture_dir`, `progressive_payload`
   (the real-server corpus harness; ungated since #172, when it was moved off the
   bootstrap wrapper's feature flag — a flag that no longer exists after #189)
-- Spec sections cited inline: `[MS-RDPEGFX]` 2.2.2.6, 2.2.2.7, 2.2.2.8, 2.2.2.14, 2.2.3, 3.3.1.4, 3.3.5.18
+- Spec sections cited inline: `[MS-RDPEGFX]` 2.2.2.6, 2.2.2.7, 2.2.2.8, 2.2.2.13, 2.2.2.14, 2.2.3, 3.2.5.13, 3.3.1.4, 3.3.5.18, 3.3.5.19
 
 ## Reference behaviour
 
@@ -378,7 +419,10 @@ sample byte-identically, so agreeing with it is not agreeing with either of them
   the on/off switch for this whole territory.
 - [Capability exchange & activation](capability-exchange-activation.md) — surface
   commands and frame-ack are capability-gated.
-- [Adapter drive loop](adapter-drive-loop.md) — the runners release a frame left open.
+- [Adapter drive loop](adapter-drive-loop.md) — the runners release a frame left open, and with
+  host acknowledgement that release is also what announces a frame that ended beside an open one.
+- [Session loop & PDU dispatch](session-loop-dispatch.md) — `SessionOutput::GraphicsFrameEnded` and
+  `SessionStateMachine::acknowledge_frame` carry host acknowledgement to and from the host.
 
 ## Known holes / open
 

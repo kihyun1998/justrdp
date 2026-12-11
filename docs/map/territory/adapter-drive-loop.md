@@ -108,6 +108,12 @@ growing a third of its size.
   `run_session_with_input_releases_an_unended_frame` and its `run_session_with_commands` twin, on
   tokio's paused clock over a loopback TLS server, and
   `the_release_deadline_follows_the_frame_open_now` for the restart.
+- **With host acknowledgement the release also announces frames** (#683). A frame that ends in
+  the same read that opens the next one keeps its pixels, and so its `GraphicsFrameEnded`, until
+  a later flush or this release, so on such a server the host's acknowledgements wait on
+  `OPEN_FRAME_RELEASE` ([Graphics Pipeline](egfx-graphics-pipeline.md)). Only
+  `run_session_with_commands` can answer them; the other two runners log each and let the server
+  stop.
 - **Tokio's paused clock does not wait for a loopback socket.** It jumps to the next timer
   whenever the runtime has nothing ready, and a byte written on loopback is not always readable
   by then (presumably because readiness reaches the runtime through IOCP on this Windows host; not

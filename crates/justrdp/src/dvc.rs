@@ -8,7 +8,7 @@
 //! events (ADR-0018). Both only ever see complete messages. The session machine feeds the
 //! manager SVC payloads and wraps whatever it wants sent; this module never sees MCS framing.
 
-use crate::egfx::GraphicsProcessor;
+use crate::egfx::{FrameAcknowledgeError, GraphicsProcessor};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::displaycontrol::{self, DisplayControlPdu};
@@ -49,6 +49,9 @@ pub trait DvcProcessor {
     /// Called when the server created the channel (after the accepting Create Response is
     /// queued). Returned outputs are processed like [`Self::process`]'s.
     fn start(&mut self, channel_id: u32) -> Vec<ProcessorOutput>;
+    /// The channel the next [`Self::process`] message came on, for a processor bound to several
+    /// that answers a message later.
+    fn arriving_on(&mut self, _channel_id: u32) {}
     /// One complete (reassembled) channel message.
     fn process(&mut self, message: &[u8]) -> Result<Vec<ProcessorOutput>, DecodeError>;
     /// Start a session call: what this call may still paint, in decoded bytes. A processor that
@@ -86,6 +89,18 @@ pub trait DvcProcessor {
     /// processor that budgets per frame starts a fresh budget.
     fn release_frames(&mut self, _framebuffer: &mut Framebuffer) -> Vec<FrameUpdate> {
         Vec::new()
+    }
+    /// The IDs of ended frames awaiting the host's acknowledgement whose pixels a
+    /// [`Self::flush_frames`] or [`Self::release_frames`] has handed over since the last call,
+    /// oldest first.
+    fn take_ended_frames(&mut self) -> Vec<u32> {
+        Vec::new()
+    }
+    /// The channel the ended frame `frame_id` came on and the message acknowledging it, which
+    /// then no longer awaits the host's acknowledgement; `None` when no ended frame with that ID
+    /// awaits it.
+    fn acknowledge_frame(&mut self, _frame_id: u32) -> Option<(u32, Vec<u8>)> {
+        None
     }
     /// The channel closed (server Close PDU); drop per-channel state.
     fn close(&mut self);
@@ -421,6 +436,27 @@ impl Drdynvc {
         frames
     }
 
+    /// Every processor's [`DvcProcessor::take_ended_frames`], in order.
+    pub(crate) fn take_ended_frames(&mut self) -> Vec<u32> {
+        let mut ended = Vec::new();
+        for processor in &mut self.processors {
+            ended.extend(processor.take_ended_frames());
+        }
+        ended
+    }
+
+    /// The drdynvc PDUs acknowledging `frame_id` on the binding its frame came on.
+    pub(crate) fn acknowledge_frame(
+        &mut self,
+        frame_id: u32,
+    ) -> Result<Vec<Vec<u8>>, FrameAcknowledgeError> {
+        self.processors
+            .iter_mut()
+            .find_map(|processor| processor.acknowledge_frame(frame_id))
+            .map(|(channel_id, message)| dvc::encode_data(channel_id, &message))
+            .ok_or(FrameAcknowledgeError::NotPending { frame_id })
+    }
+
     /// Consume one MCS-delivered SVC payload on the drdynvc channel.
     pub(crate) fn on_svc_payload(&mut self, payload: &[u8]) -> Result<Vec<DvcEvent>, DvcError> {
         match self.svc.push(payload)? {
@@ -659,6 +695,7 @@ impl Drdynvc {
         let index = processor;
         let processor = &mut self.processors[index];
         let channel = processor.channel_name();
+        processor.arriving_on(channel_id);
         let outputs = processor
             .process(&message)
             .map_err(|error| DvcError::Processor { channel, error })?;

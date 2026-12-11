@@ -25,7 +25,8 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `Reactivated` · `DisplayControlReady` ·
   `ShutdownDenied` · `SaveSessionInfo` · `KeyboardIndicators` · `PlaySound` · `ChannelData` ·
   `ChannelMessageDropped` · `DynamicChannelOpened` · `DynamicChannelData` ·
-  `DynamicChannelClosed` (the live list is `SessionOutput` in `session.rs`). Anything the
+  `DynamicChannelClosed` · `GraphicsFrameEnded` (the live list is `SessionOutput` in
+  `session.rs`). Anything the
   host cannot learn from one of these, it cannot learn at all
   — which is the argument #228 turned on: a `pduType2` that falls into the catch-all
   (**skipped, cursor unread** — the arm never decoded anything, whatever its comment said

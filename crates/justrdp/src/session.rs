@@ -266,6 +266,16 @@ pub enum SessionOutput {
         /// The channel.
         channel: DynamicChannelHandle,
     },
+    /// A Graphics Pipeline frame ended, and the host acknowledges frames
+    /// ([`crate::EgfxFrameAcknowledgement::Host`]). The [`Self::Frame`]s carrying its pixels
+    /// precede it. The server counts it as unacknowledged until
+    /// [`SessionStateMachine::acknowledge_frame`] sends its Frame Acknowledge
+    /// (`[MS-RDPEGFX]` 2.2.2.13); if the Graphics Pipeline channel closes or resets first, the
+    /// frame is dropped and its acknowledgement refused.
+    GraphicsFrameEnded {
+        /// The frame's ID, as its `EndFrame` carried it.
+        frame_id: u32,
+    },
 }
 
 /// Record one Save Session Info at its arrival, for whichever leg received it.
@@ -2117,6 +2127,7 @@ impl SessionStateMachine {
         for update in self.drdynvc.flush_frames(&mut self.framebuffer) {
             outputs.push(SessionOutput::Frame(update));
         }
+        self.push_ended_frames(outputs);
         Ok(())
     }
 
@@ -2154,7 +2165,31 @@ impl SessionStateMachine {
         }
         let mut frames = self.orders.release_held();
         frames.extend(self.drdynvc.release_frames(&mut self.framebuffer));
-        frames.into_iter().map(SessionOutput::Frame).collect()
+        let mut outputs: Vec<SessionOutput> =
+            frames.into_iter().map(SessionOutput::Frame).collect();
+        self.push_ended_frames(&mut outputs);
+        outputs
+    }
+
+    fn push_ended_frames(&mut self, outputs: &mut Vec<SessionOutput>) {
+        for frame_id in self.drdynvc.take_ended_frames() {
+            outputs.push(SessionOutput::GraphicsFrameEnded { frame_id });
+        }
+    }
+
+    /// Acknowledge the Graphics Pipeline frame `frame_id` that a
+    /// [`SessionOutput::GraphicsFrameEnded`] named, once the host has presented it: the returned
+    /// frames carry its Frame Acknowledge (`[MS-RDPEGFX]` 2.2.2.13), with `queueDepth`
+    /// `QUEUE_DEPTH_UNAVAILABLE` and the frames decoded when it ended as `totalFramesDecoded`. Frames
+    /// may be acknowledged in any order. While the server has suspended virtual channel traffic
+    /// the frames are held instead, returned empty here, and surface as
+    /// [`SessionOutput::WriteBytes`] when it resumes. A refusal writes nothing.
+    pub fn acknowledge_frame(
+        &mut self,
+        frame_id: u32,
+    ) -> Result<Vec<Vec<u8>>, crate::FrameAcknowledgeError> {
+        let pdus = self.drdynvc.acknowledge_frame(frame_id)?;
+        Ok(self.drdynvc_frames(&pdus))
     }
 
     /// Ask the server to end this session — the Shutdown Request PDU (`[MS-RDPBCGR]` 2.2.2.1).
@@ -6169,21 +6204,17 @@ mod tests {
 
     /// One EGFX PDU on dynamic channel `channel_id`, uncompressed-segment wrapped.
     fn server_egfx(channel_id: u32, cmd_id: u16, body: &[u8]) -> Vec<Vec<u8>> {
-        let mut pdu = Vec::new();
-        pdu.extend_from_slice(&cmd_id.to_le_bytes());
-        pdu.extend_from_slice(&0u16.to_le_bytes());
-        pdu.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
-        pdu.extend_from_slice(body);
-        dvc::encode_data(channel_id, &justrdp_pdu::egfx::wrap_uncompressed(&pdu))
-            .iter()
-            .flat_map(|data| server_dvc_frames(data))
-            .collect()
+        graphics_message(channel_id, &[(cmd_id, body.to_vec())])
     }
 
     /// A fresh machine with the drdynvc capabilities exchanged and dynamic channel `channel_id`
     /// created as `name`.
     fn with_open_dvc(channel_id: u8, name: &str) -> SessionStateMachine {
-        let mut sm = SessionStateMachine::new(config(), Vec::new())
+        open_dvc(config(), channel_id, name)
+    }
+
+    fn open_dvc(config: SessionConfig, channel_id: u8, name: &str) -> SessionStateMachine {
+        let mut sm = SessionStateMachine::new(config, Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         for frame in server_dvc_frames(&[0x50, 0x00, 0x01, 0x00])
             .into_iter()
@@ -6351,6 +6382,7 @@ mod tests {
         let egfx = crate::EgfxConfig {
             versions: Some(vec![justrdp_pdu::egfx::CAPVERSION_10]),
             cache: crate::EgfxCacheMode::Small,
+            ..crate::EgfxConfig::default()
         };
         let mut sm =
             SessionStateMachine::new(SessionConfig { egfx, ..config() }, Vec::new()).unwrap();
@@ -6574,20 +6606,7 @@ mod tests {
         use crate::orders::tests::{GREEN, opaque_rect};
         use justrdp_pdu::egfx;
         let mut sm = with_open_dvc(8, egfx::CHANNEL_NAME);
-        let create_surface = [1u16.to_le_bytes(), 16u16.to_le_bytes(), 8u16.to_le_bytes()]
-            .concat()
-            .into_iter()
-            .chain([egfx::PIXEL_FORMAT_XRGB_8888])
-            .collect::<Vec<u8>>();
-        let map = [&1u16.to_le_bytes()[..], &[0; 2], &[0; 4], &[0; 4]].concat();
-        for (cmd, body) in [
-            (egfx::CMDID_CREATE_SURFACE, create_surface),
-            (egfx::CMDID_MAP_SURFACE_TO_OUTPUT, map),
-        ] {
-            for frame in server_egfx(8, cmd, &body) {
-                sm.process_bytes(&frame).unwrap();
-            }
-        }
+        map_surface_1(&mut sm);
         // 24 frames, each filling the whole surface in blue `i`: 24 desktops in one message.
         let header = |cmd: u16, body: &[u8]| {
             [
@@ -6659,20 +6678,7 @@ mod tests {
         use crate::orders::tests::{GREEN, opaque_rect};
         use justrdp_pdu::egfx;
         let mut sm = with_open_dvc(8, egfx::CHANNEL_NAME);
-        let create_surface = [1u16.to_le_bytes(), 16u16.to_le_bytes(), 8u16.to_le_bytes()]
-            .concat()
-            .into_iter()
-            .chain([egfx::PIXEL_FORMAT_XRGB_8888])
-            .collect::<Vec<u8>>();
-        let map = [&1u16.to_le_bytes()[..], &[0; 2], &[0; 4], &[0; 4]].concat();
-        for (cmd, body) in [
-            (egfx::CMDID_CREATE_SURFACE, create_surface),
-            (egfx::CMDID_MAP_SURFACE_TO_OUTPUT, map),
-        ] {
-            for frame in server_egfx(8, cmd, &body) {
-                sm.process_bytes(&frame).unwrap();
-            }
-        }
+        map_surface_1(&mut sm);
         // 16 unbracketed whole-surface fills: two calls' budgets, the message ending on a fill.
         let fill = [
             &egfx::CMDID_SOLID_FILL.to_le_bytes()[..],
@@ -6799,6 +6805,210 @@ mod tests {
             sm.release_open_frames(),
             [],
             "nothing during a Deactivation"
+        );
+    }
+
+    #[test]
+    fn a_host_acknowledgement_goes_out_on_the_binding_its_frame_came_on() {
+        let mut sm = host_acknowledging_graphics();
+        feed_all(
+            &mut sm,
+            server_dvc_create(9, justrdp_pdu::egfx::CHANNEL_NAME),
+        );
+        let acked_on = |frames: &[Vec<u8>], frame_id: u32| {
+            let ack = justrdp_pdu::egfx::encode_frame_acknowledge(frame_id, frame_id);
+            [8u8, 9].map(|channel| {
+                frames.iter().any(|frame| {
+                    frame
+                        .windows(2 + ack.len())
+                        .any(|w| w[..2] == [0x30, channel] && w[2..] == ack[..])
+                })
+            })
+        };
+        feed_all(&mut sm, graphics_message(8, &red_frame(1)));
+        feed_all(&mut sm, graphics_message(9, &red_frame(2)));
+        assert_eq!(
+            acked_on(&sm.acknowledge_frame(1).unwrap(), 1),
+            [true, false]
+        );
+        assert_eq!(
+            acked_on(&sm.acknowledge_frame(2).unwrap(), 2),
+            [false, true]
+        );
+    }
+
+    fn host_acknowledging_graphics() -> SessionStateMachine {
+        let egfx = crate::EgfxConfig {
+            frame_acknowledgement: crate::EgfxFrameAcknowledgement::Host,
+            ..crate::EgfxConfig::default()
+        };
+        graphics_machine(SessionConfig { egfx, ..config() })
+    }
+
+    fn graphics_machine(config: SessionConfig) -> SessionStateMachine {
+        let mut sm = open_dvc(config, 8, justrdp_pdu::egfx::CHANNEL_NAME);
+        map_surface_1(&mut sm);
+        sm
+    }
+
+    fn map_surface_1(sm: &mut SessionStateMachine) {
+        use justrdp_pdu::egfx;
+        let create_surface = [1u16.to_le_bytes(), 16u16.to_le_bytes(), 8u16.to_le_bytes()]
+            .concat()
+            .into_iter()
+            .chain([egfx::PIXEL_FORMAT_XRGB_8888])
+            .collect::<Vec<u8>>();
+        let map = [&1u16.to_le_bytes()[..], &[0; 2], &[0; 4], &[0; 4]].concat();
+        for (cmd, body) in [
+            (egfx::CMDID_CREATE_SURFACE, create_surface),
+            (egfx::CMDID_MAP_SURFACE_TO_OUTPUT, map),
+        ] {
+            for frame in server_egfx(8, cmd, &body) {
+                sm.process_bytes(&frame).unwrap();
+            }
+        }
+    }
+
+    fn graphics_message(channel_id: u32, pdus: &[(u16, Vec<u8>)]) -> Vec<Vec<u8>> {
+        let mut blob = Vec::new();
+        for (cmd_id, body) in pdus {
+            blob.extend_from_slice(&cmd_id.to_le_bytes());
+            blob.extend_from_slice(&0u16.to_le_bytes());
+            blob.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+            blob.extend_from_slice(body);
+        }
+        server_dvc_data(channel_id, &justrdp_pdu::egfx::wrap_uncompressed(&blob))
+    }
+
+    fn red_frame(frame_id: u32) -> Vec<(u16, Vec<u8>)> {
+        use justrdp_pdu::egfx;
+        vec![
+            (
+                egfx::CMDID_START_FRAME,
+                [0u32.to_le_bytes(), frame_id.to_le_bytes()].concat(),
+            ),
+            (egfx::CMDID_SOLID_FILL, solid_fill_surface_1()),
+            (egfx::CMDID_END_FRAME, frame_id.to_le_bytes().to_vec()),
+        ]
+    }
+
+    const RED_SQUARE: FrameUpdate = FrameUpdate {
+        x: 0,
+        y: 0,
+        width: 4,
+        height: 4,
+    };
+
+    #[test]
+    fn a_host_acknowledged_frame_ends_after_its_updates_and_is_acknowledged_once() {
+        let mut sm = host_acknowledging_graphics();
+        let outputs = feed_all(&mut sm, graphics_message(8, &red_frame(7)));
+        assert_eq!(
+            outputs,
+            [
+                SessionOutput::Frame(RED_SQUARE),
+                SessionOutput::GraphicsFrameEnded { frame_id: 7 }
+            ],
+            "no Frame Acknowledge is written"
+        );
+        let written = sm
+            .acknowledge_frame(7)
+            .expect("frame 7 awaits its acknowledgement");
+        let [frame] = written.as_slice() else {
+            panic!("one frame, got {written:02X?}");
+        };
+        let ack = justrdp_pdu::egfx::encode_frame_acknowledge(7, 1);
+        let mut on_channel_8 = vec![0x30, 8];
+        on_channel_8.extend_from_slice(&ack);
+        assert!(
+            frame.ends_with(&on_channel_8),
+            "a Frame Acknowledge for frame 7 on channel 8, got {frame:02X?}"
+        );
+        assert_eq!(
+            sm.acknowledge_frame(7),
+            Err(crate::FrameAcknowledgeError::NotPending { frame_id: 7 })
+        );
+        assert_eq!(
+            sm.acknowledge_frame(9),
+            Err(crate::FrameAcknowledgeError::NotPending { frame_id: 9 })
+        );
+    }
+
+    #[test]
+    fn by_default_the_end_frame_writes_the_acknowledgement() {
+        let mut sm = graphics_machine(config());
+        let outputs = feed_all(&mut sm, graphics_message(8, &red_frame(7)));
+        let ack = justrdp_pdu::egfx::encode_frame_acknowledge(7, 1);
+        assert!(
+            matches!(
+                outputs.as_slice(),
+                [SessionOutput::WriteBytes(bytes), SessionOutput::Frame(RED_SQUARE)]
+                    if bytes.ends_with(&ack)
+            ),
+            "got {outputs:02X?}"
+        );
+        assert_eq!(
+            sm.acknowledge_frame(7),
+            Err(crate::FrameAcknowledgeError::NotPending { frame_id: 7 })
+        );
+    }
+
+    #[test]
+    fn frames_ending_in_one_payload_end_in_order_after_its_updates() {
+        let mut sm = host_acknowledging_graphics();
+        let mut pdus = red_frame(1);
+        pdus.extend(red_frame(2));
+        let outputs = feed_all(&mut sm, graphics_message(8, &pdus));
+        assert_eq!(
+            outputs,
+            [
+                SessionOutput::Frame(RED_SQUARE),
+                SessionOutput::Frame(RED_SQUARE),
+                SessionOutput::GraphicsFrameEnded { frame_id: 1 },
+                SessionOutput::GraphicsFrameEnded { frame_id: 2 },
+            ],
+            "each frame's fill, then each frame's end"
+        );
+    }
+
+    #[test]
+    fn a_release_ends_the_frame_whose_pixels_it_hands_over() {
+        let mut sm = host_acknowledging_graphics();
+        let mut pdus = red_frame(1);
+        pdus.extend(red_frame(2).into_iter().take(2));
+        assert_eq!(
+            feed_all(&mut sm, graphics_message(8, &pdus)),
+            [],
+            "frame 2 holds frame 1's pixels"
+        );
+        assert_eq!(
+            sm.release_open_frames(),
+            [
+                SessionOutput::Frame(RED_SQUARE),
+                SessionOutput::Frame(RED_SQUARE),
+                SessionOutput::GraphicsFrameEnded { frame_id: 1 },
+            ],
+            "both fills, then frame 1's end; frame 2 stays open"
+        );
+    }
+
+    #[test]
+    fn a_channel_close_drops_pending_frames_and_a_deactivation_keeps_them() {
+        let mut sm = host_acknowledging_graphics();
+        feed_all(&mut sm, graphics_message(8, &red_frame(1)));
+        feed_all(&mut sm, server_dvc_frames(&[0x40, 8]));
+        assert_eq!(
+            sm.acknowledge_frame(1),
+            Err(crate::FrameAcknowledgeError::NotPending { frame_id: 1 })
+        );
+
+        let mut sm = host_acknowledging_graphics();
+        feed_all(&mut sm, graphics_message(8, &red_frame(2)));
+        deactivate_all(&mut sm);
+        assert!(
+            sm.acknowledge_frame(2)
+                .is_ok_and(|frames| frames.len() == 1),
+            "frame 2 is still acknowledged"
         );
     }
 
