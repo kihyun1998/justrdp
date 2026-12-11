@@ -553,3 +553,204 @@ mod output_control {
         }
     }
 }
+
+mod server_session {
+    use ironrdp_pdu::bitmap::Compression;
+    use ironrdp_pdu::fast_path::{FastPathHeader, FastPathUpdate, FastPathUpdatePdu};
+    use ironrdp_pdu::pointer::PointerUpdateData;
+    use ironrdp_pdu::rdp::headers::{ShareControlHeader, ShareControlPdu, ShareDataPdu};
+    use ironrdp_pdu::{ReadCursor, decode as ironrdp_decode, decode_cursor, encode_vec};
+    use justrdp_pdu::{errinfo, fastpath, pointer, share, update};
+
+    const SOURCE: u16 = 1002;
+    const SHARE_ID: u32 = 0x0001_03EA;
+
+    fn iron_share(frame: &[u8]) -> ShareControlHeader {
+        let header: ShareControlHeader = ironrdp_decode(frame).expect("ironrdp decodes it");
+        assert_eq!((header.pdu_source, header.share_id), (SOURCE, SHARE_ID));
+        header
+    }
+
+    fn iron_share_data(frame: &[u8]) -> ShareDataPdu {
+        match iron_share(frame).share_control_pdu {
+            ShareControlPdu::Data(data) => data.share_data_pdu,
+            other => panic!("expected a Share Data PDU, got {other:?}"),
+        }
+    }
+
+    fn iron_fast_path(frame: &[u8]) -> FastPathUpdate<'_> {
+        let mut cur = ReadCursor::new(frame);
+        let header: FastPathHeader = decode_cursor(&mut cur).expect("ironrdp decodes the header");
+        assert_eq!(header.data_length, cur.len());
+        let pdu: FastPathUpdatePdu<'_> =
+            decode_cursor(&mut cur).expect("ironrdp decodes the update");
+        assert!(cur.is_empty());
+        FastPathUpdate::decode_with_code(pdu.data, pdu.update_code)
+            .expect("ironrdp decodes the body")
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_shutdown_denied() {
+        let frame = share::encode_share_data(
+            SOURCE,
+            SHARE_ID,
+            share::STREAM_LOW,
+            share::PDU_TYPE2_SHUTDOWN_DENIED,
+            &[],
+        );
+        assert!(matches!(
+            iron_share_data(&frame),
+            ShareDataPdu::ShutdownDenied
+        ));
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_set_error_info() {
+        let (logoff_by_user, idle_timeout, no_license) = (0x0000_000C, 0x0000_0003, 0x0000_0102);
+        for code in [logoff_by_user, idle_timeout, no_license] {
+            let body = errinfo::encode_set_error_info(errinfo::ErrorInfo::from_u32(code));
+            let frame = share::encode_share_data(
+                SOURCE,
+                SHARE_ID,
+                share::STREAM_LOW,
+                share::PDU_TYPE2_SET_ERROR_INFO,
+                &body,
+            );
+            match iron_share_data(&frame) {
+                // ironrdp keeps its code-to-u32 mapping private; its encoder writes the code back.
+                ShareDataPdu::ServerSetErrorInfo(pdu) => {
+                    assert_eq!(encode_vec(&pdu).unwrap(), code.to_le_bytes())
+                }
+                other => panic!("expected Set Error Info, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_deactivate_all() {
+        let frame = share::encode_deactivate_all(SOURCE, SHARE_ID);
+        assert!(matches!(
+            iron_share(&frame).share_control_pdu,
+            ShareControlPdu::ServerDeactivateAll(_)
+        ));
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_fast_path_bitmap_update() {
+        let compressed = update::BitmapData {
+            left: 64,
+            top: 0,
+            right: 127,
+            bottom: 63,
+            width: 64,
+            height: 64,
+            bits_per_pixel: 32,
+            compressed: true,
+            data: vec![0x5A; 37],
+        };
+        let plain = update::BitmapData {
+            left: 0,
+            top: 64,
+            right: 3,
+            bottom: 65,
+            width: 4,
+            height: 2,
+            bits_per_pixel: 16,
+            compressed: false,
+            data: vec![0xC3; 16],
+        };
+        let rectangles = vec![compressed.clone(), plain.clone()];
+        for header in [true, false] {
+            let body = update::BitmapUpdate {
+                rectangles: rectangles.clone(),
+            }
+            .encode(header)
+            .unwrap();
+            let frame = fastpath::encode_pdu(&[(
+                fastpath::FP_UPDATE_BITMAP,
+                fastpath::FP_FRAGMENT_SINGLE,
+                &body,
+            )]);
+            let FastPathUpdate::Bitmap(bitmap) = iron_fast_path(&frame) else {
+                panic!("expected a bitmap update");
+            };
+            let [c, u] = &bitmap.rectangles[..] else {
+                panic!("expected two rectangles, got {}", bitmap.rectangles.len());
+            };
+            let r = &c.rectangle;
+            assert_eq!((r.left, r.top, r.right, r.bottom), (64, 0, 127, 63));
+            assert_eq!((c.width, c.height, c.bits_per_pixel), (64, 64, 32));
+            if header {
+                assert_eq!(c.compression_flags, Compression::BITMAP_COMPRESSION);
+                let cd = c.compressed_data_header.as_ref().expect("a TS_CD_HEADER");
+                assert_eq!(
+                    (cd.main_body_size, cd.scan_width, cd.uncompressed_size),
+                    (37, 64, 64 * 64 * 4)
+                );
+            } else {
+                assert_eq!(
+                    c.compression_flags,
+                    Compression::BITMAP_COMPRESSION | Compression::NO_BITMAP_COMPRESSION_HDR
+                );
+                assert_eq!(c.compressed_data_header, None);
+            }
+            assert_eq!(c.bitmap_data, &compressed.data[..]);
+            let r = &u.rectangle;
+            assert_eq!((r.left, r.top, r.right, r.bottom), (0, 64, 3, 65));
+            assert_eq!((u.width, u.height, u.bits_per_pixel), (4, 2, 16));
+            assert_eq!(u.compression_flags, Compression::empty());
+            assert_eq!(u.compressed_data_header, None);
+            assert_eq!(u.bitmap_data, &plain.data[..]);
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_fast_path_pointer_updates() {
+        let hidden = fastpath::encode_pdu(&[(
+            fastpath::FP_UPDATE_PTR_NULL,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &[],
+        )]);
+        assert!(matches!(
+            iron_fast_path(&hidden),
+            FastPathUpdate::Pointer(PointerUpdateData::SetHidden)
+        ));
+        let default = fastpath::encode_pdu(&[(
+            fastpath::FP_UPDATE_PTR_DEFAULT,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &[],
+        )]);
+        assert!(matches!(
+            iron_fast_path(&default),
+            FastPathUpdate::Pointer(PointerUpdateData::SetDefault)
+        ));
+
+        let (xor_scan_line, padded_and_scan_line) = (2 * 4, 2);
+        let color = pointer::ColorPointerAttribute {
+            cache_index: 3,
+            hot_spot: (1, 0),
+            width: 2,
+            height: 2,
+            xor_mask: (0..2 * xor_scan_line).collect(),
+            and_mask: [[0x80, 0], [0x40, 0]].concat(),
+        };
+        assert_eq!(color.and_mask.len(), 2 * padded_and_scan_line);
+        let body = pointer::encode_pointer_attribute(32, &color).unwrap();
+        let new = fastpath::encode_pdu(&[(
+            fastpath::FP_UPDATE_NEW_POINTER,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &body,
+        )]);
+        let FastPathUpdate::Pointer(PointerUpdateData::New(attribute)) = iron_fast_path(&new)
+        else {
+            panic!("expected a new pointer");
+        };
+        assert_eq!(attribute.xor_bpp, 32);
+        let shape = attribute.color_pointer;
+        assert_eq!(shape.cache_index, 3);
+        assert_eq!((shape.hot_spot.x, shape.hot_spot.y), (1, 0));
+        assert_eq!((shape.width, shape.height), (2, 2));
+        assert_eq!(shape.xor_mask, &color.xor_mask[..]);
+        assert_eq!(shape.and_mask, &color.and_mask[..]);
+    }
+}

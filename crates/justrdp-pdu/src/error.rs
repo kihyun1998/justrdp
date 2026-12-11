@@ -65,6 +65,14 @@ pub enum EncodeError {
         /// The lower bound of its range.
         base: u16,
     },
+    /// `field` holds a value the wire format refuses, which the decoder of that PDU would refuse
+    /// too.
+    InvalidField {
+        /// The field whose value is refused.
+        field: &'static str,
+        /// Why it is refused.
+        reason: &'static str,
+    },
     /// [`crate::tsgu::Packet::Other`] was given a `packetType` that module decodes into its own
     /// variant.
     ParsedType {
@@ -85,6 +93,7 @@ impl core::fmt::Display for EncodeError {
             EncodeError::BelowBase { field, value, base } => {
                 write!(f, "{field} is {value}, below its base {base}")
             }
+            EncodeError::InvalidField { field, reason } => write!(f, "invalid {field}: {reason}"),
             EncodeError::ParsedType { packet_type } => write!(
                 f,
                 "packet type {packet_type:#x} has its own variant and cannot be sent as Other"
@@ -94,3 +103,11 @@ impl core::fmt::Display for EncodeError {
 }
 
 impl core::error::Error for EncodeError {}
+
+pub(crate) fn u16_length(field: &'static str, len: usize) -> Result<u16, EncodeError> {
+    u16::try_from(len).map_err(|_| EncodeError::TooLong {
+        field,
+        len,
+        max: usize::from(u16::MAX),
+    })
+}

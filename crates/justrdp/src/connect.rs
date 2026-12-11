@@ -2948,15 +2948,26 @@ pub(crate) mod tests {
     /// The share ID the synthetic Demand Active assigns.
     const SHARE_ID: u32 = 0x0001_03EA;
 
-    /// Wrap a server-side I/O channel payload as a complete inbound frame, with ironrdp's
-    /// Send Data Indication encoder (their encoder, our decoder).
     fn server_io_frame(user_data: &[u8]) -> Vec<u8> {
-        iron_encode_vec(&IronX224(iron_mcs::SendDataIndication {
-            initiator_id: 1002,
-            channel_id: 1003,
-            user_data: std::borrow::Cow::Borrowed(user_data),
-        }))
-        .unwrap()
+        frame_mcs(&justrdp_pdu::mcs::encode_send_data_indication(1002, 1003, user_data).unwrap())
+    }
+
+    #[test]
+    fn server_io_frame_writes_ironrdps_send_data_indication_bytes() {
+        for len in [0usize, 1, 0x7F, 0x80, 0x1234, 0x7FFF] {
+            let user_data: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let theirs = iron_encode_vec(&IronX224(iron_mcs::SendDataIndication {
+                initiator_id: 1002,
+                channel_id: 1003,
+                user_data: std::borrow::Cow::Borrowed(&user_data),
+            }))
+            .unwrap();
+            assert_eq!(
+                server_io_frame(&user_data),
+                theirs,
+                "{len} bytes of user data"
+            );
+        }
     }
 
     /// Security header + preamble + body, as the server frames licensing messages.

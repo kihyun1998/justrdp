@@ -320,7 +320,8 @@ pub fn encode_send_data_request(
 }
 
 /// Encode a Send Data Indication: `user_data` from `initiator_id` on `channel_id`, the
-/// server-to-client channel data a relay host writes to the client it serves (ADR-0021).
+/// server-to-client channel data a relay host or a host's test server writes to its client
+/// (ADR-0021).
 ///
 /// # Errors
 ///

@@ -62,7 +62,7 @@ crate is pulled in — neither decides the mapping itself.
 - `justrdp/src/input.rs` — `Scancode`, `scancode_from_windows_vk`,
   `scancode_from_macos_keycode`, `scancode_from_linux_evdev`, `pause_sequence`
 - `justrdp-pdu/src/input.rs` — `InputEvent`, `encode_fastpath_input`,
-  `encode_slowpath_input_body`, `KeyboardIndicators`, `SYNC_*`
+  `encode_slowpath_input_body`, `KeyboardIndicators`, `SYNC_*`, `decode_fastpath_input` (#688)
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SET_KEYBOARD_INDICATORS`
 - `justrdp/src/session.rs` — `SessionOutput::KeyboardIndicators`
 - `justrdp-tokio/src/lib.rs` — `keyboard_toggle_flags` (two `cfg` variants),

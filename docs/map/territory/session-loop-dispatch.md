@@ -291,14 +291,17 @@ one of its outputs. Neither says what the loop dispatches or in what order.
 - `justrdp-pdu/src/surface_commands.rs` — `decode_all`, `SurfaceCommand`, `SurfaceBits`,
   `BitmapDataEx`, `FrameMarker` (#150)
 - `justrdp-pdu/src/share.rs`, `justrdp-pdu/src/update.rs` — `ShareDataHeader`,
-  `BitmapUpdate`, `BitmapData`, `PaletteUpdate`
-- `justrdp-pdu/src/errinfo.rs` — `ErrorInfo`, `decode_set_error_info`
+  `BitmapUpdate`, `BitmapData`, `PaletteUpdate`; `BitmapUpdate::encode` for a host's test
+  server (#688)
+- `justrdp-pdu/src/errinfo.rs` — `ErrorInfo`, `decode_set_error_info`, `encode_set_error_info` (#688)
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SHUTDOWN_REQUEST`, `PDU_TYPE2_SHUTDOWN_DENIED`,
-  `PDU_TYPE2_SAVE_SESSION_INFO`, `PDU_TYPE2_SET_KEYBOARD_INDICATORS`, `PDU_TYPE2_PLAY_SOUND`
+  `PDU_TYPE2_SAVE_SESSION_INFO`, `PDU_TYPE2_SET_KEYBOARD_INDICATORS`, `PDU_TYPE2_PLAY_SOUND`; a
+  host's test server reads a client's Shutdown Request, which has no body, with
+  `ShareControlHeader::decode` and `ShareDataHeader::decode` (#688)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
 - `justrdp-pdu/src/sound.rs` — `PlaySound` (#354)
 - `justrdp-pdu/src/output_control.rs` — `InclusiveRect`, `encode_refresh_rect`,
-  `encode_suppress_output` (#438)
+  `encode_suppress_output` (#438), `decode_refresh_rect` (#688)
 - `justrdp/src/session.rs` — `request_refresh_rect`, `request_suppress_output`,
   `request_resume_output`, `OutputControlError` (#438)
 

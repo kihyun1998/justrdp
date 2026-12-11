@@ -1,11 +1,13 @@
 //! Pointer update PDUs (MS-RDPBCGR 2.2.9.1.1.4 slow-path `TS_POINTER_PDU` and the fast-path
 //! pointer `updateCode`s) — the five cursor messages a server sends: System (hidden/default),
-//! Position, Color (24-bpp shape), New (variable-bpp shape) and Cached (cache index). Decode
-//! only: these flow server → client. Shape decoding to RGBA lives in `justrdp-codecs`; this
-//! module only separates the wire fields.
+//! Position, Color (24-bpp shape), New (variable-bpp shape) and Cached (cache index). These flow
+//! server → client: the client decodes all five, and a host's test server encodes the New pointer
+//! ([`encode_pointer_attribute`]); the hidden and default pointers have no body. Shape decoding to
+//! RGBA lives in `justrdp-codecs`; this module only separates the wire fields.
 
-use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `messageType`: system pointer (hidden or default).
 pub const PTRMSGTYPE_SYSTEM: u16 = 0x0001;
@@ -48,17 +50,21 @@ pub struct ColorPointerAttribute {
     pub and_mask: Vec<u8>,
 }
 
+fn dimension_refusal(width: u16, height: u16) -> Option<(&'static str, &'static str)> {
+    (width > MAX_POINTER_DIMENSION || height > MAX_POINTER_DIMENSION).then_some((
+        "TS_COLORPOINTERATTRIBUTE",
+        "pointer dimensions exceed the 96-pixel cap",
+    ))
+}
+
 impl ColorPointerAttribute {
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
         let cache_index = cur.read_u16_le()?;
         let hot_spot = (cur.read_u16_le()?, cur.read_u16_le()?);
         let width = cur.read_u16_le()?;
         let height = cur.read_u16_le()?;
-        if width > MAX_POINTER_DIMENSION || height > MAX_POINTER_DIMENSION {
-            return Err(DecodeError::InvalidField {
-                field: "TS_COLORPOINTERATTRIBUTE",
-                reason: "pointer dimensions exceed the 96-pixel cap",
-            });
+        if let Some((field, reason)) = dimension_refusal(width, height) {
+            return Err(DecodeError::InvalidField { field, reason });
         }
         let length_and_mask = cur.read_u16_le()? as usize;
         let length_xor_mask = cur.read_u16_le()? as usize;
@@ -73,6 +79,48 @@ impl ColorPointerAttribute {
             and_mask,
         })
     }
+}
+
+/// Encode a `TS_POINTERATTRIBUTE` (`[MS-RDPBCGR]` 2.2.9.1.1.4.5): `xorBpp`, then `color` as a
+/// `TS_COLORPOINTERATTRIBUTE` with no trailing `pad`. It is the body of a fast-path New Pointer
+/// update ([`crate::fastpath::FP_UPDATE_NEW_POINTER`]), which [`PointerUpdate::decode_fastpath`]
+/// reads back as [`PointerUpdate::New`].
+///
+/// # Errors
+///
+/// [`EncodeError::InvalidField`] for a width or height over [`MAX_POINTER_DIMENSION`], which the
+/// decoder refuses; [`EncodeError::TooLong`] for a mask over 65535 bytes.
+pub fn encode_pointer_attribute(
+    xor_bpp: u16,
+    color: &ColorPointerAttribute,
+) -> Result<Vec<u8>, EncodeError> {
+    if let Some((field, reason)) = dimension_refusal(color.width, color.height) {
+        return Err(EncodeError::InvalidField { field, reason });
+    }
+    let length_and_mask = u16_length(
+        "TS_COLORPOINTERATTRIBUTE.lengthAndMask",
+        color.and_mask.len(),
+    )?;
+    let length_xor_mask = u16_length(
+        "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
+        color.xor_mask.len(),
+    )?;
+    let mut out = Vec::with_capacity(16 + color.xor_mask.len() + color.and_mask.len());
+    for v in [
+        xor_bpp,
+        color.cache_index,
+        color.hot_spot.0,
+        color.hot_spot.1,
+        color.width,
+        color.height,
+        length_and_mask,
+        length_xor_mask,
+    ] {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    out.extend_from_slice(&color.xor_mask);
+    out.extend_from_slice(&color.and_mask);
+    Ok(out)
 }
 
 /// One decoded pointer update, from either transport (the slow-path `TS_POINTER_PDU` body or a
@@ -314,8 +362,43 @@ mod tests {
         ]
     }
 
+    fn arb_color_pointer_attribute() -> impl Strategy<Value = ColorPointerAttribute> {
+        (
+            any::<u16>(),
+            (any::<u16>(), any::<u16>()),
+            0u16..=MAX_POINTER_DIMENSION,
+            0u16..=MAX_POINTER_DIMENSION,
+            proptest::collection::vec(any::<u8>(), 0..=64),
+            proptest::collection::vec(any::<u8>(), 0..=64),
+        )
+            .prop_map(
+                |(cache_index, hot_spot, width, height, xor_mask, and_mask)| {
+                    ColorPointerAttribute {
+                        cache_index,
+                        hot_spot,
+                        width,
+                        height,
+                        xor_mask,
+                        and_mask,
+                    }
+                },
+            )
+    }
+
     proptest! {
         #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn new_pointer_round_trips(xor_bpp in any::<u16>(), color in arb_color_pointer_attribute()) {
+            let body = encode_pointer_attribute(xor_bpp, &color).unwrap();
+            let mut cur = ReadCursor::new(&body, "proptest new pointer round trip");
+            prop_assert_eq!(
+                PointerUpdate::decode_fastpath(crate::fastpath::FP_UPDATE_NEW_POINTER, &mut cur)
+                    .unwrap(),
+                PointerUpdate::New { xor_bpp, color }
+            );
+            prop_assert_eq!(cur.remaining(), 0);
+        }
 
         // The private shape parser, driven with no dispatch prefix at all — the same reason #203
         // gave `gcc`'s six per-block decoders their own properties rather than only driving the
@@ -540,6 +623,47 @@ mod tests {
             PointerUpdate::decode_fastpath(crate::fastpath::FP_UPDATE_NEW_POINTER, &mut cur)
                 .unwrap(),
             PointerUpdate::New { xor_bpp: 16, .. }
+        ));
+    }
+
+    #[test]
+    fn the_pointer_attribute_writes_the_and_length_first_and_the_xor_mask_first() {
+        let color = ColorPointerAttribute {
+            cache_index: 7,
+            hot_spot: (3, 2),
+            width: 2,
+            height: 2,
+            xor_mask: vec![0xAA; 16],
+            and_mask: vec![0xBB; 4],
+        };
+        let mut want = 32u16.to_le_bytes().to_vec();
+        want.extend_from_slice(&color_pointer_bytes(&color.xor_mask, &color.and_mask));
+        assert_eq!(encode_pointer_attribute(32, &color).unwrap(), want);
+    }
+
+    #[test]
+    fn the_pointer_attribute_refuses_what_the_decoder_refuses() {
+        let shape = |width, height, xor_mask: usize| ColorPointerAttribute {
+            cache_index: 0,
+            hot_spot: (0, 0),
+            width,
+            height,
+            xor_mask: vec![0; xor_mask],
+            and_mask: Vec::new(),
+        };
+        for (width, height) in [(97, 1), (1, 97)] {
+            assert!(matches!(
+                encode_pointer_attribute(32, &shape(width, height, 0)),
+                Err(EncodeError::InvalidField { .. })
+            ));
+        }
+        assert!(encode_pointer_attribute(32, &shape(96, 96, 0)).is_ok());
+        assert!(matches!(
+            encode_pointer_attribute(32, &shape(96, 96, 65536)),
+            Err(EncodeError::TooLong {
+                field: "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
+                ..
+            })
         ));
     }
 

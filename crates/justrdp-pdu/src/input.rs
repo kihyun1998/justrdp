@@ -11,9 +11,13 @@
 //!
 //! And the one server → client keyboard PDU, [`KeyboardIndicators`] (2.2.8.2.1.1), whose
 //! `ledFlags` use the same bits as the Synchronize event's `toggleFlags`.
+//!
+//! A host's test server reads the fast-path form a client sends with [`decode_fastpath_input`]
+//! (ADR-0021's 2026-12-09 amendment).
 
 use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::fastpath;
 
 /// `pointerFlags`: the wheel rotation is negative (toward the user).
 pub const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
@@ -100,6 +104,10 @@ const FP_EVENT_MOUSEX: u8 = 2;
 const FP_EVENT_SYNC: u8 = 3;
 const FP_EVENT_UNICODE: u8 = 4;
 
+const FP_EVENT_FLAGS_MASK: u8 = 0x1F;
+
+const PTRFLAGS_WHEEL_ROTATION_MASK: u16 = 0x01FF;
+
 // Fast-path keyboard eventFlags (the low 5 bits of the event header byte).
 const FP_KBDFLAGS_RELEASE: u8 = 0x01;
 const FP_KBDFLAGS_EXTENDED: u8 = 0x02;
@@ -184,6 +192,9 @@ impl InputEvent {
     /// The on-wire `pointerFlags` of a mouse event: caller flags plus the wheel rotation
     /// folded into the low 9 bits (magnitude truncated to a byte, sign bit separate).
     fn mouse_wire_flags(flags: u16, wheel_units: i16) -> u16 {
+        if flags & (PTRFLAGS_WHEEL | PTRFLAGS_HWHEEL) == 0 {
+            return flags;
+        }
         let negative = if wheel_units < 0 {
             PTRFLAGS_WHEEL_NEGATIVE
         } else {
@@ -220,7 +231,7 @@ impl InputEvent {
                 out.extend_from_slice(&code_unit.to_le_bytes());
             }
             InputEvent::Sync { toggle_flags } => {
-                out.push(toggle_flags & 0x1F | FP_EVENT_SYNC << 5);
+                out.push(toggle_flags & FP_EVENT_FLAGS_MASK | FP_EVENT_SYNC << 5);
             }
             InputEvent::Mouse {
                 flags,
@@ -239,6 +250,56 @@ impl InputEvent {
                 out.extend_from_slice(&x.to_le_bytes());
                 out.extend_from_slice(&y.to_le_bytes());
             }
+        }
+    }
+
+    fn decode_fastpath(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        let header = cur.read_u8()?;
+        let flags = header & FP_EVENT_FLAGS_MASK;
+        let release = flags & FP_KBDFLAGS_RELEASE != 0;
+        match header >> 5 {
+            FP_EVENT_SCANCODE => Ok(InputEvent::ScanCode {
+                code: cur.read_u8()?,
+                release,
+                extended: flags & FP_KBDFLAGS_EXTENDED != 0,
+                extended1: flags & FP_KBDFLAGS_EXTENDED1 != 0,
+            }),
+            FP_EVENT_UNICODE => Ok(InputEvent::Unicode {
+                code_unit: cur.read_u16_le()?,
+                release,
+            }),
+            FP_EVENT_SYNC => Ok(InputEvent::Sync {
+                toggle_flags: flags,
+            }),
+            FP_EVENT_MOUSE => {
+                let wire = cur.read_u16_le()?;
+                let (flags, wheel_units) = if wire & (PTRFLAGS_WHEEL | PTRFLAGS_HWHEEL) != 0 {
+                    let rotation = (wire & PTRFLAGS_WHEEL_ROTATION_MASK) as i16;
+                    let wheel_units = if wire & PTRFLAGS_WHEEL_NEGATIVE != 0 {
+                        rotation - 0x200
+                    } else {
+                        rotation
+                    };
+                    (wire & !PTRFLAGS_WHEEL_ROTATION_MASK, wheel_units)
+                } else {
+                    (wire, 0)
+                };
+                Ok(InputEvent::Mouse {
+                    flags,
+                    wheel_units,
+                    x: cur.read_u16_le()?,
+                    y: cur.read_u16_le()?,
+                })
+            }
+            FP_EVENT_MOUSEX => Ok(InputEvent::MouseX {
+                flags: cur.read_u16_le()?,
+                x: cur.read_u16_le()?,
+                y: cur.read_u16_le()?,
+            }),
+            _ => Err(DecodeError::InvalidField {
+                field: "TS_FP_INPUT_EVENT.eventCode",
+                reason: "an event InputEvent does not carry",
+            }),
         }
     }
 
@@ -348,6 +409,59 @@ pub fn encode_fastpath_input(events: &[InputEvent]) -> Vec<u8> {
     out
 }
 
+/// Decode one complete fast-path input PDU (`TS_FP_INPUT_PDU`, 2.2.8.1.2) into its events, the
+/// pair of [`encode_fastpath_input`].
+///
+/// The PDU's length field must equal `frame.len()` and the events must fill it exactly; a host
+/// frames the stream with [`crate::fastpath::frame_len`] first. A mouse event's `pointerFlags`
+/// give their low nine bits to [`InputEvent::Mouse::wheel_units`] when [`PTRFLAGS_WHEEL`] or
+/// [`PTRFLAGS_HWHEEL`] is set, and keep them otherwise. Keyboard flag bits [`InputEvent`] has no
+/// field for are dropped.
+///
+/// # Errors
+///
+/// [`DecodeError::InvalidField`] for a header whose `action` is not fast-path, for an encrypted
+/// PDU (`flags` set: Standard RDP Security, which this decoder does not read), for a length that
+/// is not the frame's, for bytes after the last event, and for an event [`InputEvent`] does not
+/// carry (the relative mouse and QoE timestamp events, and the undefined code 7);
+/// [`DecodeError::NotEnoughBytes`] for a truncated frame.
+pub fn decode_fastpath_input(frame: &[u8]) -> Result<Vec<InputEvent>, DecodeError> {
+    let mut cur = ReadCursor::new(frame, "fast-path input pdu");
+    let header = cur.read_u8()?;
+    if !fastpath::is_fastpath(header) {
+        return Err(DecodeError::InvalidField {
+            field: "fpInputHeader.action",
+            reason: "not a fast-path PDU",
+        });
+    }
+    if header & 0xC0 != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "fpInputHeader.flags",
+            reason: "encrypted fast-path input",
+        });
+    }
+    if fastpath::read_length(&mut cur)? != frame.len() {
+        return Err(DecodeError::InvalidField {
+            field: "TS_FP_INPUT_PDU.length",
+            reason: "not the length of the frame",
+        });
+    }
+    let count = match header >> 2 & 0x0F {
+        0 => cur.read_u8()?,
+        n => n,
+    };
+    let events = (0..count)
+        .map(|_| InputEvent::decode_fastpath(&mut cur))
+        .collect::<Result<Vec<_>, _>>()?;
+    if cur.remaining() != 0 {
+        return Err(DecodeError::InvalidField {
+            field: "TS_FP_INPUT_PDU.fpInputEvents",
+            reason: "bytes after the last event",
+        });
+    }
+    Ok(events)
+}
+
 /// Encode the body of a slow-path Input Event PDU (`TS_INPUT_PDU_DATA` after its Share Data
 /// header): `numEvents`, padding, then the events. Wrap it with
 /// [`crate::share::encode_share_data`] under [`crate::share::PDU_TYPE2_INPUT`].
@@ -375,6 +489,51 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
+    fn arb_event() -> impl Strategy<Value = InputEvent> {
+        let wheel = prop_oneof![Just(0u16), Just(PTRFLAGS_WHEEL), Just(PTRFLAGS_HWHEEL)];
+        prop_oneof![
+            (any::<u8>(), any::<bool>(), any::<bool>(), any::<bool>()).prop_map(
+                |(code, release, extended, extended1)| InputEvent::ScanCode {
+                    code,
+                    release,
+                    extended,
+                    extended1,
+                }
+            ),
+            (any::<u16>(), any::<bool>())
+                .prop_map(|(code_unit, release)| InputEvent::Unicode { code_unit, release }),
+            (0u8..=0x1F).prop_map(|toggle_flags| InputEvent::Sync { toggle_flags }),
+            (
+                any::<u16>(),
+                wheel,
+                -256i16..=255,
+                any::<u16>(),
+                any::<u16>()
+            )
+                .prop_map(|(flags, wheel, units, x, y)| InputEvent::Mouse {
+                    flags: flags & 0xF800 | wheel,
+                    wheel_units: if wheel == 0 { 0 } else { units },
+                    x,
+                    y,
+                }),
+            (any::<u16>(), any::<u16>(), any::<u16>())
+                .prop_map(|(flags, x, y)| InputEvent::MouseX { flags, x, y }),
+        ]
+    }
+
+    fn fastpath_event_bytes() -> impl Strategy<Value = Vec<u8>> {
+        (
+            prop_oneof![4 => 0u8..=4, 1 => 5u8..=7],
+            any::<u8>(),
+            proptest::collection::vec(any::<u8>(), 0..=6),
+        )
+            .prop_map(|(code, flags, payload)| {
+                let mut out = vec![code << 5 | flags & FP_EVENT_FLAGS_MASK];
+                out.extend_from_slice(&payload);
+                out
+            })
+    }
+
     proptest! {
         // ADR-0008: the no-panic property for the one server-to-client keyboard PDU.
         #![proptest_config(ProptestConfig::with_cases(2048))]
@@ -387,6 +546,106 @@ mod tests {
                 "proptest keyboard indicators",
             ));
         }
+
+        #[test]
+        fn decode_fastpath_input_never_panics_on_arbitrary_input(
+            header in prop_oneof![3 => (0u8..=0x0F).prop_map(|n| n << 2), 1 => any::<u8>()],
+            count in any::<u8>(),
+            events in proptest::collection::vec(fastpath_event_bytes(), 0..=20),
+            length in prop_oneof![3 => Just(None), 1 => any::<u16>().prop_map(Some)],
+            truncate_to in prop_oneof![9 => Just(usize::MAX), 1 => 0usize..=8],
+            raw in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let mut body = Vec::new();
+            if header >> 2 & 0x0F == 0 {
+                body.push(count);
+            }
+            body.extend(events.concat());
+            let short = 2 + body.len();
+            let total = length.map_or(if short <= 0x7F { short } else { short + 1 }, usize::from);
+            let mut frame = vec![header];
+            if total <= 0x7F {
+                frame.push(total as u8);
+            } else {
+                frame.push(0x80 | (total >> 8 & 0x7F) as u8);
+                frame.push(total as u8);
+            }
+            frame.extend_from_slice(&body);
+            frame.truncate(truncate_to);
+            let _ = decode_fastpath_input(&frame);
+            let _ = decode_fastpath_input(&raw);
+        }
+
+        #[test]
+        fn fastpath_input_round_trips(events in proptest::collection::vec(arb_event(), 1..=40)) {
+            let pdu = encode_fastpath_input(&events);
+            prop_assert_eq!(decode_fastpath_input(&pdu).unwrap(), events);
+        }
+    }
+
+    #[test]
+    fn a_fastpath_wheel_rotation_reads_back_as_signed_units() {
+        let wheel_back_120 = [0x04, 0x09, 0x20, 0x88, 0x03, 0x0A, 0x00, 0x14, 0x00];
+        assert_eq!(
+            decode_fastpath_input(&wheel_back_120).unwrap(),
+            [InputEvent::Mouse {
+                flags: PTRFLAGS_WHEEL,
+                wheel_units: -120,
+                x: 10,
+                y: 20,
+            }]
+        );
+        let no_wheel_flag = [0x04, 0x09, 0x20, 0x88, 0x91, 0x0A, 0x00, 0x14, 0x00];
+        assert_eq!(
+            decode_fastpath_input(&no_wheel_flag).unwrap(),
+            [InputEvent::Mouse {
+                flags: 0x9188,
+                wheel_units: 0,
+                x: 10,
+                y: 20,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_fastpath_input_pdu_over_15_events_reads_its_explicit_count() {
+        let (header_without_count, length, count) = (0x00, 35, 16);
+        let mut pdu = vec![header_without_count, length, count];
+        for _ in 0..16 {
+            pdu.extend_from_slice(&[0x01, 0x1E]);
+        }
+        let events = decode_fastpath_input(&pdu).unwrap();
+        assert_eq!(events.len(), 16);
+        assert!(events.iter().all(|e| *e
+            == InputEvent::ScanCode {
+                code: 0x1E,
+                release: true,
+                extended: false,
+                extended1: false,
+            }));
+    }
+
+    #[test]
+    fn a_fastpath_input_pdu_the_decoder_cannot_read_is_a_typed_error() {
+        let invalid = |pdu: &[u8]| match decode_fastpath_input(pdu) {
+            Err(DecodeError::InvalidField { field, .. }) => field,
+            other => panic!("{pdu:02X?} decoded as {other:?}"),
+        };
+        let one_scancode = [0x04, 0x04, 0x00, 0x1E];
+        assert!(decode_fastpath_input(&one_scancode).is_ok());
+        assert_eq!(invalid(&[0x07, 0x04, 0x00, 0x1E]), "fpInputHeader.action");
+        assert_eq!(invalid(&[0x84, 0x04, 0x00, 0x1E]), "fpInputHeader.flags");
+        assert_eq!(invalid(&[0x04, 0x05, 0x00, 0x1E]), "TS_FP_INPUT_PDU.length");
+        assert_eq!(
+            invalid(&[0x04, 0x05, 0x00, 0x1E, 0x00]),
+            "TS_FP_INPUT_PDU.fpInputEvents"
+        );
+        let relative_mouse = [0x04, 0x07, 0xA0, 0x00, 0x00, 0x00, 0x00];
+        assert_eq!(invalid(&relative_mouse), "TS_FP_INPUT_EVENT.eventCode");
+        assert!(matches!(
+            decode_fastpath_input(&[0x08, 0x04, 0x00, 0x1E]),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
     }
 
     #[test]
@@ -428,6 +687,26 @@ mod tests {
         }]);
         // eventCode 3 << 5 | 0x06.
         assert_eq!(pdu, vec![0x04, 0x03, 0x66]);
+    }
+
+    #[test]
+    fn wheel_units_without_a_wheel_flag_stay_off_the_wire() {
+        let pdu = encode_fastpath_input(&[InputEvent::Mouse {
+            flags: PTRFLAGS_MOVE,
+            wheel_units: 5,
+            x: 10,
+            y: 20,
+        }]);
+        assert_eq!(u16::from_le_bytes([pdu[3], pdu[4]]), PTRFLAGS_MOVE);
+        assert_eq!(
+            decode_fastpath_input(&pdu).unwrap(),
+            [InputEvent::Mouse {
+                flags: PTRFLAGS_MOVE,
+                wheel_units: 0,
+                x: 10,
+                y: 20,
+            }]
+        );
     }
 
     #[test]
