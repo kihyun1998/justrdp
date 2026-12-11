@@ -76,7 +76,49 @@ pub struct EgfxConfig {
     pub versions: Option<Vec<u32>>,
     /// The bitmap cache to ask the server for.
     pub cache: EgfxCacheMode,
+    /// Who acknowledges each frame.
+    pub frame_acknowledgement: EgfxFrameAcknowledgement,
 }
+
+/// Who sends a Graphics Pipeline frame's Frame Acknowledge (MS-RDPEGFX 2.2.2.13). The server keeps
+/// the frames it sent and has not had acknowledged (3.2.1.2), and that list is its flow control.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EgfxFrameAcknowledgement {
+    /// The core, as it decodes each frame's `EndFrame`.
+    #[default]
+    Automatic,
+    /// The host, once it has presented the frame. Each ended frame reaches the host as
+    /// [`crate::SessionOutput::GraphicsFrameEnded`], after the Frame Updates that carry its
+    /// pixels, and [`crate::SessionStateMachine::acknowledge_frame`] sends its acknowledgement.
+    /// Until then the server counts it as unacknowledged, so a host slower than the server slows
+    /// the server down.
+    Host,
+}
+
+/// Why [`crate::SessionStateMachine::acknowledge_frame`] was refused (the session itself is
+/// unaffected).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameAcknowledgeError {
+    /// No ended frame with this ID awaits the host's acknowledgement: it never ended, it was
+    /// acknowledged already, or the Graphics Pipeline channel closed or reset since it ended.
+    NotPending {
+        /// The frame ID asked for.
+        frame_id: u32,
+    },
+}
+
+impl core::fmt::Display for FrameAcknowledgeError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotPending { frame_id } => write!(
+                f,
+                "Graphics Pipeline frame {frame_id} does not await the host's acknowledgement"
+            ),
+        }
+    }
+}
+
+impl core::error::Error for FrameAcknowledgeError {}
 
 /// The bitmap cache an [`EgfxConfig`] asks for (MS-RDPEGFX 2.2.3, 3.3.1.4).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -164,6 +206,15 @@ fn capset(version: u32, cache: EgfxCacheMode) -> egfx::CapSet {
         version,
         flags: avc | cache,
     }
+}
+
+const MAX_PENDING_FRAMES: usize = 1 << 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PendingFrame {
+    frame_id: u32,
+    frames_decoded: u32,
+    channel_id: u32,
 }
 
 /// Above this many dirty rectangles a frame flush collapses to one bounding box per surface
@@ -418,6 +469,11 @@ pub struct GraphicsProcessor {
     /// The byte offset in [`Self::zgfx_blob`] of the next PDU of a message stopped at the
     /// call's allowance.
     resume_at: Option<usize>,
+    host_acknowledges: bool,
+    message_channel: u32,
+    pending: std::collections::VecDeque<PendingFrame>,
+    ended: Vec<u32>,
+    announced: Vec<u32>,
 }
 
 /// Why handling one EGFX PDU failed.
@@ -462,6 +518,11 @@ impl Default for GraphicsProcessor {
             allowance: usize::MAX,
             call_spent: 0,
             resume_at: None,
+            host_acknowledges: false,
+            message_channel: 0,
+            pending: std::collections::VecDeque::new(),
+            ended: Vec::new(),
+            announced: Vec::new(),
         }
     }
 }
@@ -713,17 +774,36 @@ impl GraphicsProcessor {
             }
             EgfxPdu::EndFrame { frame_id } => {
                 tracing::trace!(target: "rdp_egfx", frame_id, "EndFrame");
+                if self.host_acknowledges
+                    && (self.pending.len() >= MAX_PENDING_FRAMES
+                        || self.ended.len() >= MAX_PENDING_FRAMES)
+                {
+                    return Err(invalid(
+                        "RDPGFX_END_FRAME_PDU",
+                        "more ended frames await the host's acknowledgement than the client holds",
+                    )
+                    .into());
+                }
                 if self.in_frame {
                     self.frames_ended += 1;
                 }
                 self.in_frame = false;
                 self.frames_decoded = self.frames_decoded.wrapping_add(1);
                 // The dirty regions are blitted by `flush_frames` after the payload (#163).
-                // Raw, not segment-wrapped — client→server EGFX asymmetry, see start().
-                outputs.push(ProcessorOutput::Send(egfx::encode_frame_acknowledge(
-                    frame_id,
-                    self.frames_decoded,
-                )));
+                if self.host_acknowledges {
+                    self.pending.push_back(PendingFrame {
+                        frame_id,
+                        frames_decoded: self.frames_decoded,
+                        channel_id: self.message_channel,
+                    });
+                    self.ended.push(frame_id);
+                } else {
+                    // Raw, not segment-wrapped — client→server EGFX asymmetry, see start().
+                    outputs.push(ProcessorOutput::Send(egfx::encode_frame_acknowledge(
+                        frame_id,
+                        self.frames_decoded,
+                    )));
+                }
             }
             EgfxPdu::WireToSurface1 {
                 surface_id,
@@ -1228,6 +1308,8 @@ impl GraphicsProcessor {
             reset_spent: true,
             allowance: self.allowance,
             call_spent: self.call_spent,
+            host_acknowledges: self.host_acknowledges,
+            message_channel: self.message_channel,
             ..GraphicsProcessor::default()
         };
     }
@@ -1236,6 +1318,7 @@ impl GraphicsProcessor {
     /// `framebuffer` — no intermediate owned extract (ADR-0010 slice #163) — and return the
     /// dirty rects in output coordinates.
     fn blit_dirty(&mut self, framebuffer: &mut Framebuffer) -> Vec<FrameUpdate> {
+        self.announced.append(&mut self.ended);
         let mut frames = Vec::new();
         for surface in &mut self.surfaces {
             if surface.dirty.is_empty() {
@@ -1291,6 +1374,7 @@ impl GraphicsProcessor {
     pub fn new(config: &EgfxConfig) -> Result<Self, EgfxConfigError> {
         Ok(Self {
             capsets: config.capsets()?,
+            host_acknowledges: config.frame_acknowledgement == EgfxFrameAcknowledgement::Host,
             ..Self::default()
         })
     }
@@ -1352,6 +1436,10 @@ impl DvcProcessor for GraphicsProcessor {
         vec![ProcessorOutput::Send(self.caps_advertise())]
     }
 
+    fn arriving_on(&mut self, channel_id: u32) {
+        self.message_channel = channel_id;
+    }
+
     fn process(&mut self, message: &[u8]) -> Result<Vec<ProcessorOutput>, DecodeError> {
         // The blob buffer is taken out of `self` (the PDU handlers need `&mut self` while
         // the blob is borrowed) and put back after, so one allocation serves every message
@@ -1410,10 +1498,24 @@ impl DvcProcessor for GraphicsProcessor {
         self.blit_dirty(framebuffer)
     }
 
+    fn take_ended_frames(&mut self) -> Vec<u32> {
+        core::mem::take(&mut self.announced)
+    }
+
+    fn acknowledge_frame(&mut self, frame_id: u32) -> Option<(u32, Vec<u8>)> {
+        let at = self.pending.iter().position(|f| f.frame_id == frame_id)?;
+        let frame = self.pending.remove(at)?;
+        Some((
+            frame.channel_id,
+            egfx::encode_frame_acknowledge(frame_id, frame.frames_decoded),
+        ))
+    }
+
     fn close(&mut self) {
         *self = GraphicsProcessor {
             capsets: core::mem::take(&mut self.capsets),
             frames_ended: self.frames_ended + u64::from(self.in_frame),
+            host_acknowledges: self.host_acknowledges,
             ..GraphicsProcessor::default()
         };
     }
@@ -1544,23 +1646,33 @@ mod tests {
 
     /// `n` frames, each a fill of the whole 16 x 8 surface 1 in its own colour.
     fn fill_frames(n: u8) -> Vec<u8> {
-        let mut blob = Vec::new();
-        for i in 0..n {
-            let mut start = vec![0u8; 8];
-            start[4..8].copy_from_slice(&u32::from(i).to_le_bytes());
-            blob.extend(header(egfx::CMDID_START_FRAME, &start));
-            blob.extend(header(
+        (0..n)
+            .flat_map(|i| fill_frame(u32::from(i), [i, 0, 0, 0]))
+            .flat_map(|(cmd_id, body)| header(cmd_id, &body))
+            .collect()
+    }
+
+    fn fill_frame(frame_id: u32, colour: [u8; 4]) -> Vec<(u16, Vec<u8>)> {
+        vec![
+            (egfx::CMDID_START_FRAME, start_frame_body(frame_id)),
+            (
                 egfx::CMDID_SOLID_FILL,
-                &solid_fill_body(1, [i, 0, 0, 0], [0, 0, 16, 8]),
-            ));
-            blob.extend(header(egfx::CMDID_END_FRAME, &u32::from(i).to_le_bytes()));
-        }
-        blob
+                solid_fill_body(1, colour, [0, 0, 16, 8]),
+            ),
+            (egfx::CMDID_END_FRAME, frame_id.to_le_bytes().to_vec()),
+        ]
+    }
+
+    fn start_frame_body(frame_id: u32) -> Vec<u8> {
+        [0u32.to_le_bytes(), frame_id.to_le_bytes()].concat()
     }
 
     /// A processor with surface 1, 16 x 8, mapped at the origin.
     fn one_surface() -> GraphicsProcessor {
-        let mut p = GraphicsProcessor::default();
+        with_surface_1(GraphicsProcessor::default())
+    }
+
+    fn with_surface_1(mut p: GraphicsProcessor) -> GraphicsProcessor {
         create_surface(&mut p, 1, 16, 8);
         map_surface(&mut p, 1, 0, 0);
         p
@@ -1995,6 +2107,7 @@ mod tests {
         let config = EgfxConfig {
             versions: Some(vec![egfx::CAPVERSION_104]),
             cache: EgfxCacheMode::Small,
+            ..EgfxConfig::default()
         };
         let mut p = GraphicsProcessor::new(&config).unwrap();
         let opening = p.start(0);
@@ -5397,6 +5510,15 @@ mod tests {
     /// the cost of the general form — an assertion routed past the call site the production path
     /// uses comes back green over a removed guard.
     fn drive(p: &mut GraphicsProcessor, fb: &mut Framebuffer, session: &[Vec<Cmd>]) {
+        drive_with(p, fb, session, |_| {});
+    }
+
+    fn drive_with(
+        p: &mut GraphicsProcessor,
+        fb: &mut Framebuffer,
+        session: &[Vec<Cmd>],
+        mut after_flush: impl FnMut(&mut GraphicsProcessor),
+    ) {
         for message in session {
             let mut blob = Vec::new();
             for c in message {
@@ -5404,6 +5526,7 @@ mod tests {
             }
             if p.process(&egfx::wrap_uncompressed(&blob)).is_ok() {
                 let _ = p.flush_frames(fb);
+                after_flush(p);
             }
         }
     }
@@ -5446,6 +5569,31 @@ mod tests {
             let mut p = GraphicsProcessor::default();
             let mut fb = Framebuffer::new(1280, 800).expect("framebuffer");
             drive(&mut p, &mut fb, &session);
+        }
+
+        #[test]
+        fn a_host_acknowledging_processor_is_total_over_arbitrary_sessions(
+            session in session(),
+        ) {
+            let mut p = GraphicsProcessor::new(&EgfxConfig {
+                frame_acknowledgement: EgfxFrameAcknowledgement::Host,
+                ..EgfxConfig::default()
+            })
+            .expect("the default ladder");
+            let mut fb = Framebuffer::new(1280, 800).expect("framebuffer");
+            drive_with(&mut p, &mut fb, &session, |p| {
+                for frame_id in p.take_ended_frames() {
+                    assert!(
+                        p.acknowledge_frame(frame_id).is_some(),
+                        "an announced frame awaits the host's acknowledgement"
+                    );
+                }
+                assert_eq!(
+                    p.pending.len(),
+                    p.ended.len(),
+                    "every pending frame is acknowledged or still unannounced"
+                );
+            });
         }
     }
 
@@ -5661,5 +5809,172 @@ mod tests {
                  flush_frames reaches it",
             );
         }
+    }
+
+    fn host_acknowledged() -> GraphicsProcessor {
+        let mut p = with_surface_1(
+            GraphicsProcessor::new(&EgfxConfig {
+                frame_acknowledgement: EgfxFrameAcknowledgement::Host,
+                ..EgfxConfig::default()
+            })
+            .unwrap(),
+        );
+        let mut fb = Framebuffer::new(16, 8).unwrap();
+        p.flush_frames(&mut fb);
+        p
+    }
+
+    const BLUE: [u8; 4] = [0, 0, 255, 0];
+
+    #[test]
+    fn a_host_acknowledged_frame_sends_nothing_and_is_announced_after_its_pixels() {
+        let mut p = host_acknowledged();
+        assert_eq!(feed_blob(&mut p, &fill_frame(7, BLUE)).unwrap(), []);
+        assert_eq!(
+            p.take_ended_frames(),
+            [],
+            "its pixels are not handed over yet"
+        );
+        let mut fb = Framebuffer::new(16, 8).unwrap();
+        assert!(!p.flush_frames(&mut fb).is_empty(), "the fill flushes");
+        assert_eq!(p.take_ended_frames(), [7]);
+        assert_eq!(p.take_ended_frames(), [], "once");
+        assert_eq!(p.frames_decoded, 1, "the frame still counts as decoded");
+    }
+
+    #[test]
+    fn a_frame_ended_beside_an_open_one_waits_for_the_flush_that_carries_its_pixels() {
+        let mut p = host_acknowledged();
+        let mut pdus = fill_frame(1, BLUE);
+        pdus.extend(fill_frame(2, BLUE).into_iter().take(2));
+        assert_eq!(feed_blob(&mut p, &pdus).unwrap(), []);
+        let mut fb = Framebuffer::new(16, 8).unwrap();
+        assert_eq!(p.flush_frames(&mut fb), [], "frame 2 holds the pixels");
+        assert_eq!(p.take_ended_frames(), [], "and so frame 1's notice");
+        assert!(!p.release_frames(&mut fb).is_empty());
+        assert_eq!(p.take_ended_frames(), [1]);
+        feed(&mut p, egfx::CMDID_END_FRAME, &2u32.to_le_bytes());
+        p.flush_frames(&mut fb);
+        assert_eq!(p.take_ended_frames(), [2]);
+    }
+
+    #[test]
+    fn the_host_acknowledges_each_pending_frame_once_in_any_order() {
+        let mut p = host_acknowledged();
+        for id in [1, 2, 3] {
+            feed_blob(&mut p, &fill_frame(id, BLUE)).unwrap();
+        }
+        assert_eq!(
+            p.acknowledge_frame(2),
+            Some((0, egfx::encode_frame_acknowledge(2, 2)))
+        );
+        assert_eq!(p.acknowledge_frame(2), None, "already acknowledged");
+        assert_eq!(p.acknowledge_frame(9), None, "never ended");
+        assert_eq!(
+            p.acknowledge_frame(1),
+            Some((0, egfx::encode_frame_acknowledge(1, 1)))
+        );
+        feed_blob(&mut p, &fill_frame(4, BLUE)).unwrap();
+        assert_eq!(
+            p.acknowledge_frame(3),
+            Some((0, egfx::encode_frame_acknowledge(3, 3))),
+            "totalFramesDecoded is the count when the frame ended, not when the host acknowledges"
+        );
+    }
+
+    #[test]
+    fn by_default_nothing_awaits_the_host() {
+        let mut p = one_surface();
+        assert_eq!(
+            feed_blob(&mut p, &fill_frame(7, BLUE)).unwrap(),
+            [Out::Send(egfx::encode_frame_acknowledge(7, 1))]
+        );
+        let mut fb = Framebuffer::new(16, 8).unwrap();
+        p.flush_frames(&mut fb);
+        assert_eq!(p.take_ended_frames(), []);
+        assert_eq!(p.acknowledge_frame(7), None);
+    }
+
+    #[test]
+    fn a_close_drops_pending_frames_and_keeps_host_acknowledgement() {
+        let mut p = host_acknowledged();
+        feed_blob(&mut p, &fill_frame(1, BLUE)).unwrap();
+        p.close();
+        let mut fb = Framebuffer::new(16, 8).unwrap();
+        p.flush_frames(&mut fb);
+        assert_eq!(
+            p.take_ended_frames(),
+            [],
+            "the notice went with the channel"
+        );
+        assert_eq!(p.acknowledge_frame(1), None, "so did the frame");
+        create_surface(&mut p, 1, 16, 8);
+        assert_eq!(feed_blob(&mut p, &fill_frame(2, BLUE)).unwrap(), []);
+        assert_eq!(
+            p.acknowledge_frame(2),
+            Some((0, egfx::encode_frame_acknowledge(2, 1)))
+        );
+    }
+
+    #[test]
+    fn a_reset_drops_pending_frames_and_keeps_host_acknowledgement() {
+        let mut p = GraphicsProcessor::new(&EgfxConfig {
+            frame_acknowledgement: EgfxFrameAcknowledgement::Host,
+            ..EgfxConfig::default()
+        })
+        .unwrap();
+        feed(
+            &mut p,
+            egfx::CMDID_CAPS_CONFIRM,
+            &caps_confirm_body(egfx::CAPVERSION_104),
+        );
+        let outputs = feed_blob(
+            &mut p,
+            &[
+                (egfx::CMDID_START_FRAME, start_frame_body(1)),
+                (egfx::CMDID_END_FRAME, 1u32.to_le_bytes().to_vec()),
+                (egfx::CMDID_CACHE_TO_SURFACE, cache_to_surface_body(9, 1)),
+            ],
+        )
+        .unwrap();
+        assert_eq!(outputs, [advertise()], "the reset, and no acknowledgement");
+        assert_eq!(p.acknowledge_frame(1), None);
+        feed_blob(
+            &mut p,
+            &[
+                (
+                    egfx::CMDID_CAPS_CONFIRM,
+                    caps_confirm_body(egfx::CAPVERSION_104),
+                ),
+                (egfx::CMDID_START_FRAME, start_frame_body(2)),
+                (egfx::CMDID_END_FRAME, 2u32.to_le_bytes().to_vec()),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            p.acknowledge_frame(2),
+            Some((0, egfx::encode_frame_acknowledge(2, 1)))
+        );
+    }
+
+    #[test]
+    fn more_unacknowledged_frames_than_the_client_holds_end_the_session() {
+        let mut p = host_acknowledged();
+        p.pending
+            .extend((0..MAX_PENDING_FRAMES as u32 - 1).map(|id| PendingFrame {
+                frame_id: id,
+                frames_decoded: id,
+                channel_id: 0,
+            }));
+        feed(&mut p, egfx::CMDID_END_FRAME, &7u32.to_le_bytes());
+        assert_eq!(p.pending.len(), MAX_PENDING_FRAMES);
+        let message = egfx::wrap_uncompressed(&header(egfx::CMDID_END_FRAME, &8u32.to_le_bytes()));
+        assert!(matches!(
+            p.process(&message),
+            Err(DecodeError::InvalidField {
+                field: "RDPGFX_END_FRAME_PDU",
+                ..
+            })
+        ));
     }
 }

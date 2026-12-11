@@ -1212,6 +1212,13 @@ async fn drive_session_with_input(
                     let channel_id = channel.channel_id();
                     tracing::debug!(target: "rdp_drdynvc", channel_id, bytes = data.len(), "host dynamic channel message");
                 }
+                SessionOutput::GraphicsFrameEnded { frame_id } => {
+                    tracing::debug!(
+                        target: "rdp_egfx",
+                        frame_id,
+                        "frame ended; only run_session_with_commands can acknowledge it"
+                    );
+                }
             }
         }
         open_frames.track(machine);
@@ -1325,6 +1332,13 @@ pub enum SessionCommand {
         /// The channel, as in [`SessionEvent::DynamicChannelOpened`].
         channel: justrdp::DynamicChannelHandle,
     },
+    /// Acknowledge a Graphics Pipeline frame the host has presented, as
+    /// [`justrdp::SessionStateMachine::acknowledge_frame`]. A refused acknowledgement
+    /// ([`justrdp::FrameAcknowledgeError`]) is logged and dropped.
+    AcknowledgeFrame {
+        /// The frame, as in [`SessionEvent::GraphicsFrameEnded`].
+        frame_id: u32,
+    },
 }
 
 /// A session milestone surfaced to the host by [`run_session_with_commands`].
@@ -1401,6 +1415,14 @@ pub enum SessionEvent {
         /// The channel.
         channel: justrdp::DynamicChannelHandle,
     },
+    /// A Graphics Pipeline frame ended and the host acknowledges frames
+    /// ([`justrdp::SessionOutput::GraphicsFrameEnded`]): its pixels reached `on_frame` before
+    /// this. Send [`SessionCommand::AcknowledgeFrame`] once it is presented; until then the
+    /// server counts it as unacknowledged.
+    GraphicsFrameEnded {
+        /// The frame's ID.
+        frame_id: u32,
+    },
 }
 
 /// [`run_session_with_input`] generalized to host *commands* (input + resize) and
@@ -1416,7 +1438,7 @@ pub enum SessionEvent {
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
 /// [`SessionEvent::ChannelData`], [`SessionEvent::ChannelMessageDropped`],
 /// [`SessionEvent::DynamicChannelOpened`], [`SessionEvent::DynamicChannelData`],
-/// [`SessionEvent::DynamicChannelClosed`]);
+/// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
 /// `on_frame` and `on_cursor` keep the synchronous sink contracts of [`run_session`], and
 /// the end of the transport is attributed as there.
 pub async fn run_session_with_commands(
@@ -1504,6 +1526,9 @@ async fn drive_session_with_commands(
                 }
                 SessionOutput::DynamicChannelClosed { channel } => {
                     on_event(SessionEvent::DynamicChannelClosed { channel });
+                }
+                SessionOutput::GraphicsFrameEnded { frame_id } => {
+                    on_event(SessionEvent::GraphicsFrameEnded { frame_id });
                 }
             }
         }
@@ -1639,6 +1664,16 @@ async fn drive_session_with_commands(
                             }
                             // Not fatal: the session is unaffected.
                             Err(e) => tracing::warn!(channel_id, error = %e, "dynamic channel close refused"),
+                        }
+                    }
+                    Some(SessionCommand::AcknowledgeFrame { frame_id }) => {
+                        match machine.acknowledge_frame(frame_id) {
+                            Ok(frames) => {
+                                for frame in frames {
+                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
+                                }
+                            }
+                            Err(e) => tracing::warn!(frame_id, error = %e, "frame acknowledgement refused"),
                         }
                     }
                     // Sender dropped: stop polling, keep the session alive.
@@ -12125,6 +12160,7 @@ mod tests {
                     justrdp_pdu::egfx::CAPVERSION_8_1,
                 ]),
                 cache: justrdp::EgfxCacheMode::ThinClient,
+                ..justrdp::EgfxConfig::default()
             };
             let (frames, colours) = corpus_session(vm, test_config(), egfx, tag).await;
             eprintln!("{tag}: {frames} frames, {colours} distinct colours");
@@ -14552,6 +14588,10 @@ mod tests {
     }
 
     fn drdynvc_machine() -> SessionStateMachine {
+        drdynvc_machine_with(justrdp::EgfxConfig::default())
+    }
+
+    fn drdynvc_machine_with(egfx: justrdp::EgfxConfig) -> SessionStateMachine {
         let config = justrdp::SessionConfig {
             user_channel_id: 1007,
             io_channel_id: 1003,
@@ -14562,7 +14602,7 @@ mod tests {
             drdynvc_channel_id: Some(1004),
             static_channels: Vec::new(),
             dynamic_channels: Vec::new(),
-            egfx: Default::default(),
+            egfx,
             persistent_bitmaps: Vec::new(),
         };
         SessionStateMachine::new(config, Vec::new())
@@ -14671,6 +14711,91 @@ mod tests {
                 "expected the Error Info attribution, got {end:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn an_acknowledge_frame_command_writes_the_frame_acknowledge() {
+        use justrdp_pdu::egfx;
+        let mut machine = drdynvc_machine_with(justrdp::EgfxConfig {
+            frame_acknowledgement: justrdp::EgfxFrameAcknowledgement::Host,
+            ..justrdp::EgfxConfig::default()
+        });
+
+        let mut create = vec![0x10, 8];
+        create.extend_from_slice(egfx::CHANNEL_NAME.as_bytes());
+        create.push(0);
+        let mut frame = Vec::new();
+        for (cmd_id, body) in [
+            (
+                egfx::CMDID_START_FRAME,
+                [0u32.to_le_bytes(), 7u32.to_le_bytes()].concat(),
+            ),
+            (egfx::CMDID_END_FRAME, 7u32.to_le_bytes().to_vec()),
+        ] {
+            frame.extend_from_slice(&cmd_id.to_le_bytes());
+            frame.extend_from_slice(&0u16.to_le_bytes());
+            frame.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
+            frame.extend_from_slice(&body);
+        }
+        let mut data = vec![0x30, 8];
+        data.extend_from_slice(&egfx::wrap_uncompressed(&frame));
+        let mut script = drdynvc_capabilities_request();
+        for pdu in [create, data] {
+            for chunk in justrdp_pdu::svc::encode_chunks(&pdu) {
+                script.extend(server_io_frame(1004, &chunk));
+            }
+        }
+        let mut expected = vec![0x30, 8];
+        expected.extend_from_slice(&egfx::encode_frame_acknowledge(7, 1));
+
+        let (mut stream, mut server) = tokio::io::duplex(64 * 1024);
+        let cancel = CancellationToken::new();
+        let stop = cancel.clone();
+        let peer = tokio::spawn(async move {
+            server.write_all(&script).await.unwrap();
+            let mut written = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !written
+                .windows(expected.len())
+                .any(|w| w == expected.as_slice())
+            {
+                match server.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => written.extend_from_slice(&buf[..n]),
+                }
+            }
+            stop.cancel();
+            written
+                .windows(expected.len())
+                .any(|w| w == expected.as_slice())
+        });
+
+        let (tx, mut commands) = tokio::sync::mpsc::channel(4);
+        let mut ended = Vec::new();
+        let session = run_session_with_commands(
+            &mut stream,
+            &mut machine,
+            |_, _fb| {},
+            |_| {},
+            |event| {
+                if let SessionEvent::GraphicsFrameEnded { frame_id } = event {
+                    ended.push(frame_id);
+                    tx.try_send(SessionCommand::AcknowledgeFrame { frame_id })
+                        .unwrap();
+                }
+            },
+            &mut commands,
+            &cancel,
+        );
+        tokio::time::timeout(Duration::from_secs(10), session)
+            .await
+            .expect("the peer cancels once it reads the acknowledgement")
+            .expect("the cancelled session ends cleanly");
+        assert!(
+            peer.await.unwrap(),
+            "the Frame Acknowledge for frame 7 reached the server"
+        );
+        assert_eq!(ended, [7]);
     }
 
     #[tokio::test]
@@ -18668,6 +18793,205 @@ mod tests {
             // disconnect instead.
             let reason = ended.expect("the cancelled session ends cleanly");
             eprintln!("shutdown request → denied; session ended by cancel as {reason:?}");
+        })
+        .await
+    }
+
+    #[derive(Debug)]
+    struct WithheldAcknowledgements {
+        stalled_at: usize,
+        while_withheld: usize,
+        updates_while_withheld: usize,
+        after_acknowledging: usize,
+        timeline: Vec<(&'static str, Duration)>,
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn withheld_frame_acknowledgements_stop_the_server_on_the_real_vm() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        with_vm_session(|vm| async move {
+            let config = test_config();
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let mut session_config = session_config_from(&outcome, session_capabilities);
+            session_config.egfx = justrdp::EgfxConfig {
+                frame_acknowledgement: justrdp::EgfxFrameAcknowledgement::Host,
+                ..justrdp::EgfxConfig::default()
+            };
+            let desktop = session_config.desktop_size;
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let ended: Arc<Mutex<Vec<u32>>> = Arc::default();
+            let acknowledging = Arc::new(AtomicBool::new(false));
+            let started = tokio::time::Instant::now();
+            let session_over: Arc<Mutex<Option<Duration>>> = Arc::default();
+            let updates = Arc::new(AtomicUsize::new(0));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(4096);
+            let cancel = CancellationToken::new();
+            let stop = cancel.clone();
+            let driver = {
+                let (ended, acknowledging, updates, tx, session_over) = (
+                    ended.clone(),
+                    acknowledging.clone(),
+                    updates.clone(),
+                    tx.clone(),
+                    session_over.clone(),
+                );
+                tokio::spawn(async move {
+                    let (x, y) = (24u16, desktop.1.saturating_sub(20));
+                    let click = SessionCommand::Input(
+                        [
+                            justrdp_pdu::input::PTRFLAGS_MOVE,
+                            justrdp_pdu::input::PTRFLAGS_DOWN
+                                | justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                            justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                        ]
+                        .into_iter()
+                        .map(|flags| InputEvent::Mouse {
+                            flags,
+                            wheel_units: 0,
+                            x,
+                            y,
+                        })
+                        .collect(),
+                    );
+                    let count = || ended.lock().unwrap().len();
+                    let mut timeline = Vec::new();
+                    let alive = |step: &'static str| match *session_over.lock().unwrap() {
+                        Some(at) => Err(format!(
+                            "the server ended the session at {at:?}, before \"{step}\" ended at \
+                             {:?}, with {} frames ended",
+                            started.elapsed(),
+                            count()
+                        )),
+                        None => Ok(()),
+                    };
+                    let clicking = |seconds: u64| {
+                        let (tx, click) = (tx.clone(), click.clone());
+                        async move {
+                            for _ in 0..seconds {
+                                tx.send(click.clone())
+                                    .await
+                                    .expect("the session loop is running");
+                                tokio::time::sleep(Duration::from_secs(1)).await;
+                            }
+                        }
+                    };
+
+                    let mut stalled_at = None;
+                    let (mut last, mut quiet) = (0, 0);
+                    for _ in 0..90 {
+                        clicking(1).await;
+                        let now = count();
+                        if now == last && now > 0 {
+                            quiet += 1;
+                            if quiet == 8 {
+                                stalled_at = Some(now);
+                                break;
+                            }
+                        } else {
+                            quiet = 0;
+                        }
+                        last = now;
+                    }
+                    let Some(stalled_at) = stalled_at else {
+                        stop.cancel();
+                        return Err(format!(
+                            "the server never stopped: {} frames ended unacknowledged in 90 s",
+                            count()
+                        ));
+                    };
+                    alive("the stop")?;
+                    timeline.push(("stopped", started.elapsed()));
+
+                    let (before, updates_before) = (count(), updates.load(Ordering::SeqCst));
+                    clicking(10).await;
+                    let while_withheld = count() - before;
+                    let updates_while_withheld = updates.load(Ordering::SeqCst) - updates_before;
+                    alive("10 s more withheld")?;
+                    timeline.push(("withheld 10 s more", started.elapsed()));
+
+                    let withheld = ended.lock().unwrap().clone();
+                    acknowledging.store(true, Ordering::SeqCst);
+                    for frame_id in withheld {
+                        tx.send(SessionCommand::AcknowledgeFrame { frame_id })
+                            .await
+                            .expect("the session loop is running");
+                    }
+                    timeline.push(("acknowledged", started.elapsed()));
+                    let before = count();
+                    clicking(15).await;
+                    let after_acknowledging = count() - before;
+                    alive("15 s after acknowledging")?;
+                    timeline.push(("15 s after acknowledging", started.elapsed()));
+
+                    tx.send(SessionCommand::Input(tap(0x1B)))
+                        .await
+                        .expect("the session loop is running");
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                    stop.cancel();
+                    Ok(WithheldAcknowledgements {
+                        stalled_at,
+                        while_withheld,
+                        updates_while_withheld,
+                        after_acknowledging,
+                        timeline,
+                    })
+                })
+            };
+
+            let ended_in_sink = ended.clone();
+            let over_in_session = session_over.clone();
+            let session = tokio::time::timeout(Duration::from_secs(240), async {
+                let ended = run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {
+                        updates.fetch_add(1, Ordering::SeqCst);
+                    },
+                    |_| {},
+                    |event| {
+                        if let SessionEvent::GraphicsFrameEnded { frame_id } = event {
+                            ended_in_sink.lock().unwrap().push(frame_id);
+                            if acknowledging.load(Ordering::SeqCst) {
+                                tx.try_send(SessionCommand::AcknowledgeFrame { frame_id })
+                                    .expect("the command queue has room");
+                            }
+                        }
+                    },
+                    &mut rx,
+                    &cancel,
+                )
+                .await;
+                *over_in_session.lock().unwrap() = Some(started.elapsed());
+                ended
+            })
+            .await
+            .expect("the session loop should return on cancel, not hang");
+            let run = driver
+                .await
+                .expect("the driver task")
+                .unwrap_or_else(|why| panic!("#683: {why}"));
+            eprintln!(
+                "#683: the server stopped at {} unacknowledged frames; timeline {:?}; {run:?}",
+                run.stalled_at, run.timeline
+            );
+            session.expect("the cancelled session ends cleanly");
+            assert_eq!(
+                (run.while_withheld, run.updates_while_withheld),
+                (0, 0),
+                "a frame ended, or pixels arrived, while every acknowledgement was withheld: \
+                 {run:?}"
+            );
+            assert!(
+                run.after_acknowledging > 0,
+                "acknowledging the withheld frames did not resume the stream: {run:?}"
+            );
         })
         .await
     }

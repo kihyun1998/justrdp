@@ -53,7 +53,7 @@
 //! interesting inputs are short. No seeder writes for this target.
 
 use justrdp::fuzzing::{DvcProcessor as _, GraphicsProcessor};
-use justrdp::Framebuffer;
+use justrdp::{EgfxConfig, EgfxFrameAcknowledgement, Framebuffer};
 use justrdp_pdu::egfx;
 use libfuzzer_sys::arbitrary::{self, Arbitrary};
 use libfuzzer_sys::fuzz_target;
@@ -237,8 +237,27 @@ fn bootstrap() -> Vec<u8> {
     blob
 }
 
+fn flush(p: &mut GraphicsProcessor, fb: &mut Framebuffer) {
+    let _ = p.flush_frames(fb);
+    for frame_id in p.take_ended_frames() {
+        assert!(
+            p.acknowledge_frame(frame_id).is_some(),
+            "an announced frame awaits the host's acknowledgement"
+        );
+    }
+}
+
 fuzz_target!(|input: Input| {
-    let mut p = GraphicsProcessor::default();
+    run(&input, GraphicsProcessor::default());
+    if let Ok(p) = GraphicsProcessor::new(&EgfxConfig {
+        frame_acknowledgement: EgfxFrameAcknowledgement::Host,
+        ..EgfxConfig::default()
+    }) {
+        run(&input, p);
+    }
+});
+
+fn run(input: &Input, mut p: GraphicsProcessor) {
     // The framebuffer the session machine owns; `flush_frames` blits straight into it (#163).
     let Ok(mut fb) = Framebuffer::new(1280, 800) else {
         return;
@@ -263,14 +282,14 @@ fuzz_target!(|input: Input| {
         if p.process(&egfx::wrap_uncompressed(&blob)).is_err() {
             continue;
         }
-        let _ = p.flush_frames(&mut fb);
+        flush(&mut p, &mut fb);
         while p.has_pending() {
             p.begin_call(allowance);
             // A processor error ends the session (ADR-0014).
             if p.resume().is_err() {
                 return;
             }
-            let _ = p.flush_frames(&mut fb);
+            flush(&mut p, &mut fb);
         }
     }
-});
+}
