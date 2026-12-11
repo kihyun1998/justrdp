@@ -10,11 +10,13 @@
 # exact and a rustup target is per-toolchain, so the locally-added i686 target silently went
 # missing under the new pin and the command stopped working with no signal.
 #
-# Scope is `justrdp-codecs`, `justrdp-security` **and** `justrdp`, not codecs alone. The gate line the build
+# Scope is `justrdp-codecs`, `justrdp-security`, `justrdp` **and** `justrdp-pdu`, not codecs alone. The gate line the build
 # recorded then named only codecs, and the invariant names five territories — two of
 # which (EGFX surface allocation, the framebuffer) live in `justrdp`. Automating the narrower
 # command would have made the gap permanent, which is #200's shape: a workflow may not keep its
-# own narrower copy of something the repo already answers. `justrdp-tokio` is out because its
+# own narrower copy of something the repo already answers. `justrdp-pdu` joined with #688: its
+# server-direction Bitmap Update encoder multiplied a rectangle's size in `usize` and panicked on
+# i686 while this job ran the other three crates. `justrdp-tokio` is out because its
 # tests need the real VM and are `#[ignore]`d in CI regardless.
 #
 # Measured before this job existed, on the maintainer's host at the pinned toolchain:
@@ -84,4 +86,4 @@ jobs:
       # Not `--workspace`: that would pull in justrdp-tokio, whose tests need the VM. Not
       # `-p justrdp-codecs` alone either — see the scope note in the header.
       - name: Test on 32-bit
-        run: cargo test -p justrdp-codecs -p justrdp-security -p justrdp --target i686-pc-windows-msvc
+        run: cargo test -p justrdp-codecs -p justrdp-security -p justrdp -p justrdp-pdu --target i686-pc-windows-msvc
