@@ -151,7 +151,7 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
 fn our_connect_initial_decodes_identically_in_ironrdp() {
     // justrdp encodes the full MCS Connect-Initial (BER + T.124 PER wrapper + GCC blocks);
     // ironrdp must parse back every caller-policy field bit-for-bit.
-    let body = mcs::encode_connect_initial(&our_gcc_blocks());
+    let body = mcs::encode_connect_initial(&our_gcc_blocks()).unwrap();
 
     let parsed: iron_mcs::ConnectInitial =
         ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");

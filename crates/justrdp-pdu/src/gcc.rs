@@ -11,7 +11,7 @@
 //! This module only serializes; it never decides a flag.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -733,7 +733,10 @@ const REQUEST_CONNECT_PDU_SIZE: usize = 12;
 /// Encode a GCC Conference Create Request wrapping `blocks` — the `userData` payload of the MCS
 /// Connect-Initial. The wrapper bytes (T.124 key, conference name "1", the "Duca" H.221 key)
 /// are protocol constants fixed by MS-RDPBCGR 3.2.5.3.3.
-pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when the blocks encode past what the 15-bit PER length
+/// of the `connectPDU` carries: [`per::MAX_LENGTH`] less the 12 bytes of its fixed prefix.
+pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
     let gcc = blocks.encode();
     let mut out = Vec::with_capacity(gcc.len() + 24);
     // ConnectData::Key — CHOICE object (0), then the T.124 OBJECT IDENTIFIER.
@@ -741,7 +744,11 @@ pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
     per::write_object_id(&mut out, T124_OBJECT_ID);
     // ConnectData::connectPDU length. Mirrors the oracle: the fixed prefix + the gcc bytes
     // (the gcc length determinant itself is not counted; receivers ignore this field).
-    per::write_length(&mut out, (gcc.len() + REQUEST_CONNECT_PDU_SIZE) as u16);
+    per::write_length(
+        &mut out,
+        "ConnectData.connectPDU",
+        gcc.len() + REQUEST_CONNECT_PDU_SIZE,
+    )?;
     // ConnectGCCPDU CHOICE: conferenceCreateRequest, with the optional userData selected.
     per::write_choice(&mut out, CONFERENCE_CREATE_REQUEST_CHOICE);
     per::write_choice(&mut out, USER_DATA_SELECTION);
@@ -752,9 +759,9 @@ pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Vec<u8> {
     out.push(USER_DATA_NUMBER_OF_SETS);
     per::write_choice(&mut out, H221_NON_STANDARD_CHOICE);
     per::write_octet_string(&mut out, b"Duca", 4).expect("\"Duca\" satisfies SIZE >= 4");
-    per::write_length(&mut out, gcc.len() as u16);
+    per::write_length(&mut out, "UserData.value", gcc.len())?;
     out.extend_from_slice(&gcc);
-    out
+    Ok(out)
 }
 
 /// Decode a GCC Conference Create Request, the `userData` of the MCS Connect-Initial, and return
@@ -886,6 +893,34 @@ impl ConferenceCreateResponse {
         let blocks = ServerGccBlocks::decode(cur.read_slice(cur.remaining())?)?;
         Ok(Self { node_id, blocks })
     }
+}
+
+#[cfg(test)]
+pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
+    ClientGccBlocks {
+        core: ClientCoreData::default(),
+        security: ClientSecurityData::default(),
+        network: ClientNetworkData {
+            channels: vec![
+                ChannelDef::new("ch", CHANNEL_OPTION_INITIALIZED)
+                    .expect("\"ch\" fits 7 bytes");
+                channels
+            ],
+        },
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn connect_pdu_len(blocks: &ClientGccBlocks) -> usize {
+    blocks.encode().len() + REQUEST_CONNECT_PDU_SIZE
+}
+
+#[cfg(test)]
+pub(crate) fn most_channels_within_the_connect_pdu_length() -> usize {
+    (0..)
+        .take_while(|&n| connect_pdu_len(&blocks_with_channels(n)) <= usize::from(per::MAX_LENGTH))
+        .last()
+        .expect("no channels fit")
 }
 
 #[cfg(test)]
@@ -1123,14 +1158,39 @@ mod tests {
     #[test]
     fn conference_create_request_decode_reads_what_the_encoder_writes() {
         let blocks = client_blocks();
-        let bytes = encode_conference_create_request(&blocks);
+        let bytes = encode_conference_create_request(&blocks).unwrap();
         assert_eq!(decode_conference_create_request(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn a_conference_create_request_past_the_15_bit_connect_pdu_length_is_refused() {
+        let fits = most_channels_within_the_connect_pdu_length();
+        let (most, one_more) = (blocks_with_channels(fits), blocks_with_channels(fits + 1));
+        assert!(
+            connect_pdu_len(&most) > 0x7FFF - 12,
+            "a channel is 12 bytes"
+        );
+
+        let bytes = encode_conference_create_request(&most).unwrap();
+        let mut cur = ReadCursor::new(&bytes[7..], "connectPDU length");
+        assert_eq!(
+            usize::from(per::read_length(&mut cur).unwrap()),
+            connect_pdu_len(&most)
+        );
+        assert_eq!(
+            encode_conference_create_request(&one_more),
+            Err(EncodeError::TooLong {
+                field: "ConnectData.connectPDU",
+                len: connect_pdu_len(&one_more),
+                max: 0x7FFF,
+            })
+        );
     }
 
     #[test]
     fn a_conference_create_request_whose_blocks_length_disagrees_is_a_decode_error() {
         let blocks = client_blocks();
-        let good = encode_conference_create_request(&blocks);
+        let good = encode_conference_create_request(&blocks).unwrap();
         let len_at = 21;
         let declared = usize::from(u16::from_be_bytes([good[len_at], good[len_at + 1]]) & 0x3FFF);
         assert_eq!(declared, good.len() - len_at - 2);
@@ -1156,7 +1216,7 @@ mod tests {
     #[test]
     fn a_conference_create_request_with_another_wrapper_is_a_decode_error() {
         let blocks = client_blocks();
-        let good = encode_conference_create_request(&blocks);
+        let good = encode_conference_create_request(&blocks).unwrap();
         let invalid = |field, reason| DecodeError::InvalidField { field, reason };
         for (offset, value, err) in [
             (
@@ -1396,7 +1456,7 @@ mod tests {
         #[test]
         fn conference_create_request_round_trips(blocks in arb_client_gcc_blocks()) {
             prop_assert_eq!(
-                decode_conference_create_request(&encode_conference_create_request(&blocks)),
+                decode_conference_create_request(&encode_conference_create_request(&blocks).unwrap()),
                 Ok(blocks)
             );
         }

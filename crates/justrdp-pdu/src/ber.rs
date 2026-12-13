@@ -8,7 +8,7 @@
 //! `0x82` form above).
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 const CLASS_APPLICATION: u8 = 0x40;
 const CLASS_UNIVERSAL: u8 = 0x00;
@@ -213,9 +213,13 @@ pub fn write_octet_string_tag(out: &mut Vec<u8>, length: u16) {
 }
 
 /// Write a complete OCTET STRING (tag, length, contents).
-pub fn write_octet_string(out: &mut Vec<u8>, value: &[u8]) {
-    write_octet_string_tag(out, value.len() as u16);
+///
+/// Refused with [`EncodeError::TooLong`] when `value` is longer than the 65535 bytes the
+/// `0x82` length form carries; nothing is written then.
+pub fn write_octet_string(out: &mut Vec<u8>, value: &[u8]) -> Result<(), EncodeError> {
+    write_octet_string_tag(out, u16_length("ber.octet_string", value.len())?);
     out.extend_from_slice(value);
+    Ok(())
 }
 
 /// Read an OCTET STRING tag, returning the content length (the caller reads the contents).
@@ -284,7 +288,7 @@ mod tests {
         let mut out = Vec::new();
         write_bool(&mut out, true);
         write_enumerated(&mut out, 0);
-        write_octet_string(&mut out, &[0x01]);
+        write_octet_string(&mut out, &[0x01]).unwrap();
         assert_eq!(
             out,
             vec![0x01, 0x01, 0xFF, 0x0A, 0x01, 0x00, 0x04, 0x01, 0x01]
@@ -294,5 +298,25 @@ mod tests {
         assert!(read_bool(&mut cur).unwrap());
         assert_eq!(read_enumerated(&mut cur, 16).unwrap(), 0);
         assert_eq!(read_octet_string(&mut cur).unwrap(), &[0x01]);
+    }
+
+    #[test]
+    fn octet_string_past_65535_bytes_is_refused_and_writes_nothing() {
+        let mut out = Vec::new();
+        write_octet_string(&mut out, &vec![0xAB; 0xFFFF]).unwrap();
+        assert_eq!(out[..4], [0x04, 0x82, 0xFF, 0xFF]);
+        let mut cur = ReadCursor::new(&out, "t");
+        assert_eq!(read_octet_string(&mut cur).unwrap().len(), 0xFFFF);
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_octet_string(&mut refused, &vec![0xAB; 0x1_0000]),
+            Err(EncodeError::TooLong {
+                field: "ber.octet_string",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert!(refused.is_empty());
     }
 }

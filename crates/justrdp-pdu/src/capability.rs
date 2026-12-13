@@ -6,8 +6,9 @@
 //! Cache, Offscreen Cache, Virtual Channel, Sound, Multifragment Update, Surface Commands, Bitmap Codecs);
 //! everything else round-trips as [`CapabilitySet::Unknown`] raw bytes and is never refused.
 
-use crate::DecodeError;
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `capabilitySetType`: General.
 pub const CAPSET_GENERAL: u16 = 0x0001;
@@ -999,26 +1000,64 @@ impl DemandActive {
 /// Encode a Confirm Active body (TS_CONFIRM_ACTIVE_PDU after the share control header).
 /// `originator_id` echoes the server's `PDUSource` (what mstsc does; the spec's fixed
 /// `0x03EA` is the same value in practice since the server is always MCS user 1002).
+///
+/// Refused with [`EncodeError::TooLong`] when `source_descriptor`, the number of
+/// `capability_sets` or their combined length is past the 65535 its 16-bit field carries.
 pub fn encode_confirm_active(
     originator_id: u16,
     source_descriptor: &[u8],
     capability_sets: &[CapabilitySet],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
+    let length_source_descriptor = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
+        source_descriptor.len(),
+    )?;
+    let number_capabilities = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
+        capability_sets.len(),
+    )?;
     let mut caps = Vec::new();
     for set in capability_sets {
         set.encode(&mut caps);
     }
-    let combined = caps.len() + 4; // + numberCapabilities + pad2octets
-    let mut out = Vec::new();
+    let combined_capabilities = NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps.len();
+    let length_combined_capabilities = u16_length(
+        "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+        combined_capabilities,
+    )?;
+    let mut out = Vec::with_capacity(
+        ORIGINATOR_AND_LENGTHS_LEN + source_descriptor.len() + combined_capabilities,
+    );
     out.extend_from_slice(&originator_id.to_le_bytes());
-    out.extend_from_slice(&(source_descriptor.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(combined as u16).to_le_bytes());
+    out.extend_from_slice(&length_source_descriptor.to_le_bytes());
+    out.extend_from_slice(&length_combined_capabilities.to_le_bytes());
     out.extend_from_slice(source_descriptor);
-    out.extend_from_slice(&(capability_sets.len() as u16).to_le_bytes());
+    out.extend_from_slice(&number_capabilities.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2octets
     out.extend_from_slice(&caps);
-    out
+    Ok(out)
 }
+
+/// The length of the Confirm Active body [`encode_confirm_active`] writes for
+/// `source_descriptor` and `capability_sets`, whether or not its fields carry it.
+pub fn confirm_active_len(source_descriptor: &[u8], capability_sets: &[CapabilitySet]) -> usize {
+    let mut set = Vec::new();
+    let caps: usize = capability_sets
+        .iter()
+        .map(|s| {
+            set.clear();
+            s.encode(&mut set);
+            set.len()
+        })
+        .sum();
+    ORIGINATOR_AND_LENGTHS_LEN
+        + source_descriptor.len()
+        + NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN
+        + caps
+}
+
+const ORIGINATOR_AND_LENGTHS_LEN: usize = 2 + 2 + 2;
+const NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN: usize = 2 + 2;
 
 /// The client capability sets this library can actually honor today: no drawing orders, no
 /// bitmap caches, no glyph support, and NSCodec over Set Surface Bits — so a server outside the
@@ -1315,7 +1354,8 @@ mod tests {
             set_type: 0x0042,
             data: vec![1, 2, 3],
         }];
-        let body = encode_confirm_active(1002, b"justrdp\0", &sets);
+        let body = encode_confirm_active(1002, b"justrdp\0", &sets).unwrap();
+        assert_eq!(body.len(), confirm_active_len(b"justrdp\0", &sets));
         assert_eq!(&body[0..2], &1002u16.to_le_bytes()); // originatorId
         assert_eq!(&body[2..4], &8u16.to_le_bytes()); // lengthSourceDescriptor
         // lengthCombinedCapabilities = sets (7) + count/pad (4).
@@ -1326,6 +1366,78 @@ mod tests {
         assert_eq!(&body[18..20], &0x0042u16.to_le_bytes());
         assert_eq!(&body[20..22], &7u16.to_le_bytes());
         assert_eq!(&body[22..25], &[1, 2, 3]);
+        assert_eq!(body.len(), 25);
+    }
+
+    #[test]
+    fn confirm_active_refuses_a_source_descriptor_past_65535_bytes() {
+        let body = encode_confirm_active(1002, &vec![b'a'; 0xFFFF], &[]).unwrap();
+        assert_eq!(&body[2..4], &0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            encode_confirm_active(1002, &vec![b'a'; 0x1_0000], &[]),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_active_refuses_combined_capabilities_past_65535_bytes() {
+        let set = |data: usize| {
+            [CapabilitySet::Unknown {
+                set_type: 0x0042,
+                data: vec![0; data],
+            }]
+        };
+        let body = encode_confirm_active(1002, b"justrdp\0", &set(0xFFFF - 8)).unwrap();
+        assert_eq!(&body[4..6], &0xFFFFu16.to_le_bytes());
+        assert_eq!(
+            body.len(),
+            confirm_active_len(b"justrdp\0", &set(0xFFFF - 8))
+        );
+        assert_eq!(
+            encode_confirm_active(1002, b"justrdp\0", &set(0xFFFF - 7)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert_eq!(
+            confirm_active_len(b"justrdp\0", &set(0xFFFF - 7)),
+            14 + 0x1_0000,
+            "the length is measured past what the field carries"
+        );
+    }
+
+    #[test]
+    fn confirm_active_refuses_more_than_65535_capability_sets() {
+        let sets = |n| {
+            vec![
+                CapabilitySet::Unknown {
+                    set_type: 0x0042,
+                    data: Vec::new()
+                };
+                n
+            ]
+        };
+        assert!(matches!(
+            encode_confirm_active(1002, b"justrdp\0", &sets(0xFFFF)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+                ..
+            })
+        ));
+        assert_eq!(
+            encode_confirm_active(1002, b"justrdp\0", &sets(0x1_0000)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
     }
 
     /// Issue #357: the four cache sets the default used to send raw are typed, and encode to

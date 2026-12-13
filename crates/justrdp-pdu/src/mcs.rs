@@ -10,7 +10,7 @@
 //! Wire-format reference: ironrdp-pdu `mcs.rs` (the differential oracle).
 
 use crate::cursor::ReadCursor;
-use crate::error::{DecodeError, EncodeError, per_length};
+use crate::error::{DecodeError, EncodeError, u16_length};
 use crate::gcc::{
     ClientGccBlocks, ConferenceCreateResponse, decode_conference_create_request,
     encode_conference_create_request,
@@ -135,22 +135,29 @@ impl DomainParameters {
 ///
 /// The domain selectors, upward flag, and parameter sets are the fixed values every RDP client
 /// sends (protocol shape, not policy — the caller-controlled surface is entirely in `blocks`).
-pub fn encode_connect_initial(blocks: &ClientGccBlocks) -> Vec<u8> {
-    let user_data = encode_conference_create_request(blocks);
+///
+/// Refused with [`EncodeError::TooLong`] when `blocks` are longer than the Conference Create
+/// Request carries ([`encode_conference_create_request`]).
+pub fn encode_connect_initial(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
+    let user_data = encode_conference_create_request(blocks)?;
 
     let mut fields = Vec::with_capacity(user_data.len() + 64);
-    ber::write_octet_string(&mut fields, &[0x01]); // callingDomainSelector
-    ber::write_octet_string(&mut fields, &[0x01]); // calledDomainSelector
+    ber::write_octet_string(&mut fields, &[0x01])?; // callingDomainSelector
+    ber::write_octet_string(&mut fields, &[0x01])?; // calledDomainSelector
     ber::write_bool(&mut fields, true); // upwardFlag
     DomainParameters::target().encode_into(&mut fields);
     DomainParameters::min().encode_into(&mut fields);
     DomainParameters::max().encode_into(&mut fields);
-    ber::write_octet_string(&mut fields, &user_data);
+    ber::write_octet_string(&mut fields, &user_data)?;
 
     let mut out = Vec::with_capacity(fields.len() + 5);
-    ber::write_application_tag(&mut out, TAG_CONNECT_INITIAL, fields.len() as u16);
+    ber::write_application_tag(
+        &mut out,
+        TAG_CONNECT_INITIAL,
+        u16_length("Connect-Initial", fields.len())?,
+    );
     out.extend_from_slice(&fields);
-    out
+    Ok(out)
 }
 
 /// Decode an MCS Connect-Initial from its BER body (the X.224 Data TPDU payload) and return the
@@ -353,13 +360,12 @@ fn encode_send_data(
     channel_id: u16,
     user_data: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    let length = per_length(user_data_field, user_data.len())?;
     let mut out = Vec::with_capacity(8 + user_data.len());
     per::write_choice(&mut out, choice << 2);
     per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE, initiator_field)?;
     per::write_u16(&mut out, channel_id, 0, channel_field).expect("base 0 cannot underflow");
     out.push(SEND_DATA_PRIORITY_AND_SEGMENTATION);
-    per::write_length(&mut out, length);
+    per::write_length(&mut out, user_data_field, user_data.len())?;
     out.extend_from_slice(user_data);
     Ok(out)
 }
@@ -590,7 +596,7 @@ mod tests {
         #[test]
         fn connect_initial_round_trips(blocks in crate::gcc::arb_client_gcc_blocks()) {
             prop_assert_eq!(
-                decode_connect_initial(&encode_connect_initial(&blocks)),
+                decode_connect_initial(&encode_connect_initial(&blocks).unwrap()),
                 Ok(blocks)
             );
         }
@@ -804,14 +810,35 @@ mod tests {
     fn decode_connect_initial_reads_what_the_encoder_writes() {
         let blocks = client_blocks();
         assert_eq!(
-            decode_connect_initial(&encode_connect_initial(&blocks)),
+            decode_connect_initial(&encode_connect_initial(&blocks).unwrap()),
             Ok(blocks)
         );
     }
 
     #[test]
+    fn a_connect_initial_whose_blocks_pass_the_conference_create_request_is_refused() {
+        use crate::gcc::{
+            blocks_with_channels, connect_pdu_len, most_channels_within_the_connect_pdu_length,
+        };
+        let fits = most_channels_within_the_connect_pdu_length();
+        let (most, one_more) = (blocks_with_channels(fits), blocks_with_channels(fits + 1));
+
+        let body = encode_connect_initial(&most).unwrap();
+        let user_data = encode_conference_create_request(&most).unwrap();
+        assert!(body.ends_with(&user_data));
+        assert_eq!(
+            encode_connect_initial(&one_more),
+            Err(EncodeError::TooLong {
+                field: "ConnectData.connectPDU",
+                len: connect_pdu_len(&one_more),
+                max: 0x7FFF,
+            })
+        );
+    }
+
+    #[test]
     fn a_truncated_connect_initial_is_a_decode_error() {
-        let body = encode_connect_initial(&client_blocks());
+        let body = encode_connect_initial(&client_blocks()).unwrap();
         for len in 0..body.len() {
             assert!(
                 decode_connect_initial(&body[..len]).is_err(),
@@ -822,7 +849,7 @@ mod tests {
 
     #[test]
     fn a_connect_response_is_not_a_connect_initial() {
-        let mut body = encode_connect_initial(&client_blocks());
+        let mut body = encode_connect_initial(&client_blocks()).unwrap();
         body[1] = TAG_CONNECT_RESPONSE;
         assert_eq!(
             decode_connect_initial(&body),
@@ -890,7 +917,7 @@ mod tests {
 
     #[test]
     fn a_connect_initial_whose_length_disagrees_with_its_body_is_a_decode_error() {
-        let good = encode_connect_initial(&client_blocks());
+        let good = encode_connect_initial(&client_blocks()).unwrap();
         assert_eq!(&good[..3], &[0x7F, 0x65, 0x82]);
         let mut overlong = good.clone();
         overlong[3..5].copy_from_slice(&[0xFF, 0xFF]);

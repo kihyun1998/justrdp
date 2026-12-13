@@ -27,11 +27,18 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - **`ReadCursor` is the single read primitive**, and it is read-side only for now —
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
   build `Vec<u8>` directly.
-- **`fastpath::encode_pdu`, `share::encode_share_control` and `share::encode_share_data`
-  refuse what their length fields cannot carry; they never truncate.** `encode_pdu` refuses an update past its 16-bit `size` and a PDU past the
-  15-bit header length (0x7FFF bytes); `share::encode_share_control` and
-  `encode_share_data` refuse a `totalLength` or `uncompressedLength` past 65535. Each
-  is an `EncodeError::TooLong` (#700). A fast-path update too large for one PDU is
+- **The encoders named here refuse what their length fields cannot carry; they never truncate.**
+  `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
+  header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
+  `totalLength` or `uncompressedLength` past 65535 (#700). `per::write_length` takes the length
+  as `usize` with the field it names and refuses one past `per::MAX_LENGTH` (0x7FFF), so no caller
+  casts it to `u16` first; `ber::write_octet_string` refuses a value past 65535 bytes, the most
+  the `0x82` length form carries; `gcc::encode_conference_create_request` and
+  `mcs::encode_connect_initial` refuse GCC blocks whose `connectPDU` is past 0x7FFF bytes, which
+  holds the Connect-Initial's own BER lengths inside 65535 too; `capability::encode_confirm_active`
+  refuses a `lengthSourceDescriptor`, `numberCapabilities` or `lengthCombinedCapabilities` past
+  65535 (#702). Each is an `EncodeError::TooLong`. `input::encode_fastpath_input` needs no
+  check: 1–255 events of at most 7 bytes each make at most 1789 bytes, inside the 15-bit length. A fast-path update too large for one PDU is
   refused, not split into `FP_FRAGMENT_FIRST/NEXT/LAST` sections: no consumer needs
   fragmentation (a host's test server sends 64×64 tiles, which fit). ironrdp-pdu 0.11.0
   does not split either; its `FastPathHeader` refuses only a length past `u16::MAX`
@@ -48,9 +55,9 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
 - `justrdp-pdu/src/cursor.rs` — `ReadCursor`
-- `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`,
+- `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
-- `justrdp-pdu/src/per.rs` — `read_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
+- `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
   `read_octet_string`, `read_numeric_string`, `read_object_id`, `read_u16`,
   `read_padding`
 - `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670)
@@ -80,6 +87,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
 
 ## Known holes / open
 
+- **`tpkt::encode` still truncates**: it writes `(HEADER_LEN + payload.len()) as u16`, so a
+  70000-byte payload goes out with a header length of 4468 (#702's check-it, measured).
 - **No `WriteCursor` / `Encode` trait pair** — stated in the module doc as "for
   now"; encoders duplicate bounds logic instead.
 - BER/PER coverage is need-driven and undocumented: nothing states which subset is

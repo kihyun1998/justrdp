@@ -8,7 +8,7 @@
 //! header has `action = 0` in its two low bits — `byte & 0x03 == 0` identifies fast-path.
 
 use crate::cursor::ReadCursor;
-use crate::error::{per_length, u16_length};
+use crate::error::u16_length;
 use crate::per;
 use crate::{DecodeError, EncodeError};
 
@@ -157,7 +157,7 @@ pub fn encode_pdu(updates: &[(u8, u8, &[u8])]) -> Result<Vec<u8>, EncodeError> {
     };
     let mut out = Vec::with_capacity(total);
     out.push(0x00); // action fast-path, no flags
-    per::write_length(&mut out, per_length("TS_FP_UPDATE_PDU.length", total)?);
+    per::write_length(&mut out, "TS_FP_UPDATE_PDU.length", total)?;
     out.extend_from_slice(&body);
     Ok(out)
 }

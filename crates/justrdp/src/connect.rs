@@ -579,6 +579,8 @@ pub struct ConnectStateMachine {
     key_list_sent: bool,
 }
 
+pub(crate) const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
+
 pub(crate) fn confirm_active_pdu(
     user_channel_id: u16,
     share_id: u32,
@@ -597,7 +599,7 @@ pub(crate) fn confirm_active_pdu(
         share::PDU_TYPE_CONFIRM_ACTIVE,
         user_channel_id,
         share_id,
-        &capability::encode_confirm_active(pdu_source, b"justrdp\0", &caps),
+        &capability::encode_confirm_active(pdu_source, SOURCE_DESCRIPTOR, &caps)?,
     )
 }
 
@@ -761,7 +763,10 @@ impl ConnectStateMachine {
                 channels: self.config.channels.clone(),
             },
         };
-        let body = mcs::encode_connect_initial(&blocks);
+        let body = mcs::encode_connect_initial(&blocks).expect(
+            "advertise::check holds the static channels to 31 and the rest of the GCC blocks is \
+             fixed-size, within which the Conference Create Request fits 0x7FFF bytes",
+        );
         vec![Action::WriteBytes(tpkt::encode(&x224::encode_data(&body)))]
     }
 
@@ -1261,14 +1266,20 @@ impl ConnectStateMachine {
 
     /// Wrap an I/O-channel payload (security header / share PDU and inward) into a complete
     /// outbound frame: MCS Send Data Request → X.224 Data → TPKT.
-    fn send_io(&mut self, payload: &[u8]) -> Result<Action, EncodeError> {
-        match self.security.as_mut() {
-            Some(security) => {
-                let protected = security.protect_slow_path(0, payload);
-                self.send_clear(&protected)
-            }
-            None => self.send_clear(payload),
-        }
+    fn send_io(&mut self, payload: Result<Vec<u8>, EncodeError>) -> Action {
+        payload
+            .and_then(|payload| match self.security.as_mut() {
+                Some(security) => {
+                    let protected = security.protect_slow_path(0, &payload);
+                    self.send_clear(&protected)
+                }
+                None => self.send_clear(&payload),
+            })
+            .expect(
+                "the connect's I/O PDUs fit 0x7FFF bytes: advertise::check measured the Confirm \
+                 Active with the security header counted, the finalization PDUs are fixed-size \
+                 and a persistent key list PDU holds at most 169 keys",
+            )
     }
 
     /// [`Self::send_io`] without the security layer. A licensing PDU carries its own basic
@@ -1580,25 +1591,16 @@ impl ConnectStateMachine {
                     self.announced_bitmaps = bitmaps;
                 }
                 batch.push((share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()));
-                let mut actions = vec![confirm.and_then(|confirm| self.send_io(&confirm)).expect(
-                    "advertise::check measured this Confirm Active, security header \
-                         included, against 0x7FFF bytes",
-                )];
+                let mut actions = vec![self.send_io(confirm)];
                 for (pdu_type2, body) in batch {
-                    actions.push(
-                        share::encode_share_data(
-                            self.user_channel_id,
-                            header.share_id,
-                            share::STREAM_MED,
-                            pdu_type2,
-                            &body,
-                        )
-                        .and_then(|pdu| self.send_io(&pdu))
-                        .expect(
-                            "finalization PDUs are fixed-size and a persistent key list PDU holds \
-                             at most 169 keys",
-                        ),
+                    let pdu = share::encode_share_data(
+                        self.user_channel_id,
+                        header.share_id,
+                        share::STREAM_MED,
+                        pdu_type2,
+                        &body,
                     );
+                    actions.push(self.send_io(pdu));
                 }
                 tracing::debug!(
                     target: "rdp_demand_active",
@@ -3121,7 +3123,7 @@ pub(crate) mod tests {
             share::PDU_TYPE_CONFIRM_ACTIVE,
             1007,
             SHARE_ID,
-            &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
+            &capability::encode_confirm_active(1002, b"justrdp\0", &caps).unwrap(),
         )
         .unwrap();
         let mut expected = vec![Action::WriteBytes(frame_io(&confirm))];

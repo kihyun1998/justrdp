@@ -25,14 +25,26 @@ pub fn read_length(cur: &mut ReadCursor<'_>) -> Result<u16, DecodeError> {
     }
 }
 
-/// Write a PER length determinant (see [`read_length`]). `length` is at most [`MAX_LENGTH`]; the
-/// caller holds that bound.
-pub fn write_length(out: &mut Vec<u8>, length: u16) {
+/// Write a PER length determinant (see [`read_length`]).
+///
+/// Refused with [`EncodeError::TooLong`], naming `field`, when `length` is past [`MAX_LENGTH`],
+/// which the two-byte form cannot carry; nothing is written then.
+pub fn write_length(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    length: usize,
+) -> Result<(), EncodeError> {
+    let length = crate::error::per_length(field, length)?;
     if length > 0x7F {
         out.extend_from_slice(&(length | 0x8000).to_be_bytes());
     } else {
-        out.push(length as u8);
+        write_short_length(out, length as u8);
     }
+    Ok(())
+}
+
+fn write_short_length(out: &mut Vec<u8>, length: u8) {
+    out.push(length);
 }
 
 /// Size in bytes of the length determinant for `length`.
@@ -111,13 +123,13 @@ pub fn read_u32(cur: &mut ReadCursor<'_>) -> Result<u32, DecodeError> {
 /// Write an unconstrained INTEGER (0..MAX) in its minimal 1/2/4-byte form.
 pub fn write_u32(out: &mut Vec<u8>, value: u32) {
     if value <= 0xFF {
-        write_length(out, 1);
+        write_short_length(out, 1);
         out.push(value as u8);
     } else if value <= 0xFFFF {
-        write_length(out, 2);
+        write_short_length(out, 2);
         out.extend_from_slice(&(value as u16).to_be_bytes());
     } else {
-        write_length(out, 4);
+        write_short_length(out, 4);
         out.extend_from_slice(&value.to_be_bytes());
     }
 }
@@ -143,7 +155,7 @@ pub fn read_object_id(cur: &mut ReadCursor<'_>) -> Result<[u8; 6], DecodeError> 
 
 /// Write an OBJECT IDENTIFIER from six arcs (the first two pack into one byte).
 pub fn write_object_id(out: &mut Vec<u8>, arcs: [u8; 6]) {
-    write_length(out, 5);
+    write_short_length(out, 5);
     out.push(arcs[0] * 40 + arcs[1]);
     out.extend_from_slice(&arcs[2..]);
 }
@@ -168,11 +180,10 @@ pub fn write_octet_string(out: &mut Vec<u8>, octets: &[u8], min: usize) -> Resul
             field: "per.octet_string",
             reason: "octet string shorter than its SIZE lower bound",
         })?;
-    let excess = u16::try_from(excess).map_err(|_| DecodeError::InvalidField {
+    write_length(out, "per.octet_string", excess).map_err(|_| DecodeError::InvalidField {
         field: "per.octet_string",
         reason: "octet string too long for a PER length determinant",
     })?;
-    write_length(out, excess);
     out.extend_from_slice(octets);
     Ok(())
 }
@@ -200,7 +211,10 @@ pub fn write_numeric_string(
             field: "per.numeric_string",
             reason: "numeric string shorter than its SIZE lower bound",
         })?;
-    write_length(out, excess as u16);
+    write_length(out, "per.numeric_string", excess).map_err(|_| DecodeError::InvalidField {
+        field: "per.numeric_string",
+        reason: "numeric string too long for a PER length determinant",
+    })?;
     for pair in digits.chunks(2) {
         let hi = (pair[0].wrapping_sub(0x30)) % 10;
         let lo = (pair.get(1).copied().unwrap_or(0x30).wrapping_sub(0x30)) % 10;
@@ -227,8 +241,8 @@ mod tests {
     #[test]
     fn length_round_trips_in_short_and_long_form() {
         let mut out = Vec::new();
-        write_length(&mut out, 0x7F);
-        write_length(&mut out, 0x80);
+        write_length(&mut out, "t", 0x7F).unwrap();
+        write_length(&mut out, "t", 0x80).unwrap();
         assert_eq!(out, vec![0x7F, 0x80, 0x80]);
 
         let mut cur = ReadCursor::new(&out, "t");
@@ -303,5 +317,62 @@ mod tests {
         assert_eq!(out, vec![0x00, b'D', b'u', b'c', b'a']);
         let mut cur = ReadCursor::new(&out, "t");
         assert_eq!(read_octet_string(&mut cur, 4).unwrap(), b"Duca");
+    }
+
+    #[test]
+    fn length_past_15_bits_is_refused_and_writes_nothing() {
+        let mut out = Vec::new();
+        write_length(&mut out, "t.length", 0x7FFF).unwrap();
+        assert_eq!(out, vec![0xFF, 0xFF]);
+        let mut cur = ReadCursor::new(&out, "t");
+        assert_eq!(read_length(&mut cur).unwrap(), 0x7FFF);
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_length(&mut refused, "t.length", 0x8000),
+            Err(EncodeError::TooLong {
+                field: "t.length",
+                len: 0x8000,
+                max: 0x7FFF,
+            })
+        );
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn octet_string_past_15_bits_of_excess_is_refused() {
+        let mut out = Vec::new();
+        write_octet_string(&mut out, &vec![0xAB; 4 + 0x7FFF], 4).unwrap();
+        let mut cur = ReadCursor::new(&out, "t");
+        assert_eq!(read_octet_string(&mut cur, 4).unwrap().len(), 4 + 0x7FFF);
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_octet_string(&mut refused, &vec![0xAB; 4 + 0x8000], 4),
+            Err(DecodeError::InvalidField {
+                field: "per.octet_string",
+                reason: "octet string too long for a PER length determinant",
+            })
+        );
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn numeric_string_past_15_bits_of_excess_is_refused() {
+        let mut out = Vec::new();
+        write_numeric_string(&mut out, &vec![b'1'; 1 + 0x7FFF], 1).unwrap();
+        let mut cur = ReadCursor::new(&out, "t");
+        read_numeric_string(&mut cur, 1).unwrap();
+        assert_eq!(cur.remaining(), 0);
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_numeric_string(&mut refused, &vec![b'1'; 1 + 0x8000], 1),
+            Err(DecodeError::InvalidField {
+                field: "per.numeric_string",
+                reason: "numeric string too long for a PER length determinant",
+            })
+        );
+        assert!(refused.is_empty());
     }
 }

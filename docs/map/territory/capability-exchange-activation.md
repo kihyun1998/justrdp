@@ -96,8 +96,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
 - **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
   Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
   maintainer's calls on 2026-12-02: refuse at
-  configuration, refuse a long client name rather than cut it, bound the Confirm Active by
-  encoding it; refuse the strings and the codec list the encoders cut or wrap rather than cut and
+  configuration, refuse a long client name rather than cut it, bound the Confirm Active; refuse the strings and the codec list the encoders cut or wrap rather than cut and
   document). `check` returns `ConnectConfigError::TooLong { field, length,
   maximum, unit }` for a Client Info `domain`, `username`, `alternate_shell`, `work_dir` or
   `client_dir` past 255 UTF-16 code units (512 bytes with the terminator, 2.2.1.11.1.1 and
@@ -114,15 +113,19 @@ Deactivation–Reactivation, which is how a resize actually happens.
   31 is the encoders' cut, not the spec's: MS-RDPBCGR gives `imeFileName` 31 units and a
   terminator, but `StandardName`, `DaylightName` and `clientDigProductId` 32 with none stated
   (read by #674's `lens` review), so a change to the encoders would move those three to 32. The
-  Confirm Active bound is measured
-  by encoding: `connect::confirm_active_pdu`, the encoder the connect and the reactivation send
-  with, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security; past 65535 bytes its Share Control
-  `totalLength` is refused (`EncodeError::TooLong`, #700), whose `len` is the length measured.
+  Confirm Active bound is the sum of its parts, not a length read from an encoder's error:
+  `share::ShareControlHeader::ENCODED_LEN` plus `capability::confirm_active_len` of
+  `connect::SOURCE_DESCRIPTOR` and the sets, which encodes each set to measure it, for the body
+  `connect::confirm_active_pdu` sends on the connect and the reactivation, plus
+  `SLOW_PATH_HEADER_LEN` under Standard RDP Security (#702, the maintainer's call at #700's
+  close). The `len` of an `EncodeError::TooLong` names the first field that overflows, not the
+  PDU: `encode_confirm_active` refuses `lengthCombinedCapabilities` with 65544 for a 65568-byte
+  Confirm Active.
   Strings count UTF-16 code units,
   the unit the wire writes, so a surrogate pair counts two. The lower maxima 2.2.1.11.1.1 and
   2.2.1.11.1.1.1 give RDP 4.0 to 6.0 servers are not held. The password has no field to bound:
-  `ClientInfoConfig` holds none. The PDU encoders still cut and wrap; the refusal lives in
-  `advertise::check` alone. `SessionConfig::capabilities`, which the host sets apart from
+  `ClientInfoConfig` holds none. The Client Info, Client Core Data and Bitmap Codecs
+  encoders still cut and wrap; the refusal lives in `advertise::check` alone. `SessionConfig::capabilities`, which the host sets apart from
   `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
   (`advertise::check_confirm_active`, which `check` calls too), and refused as
   `SessionError::Capabilities`; it counts no codecs, so the 255-codec bound holds for the list
@@ -176,7 +179,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `BitmapCacheCapabilitySet`, `BrushCapabilitySet`, `GlyphCacheCapabilitySet`,
   `OffscreenCacheCapabilitySet` (#357), `MultifragmentUpdateCapabilitySet`,
   `SurfaceCommandsCapabilitySet`, `NsCodecProperties`, `CODEC_GUID_NSCODEC`, `CODEC_ID_NSCODEC`
-  (#150), `MAX_BITMAP_CODECS` (#674)- `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
+  (#150), `MAX_BITMAP_CODECS` (#674), `encode_confirm_active`, `confirm_active_len` (#702)
+- `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
   `HONOURED_CLIENT_INFO_FLAGS`, `HONOURED_CHANNEL_OPTIONS`, `HONOURED_GENERAL_EXTRA_FLAGS`,
   `HONOURED_DRAWING_FLAGS`, `HONOURED_VIRTUAL_CHANNEL_FLAGS`, `HONOURED_SOUND_FLAGS`,
   `HONOURED_SURFACE_COMMANDS`, `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
@@ -190,7 +194,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `encode_share_control`, `encode_share_data`, `encode_deactivate_all` (#688)
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
   `Control::check_server_action`, `encode_font_list`
-- `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671)
+- `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671),
+  `SOURCE_DESCRIPTOR` (#702)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
 - `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`, `SessionError::Capabilities`
   (#673)

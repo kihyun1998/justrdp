@@ -3465,7 +3465,7 @@ mod tests {
         let mut gcc = Vec::new();
         per::write_choice(&mut gcc, 0);
         per::write_object_id(&mut gcc, [0, 0, 20, 124, 0, 1]);
-        per::write_length(&mut gcc, (blocks.len() + 14) as u16);
+        per::write_length(&mut gcc, "connectPDU", blocks.len() + 14).unwrap();
         per::write_choice(&mut gcc, 0x14);
         per::write_u16(&mut gcc, 1002, 1001, "nodeID").unwrap();
         per::write_u32(&mut gcc, 1);
@@ -3473,7 +3473,7 @@ mod tests {
         gcc.push(1);
         per::write_choice(&mut gcc, 0xC0);
         per::write_octet_string(&mut gcc, b"McDn", 4).unwrap();
-        per::write_length(&mut gcc, blocks.len() as u16);
+        per::write_length(&mut gcc, "userData", blocks.len()).unwrap();
         gcc.extend_from_slice(&blocks);
 
         let mut parameters = Vec::new();
@@ -3485,7 +3485,7 @@ mod tests {
         ber::write_integer(&mut fields, 0);
         ber::write_sequence_tag(&mut fields, parameters.len() as u16);
         fields.extend_from_slice(&parameters);
-        ber::write_octet_string(&mut fields, &gcc);
+        ber::write_octet_string(&mut fields, &gcc).unwrap();
         let mut response = Vec::new();
         ber::write_application_tag(&mut response, 102, fields.len() as u16);
         response.extend_from_slice(&fields);

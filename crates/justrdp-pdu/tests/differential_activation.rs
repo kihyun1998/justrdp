@@ -344,7 +344,7 @@ fn our_confirm_active_with_default_capabilities_decodes_in_ironrdp() {
         share::PDU_TYPE_CONFIRM_ACTIVE,
         1007,
         0x0001_03EA,
-        &capability::encode_confirm_active(1002, b"justrdp\0", &caps),
+        &capability::encode_confirm_active(1002, b"justrdp\0", &caps).unwrap(),
     )
     .unwrap();
 
