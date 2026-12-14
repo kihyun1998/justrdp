@@ -99,7 +99,9 @@ pub struct LicenseEntropy {
     pub premaster_secret: [u8; license::PREMASTER_SECRET_SIZE],
 }
 
-/// Caller-supplied fields of the Client Info PDU. Every field reaches the wire verbatim.
+/// Caller-supplied fields of the Client Info PDU. Every field reaches the wire verbatim, and no
+/// string holds U+0000, which the server reads as the string's end ([`crate::advertise::check`]
+/// refuses one).
 ///
 /// There is deliberately **no password field**: the sans-IO machine never holds secrets
 /// (ADR-0002; `docs/map/territory/nla-credssp.md`). Under NLA the session logs on with the
@@ -1259,8 +1261,8 @@ impl ConnectStateMachine {
         };
         actions.push(payload.and_then(|payload| self.send_clear(&payload)).expect(
             "advertise::check holds the Client Info strings to their MS-RDPBCGR 2.2.1.11.1.1 \
-             maxima and the time zone names free of U+0000, within which each fits its field \
-             and the PDU fits 0x7FFF bytes",
+             maxima and free of U+0000, within which each fits its field and the PDU fits \
+             0x7FFF bytes",
         ));
 
         self.stage = Stage::Licensing { selected };
@@ -1395,8 +1397,8 @@ impl ConnectStateMachine {
                     "server License Request; New License Request sent"
                 );
                 Ok(vec![msg.and_then(|msg| self.send_clear(&msg)).expect(
-                    "advertise::check holds the user and client names to their maxima, within \
-                     which the New License Request fits 0x7FFF bytes",
+                    "advertise::check holds the user and client names to their maxima and free \
+                     of U+0000, within which the New License Request fits 0x7FFF bytes",
                 )])
             }
             license::MSG_PLATFORM_CHALLENGE => {

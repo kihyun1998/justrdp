@@ -13,7 +13,7 @@
 //!
 //! Wire-format reference: ironrdp-pdu `rdp/client_info.rs` (the differential oracle).
 
-use crate::cursor::{ReadCursor, put_utf16_fixed, read_utf16_fixed, utf16_string};
+use crate::cursor::{ReadCursor, put_utf16_fixed, put_utf16_nul, read_utf16_fixed, utf16_string};
 use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Security Exchange PDU (`SEC_EXCHANGE_PKT`).
@@ -330,18 +330,6 @@ impl core::fmt::Debug for ClientInfo {
     }
 }
 
-/// Write `s` as UTF-16LE plus a null terminator, returning the string's byte length
-/// **excluding** the terminator.
-fn put_utf16_nul(out: &mut Vec<u8>, s: &str) -> usize {
-    let start = out.len();
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    let len = out.len() - start;
-    out.extend_from_slice(&[0, 0]);
-    len
-}
-
 /// The most UTF-16 code units a `TS_TIME_ZONE_INFORMATION` `StandardName` or `DaylightName`
 /// carries as encoded here: a 64-byte field (`[MS-RDPBCGR]` 2.2.1.11.1.1.1.1) the encoder ends
 /// with at least one null code unit.
@@ -378,8 +366,8 @@ impl ClientInfo {
     /// Refused with [`EncodeError::TooLong`] when a string is past the 65535 bytes its 16-bit
     /// `cb*` field carries (32767 UTF-16 code units, or 32766 for `address` and `dir`, whose
     /// length counts the null terminator), or a time zone name past [`MAX_TIME_ZONE_NAME_UNITS`],
-    /// and with [`EncodeError::InvalidField`] when a time zone name holds U+0000, which would end
-    /// it early; `out` is left as it was then.
+    /// and with [`EncodeError::InvalidField`] when a string holds U+0000, which would end it
+    /// early; `out` is left as it was then.
     pub fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let start = out.len();
         self.write_body(out).inspect_err(|_| out.truncate(start))
@@ -398,14 +386,34 @@ impl ClientInfo {
         out.extend_from_slice(&[0u8; 10]);
         let mut cbs = [0u16; 5];
         let strings = [
-            ("TS_INFO_PACKET.cbDomain", &self.domain),
-            ("TS_INFO_PACKET.cbUserName", &self.username),
-            ("TS_INFO_PACKET.cbPassword", &self.password),
-            ("TS_INFO_PACKET.cbAlternateShell", &self.alternate_shell),
-            ("TS_INFO_PACKET.cbWorkingDir", &self.work_dir),
+            (
+                "TS_INFO_PACKET.cbDomain",
+                "TS_INFO_PACKET.Domain",
+                &self.domain,
+            ),
+            (
+                "TS_INFO_PACKET.cbUserName",
+                "TS_INFO_PACKET.UserName",
+                &self.username,
+            ),
+            (
+                "TS_INFO_PACKET.cbPassword",
+                "TS_INFO_PACKET.Password",
+                &self.password,
+            ),
+            (
+                "TS_INFO_PACKET.cbAlternateShell",
+                "TS_INFO_PACKET.AlternateShell",
+                &self.alternate_shell,
+            ),
+            (
+                "TS_INFO_PACKET.cbWorkingDir",
+                "TS_INFO_PACKET.WorkingDir",
+                &self.work_dir,
+            ),
         ];
-        for (i, (field, s)) in strings.into_iter().enumerate() {
-            cbs[i] = u16_length(field, put_utf16_nul(out, s))?;
+        for (i, (length, field, s)) in strings.into_iter().enumerate() {
+            cbs[i] = u16_length(length, put_utf16_nul(out, field, s)?)?;
         }
         for (i, cb) in cbs.iter().enumerate() {
             out[cb_at + i * 2..cb_at + i * 2 + 2].copy_from_slice(&cb.to_le_bytes());
@@ -418,14 +426,18 @@ impl ClientInfo {
         out.extend_from_slice(&[0u8; 2]);
         let n = u16_length(
             "TS_EXTENDED_INFO_PACKET.cbClientAddress",
-            put_utf16_nul(out, &self.extra.address) + 2,
+            put_utf16_nul(
+                out,
+                "TS_EXTENDED_INFO_PACKET.clientAddress",
+                &self.extra.address,
+            )? + 2,
         )?;
         out[len_at..len_at + 2].copy_from_slice(&n.to_le_bytes());
         let len_at = out.len();
         out.extend_from_slice(&[0u8; 2]);
         let n = u16_length(
             "TS_EXTENDED_INFO_PACKET.cbClientDir",
-            put_utf16_nul(out, &self.extra.dir) + 2,
+            put_utf16_nul(out, "TS_EXTENDED_INFO_PACKET.clientDir", &self.extra.dir)? + 2,
         )?;
         out[len_at..len_at + 2].copy_from_slice(&n.to_le_bytes());
 
@@ -574,17 +586,17 @@ mod tests {
         }
 
         #[test]
-        fn client_info_round_trips_or_refuses_a_time_zone_name_past_its_field(
+        fn client_info_round_trips_or_refuses_a_nul_or_a_time_zone_name_past_its_field(
             (code_page, flags, address_family, session_id, performance_flags) in
                 (any::<u32>(), any::<u32>(), any::<u16>(), any::<u32>(), any::<u32>()),
             (domain, username, password, alternate_shell, work_dir) in (
-                "[A-Za-z0-9 .-]{0,40}",
-                "[A-Za-z0-9 .-]{0,40}",
-                "[A-Za-z0-9 .-]{0,40}",
-                "[A-Za-z0-9 .-]{0,40}",
-                "[A-Za-z0-9 .-]{0,40}",
+                maybe_nul("[A-Za-z0-9 .-]{0,40}"),
+                maybe_nul("[A-Za-z0-9 .-]{0,40}"),
+                maybe_nul("[A-Za-z0-9 .-]{0,40}"),
+                maybe_nul("[A-Za-z0-9 .-]{0,40}"),
+                maybe_nul("[A-Za-z0-9 .-]{0,40}"),
             ),
-            (address, dir) in ("[A-Za-z0-9 .:-]{0,40}", "[A-Za-z0-9 .:-]{0,40}"),
+            (address, dir) in (maybe_nul("[A-Za-z0-9 .:-]{0,40}"), maybe_nul("[A-Za-z0-9 .:-]{0,40}")),
             (bias, standard_name, standard_bias, daylight_name, daylight_bias) in (
                 any::<i32>(),
                 "[A-Za-z0-9 .-]{0,40}",
@@ -621,16 +633,33 @@ mod tests {
                 },
             };
             let timezone = &info.extra.timezone;
-            let refusal = [
-                ("TS_TIME_ZONE_INFORMATION.StandardName", &timezone.standard_name),
-                ("TS_TIME_ZONE_INFORMATION.DaylightName", &timezone.daylight_name),
+            let nul = [
+                ("TS_INFO_PACKET.Domain", &info.domain),
+                ("TS_INFO_PACKET.UserName", &info.username),
+                ("TS_INFO_PACKET.Password", &info.password),
+                ("TS_INFO_PACKET.AlternateShell", &info.alternate_shell),
+                ("TS_INFO_PACKET.WorkingDir", &info.work_dir),
+                ("TS_EXTENDED_INFO_PACKET.clientAddress", &info.extra.address),
+                ("TS_EXTENDED_INFO_PACKET.clientDir", &info.extra.dir),
             ]
             .into_iter()
-            .find(|(_, name)| name.len() > MAX_TIME_ZONE_NAME_UNITS)
-            .map(|(field, name)| EncodeError::TooLong {
+            .find(|(_, s)| s.contains('\0'))
+            .map(|(field, _)| EncodeError::InvalidField {
                 field,
-                len: name.len(),
-                max: MAX_TIME_ZONE_NAME_UNITS,
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            });
+            let refusal = nul.or_else(|| {
+                [
+                    ("TS_TIME_ZONE_INFORMATION.StandardName", &timezone.standard_name),
+                    ("TS_TIME_ZONE_INFORMATION.DaylightName", &timezone.daylight_name),
+                ]
+                .into_iter()
+                .find(|(_, name)| name.len() > MAX_TIME_ZONE_NAME_UNITS)
+                .map(|(field, name)| EncodeError::TooLong {
+                    field,
+                    len: name.len(),
+                    max: MAX_TIME_ZONE_NAME_UNITS,
+                })
             });
             match refusal {
                 None => prop_assert_eq!(ClientInfo::decode(&info.encode().unwrap()), Ok(info)),
@@ -656,6 +685,53 @@ mod tests {
     }
 
     type StringField<T> = fn(&mut T) -> &mut String;
+
+    fn maybe_nul(pattern: &'static str) -> impl Strategy<Value = String> {
+        (pattern, proptest::bool::weighted(0.05)).prop_map(|(mut s, nul)| {
+            if nul {
+                s.insert(s.len() / 2, '\0');
+            }
+            s
+        })
+    }
+
+    #[test]
+    fn a_client_info_string_holding_u0000_is_refused_and_writes_nothing() {
+        let fields: [(&str, StringField<ClientInfo>); 7] = [
+            ("TS_INFO_PACKET.Domain", |i| &mut i.domain),
+            ("TS_INFO_PACKET.UserName", |i| &mut i.username),
+            ("TS_INFO_PACKET.Password", |i| &mut i.password),
+            ("TS_INFO_PACKET.AlternateShell", |i| &mut i.alternate_shell),
+            ("TS_INFO_PACKET.WorkingDir", |i| &mut i.work_dir),
+            ("TS_EXTENDED_INFO_PACKET.clientAddress", |i| {
+                &mut i.extra.address
+            }),
+            ("TS_EXTENDED_INFO_PACKET.clientDir", |i| &mut i.extra.dir),
+        ];
+        for (field, string) in fields {
+            let mut info = client_info();
+            info.flags = info.flags | ClientInfoFlags::UNICODE;
+            *string(&mut info) = "a.b".to_string();
+            let bytes = info.encode().unwrap();
+            assert_eq!(ClientInfo::decode(&bytes).as_ref(), Ok(&info), "{field}");
+
+            for s in ["a\0b", "\0", "ab\0"] {
+                *string(&mut info) = s.to_string();
+                let refused = EncodeError::InvalidField {
+                    field,
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                };
+                assert_eq!(info.encode(), Err(refused.clone()), "{field} {s:?}");
+                let mut out = vec![0xEE];
+                assert_eq!(
+                    info.encode_body_into(&mut out),
+                    Err(refused),
+                    "{field} {s:?}"
+                );
+                assert_eq!(out, [0xEE], "{field} {s:?}");
+            }
+        }
+    }
 
     #[test]
     fn a_client_info_string_past_its_16_bit_length_is_refused_and_writes_nothing() {

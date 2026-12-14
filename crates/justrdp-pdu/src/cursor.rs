@@ -142,16 +142,33 @@ pub(crate) fn put_utf16_fixed(
     if len > max {
         return Err(EncodeError::TooLong { field, len, max });
     }
+    let written = put_utf16_nul(out, field, s)?;
+    out.extend(std::iter::repeat_n(0u8, total - written - 2));
+    Ok(())
+}
+
+pub(crate) fn put_utf16_nul(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+) -> Result<usize, EncodeError> {
+    refuse_nul(field, s)?;
+    let start = out.len();
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    let len = out.len() - start;
+    out.extend_from_slice(&[0, 0]);
+    Ok(len)
+}
+
+pub(crate) fn refuse_nul(field: &'static str, s: &str) -> Result<(), EncodeError> {
     if s.contains('\0') {
         return Err(EncodeError::InvalidField {
             field,
             reason: "holds U+0000, which the decoder reads as the string's end",
         });
     }
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out.extend(std::iter::repeat_n(0u8, total - len * 2));
     Ok(())
 }
 
@@ -257,6 +274,27 @@ mod tests {
                 "{s:?}"
             );
             assert!(out.is_empty(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn a_nul_terminated_string_holding_u0000_is_refused_and_writes_nothing() {
+        let mut out = vec![0xEE];
+        assert_eq!(put_utf16_nul(&mut out, "f", "a.b"), Ok(6));
+        assert_eq!(out, [0xEE, b'a', 0, b'.', 0, b'b', 0, 0, 0]);
+        assert_eq!(utf16_string(&out[1..]), "a.b");
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = vec![0xEE];
+            assert_eq!(
+                put_utf16_nul(&mut out, "f", s),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert_eq!(out, [0xEE], "{s:?}");
         }
     }
 }

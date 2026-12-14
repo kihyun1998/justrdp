@@ -52,7 +52,7 @@ pub struct Drive {
     pub name: String,
 }
 
-/// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused a drive.
+/// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveError {
     /// A name is empty, not ASCII, holds a NUL or one of `< > " / \ |`, or has a `:` before
@@ -60,6 +60,8 @@ pub enum DriveError {
     InvalidName(String),
     /// Two drives share a `device_id`.
     DuplicateId(u32),
+    /// The computer name holds U+0000, which the server reads as its end.
+    ComputerName,
 }
 
 /// Why [`DeviceRedirection::remove_drive`] refused.
@@ -435,13 +437,20 @@ impl DeviceRedirection {
     /// A helper redirecting `drives` under `computer_name`, waiting for the server's Server
     /// Announce. `random_client_id` is a fresh random value the host draws: it is the
     /// `ClientId` sent to a server older than version 12, which 3.2.5.1.3 requires to be random.
+    ///
+    /// Refused with [`DriveError::ComputerName`] when `computer_name` holds U+0000, and as
+    /// [`DeviceRedirection::add_drive`] refuses for each drive.
     pub fn new(
         computer_name: impl Into<String>,
         drives: Vec<Drive>,
         random_client_id: u32,
     ) -> Result<Self, DriveError> {
+        let computer_name = computer_name.into();
+        if computer_name.contains('\0') {
+            return Err(DriveError::ComputerName);
+        }
         let mut helper = Self {
-            computer_name: computer_name.into(),
+            computer_name,
             drives: Vec::with_capacity(drives.len()),
             random_client_id,
             announced_as: None,
@@ -799,7 +808,9 @@ impl DeviceRedirection {
                     drive.state = DriveState::Unannounced;
                 }
                 outputs.push(Send(pdu::encode_client_announce_reply(version, client_id)));
-                outputs.push(Send(pdu::encode_client_name(&self.computer_name)));
+                outputs.push(Send(pdu::encode_client_name(&self.computer_name).expect(
+                    "DeviceRedirection::new refuses a computer name holding U+0000",
+                )));
                 outputs
             }
             RdpdrPdu::ServerCapabilities(sets) => {
@@ -1658,7 +1669,7 @@ mod tests {
             sent(&outputs),
             vec![
                 pdu::encode_client_announce_reply(0x0d, 7).as_slice(),
-                pdu::encode_client_name("host").as_slice(),
+                pdu::encode_client_name("host").unwrap().as_slice(),
             ]
         );
     }
@@ -1759,6 +1770,18 @@ mod tests {
         assert_eq!(&announce.preferred_dos_name, b"project\0");
         assert_eq!(announce.device_data, b"projects\0");
         assert_eq!(announce.device_type, RDPDR_DTYP_FILESYSTEM);
+    }
+
+    #[test]
+    fn a_computer_name_holding_u0000_is_refused() {
+        assert!(DeviceRedirection::new("a.b", vec![drive(1, "justrdp")], 0).is_ok());
+        for name in ["a\0b", "\0", "ab\0"] {
+            assert_eq!(
+                DeviceRedirection::new(name, vec![drive(1, "justrdp")], 0).err(),
+                Some(DriveError::ComputerName),
+                "{name:?}"
+            );
+        }
     }
 
     #[test]

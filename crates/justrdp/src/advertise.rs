@@ -206,8 +206,8 @@ pub enum ConnectConfigError {
         /// Why.
         reason: &'static str,
     },
-    /// A [`ConnectConfig`] string written into a fixed-width, null-terminated field holds U+0000,
-    /// which the server reads as the string's end: `core.client_name`, `core.ime_file_name`,
+    /// A [`ConnectConfig`] string written null-terminated holds U+0000, which the server reads as
+    /// the string's end: a Client Info string, `core.client_name`, `core.ime_file_name`,
     /// `core.dig_product_id` or a time zone name.
     Nul {
         /// The [`ConnectConfig`] field.
@@ -274,7 +274,7 @@ impl core::fmt::Display for ConnectConfigError {
             Self::Nul { field } => {
                 write!(
                     f,
-                    "{field} holds U+0000, which its fixed-width field reads as its end"
+                    "{field} holds U+0000, which the server reads as the string's end"
                 )
             }
             Self::TooLong {
@@ -378,9 +378,9 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
 /// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or
 /// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
-/// past the 0x7FFF bytes of a Send Data Request's user data; and a `core.client_name`,
-/// `core.ime_file_name`, `core.dig_product_id` or time zone name holding U+0000, which its
-/// fixed-width field would read as its end ([`ConnectConfigError::Nul`]).
+/// past the 0x7FFF bytes of a Send Data Request's user data; and a Client Info string,
+/// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
+/// U+0000, which the server would read as the string's end ([`ConnectConfigError::Nul`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -529,7 +529,7 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             return too_long(field, length, maximum, "UTF-16 code units");
         }
     }
-    for (field, value, _) in fixed_width {
+    for (field, value, _) in variable.into_iter().chain(fixed_width) {
         if value.contains('\0') {
             return Err(ConnectConfigError::Nul { field });
         }
@@ -966,9 +966,19 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_width_string_holding_u0000_is_refused() {
+    fn a_null_terminated_string_holding_u0000_is_refused() {
         type Field = fn(&mut ConnectConfig) -> &mut String;
-        let fields: [(&str, Field); 5] = [
+        let fields: [(&str, Field); 11] = [
+            ("client_info.domain", |c| &mut c.client_info.domain),
+            ("client_info.username", |c| &mut c.client_info.username),
+            ("client_info.alternate_shell", |c| {
+                &mut c.client_info.alternate_shell
+            }),
+            ("client_info.work_dir", |c| &mut c.client_info.work_dir),
+            ("client_info.client_address", |c| {
+                &mut c.client_info.client_address
+            }),
+            ("client_info.client_dir", |c| &mut c.client_info.client_dir),
             ("core.client_name", |c| &mut c.core.client_name),
             ("core.ime_file_name", |c| &mut c.core.ime_file_name),
             ("core.dig_product_id", |c| &mut c.core.dig_product_id),

@@ -9,7 +9,7 @@
 //! New/Upgrade License path is the rarer one (MS-RDPELE 1.3.3).
 
 use crate::client_info::{SEC_LICENSE_PKT, encode_basic_security_header};
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, refuse_nul};
 use crate::error::u16_length;
 use crate::{DecodeError, EncodeError};
 
@@ -332,7 +332,9 @@ impl ServerLicenseRequest {
 /// certificate's key); `username` / `machine_name` are sent ANSI, null-terminated.
 ///
 /// Refused with [`EncodeError::TooLong`] when a blob is past the 65535 bytes its `wBlobLen`
-/// carries or the message past the 65535 bytes its `wMsgSize` carries.
+/// carries or the message past the 65535 bytes its `wMsgSize` carries, and with
+/// [`EncodeError::InvalidField`] when `username` or `machine_name` holds U+0000, which the
+/// server reads as its end.
 pub fn encode_new_license_request(
     platform_id: u32,
     client_random: &[u8; RANDOM_SIZE],
@@ -340,6 +342,8 @@ pub fn encode_new_license_request(
     username: &str,
     machine_name: &str,
 ) -> Result<Vec<u8>, EncodeError> {
+    refuse_nul("CLIENT_NEW_LICENSE_REQUEST.ClientUserName", username)?;
+    refuse_nul("CLIENT_NEW_LICENSE_REQUEST.ClientMachineName", machine_name)?;
     let mut body = Vec::new();
     body.extend_from_slice(&KEY_EXCHANGE_ALGORITHM_RSA.to_le_bytes());
     body.extend_from_slice(&platform_id.to_le_bytes());
@@ -647,6 +651,28 @@ mod tests {
                 assert_eq!(chain, vec![b"fake-ca".to_vec(), b"fake-leaf".to_vec()]);
             }
             other => panic!("expected X.509 chain, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_new_license_request_name_holding_u0000_is_refused() {
+        let refused = |field| {
+            Err(EncodeError::InvalidField {
+                field,
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            })
+        };
+        for name in ["a\0b", "\0", "ab\0"] {
+            assert_eq!(
+                encode_new_license_request(0x0401_0000, &[9; 32], &[0xEE; 16], name, "host"),
+                refused("CLIENT_NEW_LICENSE_REQUEST.ClientUserName"),
+                "{name:?}"
+            );
+            assert_eq!(
+                encode_new_license_request(0x0401_0000, &[9; 32], &[0xEE; 16], "user", name),
+                refused("CLIENT_NEW_LICENSE_REQUEST.ClientMachineName"),
+                "{name:?}"
+            );
         }
     }
 

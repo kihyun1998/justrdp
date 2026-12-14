@@ -7212,10 +7212,14 @@ mod tests {
                         let copied = next_text(&mut texts).await?;
 
                         // Host to server: offer text, paste it over the selection, copy it back.
-                        let list = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let list = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -7690,7 +7694,8 @@ mod tests {
                         let list = clipboard.lock().unwrap().announce(vec![Format {
                             id: CF_DIB,
                             name: String::new(),
-                        }]);
+                        }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -8035,10 +8040,14 @@ mod tests {
                         let from_server = next_text(&mut seen).await?;
 
                         // Host to server, and back.
-                        let list = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let list = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         commands_tx
                             .send(SessionCommand::ChannelData {
                                 channel,
@@ -9107,10 +9116,14 @@ mod tests {
 
                         // The server's own lock cycle still turns: a later host copy unlocks the
                         // host's files.
-                        let text = clipboard.lock().unwrap().announce(vec![Format {
-                            id: CF_UNICODETEXT,
-                            name: String::new(),
-                        }]);
+                        let text = clipboard
+                            .lock()
+                            .unwrap()
+                            .announce(vec![Format {
+                                id: CF_UNICODETEXT,
+                                name: String::new(),
+                            }])
+                            .expect("a standard format has no name");
                         send(text.message.ok_or("the handshake is done")?).await?;
                         let released = loop {
                             match next(

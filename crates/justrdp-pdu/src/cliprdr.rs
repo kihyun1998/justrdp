@@ -4,7 +4,7 @@
 //! Monitor Ready, then client Capabilities and a Format List, answered by a Format List
 //! Response.
 
-use crate::cursor::{ReadCursor, put_utf16_fixed};
+use crate::cursor::{ReadCursor, put_utf16_fixed, put_utf16_nul, refuse_nul};
 use crate::error::{DecodeError, EncodeError};
 
 /// The static channel name (2.1).
@@ -507,24 +507,44 @@ pub fn encode_capabilities(general: GeneralCapability) -> Vec<u8> {
 }
 
 /// Encode a Format List PDU. With `long_format_names` each name is NUL-terminated UTF-16;
-/// otherwise each is a 32-byte UTF-16 field, truncated to 15 code units.
-pub fn encode_format_list(formats: &[Format], long_format_names: bool) -> Vec<u8> {
+/// otherwise each is a 32-byte UTF-16 field, cut to its first 15 code units that end a character
+/// (`[MS-RDPECLIP]` 2.2.3.1.1.1).
+///
+/// Refused with [`EncodeError::InvalidField`] when a name holds U+0000, which the receiver reads
+/// as the name's end, in either form: in a long list the units after it would be read as another
+/// format.
+pub fn encode_format_list(
+    formats: &[Format],
+    long_format_names: bool,
+) -> Result<Vec<u8>, EncodeError> {
     let mut body = Vec::new();
     for format in formats {
         body.extend_from_slice(&format.id.to_le_bytes());
-        let units = format.name.encode_utf16();
         if long_format_names {
-            body.extend(units.chain([0]).flat_map(u16::to_le_bytes));
+            put_utf16_nul(
+                &mut body,
+                "CLIPRDR_LONG_FORMAT_NAME.wszFormatName",
+                &format.name,
+            )?;
         } else {
-            let mut field = [0u8; SHORT_NAME_BYTES];
-            let kept = units.take(SHORT_NAME_BYTES / 2 - 1);
-            for (slot, unit) in field.as_chunks_mut::<2>().0.iter_mut().zip(kept) {
-                *slot = unit.to_le_bytes();
-            }
-            body.extend_from_slice(&field);
+            let field = "CLIPRDR_SHORT_FORMAT_NAME.formatName";
+            refuse_nul(field, &format.name)?;
+            put_utf16_fixed(&mut body, field, short_name(&format.name), SHORT_NAME_BYTES)?;
         }
     }
-    with_header(CB_FORMAT_LIST, 0, body)
+    Ok(with_header(CB_FORMAT_LIST, 0, body))
+}
+
+fn short_name(name: &str) -> &str {
+    let mut units = 0;
+    let end = name
+        .char_indices()
+        .find(|&(_, c)| {
+            units += c.len_utf16();
+            units > SHORT_NAME_BYTES / 2 - 1
+        })
+        .map_or(name.len(), |(at, _)| at);
+    &name[..end]
 }
 
 /// Encode a Format Data Request PDU.
@@ -800,11 +820,11 @@ mod tests {
     #[test]
     fn format_lists_encode_as_freerdp_sends_them() {
         assert_eq!(
-            encode_format_list(&[], true),
+            encode_format_list(&[], true).unwrap(),
             [0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]
         );
         assert_eq!(
-            encode_format_list(&[unicode_text()], true),
+            encode_format_list(&[unicode_text()], true).unwrap(),
             [
                 0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x00, 0x00
             ]
@@ -814,7 +834,7 @@ mod tests {
     #[test]
     fn long_format_lists_round_trip() {
         let formats = vec![unicode_text(), named(0xC0A1, "HTML Format"), named(7, "")];
-        let encoded = encode_format_list(&formats, true);
+        let encoded = encode_format_list(&formats, true).unwrap();
         assert_eq!(
             ClipboardPdu::decode(&encoded, true).unwrap(),
             ClipboardPdu::FormatList(formats)
@@ -824,7 +844,7 @@ mod tests {
     #[test]
     fn short_format_lists_round_trip() {
         let formats = vec![unicode_text(), named(0xC0A1, "Rich Text")];
-        let encoded = encode_format_list(&formats, false);
+        let encoded = encode_format_list(&formats, false).unwrap();
         assert_eq!(encoded.len(), HEADER_SIZE + 2 * SHORT_FORMAT_NAME_SIZE);
         assert_eq!(
             ClipboardPdu::decode(&encoded, false).unwrap(),
@@ -835,11 +855,54 @@ mod tests {
     /// A short name keeps 15 code units and its terminator.
     #[test]
     fn a_long_name_is_truncated_in_a_short_list() {
-        let encoded = encode_format_list(&[named(0xC0A2, "Rich Text Format Extra")], false);
+        let encoded =
+            encode_format_list(&[named(0xC0A2, "Rich Text Format Extra")], false).unwrap();
         assert_eq!(
             ClipboardPdu::decode(&encoded, false).unwrap(),
             ClipboardPdu::FormatList(vec![named(0xC0A2, "Rich Text Forma")])
         );
+    }
+
+    #[test]
+    fn a_short_name_is_cut_where_a_character_ends() {
+        let name = format!("{}\u{1F600}", "a".repeat(14));
+        let encoded = encode_format_list(&[named(0xC0A2, &name)], false).unwrap();
+        assert_eq!(encoded.len(), HEADER_SIZE + SHORT_FORMAT_NAME_SIZE);
+        assert_eq!(
+            ClipboardPdu::decode(&encoded, false).unwrap(),
+            ClipboardPdu::FormatList(vec![named(0xC0A2, &"a".repeat(14))])
+        );
+    }
+
+    #[test]
+    fn a_long_format_name_holding_u0000_is_refused() {
+        let formats = [named(0xC0A7, "a\0bc"), named(0xC0A8, "X")];
+        assert_eq!(
+            encode_format_list(&formats, true),
+            Err(EncodeError::InvalidField {
+                field: "CLIPRDR_LONG_FORMAT_NAME.wszFormatName",
+                reason: "holds U+0000, which the decoder reads as the string's end",
+            })
+        );
+        let formats = [named(0xC0A7, "a.bc"), named(0xC0A8, "X")];
+        assert_eq!(
+            ClipboardPdu::decode(&encode_format_list(&formats, true).unwrap(), true).unwrap(),
+            ClipboardPdu::FormatList(formats.to_vec())
+        );
+    }
+
+    #[test]
+    fn a_short_format_name_holding_u0000_is_refused() {
+        for name in ["a\0b", "\0", &format!("{}\0", "a".repeat(15))] {
+            assert_eq!(
+                encode_format_list(&[unicode_text(), named(0xC0A7, name)], false),
+                Err(EncodeError::InvalidField {
+                    field: "CLIPRDR_SHORT_FORMAT_NAME.formatName",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{name:?}"
+            );
+        }
     }
 
     /// Windows sends a 16-character short name with no terminator (FreeRDP
@@ -898,7 +961,7 @@ mod tests {
     fn a_long_list_is_allocated_exactly() {
         let formats: Vec<Format> = (0..5).map(|i| named(0xC100 + i, "F")).collect();
         let ClipboardPdu::FormatList(decoded) =
-            ClipboardPdu::decode(&encode_format_list(&formats, true), true).unwrap()
+            ClipboardPdu::decode(&encode_format_list(&formats, true).unwrap(), true).unwrap()
         else {
             panic!("a Format List");
         };

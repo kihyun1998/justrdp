@@ -434,6 +434,13 @@ glossary, which is vocabulary rather than a decision.
     Without `CB_HUGE_FILE_SUPPORT_ENABLED` on both sides it also refuses a file over
     4,294,967,295 bytes, which 2.2.2.1.1.1 says cannot be exchanged (`TooLarge`).
     `announce` now returns an `Announcement` too, because a plain copy can release a file list.
+  - **A format name holding U+0000 is refused before anything changes** (#707): `announce`
+    returns `AnnounceError::BadFormatName { index }` and `announce_files`
+    `FileAnnounceError::BadFormatName { index }`, and nothing is kept or sent. `encode_format_list`
+    refuses it too: in a long list the units after it were read as another format, so #706's probe
+    `["a\0bc", "X"]` reached the server as three formats, one never announced. The breaking
+    `announce` signature and the two new public items were the maintainer's call (#707,
+    2026-12-14).
   - **The file list request is answered by the helper, in `owed` order.** A Format Data
     Response names no format, so the list waits behind any answer the host still owes, like a
     refusal does. IronRDP answers it inline, ahead of the queue. The list is encoded once, when
@@ -520,7 +527,8 @@ glossary, which is vocabulary rather than a decision.
   `encode_file_contents_response`, `encode_lock_clip_data`, `encode_unlock_clip_data`,
   `is_contained_file_name`, `FILE_NAME_MAX_UNITS`
 - `justrdp/src/cliprdr.rs` — `Clipboard`, `ClipboardOutput`, `RequestError`,
-  `FileRequestError`, `Announcement`, `FileAnnounceError`, `FileRespondError`, `channel_def`,
+  `FileRequestError`, `Announcement`, `AnnounceError`, `FileAnnounceError`, `FileRespondError`,
+  `channel_def`,
   `CHANNEL_OPTIONS`, `ADVERTISED_FLAGS`, `FILE_TRANSFER_FLAGS`, `Clipboard::without_file_transfer`,
   `MAX_SERVER_LOCKS`, `MAX_PENDING_SERVER_REQUESTS`
 - Spec sections cited inline: `[MS-RDPBCGR]` 1.3.3, 2.2.6.1.1, 3.1.5.2.1, 3.1.5.2.2;

@@ -93,14 +93,19 @@ Deactivation–Reactivation, which is how a resize actually happens.
   server-to-client traffic (2.2.1.3.2 points only at client input events), so it is honoured.
   `DYNAMIC_TIME_ZONE` is refused on a different ground than #352 gave: it invites no server
   PDU, but it promises Client Info fields the encoder does not write.
-- **A fixed-width string holding U+0000 is refused at configuration** (#706; the new public
-  variant was the maintainer's call at #706's question, 2026-12-14). `check` returns
-  `ConnectConfigError::Nul { field }` for a `core.client_name`, `core.ime_file_name`,
-  `core.dig_product_id` or time zone name holding one: `cursor::put_utf16_fixed` refuses it
+- **A null-terminated string holding U+0000 is refused at configuration** (#706, #707; the new
+  public variant was the maintainer's call at #706's question, 2026-12-14). `check` returns
+  `ConnectConfigError::Nul { field }` for a Client Info `domain`, `username`, `alternate_shell`,
+  `work_dir`, `client_address` or `client_dir`, or a `core.client_name`, `core.ime_file_name`,
+  `core.dig_product_id` or time zone name holding one: `cursor::put_utf16_fixed` and
+  `put_utf16_nul` refuse it
   ([wire-framing](wire-framing.md)), and the connect sequence's `expect`s on the Client Core Data
-  and Client Info encoders hold because `check` refuses it first. Before `check` did, a probe with
-  `client_name` "a\0b" passed `check` and panicked at the Connect-Initial's `expect`. The
-  variable-length Client Info strings are not held to it.
+  and Client Info encoders, and on the New License Request (whose names are `username` and
+  `client_name`), hold because `check` refuses it first. Before `check` did, a probe with
+  `client_name` "a\0b" passed `check` and panicked at the Connect-Initial's `expect`. #707 held
+  the variable-length Client Info strings to it, since the maintainer set the rule's unit to every
+  null-terminated string at #706's ask-it (2026-12-14); the password is not in `ConnectConfig`, the
+  core sending it empty.
 - **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
   Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
   maintainer's calls on 2026-12-02: refuse at

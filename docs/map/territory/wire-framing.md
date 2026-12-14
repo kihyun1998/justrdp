@@ -26,11 +26,21 @@ hand-rolled here, but it decides the dependency, not the encoders.
   A misread here silently reinterprets a graphics stream as a TPKT header.
 - **`ReadCursor` is the single read primitive**, and it is read-side only for now —
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
-  build `Vec<u8>` directly. A fixed-width UTF-16 field is written by one helper,
-  `cursor::put_utf16_fixed`, and read by `cursor::read_utf16_fixed` beside `utf16_string`: the
-  Client Core Data strings, the time zone names and the clipboard file name (#705). The writer
-  refuses a string holding U+0000 with `EncodeError::InvalidField`, since the reader ends the
-  string at the first null unit and would hand back a shorter one (#706).
+  build `Vec<u8>` directly. Two helpers beside the readers `cursor::read_utf16_fixed` and
+  `utf16_string` write the null-terminated UTF-16 strings named here: `cursor::put_utf16_fixed` a
+  fixed-width field (the Client Core Data strings, the time zone names, the clipboard file name
+  (#705) and a short format name), and `cursor::put_utf16_nul` a variable-length one (the Client
+  Info strings, a long format name and the `rdpdr` computer name, #707). Both refuse a string
+  holding U+0000 with `EncodeError::InvalidField`, since the reader ends the string at the first
+  null unit and would hand back a shorter one (#706), or, in a long Format List, read what follows
+  as another format (#707); `license::encode_new_license_request` refuses its ANSI
+  `ClientUserName` and `ClientMachineName` the same way (#707). The maintainer set the rule's unit
+  to every null-terminated string at #706's ask-it (2026-12-14); these are the writers #706 and
+  #707 hold to it. **Not held to it yet**: `tsgu::UnicodeString::from_str_nul` and
+  `PaaCookie::from_token`, which carry the RD Gateway's `target_host` and `client_name`,
+  `cliprdr::encode_unicode_text` (`CF_UNICODETEXT` data) and `gcc::ChannelDef::new` (fixed-width
+  ANSI channel names) write U+0000 as given, measured by #707's check-it (2026-12-14); whether
+  they belong to the rule's unit is open.
 - **The encoders named here refuse what their length fields cannot carry; they never truncate.**
   `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
   header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
@@ -66,7 +76,9 @@ hand-rolled here, but it decides the dependency, not the encoders.
   One encoder cuts, because the spec requires it: `cliprdr::encode_format_list` without long
   format names writes each name into its 32-byte `formatName` cut to 15 UTF-16 code units and a
   null terminator, since `[MS-RDPECLIP]` 2.2.3.1.1.1 says a name that does not fit "MUST be
-  truncated" (#706).
+  truncated" (#706). It cuts after the last whole character within 15 units, so a surrogate pair
+  is never split into a unit the receiver reads as U+FFFD, and refuses a name holding U+0000
+  wherever it is, kept or cut, so a name is refused in both forms alike (#707).
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
@@ -76,8 +88,11 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `Clipboard::announce_files` refuses a name past 259 units first,
   `advertise::check_persistent_bitmaps` holds each of the five caches' keys to 65535, and
   `advertise::check_confirm_active` refuses a revision 2 set past its fields. Nor the U+0000
-  refusal (#706): `advertise::check` refuses one in the Client Core Data strings and the time zone
-  names (`ConnectConfigError::Nul`), and `Clipboard::announce_files` in a file name, first.
+  refusals (#706, #707): `advertise::check` refuses one in the Client Core Data strings, the time
+  zone names and the Client Info strings (`ConnectConfigError::Nul`), which holds the New License
+  Request's user and client names too; `Clipboard::announce` and `announce_files` in a format
+  name (`BadFormatName`) and `announce_files` in a file name; `DeviceRedirection::new` in the
+  computer name (`DriveError::ComputerName`); each first.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
   Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
@@ -103,7 +118,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `encode_connection_request`, `decode_connection_confirm`
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
-- `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705)
+- `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705),
+  `put_utf16_nul`, `refuse_nul` (#707)
 - `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,

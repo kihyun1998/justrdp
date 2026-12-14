@@ -124,6 +124,11 @@ during a session (#340).
   FreeRDP sends ASCII; IronRDP sends UTF-16. The helper refuses a name that is empty, not
   ASCII, holds a NUL or one of `< > " / \ |`, or has a `:` before its end (2.2.1.3), and two
   drives with one `device_id`.
+- **The computer name** goes into the Client Name Request as null-terminated UTF-16 (2.2.2.4,
+  which "imposes no limitations on the characters" but requires the terminator).
+  `DeviceRedirection::new` refuses one holding U+0000 with `DriveError::ComputerName`, a variant
+  `add_drive` never returns, and `encode_client_name` refuses it too (#707; the variant was the
+  maintainer's call, 2026-12-14).
 - **The host answers facts; the helper speaks the wire.** A Create reaches the host as
   `DriveRequest::Open`, Query Volume Information as `QueryVolume`, Query Information as
   `QueryInformation`, a first Query Directory as `ListDirectory`, a Read as `Read`, a Write
