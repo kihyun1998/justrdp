@@ -4427,7 +4427,7 @@ mod tests {
             let failure = open_gateway(
                 addr,
                 justrdp::gateway::GatewayConfig {
-                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666"),
+                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666").unwrap(),
                     ..gateway_config(addr)
                 },
                 |_| {},
@@ -4457,7 +4457,7 @@ mod tests {
 
     fn gateway_config(target: SocketAddr) -> justrdp::gateway::GatewayConfig {
         justrdp::gateway::GatewayConfig {
-            paa_cookie: justrdp::gateway::PaaCookie::from_token("tok"),
+            paa_cookie: justrdp::gateway::PaaCookie::from_token("tok").unwrap(),
             target_host: target.ip().to_string(),
             target_port: target.port(),
             client_name: "pc".to_string(),
@@ -4724,7 +4724,8 @@ mod tests {
         let tunnel = open_gateway(
             gateway,
             justrdp::gateway::GatewayConfig {
-                paa_cookie: justrdp::gateway::PaaCookie::from_token(&cookie),
+                paa_cookie: justrdp::gateway::PaaCookie::from_token(&cookie)
+                    .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
                 target_host: target.host.clone(),
                 target_port: target.port,
                 client_name: "justrdp".to_string(),

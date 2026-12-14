@@ -105,7 +105,10 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `client_name` "a\0b" passed `check` and panicked at the Connect-Initial's `expect`. #707 held
   the variable-length Client Info strings to it, since the maintainer set the rule's unit to every
   null-terminated string at #706's ask-it (2026-12-14); the password is not in `ConnectConfig`, the
-  core sending it empty.
+  core sending it empty. #708 adds a `channels` entry whose name has a byte other than NUL after a
+  NUL (`gcc::ChannelDef::name_holds_nul`, `ConnectConfigError::Nul { field: "channels" }`):
+  `ClientNetworkData::encode_into` refuses it, so the Connect-Initial's `expect` holds because
+  `check` refuses it first.
 - **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
   Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
   maintainer's calls on 2026-12-02: refuse at

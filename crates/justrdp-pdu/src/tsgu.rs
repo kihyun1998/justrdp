@@ -6,7 +6,7 @@
 //! one. Extended auth (2.2.10.7), reauth (2.2.10.12) and service messages (2.2.10.13) decode as
 //! [`Packet::Other`] with their body unparsed.
 
-use crate::cursor::{ReadCursor, utf16_string};
+use crate::cursor::{ReadCursor, put_utf16_nul, utf16_string};
 use crate::error::{DecodeError, EncodeError};
 
 /// `PKT_TYPE_HANDSHAKE_REQUEST` (2.2.5.3.3).
@@ -146,8 +146,13 @@ pub struct UnicodeString(Vec<u8>);
 
 impl UnicodeString {
     /// `s` as UTF-16LE followed by a NUL unit.
-    pub fn from_str_nul(s: &str) -> Self {
-        Self(utf16le_nul(s))
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when `s` holds U+0000, which the gateway reads
+    /// as the string's end.
+    pub fn from_str_nul(s: &str) -> Result<Self, EncodeError> {
+        let mut bytes = Vec::new();
+        put_utf16_nul(&mut bytes, "HTTP_UNICODE_STRING.str", s)?;
+        Ok(Self(bytes))
     }
 
     /// The string's bytes exactly as given.
@@ -180,8 +185,13 @@ pub struct PaaCookie(Vec<u8>);
 
 impl PaaCookie {
     /// `token` as UTF-16LE followed by a NUL unit, the layout `mstsc.exe` sends.
-    pub fn from_token(token: &str) -> Self {
-        Self(utf16le_nul(token))
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when `token` holds U+0000, which the gateway
+    /// reads as the token's end.
+    pub fn from_token(token: &str) -> Result<Self, EncodeError> {
+        let mut bytes = Vec::new();
+        put_utf16_nul(&mut bytes, "HTTP_TUNNEL_PACKET_OPTIONAL.PAACookie", token)?;
+        Ok(Self(bytes))
     }
 
     /// The blob exactly as given.
@@ -832,14 +842,6 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
     })
 }
 
-/// `s` as UTF-16LE followed by a NUL unit.
-fn utf16le_nul(s: &str) -> Vec<u8> {
-    s.encode_utf16()
-        .chain(core::iter::once(0))
-        .flat_map(u16::to_le_bytes)
-        .collect()
-}
-
 /// A `u16` length followed by that many bytes: `HTTP_byte_BLOB` (2.2.10.1), and the same shape
 /// for `HTTP_UNICODE_STRING` (2.2.10.22) and `HTTP_DATA_PACKET`'s `cbDataLen`/`data`.
 fn read_blob<'a>(cur: &mut ReadCursor<'a>) -> Result<&'a [u8], DecodeError> {
@@ -984,7 +986,7 @@ mod tests {
             Packet::TunnelCreate(TunnelCreate {
                 caps_flags: 0x3F,
                 reauth_tunnel_context: None,
-                paa_cookie: Some(PaaCookie::from_token("ab")),
+                paa_cookie: Some(PaaCookie::from_token("ab").unwrap()),
             }),
         );
     }
@@ -1058,8 +1060,34 @@ mod tests {
     }
 
     #[test]
+    fn a_unicode_string_or_paa_cookie_holding_u0000_is_refused() {
+        let refused = |field| EncodeError::InvalidField {
+            field,
+            reason: "holds U+0000, which the decoder reads as the string's end",
+        };
+        let srv = UnicodeString::from_str_nul("srv").unwrap();
+        assert_eq!(srv.as_bytes(), [b's', 0, b'r', 0, b'v', 0, 0, 0]);
+        assert_eq!(srv.to_string_lossy(), "srv");
+        let cookie = PaaCookie::from_token("ab").unwrap();
+        assert_eq!(cookie.as_bytes(), [b'a', 0, b'b', 0, 0, 0]);
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            assert_eq!(
+                UnicodeString::from_str_nul(s),
+                Err(refused("HTTP_UNICODE_STRING.str")),
+                "{s:?}"
+            );
+            assert_eq!(
+                PaaCookie::from_token(s),
+                Err(refused("HTTP_TUNNEL_PACKET_OPTIONAL.PAACookie")),
+                "{s:?}"
+            );
+        }
+    }
+
+    #[test]
     fn a_paa_cookie_debug_prints_its_length_and_not_its_bytes() {
-        let cookie = PaaCookie::from_token("Zq");
+        let cookie = PaaCookie::from_token("Zq").unwrap();
         let printed = format!(
             "{:?}",
             Packet::TunnelCreate(TunnelCreate {
@@ -1258,7 +1286,7 @@ mod tests {
         assert_both_ways(
             &bytes,
             Packet::ChannelCreate(ChannelCreate {
-                resources: vec![UnicodeString::from_str_nul("srv")],
+                resources: vec![UnicodeString::from_str_nul("srv").unwrap()],
                 alt_resources: vec![],
                 port: 3389,
                 protocol: 3,
@@ -1452,7 +1480,7 @@ mod tests {
             Packet::TunnelCreate(TunnelCreate {
                 caps_flags: 0x4,
                 reauth_tunnel_context: Some(1),
-                paa_cookie: Some(PaaCookie::from_token("ab")),
+                paa_cookie: Some(PaaCookie::from_token("ab").unwrap()),
             }),
             Packet::TunnelResponse(TunnelResponse {
                 server_version: 1,
@@ -1461,12 +1489,12 @@ mod tests {
                 caps_flags: Some(0x4),
                 soh_request: Some(SohRequest {
                     nonce: [7; 16],
-                    server_cert: UnicodeString::from_str_nul("C"),
+                    server_cert: UnicodeString::from_str_nul("C").unwrap(),
                 }),
-                consent_msg: Some(UnicodeString::from_str_nul("OK")),
+                consent_msg: Some(UnicodeString::from_str_nul("OK").unwrap()),
             }),
             Packet::TunnelAuth(TunnelAuth {
-                client_name: UnicodeString::from_str_nul("n"),
+                client_name: UnicodeString::from_str_nul("n").unwrap(),
                 statement_of_health: Some(vec![1, 2]),
             }),
             Packet::TunnelAuthResponse(TunnelAuthResponse {
@@ -1476,8 +1504,8 @@ mod tests {
                 soh_response: Some(vec![3]),
             }),
             Packet::ChannelCreate(ChannelCreate {
-                resources: vec![UnicodeString::from_str_nul("t")],
-                alt_resources: vec![UnicodeString::from_str_nul("u")],
+                resources: vec![UnicodeString::from_str_nul("t").unwrap()],
+                alt_resources: vec![UnicodeString::from_str_nul("u").unwrap()],
                 port: 3389,
                 protocol: 3,
             }),

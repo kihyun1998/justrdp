@@ -33,14 +33,22 @@ hand-rolled here, but it decides the dependency, not the encoders.
   Info strings, a long format name and the `rdpdr` computer name, #707). Both refuse a string
   holding U+0000 with `EncodeError::InvalidField`, since the reader ends the string at the first
   null unit and would hand back a shorter one (#706), or, in a long Format List, read what follows
-  as another format (#707); `license::encode_new_license_request` refuses its ANSI
-  `ClientUserName` and `ClientMachineName` the same way (#707). The maintainer set the rule's unit
-  to every null-terminated string at #706's ask-it (2026-12-14); these are the writers #706 and
-  #707 hold to it. **Not held to it yet**: `tsgu::UnicodeString::from_str_nul` and
-  `PaaCookie::from_token`, which carry the RD Gateway's `target_host` and `client_name`,
-  `cliprdr::encode_unicode_text` (`CF_UNICODETEXT` data) and `gcc::ChannelDef::new` (fixed-width
-  ANSI channel names) write U+0000 as given, measured by #707's check-it (2026-12-14); whether
-  they belong to the rule's unit is open.
+  as another format (#707). Their ANSI counterparts `cursor::put_ansi_nul` and `put_ansi_fixed`
+  (#708) refuse it the same way: `license::encode_new_license_request` writes its
+  `ClientUserName` and `ClientMachineName` through `put_ansi_nul` (#707, #708), and
+  `gcc::ChannelDef::new` its fixed-width 8-byte name through `put_ansi_fixed`, returning
+  `Result<Self, EncodeError>` (`TooLong` past 7 characters, `InvalidField` for a name that is
+  not ASCII or holds U+0000; the signature was the maintainer's call at #708's question,
+  2026-12-14). `ChannelDef::name` is a public byte array, so `ClientNetworkData::encode_into`
+  also refuses, writing nothing, a name with a byte other than NUL after a NUL
+  (`ChannelDef::name_holds_nul`). The RD Gateway's `tsgu::UnicodeString::from_str_nul` and
+  `PaaCookie::from_token` write through `put_utf16_nul` and return `Result` (#708). The maintainer
+  set the rule's unit to every null-terminated string at #706's ask-it (2026-12-14); these are
+  the writers #706, #707 and #708 hold to it. **One exception, the maintainer's call at #707's
+  ask-it (2026-12-14)**: `cliprdr::encode_unicode_text` writes `CF_UNICODETEXT` data as given,
+  U+0000 included, since it is text a user copied rather than a name, and Windows ends it at its
+  first null too, so refusing it would fail a paste that works locally. An 8-byte channel name
+  with no NUL at all is written as given; the reader takes all 8 bytes.
 - **The encoders named here refuse what their length fields cannot carry; they never truncate.**
   `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
   header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
@@ -92,7 +100,10 @@ hand-rolled here, but it decides the dependency, not the encoders.
   zone names and the Client Info strings (`ConnectConfigError::Nul`), which holds the New License
   Request's user and client names too; `Clipboard::announce` and `announce_files` in a format
   name (`BadFormatName`) and `announce_files` in a file name; `DeviceRedirection::new` in the
-  computer name (`DriveError::ComputerName`); each first.
+  computer name (`DriveError::ComputerName`); each first. Nor the #708 ones: `advertise::check`
+  refuses a channel name with a byte other than NUL after a NUL
+  (`ConnectConfigError::Nul { field: "channels" }`), and `GatewayStateMachine::new` a
+  `client_name` or `target_host` holding U+0000 (`GatewayConfigError::Nul`), each first.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
   Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
@@ -119,7 +130,7 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
 - `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705),
-  `put_utf16_nul`, `refuse_nul` (#707)
+  `put_utf16_nul`, `refuse_nul` (#707), `put_ansi_nul`, `put_ansi_fixed`, `HOLDS_NUL` (#708)
 - `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,

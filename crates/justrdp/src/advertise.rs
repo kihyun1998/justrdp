@@ -208,7 +208,8 @@ pub enum ConnectConfigError {
     },
     /// A [`ConnectConfig`] string written null-terminated holds U+0000, which the server reads as
     /// the string's end: a Client Info string, `core.client_name`, `core.ime_file_name`,
-    /// `core.dig_product_id` or a time zone name.
+    /// `core.dig_product_id`, a time zone name, or a `channels` name with a byte other than NUL
+    /// after a NUL ([`gcc::ChannelDef::name_holds_nul`]).
     Nul {
         /// The [`ConnectConfig`] field.
         field: &'static str,
@@ -380,7 +381,8 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
 /// past the 0x7FFF bytes of a Send Data Request's user data; and a Client Info string,
 /// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
-/// U+0000, which the server would read as the string's end ([`ConnectConfigError::Nul`]).
+/// U+0000, or a channel name with a byte other than NUL after a NUL, which the server would read
+/// as the string's end ([`ConnectConfigError::Nul`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -407,6 +409,9 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     }
     check_color_depths(&config.core)?;
     for channel in &config.channels {
+        if channel.name_holds_nul() {
+            return Err(ConnectConfigError::Nul { field: "channels" });
+        }
         let options = channel.options & !HONOURED_CHANNEL_OPTIONS;
         if options != 0 {
             return Err(ConnectConfigError::ChannelOptions {
@@ -1031,11 +1036,29 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_name_with_a_byte_after_a_nul_is_refused() {
+        let mut config = config();
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"a\0b\0\0\0\0\0",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::Nul { field: "channels" })
+        );
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"ab\0\0\0\0\0\0",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(check(&config), Ok(()));
+    }
+
+    #[test]
     fn more_than_31_static_channels_are_refused() {
         let channels = |n: usize| {
             (0..n)
                 .map(|i| gcc::ChannelDef::new(&format!("ch{i}"), gcc::CHANNEL_OPTION_INITIALIZED))
-                .collect::<Option<Vec<_>>>()
+                .collect::<Result<Vec<_>, _>>()
                 .unwrap()
         };
         let mut config = config();

@@ -1027,7 +1027,7 @@ pub(crate) mod tests {
             tunnel_id: Some(7),
             caps_flags: Some(tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN),
             soh_request: None,
-            consent_msg: Some(tsgu::UnicodeString::from_str_nul(text)),
+            consent_msg: Some(tsgu::UnicodeString::from_str_nul(text).unwrap()),
         })
         .encode()
         .unwrap()
@@ -1066,7 +1066,7 @@ pub(crate) mod tests {
 
     fn config(cookie: &str) -> GatewayConfig {
         GatewayConfig {
-            paa_cookie: PaaCookie::from_token(cookie),
+            paa_cookie: PaaCookie::from_token(cookie).unwrap(),
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),

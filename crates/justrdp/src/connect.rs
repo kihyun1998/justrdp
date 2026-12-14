@@ -774,8 +774,8 @@ impl ConnectStateMachine {
         let frame = mcs::encode_connect_initial(&blocks)
             .and_then(|body| tpkt::encode(&x224::encode_data(&body)))
             .expect(
-                "advertise::check holds the static channels to 31 and the Client Core Data strings \
-                 to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
+                "advertise::check holds the static channels to 31 with no channel name read \
+                 shorter, and the Client Core Data strings to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
                  within which the Conference Create Request fits 0x7FFF bytes",
             );
         vec![Action::WriteBytes(frame)]

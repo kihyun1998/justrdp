@@ -50,21 +50,37 @@ pub const STAGE_CHANNEL_OPEN: &str = "gateway-channel-open";
 pub struct GatewayConfig {
     /// The PAA cookie the host obtained for this gateway.
     pub paa_cookie: PaaCookie,
-    /// The target server's name, as the gateway resolves it.
+    /// The target server's name, as the gateway resolves it. [`GatewayStateMachine::new`] refuses
+    /// one holding U+0000.
     pub target_host: String,
     /// The target server's port.
     pub target_port: u16,
-    /// The client's name, sent in the tunnel authorization.
+    /// The client's name, sent in the tunnel authorization. [`GatewayStateMachine::new`] refuses
+    /// one holding U+0000.
     pub client_name: String,
 }
 
-/// A [`GatewayConfig`] whose field does not fit its length prefix.
+/// Why [`GatewayStateMachine::new`] refused a [`GatewayConfig`].
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayConfigError(justrdp_pdu::EncodeError);
+pub enum GatewayConfigError {
+    /// A field does not fit its length prefix.
+    Encode(justrdp_pdu::EncodeError),
+    /// A [`GatewayConfig`] string holds U+0000, which the gateway reads as the string's end.
+    Nul {
+        /// The [`GatewayConfig`] field.
+        field: &'static str,
+    },
+}
 
 impl core::fmt::Display for GatewayConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "the gateway config cannot be sent: {}", self.0)
+        match self {
+            Self::Encode(e) => write!(f, "the gateway config cannot be sent: {e}"),
+            Self::Nul { field } => write!(
+                f,
+                "the gateway config's {field} holds U+0000, which the gateway reads as the string's end"
+            ),
+        }
     }
 }
 
@@ -269,29 +285,43 @@ impl core::fmt::Debug for GatewayStateMachine {
 }
 
 impl GatewayStateMachine {
-    /// A machine for `config`, or the field of it that does not fit its length prefix.
+    /// A machine for `config`, or why it cannot be sent: a field that does not fit its length
+    /// prefix ([`GatewayConfigError::Encode`]), or a `target_host` or `client_name` holding
+    /// U+0000 ([`GatewayConfigError::Nul`]).
     pub fn new(config: GatewayConfig) -> Result<Self, GatewayConfigError> {
+        for (field, value) in [
+            ("client_name", &config.client_name),
+            ("target_host", &config.target_host),
+        ] {
+            if value.contains('\0') {
+                return Err(GatewayConfigError::Nul { field });
+            }
+        }
         let tunnel_create = Packet::TunnelCreate(TunnelCreate {
             caps_flags: ADVERTISED_CAPS,
             reauth_tunnel_context: None,
             paa_cookie: Some(config.paa_cookie),
         })
         .encode()
-        .map_err(GatewayConfigError)?;
+        .map_err(GatewayConfigError::Encode)?;
         let tunnel_auth = Packet::TunnelAuth(TunnelAuth {
-            client_name: UnicodeString::from_str_nul(&config.client_name),
+            client_name: UnicodeString::from_str_nul(&config.client_name).expect(
+                "GatewayStateMachine::new refused U+0000 in client_name and target_host above",
+            ),
             statement_of_health: None,
         })
         .encode()
-        .map_err(GatewayConfigError)?;
+        .map_err(GatewayConfigError::Encode)?;
         let channel_create = Packet::ChannelCreate(ChannelCreate {
-            resources: vec![UnicodeString::from_str_nul(&config.target_host)],
+            resources: vec![UnicodeString::from_str_nul(&config.target_host).expect(
+                "GatewayStateMachine::new refused U+0000 in client_name and target_host above",
+            )],
             alt_resources: Vec::new(),
             port: config.target_port,
             protocol: 3,
         })
         .encode()
-        .map_err(GatewayConfigError)?;
+        .map_err(GatewayConfigError::Encode)?;
         Ok(Self {
             state: State::Handshake,
             stage: STAGE_HANDSHAKE,
@@ -595,11 +625,36 @@ mod tests {
 
     fn config() -> GatewayConfig {
         GatewayConfig {
-            paa_cookie: PaaCookie::from_token(COOKIE),
+            paa_cookie: PaaCookie::from_token(COOKIE).unwrap(),
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
         }
+    }
+
+    #[test]
+    fn a_config_name_holding_u0000_is_refused() {
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut with_client = config();
+            with_client.client_name = s.to_string();
+            assert_eq!(
+                GatewayStateMachine::new(with_client).unwrap_err(),
+                GatewayConfigError::Nul {
+                    field: "client_name"
+                },
+                "{s:?}"
+            );
+            let mut with_target = config();
+            with_target.target_host = s.to_string();
+            assert_eq!(
+                GatewayStateMachine::new(with_target).unwrap_err(),
+                GatewayConfigError::Nul {
+                    field: "target_host"
+                },
+                "{s:?}"
+            );
+        }
+        assert!(GatewayStateMachine::new(config()).is_ok());
     }
 
     /// The handshake request with the `extendedAuth` mstsc sends for PAA (#613).
@@ -834,7 +889,7 @@ mod tests {
                 tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT | tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN,
             ),
             soh_request: None,
-            consent_msg: Some(UnicodeString::from_str_nul(text)),
+            consent_msg: Some(UnicodeString::from_str_nul(text).unwrap()),
         })
         .encode()
         .unwrap()
@@ -976,7 +1031,7 @@ mod tests {
             tunnel_id: None,
             caps_flags: None,
             soh_request: None,
-            consent_msg: Some(UnicodeString::from_str_nul("Agree?")),
+            consent_msg: Some(UnicodeString::from_str_nul("Agree?").unwrap()),
         })
         .encode()
         .unwrap();
@@ -1527,7 +1582,7 @@ mod tests {
     #[test]
     fn the_cookie_is_in_no_debug_output() {
         let config = GatewayConfig {
-            paa_cookie: PaaCookie::from_token("secret-cookie"),
+            paa_cookie: PaaCookie::from_token("secret-cookie").unwrap(),
             ..config()
         };
         assert_cookie_absent(&format!("{config:?}"));

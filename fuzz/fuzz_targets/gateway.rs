@@ -66,7 +66,7 @@ fn consent_responses() -> Vec<u8> {
             tunnel_id: Some(1),
             caps_flags: Some(4),
             soh_request: None,
-            consent_msg: Some(UnicodeString::from_str_nul("consent")),
+            consent_msg: Some(UnicodeString::from_str_nul("consent").unwrap()),
         }),
     ];
     packets
@@ -80,7 +80,7 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut machine = GatewayStateMachine::new(GatewayConfig {
-        paa_cookie: PaaCookie::from_token("cookie"),
+        paa_cookie: PaaCookie::from_token("cookie").unwrap(),
         target_host: "target".to_string(),
         target_port: 3389,
         client_name: "client".to_string(),

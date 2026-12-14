@@ -272,6 +272,11 @@ already holds. See `## Known holes / open` for the rest.
   `GatewayStateMachine`, `GatewayAction` and `GatewayStream` print no cookie byte in `Debug`:
   an action prints the length of the bytes or the consent text it carries. No log line and no
   error carries a packet's bytes. The cookie's memory is not zeroed when it is dropped.
+- **A string the gateway reads up to its NUL is refused when it holds one** (#708).
+  `GatewayStateMachine::new` refuses a `client_name` or `target_host` holding U+0000 with
+  `GatewayConfigError::Nul { field }` before it builds a packet; `PaaCookie::from_token` and
+  `UnicodeString::from_str_nul` refuse one with `EncodeError::InvalidField`
+  ([wire-framing](wire-framing.md)). `PaaCookie::from_bytes` takes a blob as given.
 - **A failure names the stage the machine was in when it failed.** One read can carry several
   responses, so `open_over` asks the machine after each step, and announces every stage a step
   passed through before it reports the outcome.
@@ -283,7 +288,7 @@ already holds. See `## Known holes / open` for the rest.
   `ChannelCreate`, `ChannelResponse`
 - `justrdp-pdu/src/error.rs` — `EncodeError`, which `Packet::encode` returns (crate-level since
   #670)
-- `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayAction`,
+- `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayConfigError` (#708), `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`, `guid_text`,

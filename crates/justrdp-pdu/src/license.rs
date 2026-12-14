@@ -9,7 +9,7 @@
 //! New/Upgrade License path is the rarer one (MS-RDPELE 1.3.3).
 
 use crate::client_info::{SEC_LICENSE_PKT, encode_basic_security_header};
-use crate::cursor::{ReadCursor, refuse_nul};
+use crate::cursor::{ReadCursor, put_ansi_nul};
 use crate::error::u16_length;
 use crate::{DecodeError, EncodeError};
 
@@ -342,19 +342,25 @@ pub fn encode_new_license_request(
     username: &str,
     machine_name: &str,
 ) -> Result<Vec<u8>, EncodeError> {
-    refuse_nul("CLIENT_NEW_LICENSE_REQUEST.ClientUserName", username)?;
-    refuse_nul("CLIENT_NEW_LICENSE_REQUEST.ClientMachineName", machine_name)?;
     let mut body = Vec::new();
     body.extend_from_slice(&KEY_EXCHANGE_ALGORITHM_RSA.to_le_bytes());
     body.extend_from_slice(&platform_id.to_le_bytes());
     body.extend_from_slice(client_random);
     write_blob(&mut body, BLOB_RANDOM, encrypted_premaster_secret)?;
 
-    let mut name = username.as_bytes().to_vec();
-    name.push(0);
+    let mut name = Vec::new();
+    put_ansi_nul(
+        &mut name,
+        "CLIENT_NEW_LICENSE_REQUEST.ClientUserName",
+        username,
+    )?;
     write_blob(&mut body, BLOB_CLIENT_USER_NAME, &name)?;
-    let mut machine = machine_name.as_bytes().to_vec();
-    machine.push(0);
+    let mut machine = Vec::new();
+    put_ansi_nul(
+        &mut machine,
+        "CLIENT_NEW_LICENSE_REQUEST.ClientMachineName",
+        machine_name,
+    )?;
     write_blob(&mut body, BLOB_CLIENT_MACHINE_NAME, &machine)?;
 
     encode_license_message(MSG_NEW_LICENSE_REQUEST, &body)

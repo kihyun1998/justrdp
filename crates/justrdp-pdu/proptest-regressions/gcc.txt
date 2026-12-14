@@ -5,3 +5,4 @@
 # It is recommended to check this file in to source control so that
 # everyone who runs the test benefits from these saved cases.
 cc cc9cf542486b925622e2eb62a8c6abe471dbf90c0388bf4019c06f91a3f71177 # shrinks to body = []
+cc 880a35c8d64f5fc050fa3c299e5accf8f1778500b0773e73c87da0e98acb44a8 # shrinks to channels = [([0, 0, 0, 0, 0, 0, 0, 1], 0)]
