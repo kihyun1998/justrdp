@@ -4349,6 +4349,45 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_with_a_bitmap_codecs_set_past_255_codecs_refuse_the_session() {
+        let with = |n| {
+            let mut capabilities = config().capabilities;
+            capabilities.push(CapabilitySet::BitmapCodecs(
+                capability::BitmapCodecsCapabilitySet {
+                    codecs: vec![
+                        capability::BitmapCodec {
+                            guid: [0x11; 16],
+                            id: 1,
+                            properties: Vec::new(),
+                        };
+                        n
+                    ],
+                },
+            ));
+            SessionStateMachine::new(
+                SessionConfig {
+                    capabilities,
+                    ..config()
+                },
+                Vec::new(),
+            )
+            .err()
+        };
+        assert_eq!(with(capability::MAX_BITMAP_CODECS), None);
+        assert_eq!(
+            with(capability::MAX_BITMAP_CODECS + 1),
+            Some(SessionError::Capabilities(
+                crate::ConnectConfigError::TooLong {
+                    field: "capabilities",
+                    length: 256,
+                    maximum: 255,
+                    unit: "codecs in a Bitmap Codecs set",
+                }
+            ))
+        );
+    }
+
+    #[test]
     fn the_largest_accepted_capabilities_answer_a_reactivation() {
         use crate::connect::tests::capabilities_with_confirm_active_of as sized;
         let largest = || SessionConfig {
@@ -6454,7 +6493,8 @@ mod tests {
                 version: justrdp_pdu::egfx::CAPVERSION_10,
                 flags: justrdp_pdu::egfx::CAPS_FLAG_AVC_DISABLED
                     | justrdp_pdu::egfx::CAPS_FLAG_SMALL_CACHE,
-            }]);
+            }])
+            .unwrap();
         assert!(
             writes.iter().any(|w| w.ends_with(&advertise)),
             "the channel's advertise is the configured one, got {writes:02X?}"
@@ -6687,7 +6727,7 @@ mod tests {
             blob.extend(header(egfx::CMDID_SOLID_FILL, &fill));
             blob.extend(header(egfx::CMDID_END_FRAME, &frame_id));
         }
-        let mut bytes: Vec<u8> = dvc::encode_data(8, &egfx::wrap_uncompressed(&blob))
+        let mut bytes: Vec<u8> = dvc::encode_data(8, &egfx::wrap_uncompressed(&blob).unwrap())
             .iter()
             .flat_map(|data| server_dvc_frames(data))
             .flatten()
@@ -6744,11 +6784,12 @@ mod tests {
             &[0, 0, 0, 0, 16, 0, 8, 0],
         ]
         .concat();
-        let mut bytes: Vec<u8> = dvc::encode_data(8, &egfx::wrap_uncompressed(&fill.repeat(16)))
-            .iter()
-            .flat_map(|data| server_dvc_frames(data))
-            .flatten()
-            .collect();
+        let mut bytes: Vec<u8> =
+            dvc::encode_data(8, &egfx::wrap_uncompressed(&fill.repeat(16)).unwrap())
+                .iter()
+                .flat_map(|data| server_dvc_frames(data))
+                .flatten()
+                .collect();
         let update = fastpath::encode_pdu(&[(
             fastpath::FP_UPDATE_ORDERS,
             fastpath::FP_FRAGMENT_SINGLE,
@@ -6936,7 +6977,10 @@ mod tests {
             blob.extend_from_slice(&((8 + body.len()) as u32).to_le_bytes());
             blob.extend_from_slice(body);
         }
-        server_dvc_data(channel_id, &justrdp_pdu::egfx::wrap_uncompressed(&blob))
+        server_dvc_data(
+            channel_id,
+            &justrdp_pdu::egfx::wrap_uncompressed(&blob).unwrap(),
+        )
     }
 
     fn red_frame(frame_id: u32) -> Vec<(u16, Vec<u8>)> {

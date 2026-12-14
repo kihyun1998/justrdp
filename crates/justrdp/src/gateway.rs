@@ -1514,8 +1514,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(
             error.to_string(),
-            "the gateway config cannot be sent: PAACookie is 65536 long, and its length prefix \
-             admits 65535"
+            "the gateway config cannot be sent: PAACookie is 65536 long, and its field admits 65535"
         );
     }
 

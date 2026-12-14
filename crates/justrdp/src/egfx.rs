@@ -1368,6 +1368,7 @@ impl GraphicsProcessor {
         let count = self.capsets.len();
         tracing::debug!(target: "rdp_egfx_caps", count, "EGFX caps advertised");
         egfx::encode_caps_advertise(&self.capsets)
+            .expect("EgfxConfig::capsets advertises each honoured version at most once")
     }
 
     /// A processor that advertises `config`.
@@ -1570,7 +1571,7 @@ mod tests {
 
     /// Feed one server EGFX PDU (uncompressed-segment wrapped, as a real server may send).
     fn feed(p: &mut GraphicsProcessor, cmd_id: u16, body: &[u8]) -> Vec<Out> {
-        let message = egfx::wrap_uncompressed(&header(cmd_id, body));
+        let message = egfx::wrap_uncompressed(&header(cmd_id, body)).unwrap();
         p.process(&message).unwrap()
     }
 
@@ -1682,7 +1683,7 @@ mod tests {
     /// resuming handles the rest, to the same pixels and outputs as one call.
     #[test]
     fn a_message_pauses_at_its_allowance_and_resumes() {
-        let message = egfx::wrap_uncompressed(&fill_frames(5));
+        let message = egfx::wrap_uncompressed(&fill_frames(5)).unwrap();
         let desktop = 16 * 8 * 4;
         let mut p = one_surface();
         p.begin_call(3 * desktop);
@@ -1770,7 +1771,7 @@ mod tests {
         // The same PDUs sent uncompressed expand nothing and are not charged.
         let mut p = one_surface();
         p.begin_call(1000);
-        p.process(&egfx::wrap_uncompressed(&empty_fill().repeat(4096)))
+        p.process(&egfx::wrap_uncompressed(&empty_fill().repeat(4096)).unwrap())
             .unwrap();
         assert!(!p.has_pending());
         assert_eq!(p.call_spent(), 0);
@@ -1787,7 +1788,7 @@ mod tests {
         let mut p = one_surface();
         p.begin_call(usize::MAX);
         assert!(
-            p.process(&egfx::wrap_uncompressed(&[fill, truncated].concat()))
+            p.process(&egfx::wrap_uncompressed(&[fill, truncated].concat()).unwrap())
                 .is_err()
         );
         assert_eq!(p.call_spent(), 0);
@@ -1805,7 +1806,7 @@ mod tests {
             egfx::CMDID_SURFACE_TO_CACHE,
             &surface_to_cache_body(1, 1, 16, 8),
         );
-        let message = egfx::wrap_uncompressed(&copy.repeat(10));
+        let message = egfx::wrap_uncompressed(&copy.repeat(10)).unwrap();
         let mut p = one_surface();
         p.begin_call(3 * 16 * 8 * 4);
         p.process(&message).unwrap();
@@ -1824,7 +1825,7 @@ mod tests {
     #[test]
     fn a_message_of_create_surfaces_pauses_at_its_allowance() {
         let create = header(egfx::CMDID_CREATE_SURFACE, &create_surface_body(1, 16, 8));
-        let message = egfx::wrap_uncompressed(&create.repeat(10));
+        let message = egfx::wrap_uncompressed(&create.repeat(10)).unwrap();
         let mut p = GraphicsProcessor::default();
         p.begin_call(3 * 16 * 8 * 4);
         p.process(&message).unwrap();
@@ -1842,7 +1843,7 @@ mod tests {
     /// Issue #496: with no allowance a message still handles one PDU a call.
     #[test]
     fn a_message_with_no_allowance_still_makes_progress() {
-        let message = egfx::wrap_uncompressed(&fill_frames(2));
+        let message = egfx::wrap_uncompressed(&fill_frames(2)).unwrap();
         let mut p = one_surface();
         p.begin_call(0);
         p.process(&message).unwrap();
@@ -2113,12 +2114,13 @@ mod tests {
         let opening = p.start(0);
         assert_eq!(
             opening,
-            vec![Out::Send(egfx::encode_caps_advertise(&[
-                egfx::CapSet::Flags {
+            vec![Out::Send(
+                egfx::encode_caps_advertise(&[egfx::CapSet::Flags {
                     version: egfx::CAPVERSION_104,
                     flags: egfx::CAPS_FLAG_AVC_DISABLED | egfx::CAPS_FLAG_SMALL_CACHE,
-                }
-            ]))]
+                }])
+                .unwrap()
+            )]
         );
         feed(
             &mut p,
@@ -2161,7 +2163,8 @@ mod tests {
             for v in [0u16, 0, 2048, 2049] {
                 body.extend_from_slice(&v.to_le_bytes());
             }
-            let message = egfx::wrap_uncompressed(&header(egfx::CMDID_SURFACE_TO_CACHE, &body));
+            let message =
+                egfx::wrap_uncompressed(&header(egfx::CMDID_SURFACE_TO_CACHE, &body)).unwrap();
             p.process(&message).is_ok()
         };
         assert!(over_16_mib(egfx::CAPVERSION_104, 0), "100 MB at 10.4");
@@ -2468,7 +2471,7 @@ mod tests {
         for (cmd_id, body) in pdus {
             blob.extend_from_slice(&header(*cmd_id, body));
         }
-        p.process(&egfx::wrap_uncompressed(&blob))
+        p.process(&egfx::wrap_uncompressed(&blob).unwrap())
     }
 
     fn advertise() -> Out {
@@ -2788,7 +2791,7 @@ mod tests {
         let mut first = confirm.clone();
         first.extend_from_slice(&miss);
         assert_eq!(
-            p.process(&egfx::wrap_uncompressed(&first)),
+            p.process(&egfx::wrap_uncompressed(&first).unwrap()),
             Ok(vec![advertise()])
         );
         // One match token: 10010 (7 value bits, base 32) 0000110 (distance 38), then the length
@@ -3932,7 +3935,7 @@ mod tests {
         body.extend_from_slice(&u16::MAX.to_le_bytes());
         body.extend_from_slice(&u16::MAX.to_le_bytes());
         body.push(egfx::PIXEL_FORMAT_XRGB_8888);
-        let message = egfx::wrap_uncompressed(&header(egfx::CMDID_CREATE_SURFACE, &body));
+        let message = egfx::wrap_uncompressed(&header(egfx::CMDID_CREATE_SURFACE, &body)).unwrap();
         assert!(p.process(&message).is_err());
     }
 
@@ -3999,7 +4002,8 @@ mod tests {
         let message = egfx::wrap_uncompressed(&header(
             egfx::CMDID_WIRE_TO_SURFACE_1,
             &wts1(egfx::CODECID_CAVIDEO, u16::MAX, u16::MAX, &payload),
-        ));
+        ))
+        .unwrap();
         assert!(
             p.process(&message).is_err(),
             "a maximal destRect must be refused before the codec is reached"
@@ -4012,7 +4016,8 @@ mod tests {
         let message = egfx::wrap_uncompressed(&header(
             egfx::CMDID_WIRE_TO_SURFACE_1,
             &wts1(egfx::CODECID_UNCOMPRESSED, u16::MAX, u16::MAX, &[0xAB; 16]),
-        ));
+        ))
+        .unwrap();
         assert!(p.process(&message).is_err());
 
         // Not a rejection of large rectangles. `MAX_TOTAL_SURFACE_BYTES` is 256 MiB, so the
@@ -4030,7 +4035,8 @@ mod tests {
             let message = egfx::wrap_uncompressed(&header(
                 egfx::CMDID_WIRE_TO_SURFACE_1,
                 &wts1(egfx::CODECID_UNCOMPRESSED, right, bottom, &[0xAB; 16]),
-            ));
+            ))
+            .unwrap();
             p.process(&message).unwrap_err()
         };
         assert_eq!(
@@ -4775,7 +4781,7 @@ mod tests {
         for (cmd_id, body) in pdus {
             blob.extend_from_slice(&header(*cmd_id, body));
         }
-        p.process(&egfx::wrap_uncompressed(&blob)).unwrap()
+        p.process(&egfx::wrap_uncompressed(&blob).unwrap()).unwrap()
     }
 
     /// Two surfaces of `dim x dim` and a cache entry of the same size in slot 7.
@@ -4965,7 +4971,8 @@ mod tests {
         let message = egfx::wrap_uncompressed(&header(
             egfx::CMDID_WIRE_TO_SURFACE_1,
             &wts1_uncompressed(2, [0, 0, 4, 4], 9),
-        ));
+        ))
+        .unwrap();
         let _ = p.process(&message);
         assert_eq!(
             p.frame_paint, 0,
@@ -5524,7 +5531,7 @@ mod tests {
             for c in message {
                 blob.extend_from_slice(&header(c.cmd_id, &c.body));
             }
-            if p.process(&egfx::wrap_uncompressed(&blob)).is_ok() {
+            if p.process(&egfx::wrap_uncompressed(&blob).unwrap()).is_ok() {
                 let _ = p.flush_frames(fb);
                 after_flush(p);
             }
@@ -5755,7 +5762,7 @@ mod tests {
         for c in &wts1 {
             blob.extend_from_slice(&header(c.cmd_id, &c.body));
         }
-        p3.process(&egfx::wrap_uncompressed(&blob))
+        p3.process(&egfx::wrap_uncompressed(&blob).unwrap())
             .expect("well-formed");
         // Not `frame_paint`: the per-frame paint budget is charged by the three *list-bearing*
         // commands only (#268), so it stays 0 here and would have made this row vacuous. The
@@ -5800,7 +5807,7 @@ mod tests {
             for c in &msg {
                 blob.extend_from_slice(&header(c.cmd_id, &c.body));
             }
-            p4.process(&egfx::wrap_uncompressed(&blob))
+            p4.process(&egfx::wrap_uncompressed(&blob).unwrap())
                 .expect("well-formed");
             assert_eq!(
                 !p4.flush_frames(&mut fb4).is_empty(),
@@ -5968,7 +5975,8 @@ mod tests {
             }));
         feed(&mut p, egfx::CMDID_END_FRAME, &7u32.to_le_bytes());
         assert_eq!(p.pending.len(), MAX_PENDING_FRAMES);
-        let message = egfx::wrap_uncompressed(&header(egfx::CMDID_END_FRAME, &8u32.to_le_bytes()));
+        let message =
+            egfx::wrap_uncompressed(&header(egfx::CMDID_END_FRAME, &8u32.to_le_bytes())).unwrap();
         assert!(matches!(
             p.process(&message),
             Err(DecodeError::InvalidField {

@@ -813,9 +813,10 @@ impl DeviceRedirection {
                         CapabilitySet::Other { .. } => None,
                     })
                     .unwrap_or(0);
-                vec![Send(pdu::encode_client_capabilities(&client_capabilities(
-                    version,
-                )))]
+                vec![Send(
+                    pdu::encode_client_capabilities(&client_capabilities(version))
+                        .expect("client_capabilities builds two sets"),
+                )]
             }
             RdpdrPdu::ClientIdConfirm { client_id, .. } => match self.announced_as {
                 None => out_of_sequence("Server Client ID Confirm"),
@@ -1685,7 +1686,11 @@ mod tests {
         let outputs = h.process(&SERVER_CAPABILITIES);
         assert_eq!(
             sent(&outputs),
-            vec![pdu::encode_client_capabilities(&client_capabilities(0x0c)).as_slice()]
+            vec![
+                pdu::encode_client_capabilities(&client_capabilities(0x0c))
+                    .unwrap()
+                    .as_slice()
+            ]
         );
         let [CapabilitySet::General(general), drive] = client_capabilities(0x0c) else {
             unreachable!()
@@ -2397,7 +2402,8 @@ mod tests {
             extended_pdu,
             extra_flags1: 0,
             special_type_device_cap: 2,
-        })]);
+        })])
+        .unwrap();
         m[2..4].copy_from_slice(&pdu::PAKID_CORE_SERVER_CAPABILITY.to_le_bytes());
         m
     }

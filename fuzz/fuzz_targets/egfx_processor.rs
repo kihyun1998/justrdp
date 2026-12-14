@@ -264,7 +264,7 @@ fn run(input: &Input, mut p: GraphicsProcessor) {
     };
 
     if input.bootstrap {
-        let _ = p.process(&egfx::wrap_uncompressed(&bootstrap()));
+        let _ = p.process(&egfx::wrap_uncompressed(&bootstrap()).unwrap());
     }
 
     for message in &input.messages {
@@ -279,7 +279,7 @@ fn run(input: &Input, mut p: GraphicsProcessor) {
         // reachable only through the second call.
         let allowance = usize::from(input.allowance) << 12;
         p.begin_call(allowance);
-        if p.process(&egfx::wrap_uncompressed(&blob)).is_err() {
+        if p.process(&egfx::wrap_uncompressed(&blob).unwrap()).is_err() {
             continue;
         }
         flush(&mut p, &mut fb);

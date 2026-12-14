@@ -6,7 +6,7 @@
 //! Announce.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "rdpdr";
@@ -681,9 +681,13 @@ pub fn encode_client_name(name: &str) -> Vec<u8> {
 }
 
 /// A Client Core Capability Response (2.2.2.8).
-pub fn encode_client_capabilities(sets: &[CapabilitySet]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when `sets` holds more than the 65535 its
+/// `numCapabilities` carries.
+pub fn encode_client_capabilities(sets: &[CapabilitySet]) -> Result<Vec<u8>, EncodeError> {
+    let count = u16_length("DR_CORE_CAPABILITY_RSP.numCapabilities", sets.len())?;
     let mut out = with_header(PAKID_CORE_CLIENT_CAPABILITY, 4 + sets.len() * 44);
-    out.extend_from_slice(&(sets.len() as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     for set in sets {
         match set {
@@ -713,7 +717,7 @@ pub fn encode_client_capabilities(sets: &[CapabilitySet]) -> Vec<u8> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 /// A Client Drive Device List Remove (2.2.3.2) for `device_ids`.
@@ -1042,7 +1046,31 @@ mod tests {
         expected.extend_from_slice(&SPEC_CAPABILITIES_BODY);
         assert_eq!(
             encode_client_capabilities(&spec_capability_sets()),
-            expected
+            Ok(expected)
+        );
+    }
+
+    #[test]
+    fn client_capabilities_refuse_more_than_65535_sets() {
+        let sets = |n| {
+            vec![
+                CapabilitySet::Other {
+                    kind: CAP_DRIVE_TYPE,
+                    version: 1,
+                };
+                n
+            ]
+        };
+        let message = encode_client_capabilities(&sets(0xFFFF)).unwrap();
+        assert_eq!(&message[4..6], &[0xFF, 0xFF], "numCapabilities");
+        assert_eq!(message.len(), 4 + 4 + 0xFFFF * 8);
+        assert_eq!(
+            encode_client_capabilities(&sets(0x1_0000)),
+            Err(EncodeError::TooLong {
+                field: "DR_CORE_CAPABILITY_RSP.numCapabilities",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
         );
     }
 

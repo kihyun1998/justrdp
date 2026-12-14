@@ -12,7 +12,7 @@
 //! model (create/map/draw/cache ops bracketed by Start/End Frame).
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// The dynamic channel name the server uses in its drdynvc Create Request.
 pub const CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
@@ -577,13 +577,17 @@ pub fn is_specified_capversion(version: u32) -> bool {
 }
 
 /// Encode the client's Caps Advertise (MS-RDPEGFX 2.2.2.18), in preference order.
-pub fn encode_caps_advertise(capsets: &[CapSet]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when `capsets` holds more than the 65535 its
+/// `capsSetCount` carries.
+pub fn encode_caps_advertise(capsets: &[CapSet]) -> Result<Vec<u8>, EncodeError> {
+    let count = u16_length("RDPGFX_CAPS_ADVERTISE_PDU.capsSetCount", capsets.len())?;
     let body_len = 2 + capsets
         .iter()
         .map(|c| 8 + c.caps_data_length() as usize)
         .sum::<usize>();
     let mut out = header(CMDID_CAPS_ADVERTISE, body_len);
-    out.extend_from_slice(&(capsets.len() as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     for capset in capsets {
         out.extend_from_slice(&capset.version().to_le_bytes());
         out.extend_from_slice(&capset.caps_data_length().to_le_bytes());
@@ -593,7 +597,7 @@ pub fn encode_caps_advertise(capsets: &[CapSet]) -> Vec<u8> {
             CapSet::Version101 => out.extend(core::iter::repeat_n(0u8, 0x10)),
         }
     }
-    out
+    Ok(out)
 }
 
 /// Encode the client's Frame Acknowledge (2.2.2.13).
@@ -613,26 +617,39 @@ pub fn encode_frame_acknowledge(frame_id: u32, total_frames_decoded: u32) -> Vec
 /// sends its PDUs (Caps Advertise, Frame Acknowledge) raw — a segment-wrapped client PDU
 /// gets the connection reset (real-VM-proven, slice-9). This encoder therefore serves test
 /// harnesses building server→client messages, not the client send path.
-pub fn wrap_uncompressed(blob: &[u8]) -> Vec<u8> {
-    const SEGMENT_MAX: usize = 65535;
+///
+/// Refused with [`EncodeError::TooLong`] when `blob` needs more than the 65535 segments of
+/// 65535 bytes its `segmentCount` carries.
+pub fn wrap_uncompressed(blob: &[u8]) -> Result<Vec<u8>, EncodeError> {
     if blob.len() <= SEGMENT_MAX {
         let mut out = Vec::with_capacity(2 + blob.len());
         out.push(0xE0);
         out.push(0x04);
         out.extend_from_slice(blob);
-        return out;
+        return Ok(out);
     }
-    let segments: Vec<&[u8]> = blob.chunks(SEGMENT_MAX).collect();
-    let mut out = Vec::with_capacity(7 + blob.len() + segments.len() * 5);
+    let (count, uncompressed_size) = multipart_header(blob.len())?;
+    let mut out = Vec::with_capacity(7 + blob.len() + usize::from(count) * 5);
     out.push(0xE1);
-    out.extend_from_slice(&(segments.len() as u16).to_le_bytes());
-    out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
-    for segment in segments {
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&uncompressed_size.to_le_bytes());
+    for segment in blob.chunks(SEGMENT_MAX) {
         out.extend_from_slice(&((segment.len() + 1) as u32).to_le_bytes());
         out.push(0x04);
         out.extend_from_slice(segment);
     }
-    out
+    Ok(out)
+}
+
+const SEGMENT_MAX: usize = 65535;
+
+/// `segmentCount` and `uncompressedSize` of a multipart RDP_SEGMENTED_DATA carrying `len`
+/// bytes in segments of [`SEGMENT_MAX`].
+fn multipart_header(len: usize) -> Result<(u16, u32), EncodeError> {
+    let count = u16_length("RDP_SEGMENTED_DATA.segmentCount", len.div_ceil(SEGMENT_MAX))?;
+    let uncompressed_size = u32::try_from(len)
+        .expect("65535 segments of 65535 bytes are at most 0xFFFE0001 bytes, inside a u32");
+    Ok((count, uncompressed_size))
 }
 
 #[cfg(test)]
@@ -900,7 +917,8 @@ mod tests {
         let adv = encode_caps_advertise(&[CapSet::Flags {
             version: CAPVERSION_8,
             flags: 0,
-        }]);
+        }])
+        .unwrap();
         assert_eq!(adv.len(), 8 + 2 + 12);
         assert_eq!(&adv[0..2], &CMDID_CAPS_ADVERTISE.to_le_bytes());
         assert_eq!(&adv[4..8], &(adv.len() as u32).to_le_bytes());
@@ -919,7 +937,7 @@ mod tests {
     /// other capset in 2.2.3 carries a four-byte flags word.
     #[test]
     fn the_101_capset_encodes_sixteen_zero_reserved_bytes() {
-        let adv = encode_caps_advertise(&[CapSet::Version101]);
+        let adv = encode_caps_advertise(&[CapSet::Version101]).unwrap();
         assert_eq!(adv.len(), 8 + 2 + 8 + 0x10);
         assert_eq!(&adv[10..14], &CAPVERSION_101.to_le_bytes());
         assert_eq!(
@@ -934,12 +952,51 @@ mod tests {
     }
 
     #[test]
+    fn caps_advertise_refuses_more_than_65535_capsets() {
+        let capsets = |n| {
+            vec![
+                CapSet::Flags {
+                    version: CAPVERSION_8,
+                    flags: 0,
+                };
+                n
+            ]
+        };
+        let adv = encode_caps_advertise(&capsets(0xFFFF)).unwrap();
+        assert_eq!(&adv[8..10], &[0xFF, 0xFF], "capsSetCount");
+        assert_eq!(adv.len(), 8 + 2 + 0xFFFF * 12);
+        assert_eq!(
+            encode_caps_advertise(&capsets(0x1_0000)),
+            Err(EncodeError::TooLong {
+                field: "RDPGFX_CAPS_ADVERTISE_PDU.capsSetCount",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_blob_past_65535_segments_is_refused() {
+        assert_eq!(multipart_header(SEGMENT_MAX + 1), Ok((2, 0x1_0000)));
+        let most = SEGMENT_MAX * 0xFFFF;
+        assert_eq!(multipart_header(most), Ok((0xFFFF, 0xFFFE_0001)));
+        assert_eq!(
+            multipart_header(most + 1),
+            Err(EncodeError::TooLong {
+                field: "RDP_SEGMENTED_DATA.segmentCount",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
     fn wrap_uncompressed_single_and_multipart() {
-        let single = wrap_uncompressed(&[1, 2, 3]);
+        let single = wrap_uncompressed(&[1, 2, 3]).unwrap();
         assert_eq!(single, vec![0xE0, 0x04, 1, 2, 3]);
 
         let big = vec![7u8; 70000];
-        let multi = wrap_uncompressed(&big);
+        let multi = wrap_uncompressed(&big).unwrap();
         assert_eq!(multi[0], 0xE1);
         assert_eq!(u16::from_le_bytes([multi[1], multi[2]]), 2);
         assert_eq!(

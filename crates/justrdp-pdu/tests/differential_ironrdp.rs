@@ -346,7 +346,7 @@ fn our_client_info_pdu_decodes_identically_in_ironrdp() {
             reconnect_cookie: None,
         },
     };
-    let bytes = ours.encode();
+    let bytes = ours.encode().unwrap();
 
     let theirs: ironrdp_pdu::rdp::ClientInfoPdu =
         ironrdp_decode(&bytes).expect("ironrdp decodes our Client Info PDU");
@@ -432,7 +432,7 @@ fn our_client_auto_reconnect_cookie_decodes_in_ironrdp() {
         },
     };
     let theirs: ironrdp_pdu::rdp::ClientInfoPdu =
-        ironrdp_decode(&ours.encode()).expect("ironrdp decodes our Client Info PDU");
+        ironrdp_decode(&ours.encode().unwrap()).expect("ironrdp decodes our Client Info PDU");
     let mut want = [0u8; 28];
     want[0] = 28;
     want[4] = 1;
@@ -470,7 +470,7 @@ fn our_send_data_request_decodes_in_ironrdp_with_the_client_info_payload() {
             reconnect_cookie: None,
         },
     };
-    let payload = info.encode();
+    let payload = info.encode().unwrap();
     let frame = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_send_data_request(1007, 1003, &payload).unwrap(),
     ))

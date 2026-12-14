@@ -14,7 +14,7 @@
 //! Wire-format reference: ironrdp-pdu `rdp/client_info.rs` (the differential oracle).
 
 use crate::cursor::{ReadCursor, utf16_string};
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Security Exchange PDU (`SEC_EXCHANGE_PKT`).
 pub const SEC_EXCHANGE_PKT: u16 = 0x0001;
@@ -163,13 +163,13 @@ pub const ADDRESS_FAMILY_INET6: u16 = 0x0017;
 pub struct TimezoneInfo {
     /// Minutes west of UTC (`UTC = local time + bias`); e.g. -540 for KST (UTC+9).
     pub bias: i32,
-    /// Standard-time zone name (truncated to [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 units on the
-    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// Standard-time zone name, at most [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 code units: the
+    /// encoder refuses a longer one (#704), as `justrdp`'s connect layer does (#674).
     pub standard_name: String,
     /// Additional bias while standard time is active (usually 0).
     pub standard_bias: i32,
-    /// Daylight-time zone name (truncated to [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 units on the
-    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// Daylight-time zone name, at most [`MAX_TIME_ZONE_NAME_UNITS`] UTF-16 code units: the
+    /// encoder refuses a longer one (#704), as `justrdp`'s connect layer does (#674).
     pub daylight_name: String,
     /// Additional bias while daylight time is active (conventionally -60).
     pub daylight_bias: i32,
@@ -190,14 +190,23 @@ impl TimezoneInfo {
         }
     }
 
-    fn encode_into(&self, out: &mut Vec<u8>) {
+    fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.bias.to_le_bytes());
-        put_utf16_padded(out, &self.standard_name, TIME_ZONE_NAME_FIELD_LEN);
+        put_utf16_padded(
+            out,
+            "TS_TIME_ZONE_INFORMATION.StandardName",
+            &self.standard_name,
+        )?;
         out.extend(std::iter::repeat_n(0u8, 16)); // StandardDate: no transition
         out.extend_from_slice(&self.standard_bias.to_le_bytes());
-        put_utf16_padded(out, &self.daylight_name, TIME_ZONE_NAME_FIELD_LEN);
+        put_utf16_padded(
+            out,
+            "TS_TIME_ZONE_INFORMATION.DaylightName",
+            &self.daylight_name,
+        )?;
         out.extend(std::iter::repeat_n(0u8, 16)); // DaylightDate: no transition
         out.extend_from_slice(&self.daylight_bias.to_le_bytes());
+        Ok(())
     }
 
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
@@ -338,15 +347,23 @@ pub const MAX_TIME_ZONE_NAME_UNITS: usize = 31;
 
 const TIME_ZONE_NAME_FIELD_LEN: usize = (MAX_TIME_ZONE_NAME_UNITS + 1) * 2;
 
-/// Write `s` as UTF-16LE into exactly `total` bytes, zero-padded (no separate terminator
-/// convention — the padding is the terminator).
-fn put_utf16_padded(out: &mut Vec<u8>, s: &str, total: usize) {
-    let max_units = total / 2 - 1;
-    let start = out.len();
-    for unit in s.encode_utf16().take(max_units) {
+/// Write `s` as UTF-16LE into a time zone name's 64 bytes, zero-padded (no separate terminator
+/// convention — the padding is the terminator). A string past [`MAX_TIME_ZONE_NAME_UNITS`] is
+/// refused with [`EncodeError::TooLong`] and nothing is written.
+fn put_utf16_padded(out: &mut Vec<u8>, field: &'static str, s: &str) -> Result<(), EncodeError> {
+    let len = s.encode_utf16().count();
+    if len > MAX_TIME_ZONE_NAME_UNITS {
+        return Err(EncodeError::TooLong {
+            field,
+            len,
+            max: MAX_TIME_ZONE_NAME_UNITS,
+        });
+    }
+    for unit in s.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
     }
-    out.extend(std::iter::repeat_n(0u8, total - (out.len() - start)));
+    out.extend(std::iter::repeat_n(0u8, TIME_ZONE_NAME_FIELD_LEN - len * 2));
+    Ok(())
 }
 
 /// Read a fixed UTF-16LE field of `total` bytes, trimming trailing nulls.
@@ -358,11 +375,13 @@ fn read_utf16_padded(cur: &mut ReadCursor<'_>, total: usize) -> Result<String, D
 impl ClientInfo {
     /// Encode the full Client Info PDU: basic security header ([`SEC_INFO_PKT`]) + `TS_INFO` +
     /// `TS_EXTENDED_INFO`. This is the byte blob carried by the MCS Send Data Request.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// Refused as [`ClientInfo::encode_body_into`] refuses.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(Self::header_estimate(self));
         encode_basic_security_header(&mut out, SEC_INFO_PKT);
-        self.encode_body_into(&mut out);
-        out
+        self.encode_body_into(&mut out)?;
+        Ok(out)
     }
 
     fn header_estimate(&self) -> usize {
@@ -378,7 +397,17 @@ impl ClientInfo {
     }
 
     /// Encode only the `TS_INFO_PACKET` + `TS_EXTENDED_INFO_PACKET` body (no security header).
-    pub fn encode_body_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when a string is past the 65535 bytes its 16-bit
+    /// `cb*` field carries (32767 UTF-16 code units, or 32766 for `address` and `dir`, whose
+    /// length counts the null terminator), or a time zone name past [`MAX_TIME_ZONE_NAME_UNITS`];
+    /// `out` is left as it was then.
+    pub fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        self.write_body(out).inspect_err(|_| out.truncate(start))
+    }
+
+    fn write_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.code_page.to_le_bytes());
         // The encoder writes UTF-16 strings unconditionally, so INFO_UNICODE must be set on the
         // wire regardless of the caller's bits — encoding mechanics, not policy.
@@ -391,14 +420,14 @@ impl ClientInfo {
         out.extend_from_slice(&[0u8; 10]);
         let mut cbs = [0u16; 5];
         let strings = [
-            &self.domain,
-            &self.username,
-            &self.password,
-            &self.alternate_shell,
-            &self.work_dir,
+            ("TS_INFO_PACKET.cbDomain", &self.domain),
+            ("TS_INFO_PACKET.cbUserName", &self.username),
+            ("TS_INFO_PACKET.cbPassword", &self.password),
+            ("TS_INFO_PACKET.cbAlternateShell", &self.alternate_shell),
+            ("TS_INFO_PACKET.cbWorkingDir", &self.work_dir),
         ];
-        for (i, s) in strings.into_iter().enumerate() {
-            cbs[i] = put_utf16_nul(out, s) as u16;
+        for (i, (field, s)) in strings.into_iter().enumerate() {
+            cbs[i] = u16_length(field, put_utf16_nul(out, s))?;
         }
         for (i, cb) in cbs.iter().enumerate() {
             out[cb_at + i * 2..cb_at + i * 2 + 2].copy_from_slice(&cb.to_le_bytes());
@@ -409,14 +438,20 @@ impl ClientInfo {
         out.extend_from_slice(&self.extra.address_family.to_le_bytes());
         let len_at = out.len();
         out.extend_from_slice(&[0u8; 2]);
-        let n = put_utf16_nul(out, &self.extra.address) + 2;
-        out[len_at..len_at + 2].copy_from_slice(&(n as u16).to_le_bytes());
+        let n = u16_length(
+            "TS_EXTENDED_INFO_PACKET.cbClientAddress",
+            put_utf16_nul(out, &self.extra.address) + 2,
+        )?;
+        out[len_at..len_at + 2].copy_from_slice(&n.to_le_bytes());
         let len_at = out.len();
         out.extend_from_slice(&[0u8; 2]);
-        let n = put_utf16_nul(out, &self.extra.dir) + 2;
-        out[len_at..len_at + 2].copy_from_slice(&(n as u16).to_le_bytes());
+        let n = u16_length(
+            "TS_EXTENDED_INFO_PACKET.cbClientDir",
+            put_utf16_nul(out, &self.extra.dir) + 2,
+        )?;
+        out[len_at..len_at + 2].copy_from_slice(&n.to_le_bytes());
 
-        self.extra.timezone.encode_into(out);
+        self.extra.timezone.encode_into(out)?;
         out.extend_from_slice(&self.extra.session_id.to_le_bytes());
         out.extend_from_slice(&self.extra.performance_flags.to_le_bytes());
         match &self.extra.reconnect_cookie {
@@ -430,6 +465,7 @@ impl ClientInfo {
                 out.extend_from_slice(&cookie.security_verifier);
             }
         }
+        Ok(())
     }
 
     /// Decode a full Client Info PDU (security header + body), as a relay host reads it from the
@@ -560,7 +596,7 @@ mod tests {
         }
 
         #[test]
-        fn client_info_round_trips(
+        fn client_info_round_trips_or_refuses_a_time_zone_name_past_its_field(
             (code_page, flags, address_family, session_id, performance_flags) in
                 (any::<u32>(), any::<u32>(), any::<u16>(), any::<u32>(), any::<u32>()),
             (domain, username, password, alternate_shell, work_dir) in (
@@ -573,9 +609,9 @@ mod tests {
             (address, dir) in ("[A-Za-z0-9 .:-]{0,40}", "[A-Za-z0-9 .:-]{0,40}"),
             (bias, standard_name, standard_bias, daylight_name, daylight_bias) in (
                 any::<i32>(),
-                "[A-Za-z0-9 .-]{0,31}",
+                "[A-Za-z0-9 .-]{0,40}",
                 any::<i32>(),
-                "[A-Za-z0-9 .-]{0,31}",
+                "[A-Za-z0-9 .-]{0,40}",
                 any::<i32>(),
             ),
             cookie in proptest::option::of((any::<u32>(), any::<u32>(), any::<[u8; 16]>())),
@@ -606,7 +642,22 @@ mod tests {
                     }),
                 },
             };
-            prop_assert_eq!(ClientInfo::decode(&info.encode()), Ok(info));
+            let timezone = &info.extra.timezone;
+            let refusal = [
+                ("TS_TIME_ZONE_INFORMATION.StandardName", &timezone.standard_name),
+                ("TS_TIME_ZONE_INFORMATION.DaylightName", &timezone.daylight_name),
+            ]
+            .into_iter()
+            .find(|(_, name)| name.len() > MAX_TIME_ZONE_NAME_UNITS)
+            .map(|(field, name)| EncodeError::TooLong {
+                field,
+                len: name.len(),
+                max: MAX_TIME_ZONE_NAME_UNITS,
+            });
+            match refusal {
+                None => prop_assert_eq!(ClientInfo::decode(&info.encode().unwrap()), Ok(info)),
+                Some(refusal) => prop_assert_eq!(info.encode(), Err(refusal)),
+            }
         }
 
         #[test]
@@ -623,6 +674,77 @@ mod tests {
             let mut bytes = vec![0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00];
             bytes.extend_from_slice(&body);
             let _ = ClientInfo::decode(&bytes);
+        }
+    }
+
+    type StringField<T> = fn(&mut T) -> &mut String;
+
+    #[test]
+    fn a_client_info_string_past_its_16_bit_length_is_refused_and_writes_nothing() {
+        let fields: [(&str, usize, StringField<ClientInfo>); 7] = [
+            ("TS_INFO_PACKET.cbDomain", 0x7FFF, |i| &mut i.domain),
+            ("TS_INFO_PACKET.cbUserName", 0x7FFF, |i| &mut i.username),
+            ("TS_INFO_PACKET.cbPassword", 0x7FFF, |i| &mut i.password),
+            ("TS_INFO_PACKET.cbAlternateShell", 0x7FFF, |i| {
+                &mut i.alternate_shell
+            }),
+            ("TS_INFO_PACKET.cbWorkingDir", 0x7FFF, |i| &mut i.work_dir),
+            // cbClientAddress and cbClientDir count the null terminator.
+            ("TS_EXTENDED_INFO_PACKET.cbClientAddress", 0x7FFE, |i| {
+                &mut i.extra.address
+            }),
+            ("TS_EXTENDED_INFO_PACKET.cbClientDir", 0x7FFE, |i| {
+                &mut i.extra.dir
+            }),
+        ];
+        for (field, most, string) in fields {
+            let mut info = client_info();
+            info.flags = info.flags | ClientInfoFlags::UNICODE;
+            *string(&mut info) = "n".repeat(most);
+            let bytes = info.encode().unwrap();
+            assert_eq!(ClientInfo::decode(&bytes).as_ref(), Ok(&info), "{field}");
+
+            string(&mut info).push('n');
+            let refused = Err(EncodeError::TooLong {
+                field,
+                len: 0x1_0000,
+                max: 0xFFFF,
+            });
+            let mut out = vec![0xEE];
+            assert_eq!(info.encode_body_into(&mut out), refused);
+            assert_eq!(out, [0xEE], "{field}: nothing is written");
+            assert_eq!(info.encode().map(|_| ()), refused);
+        }
+    }
+
+    #[test]
+    fn a_time_zone_name_past_31_code_units_is_refused_and_writes_nothing() {
+        let names: [(&str, StringField<TimezoneInfo>); 2] = [
+            ("TS_TIME_ZONE_INFORMATION.StandardName", |t| {
+                &mut t.standard_name
+            }),
+            ("TS_TIME_ZONE_INFORMATION.DaylightName", |t| {
+                &mut t.daylight_name
+            }),
+        ];
+        for (field, name) in names {
+            let mut info = client_info();
+            info.flags = info.flags | ClientInfoFlags::UNICODE;
+            // A surrogate pair counts two code units, the unit the field holds.
+            *name(&mut info.extra.timezone) = "\u{1F600}".repeat(15) + "n";
+            let bytes = info.encode().unwrap();
+            assert_eq!(ClientInfo::decode(&bytes).as_ref(), Ok(&info), "{field}");
+
+            name(&mut info.extra.timezone).push('n');
+            let refused = Err(EncodeError::TooLong {
+                field,
+                len: MAX_TIME_ZONE_NAME_UNITS + 1,
+                max: MAX_TIME_ZONE_NAME_UNITS,
+            });
+            let mut out = vec![0xEE];
+            assert_eq!(info.encode_body_into(&mut out), refused);
+            assert_eq!(out, [0xEE], "{field}: nothing is written");
+            assert_eq!(info.encode().map(|_| ()), refused);
         }
     }
 
@@ -660,7 +782,7 @@ mod tests {
     #[test]
     fn client_info_round_trips_through_the_security_header() {
         let info = client_info();
-        let bytes = info.encode();
+        let bytes = info.encode().unwrap();
         // The security header leads with SEC_INFO_PKT, flagsHi 0.
         assert_eq!(&bytes[..4], &[0x40, 0x00, 0x00, 0x00]);
         let mut decoded = ClientInfo::decode(&bytes).unwrap();
@@ -678,7 +800,7 @@ mod tests {
         let mut info = client_info();
         info.domain = String::new();
         info.username = "a".to_string();
-        let bytes = info.encode();
+        let bytes = info.encode().unwrap();
         // Offsets: header 4 + codePage 4 + flags 4 = 12; cbDomain at 12, cbUserName at 14.
         assert_eq!(&bytes[12..14], &[0x00, 0x00]); // cbDomain = 0
         assert_eq!(&bytes[14..16], &[0x02, 0x00]); // cbUserName = 2, null excluded
@@ -693,7 +815,7 @@ mod tests {
         info.alternate_shell = String::new();
         info.work_dir = String::new();
         info.extra.address = "ab".to_string();
-        let bytes = info.encode();
+        let bytes = info.encode().unwrap();
         // Header 4 + fixed TS_INFO 18 + five empty strings (2 bytes null each) = 32; then
         // addressFamily (2) at 32, cbClientAddress at 34: "ab" = 4 bytes + 2 null = 6.
         assert_eq!(&bytes[34..36], &[0x06, 0x00]);
@@ -702,13 +824,13 @@ mod tests {
     #[test]
     fn timezone_block_is_exactly_172_bytes() {
         let mut out = Vec::new();
-        client_info().extra.timezone.encode_into(&mut out);
+        client_info().extra.timezone.encode_into(&mut out).unwrap();
         assert_eq!(out.len(), TimezoneInfo::ENCODED_LEN);
     }
 
     #[test]
     fn empty_cookie_encodes_a_zero_length_field() {
-        let bytes = client_info().encode();
+        let bytes = client_info().encode().unwrap();
         // The very last two bytes are cbAutoReconnectCookie = 0: the field is present and
         // empty when no cookie is configured.
         assert_eq!(&bytes[bytes.len() - 2..], &[0x00, 0x00]);
@@ -728,7 +850,7 @@ mod tests {
     fn the_client_auto_reconnect_packet_is_28_bytes_in_spec_order() {
         let mut info = client_info();
         info.extra.reconnect_cookie = Some(arc_cs());
-        let bytes = info.encode();
+        let bytes = info.encode().unwrap();
         let tail = &bytes[bytes.len() - 30..];
         let mut want = vec![28, 0, 28, 0, 0, 0, 1, 0, 0, 0, 0x04, 0x03, 0x02, 0x01];
         want.extend(0xA0u8..0xB0);
@@ -739,7 +861,7 @@ mod tests {
     fn reconnect_cookie_round_trips_when_present() {
         let mut info = client_info();
         info.extra.reconnect_cookie = Some(arc_cs());
-        let bytes = info.encode();
+        let bytes = info.encode().unwrap();
         let decoded = ClientInfo::decode(&bytes).unwrap();
         assert_eq!(decoded.extra.reconnect_cookie, Some(arc_cs()));
     }
@@ -748,7 +870,7 @@ mod tests {
     fn a_client_auto_reconnect_packet_whose_cb_len_is_not_28_is_rejected() {
         let mut info = client_info();
         info.extra.reconnect_cookie = Some(arc_cs());
-        let mut bytes = info.encode();
+        let mut bytes = info.encode().unwrap();
         let at = bytes.len() - 28;
         bytes[at] = 27;
         assert!(matches!(
@@ -788,7 +910,7 @@ mod tests {
 
     #[test]
     fn truncated_input_is_a_typed_error_not_a_panic() {
-        let bytes = client_info().encode();
+        let bytes = client_info().encode().unwrap();
         for cut in [0, 3, 11, 30, bytes.len() - 1] {
             let err = ClientInfo::decode(&bytes[..cut]).unwrap_err();
             assert!(

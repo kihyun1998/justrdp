@@ -581,9 +581,9 @@ pub struct ConnectStateMachine {
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
 
-pub(crate) fn confirm_active_pdu_len(capabilities: &[CapabilitySet]) -> usize {
-    share::ShareControlHeader::ENCODED_LEN
-        + capability::confirm_active_len(SOURCE_DESCRIPTOR, capabilities)
+pub(crate) fn confirm_active_pdu_len(capabilities: &[CapabilitySet]) -> Result<usize, EncodeError> {
+    Ok(share::ShareControlHeader::ENCODED_LEN
+        + capability::confirm_active_len(SOURCE_DESCRIPTOR, capabilities)?)
 }
 
 pub(crate) fn confirm_active_pdu(
@@ -1251,14 +1251,14 @@ impl ConnectStateMachine {
         }
         let payload = if let Some(security) = self.security.as_mut() {
             let mut body = Vec::new();
-            info.encode_body_into(&mut body);
-            security.protect_slow_path(client_info::SEC_INFO_PKT, &body)
+            info.encode_body_into(&mut body)
+                .map(|()| security.protect_slow_path(client_info::SEC_INFO_PKT, &body))
         } else {
             info.encode()
         };
-        actions.push(self.send_clear(&payload).expect(
+        actions.push(payload.and_then(|payload| self.send_clear(&payload)).expect(
             "advertise::check holds the Client Info strings to their MS-RDPBCGR 2.2.1.11.1.1 \
-             maxima, within which the PDU fits 0x7FFF bytes",
+             maxima, within which each fits its field and the PDU fits 0x7FFF bytes",
         ));
 
         self.stage = Stage::Licensing { selected };

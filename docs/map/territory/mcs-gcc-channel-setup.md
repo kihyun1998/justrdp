@@ -109,7 +109,8 @@ places the sequence in a state machine.
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
   `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
   `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
-  `MAX_CORE_STRING_UNITS` (#674), `encode_conference_create_request` (#702)
+  `MAX_CORE_STRING_UNITS` (#674), `encode_conference_create_request` (#702),
+  `ClientCoreData::encode_into` (#704)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
@@ -117,7 +118,7 @@ places the sequence in a state machine.
   `encode_connect_initial` (#702)
 - `justrdp-pdu/src/ber.rs`, `justrdp-pdu/src/per.rs` — the two encodings; `per::MAX_LENGTH` (#670)
 - `justrdp-pdu/src/error.rs` — `EncodeError`, which the Send Data, Connect-Initial and X.224
-  connection encoders return (#670, #702)
+  connection encoders return (#670, #702), and the Client Core Data encoder (#704)
 - `justrdp/src/connect.rs` — `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)

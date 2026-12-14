@@ -513,18 +513,6 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             "static channels",
         );
     }
-    for set in &config.capabilities {
-        if let CapabilitySet::BitmapCodecs(c) = set
-            && c.codecs.len() > capability::MAX_BITMAP_CODECS
-        {
-            return too_long(
-                "capabilities",
-                c.codecs.len(),
-                capability::MAX_BITMAP_CODECS,
-                "codecs in a Bitmap Codecs set",
-            );
-        }
-    }
     let security_header = if config.standard_security.is_some() {
         SLOW_PATH_HEADER_LEN
     } else {
@@ -537,7 +525,21 @@ pub(crate) fn check_confirm_active(
     capabilities: &[CapabilitySet],
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
-    let length = security_header + crate::connect::confirm_active_pdu_len(capabilities);
+    for set in capabilities {
+        if let CapabilitySet::BitmapCodecs(c) = set
+            && c.codecs.len() > capability::MAX_BITMAP_CODECS
+        {
+            return Err(ConnectConfigError::TooLong {
+                field: "capabilities",
+                length: c.codecs.len(),
+                maximum: capability::MAX_BITMAP_CODECS,
+                unit: "codecs in a Bitmap Codecs set",
+            });
+        }
+    }
+    let length = security_header
+        + crate::connect::confirm_active_pdu_len(capabilities)
+            .expect("a Bitmap Codecs set past MAX_BITMAP_CODECS, the one set refused for more than its length, is refused above");
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
         return Err(ConnectConfigError::TooLong {

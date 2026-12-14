@@ -15253,7 +15253,7 @@ mod tests {
             frame.extend_from_slice(&body);
         }
         let mut data = vec![0x30, 8];
-        data.extend_from_slice(&egfx::wrap_uncompressed(&frame));
+        data.extend_from_slice(&egfx::wrap_uncompressed(&frame).unwrap());
         let mut script = drdynvc_capabilities_request();
         for pdu in [create, data] {
             for chunk in justrdp_pdu::svc::encode_chunks(&pdu) {

@@ -207,8 +207,8 @@ pub struct ClientCoreData {
     pub keyboard_layout: u32,
     /// Client build number (informational).
     pub client_build: u32,
-    /// Client machine name (truncated to 15 UTF-16 units on the wire; `justrdp`'s connect layer
-    /// refuses a longer one, #671).
+    /// Client machine name, at most 15 UTF-16 code units: [`ClientCoreData::encode_into`] refuses
+    /// a longer one (#704), as `justrdp`'s connect layer does (#671).
     pub client_name: String,
     /// Keyboard type (e.g. [`KEYBOARD_TYPE_IBM_ENHANCED`]).
     pub keyboard_type: u32,
@@ -216,8 +216,9 @@ pub struct ClientCoreData {
     pub keyboard_subtype: u32,
     /// Number of function keys.
     pub keyboard_functional_keys_count: u32,
-    /// IME file name (usually empty; truncated to [`MAX_CORE_STRING_UNITS`] UTF-16 units on the
-    /// wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// IME file name (usually empty), at most [`MAX_CORE_STRING_UNITS`] UTF-16 code units:
+    /// [`ClientCoreData::encode_into`] refuses a longer one (#704), as `justrdp`'s connect layer
+    /// does (#674).
     pub ime_file_name: String,
     /// `postBeta2ColorDepth` (e.g. [`COLOR_DEPTH_8BPP`]); servers ignore it when
     /// `highColorDepth` is present. `justrdp::advertise` holds the values the core honours.
@@ -232,8 +233,9 @@ pub struct ClientCoreData {
     pub supported_color_depths: u16,
     /// **`earlyCapabilityFlags` — fully caller-controlled, all twelve flags** (ADR-0016).
     pub early_capability_flags: ClientEarlyCapabilityFlags,
-    /// `clientDigProductId` (informational, usually empty; truncated to [`MAX_CORE_STRING_UNITS`]
-    /// UTF-16 units on the wire; `justrdp`'s connect layer refuses a longer one, #674).
+    /// `clientDigProductId` (informational, usually empty), at most [`MAX_CORE_STRING_UNITS`]
+    /// UTF-16 code units: [`ClientCoreData::encode_into`] refuses a longer one (#704), as
+    /// `justrdp`'s connect layer does (#674).
     pub dig_product_id: String,
     /// `connectionType` (meaningful only with
     /// [`ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE`]).
@@ -251,17 +253,26 @@ pub const MAX_CORE_STRING_UNITS: usize = 31;
 
 const CORE_STRING_FIELD_LEN: usize = (MAX_CORE_STRING_UNITS + 1) * 2;
 
-/// Write `s` as UTF-16LE into exactly `total` bytes: truncated to `total/2 - 1` code units,
-/// zero-padded, always null-terminated.
-fn put_utf16_fixed(out: &mut Vec<u8>, s: &str, total: usize) {
-    let max_units = total / 2 - 1;
-    let mut written = 0;
-    for unit in s.encode_utf16().take(max_units) {
-        out.extend_from_slice(&unit.to_le_bytes());
-        written += 1;
+const CLIENT_NAME_FIELD_LEN: usize = 32;
+
+/// Write `s` as UTF-16LE into exactly `total` bytes, zero-padded and null-terminated. A string
+/// past `total/2 - 1` code units is refused with [`EncodeError::TooLong`] and nothing is written.
+fn put_utf16_fixed(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+    total: usize,
+) -> Result<(), EncodeError> {
+    let max = total / 2 - 1;
+    let len = s.encode_utf16().count();
+    if len > max {
+        return Err(EncodeError::TooLong { field, len, max });
     }
-    out.extend(std::iter::repeat_n(0u8, (max_units - written) * 2));
-    out.extend_from_slice(&[0, 0]); // null terminator
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend(std::iter::repeat_n(0u8, total - len * 2));
+    Ok(())
 }
 
 /// Read a fixed UTF-16LE field of `total` bytes, trimming trailing nulls.
@@ -324,7 +335,16 @@ impl Default for ClientCoreData {
 
 impl ClientCoreData {
     /// Append the block body (without the user-data header) to `out`.
-    pub fn encode_into(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when `client_name` is past 15 UTF-16 code units or
+    /// `ime_file_name` or `dig_product_id` past [`MAX_CORE_STRING_UNITS`], the most their
+    /// fixed fields carry with a null terminator; `out` is left as it was then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let start = out.len();
+        self.write_into(out).inspect_err(|_| out.truncate(start))
+    }
+
+    fn write_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.version.to_le_bytes());
         out.extend_from_slice(&self.desktop_width.to_le_bytes());
         out.extend_from_slice(&self.desktop_height.to_le_bytes());
@@ -332,11 +352,21 @@ impl ClientCoreData {
         out.extend_from_slice(&SAS_SEQUENCE_DEL.to_le_bytes());
         out.extend_from_slice(&self.keyboard_layout.to_le_bytes());
         out.extend_from_slice(&self.client_build.to_le_bytes());
-        put_utf16_fixed(out, &self.client_name, 32);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.clientName",
+            &self.client_name,
+            CLIENT_NAME_FIELD_LEN,
+        )?;
         out.extend_from_slice(&self.keyboard_type.to_le_bytes());
         out.extend_from_slice(&self.keyboard_subtype.to_le_bytes());
         out.extend_from_slice(&self.keyboard_functional_keys_count.to_le_bytes());
-        put_utf16_fixed(out, &self.ime_file_name, CORE_STRING_FIELD_LEN);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.imeFileName",
+            &self.ime_file_name,
+            CORE_STRING_FIELD_LEN,
+        )?;
         // Optional chain (each field requires all previous ones — MS-RDPBCGR 2.2.1.3.2):
         out.extend_from_slice(&self.post_beta2_color_depth.to_le_bytes());
         out.extend_from_slice(&self.client_product_id.to_le_bytes());
@@ -344,10 +374,16 @@ impl ClientCoreData {
         out.extend_from_slice(&self.high_color_depth.to_le_bytes());
         out.extend_from_slice(&self.supported_color_depths.to_le_bytes());
         out.extend_from_slice(&self.early_capability_flags.bits().to_le_bytes());
-        put_utf16_fixed(out, &self.dig_product_id, CORE_STRING_FIELD_LEN);
+        put_utf16_fixed(
+            out,
+            "TS_UD_CS_CORE.clientDigProductId",
+            &self.dig_product_id,
+            CORE_STRING_FIELD_LEN,
+        )?;
         out.push(self.connection_type);
         out.push(0); // pad1octet
         out.extend_from_slice(&self.server_selected_protocol.bits().to_le_bytes());
+        Ok(())
     }
 
     /// Decode a block body through `serverSelectedProtocol`, the shape
@@ -363,7 +399,7 @@ impl ClientCoreData {
         cur.read_u16_le()?; // SASSequence
         let keyboard_layout = cur.read_u32_le()?;
         let client_build = cur.read_u32_le()?;
-        let client_name = read_utf16_fixed(&mut cur, 32)?;
+        let client_name = read_utf16_fixed(&mut cur, CLIENT_NAME_FIELD_LEN)?;
         let keyboard_type = cur.read_u32_le()?;
         let keyboard_subtype = cur.read_u32_le()?;
         let keyboard_functional_keys_count = cur.read_u32_le()?;
@@ -507,11 +543,12 @@ impl ClientGccBlocks {
     /// Encode all blocks (Core, Security, Network) back to back.
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
-    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach.
+    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, or
+    /// when a Client Core Data string is past its fixed field ([`ClientCoreData::encode_into`]).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
-        self.core.encode_into(&mut body);
+        self.core.encode_into(&mut body)?;
         write_block(&mut out, CS_CORE, &body)?;
         body.clear();
         self.security.encode_into(&mut body);
@@ -1066,11 +1103,61 @@ mod tests {
     fn client_core_data_round_trips() {
         let core = core_data();
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         // 212 bytes: the fixed part (128) + the optional chain through serverSelectedProtocol
         // (84 — post-beta2 depth through the 4-byte protocol echo).
         assert_eq!(body.len(), 212);
         assert_eq!(ClientCoreData::decode(&body).unwrap(), core);
+    }
+
+    type StringField = fn(&mut ClientCoreData) -> &mut String;
+
+    #[test]
+    fn a_core_string_past_its_fixed_field_is_refused_and_writes_nothing() {
+        let fields: [(&str, usize, StringField); 3] = [
+            ("TS_UD_CS_CORE.clientName", 15, |c| &mut c.client_name),
+            ("TS_UD_CS_CORE.imeFileName", MAX_CORE_STRING_UNITS, |c| {
+                &mut c.ime_file_name
+            }),
+            (
+                "TS_UD_CS_CORE.clientDigProductId",
+                MAX_CORE_STRING_UNITS,
+                |c| &mut c.dig_product_id,
+            ),
+        ];
+        for (field, max, string) in fields {
+            let mut core = core_data();
+            // A surrogate pair counts two code units, the unit the field holds.
+            *string(&mut core) = "\u{1F600}".repeat(max / 2) + &"n".repeat(max % 2);
+            let mut body = vec![0xEE];
+            core.encode_into(&mut body).unwrap();
+            assert_eq!(body.len(), 1 + 212, "{field}");
+            assert_eq!(ClientCoreData::decode(&body[1..]).unwrap(), core, "{field}");
+
+            string(&mut core).push('n');
+            let mut refused = vec![0xEE];
+            assert_eq!(
+                core.encode_into(&mut refused),
+                Err(EncodeError::TooLong {
+                    field,
+                    len: max + 1,
+                    max,
+                })
+            );
+            assert_eq!(refused, [0xEE], "{field}: nothing is written");
+            assert_eq!(
+                ClientGccBlocks {
+                    core,
+                    ..client_blocks()
+                }
+                .encode(),
+                Err(EncodeError::TooLong {
+                    field,
+                    len: max + 1,
+                    max,
+                })
+            );
+        }
     }
 
     #[test]
@@ -1080,13 +1167,13 @@ mod tests {
         let mut core = core_data();
         core.early_capability_flags = ClientEarlyCapabilityFlags::from_bits(0x0FFF);
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         let decoded = ClientCoreData::decode(&body).unwrap();
         assert_eq!(decoded.early_capability_flags.bits(), 0x0FFF);
 
         core.early_capability_flags = ClientEarlyCapabilityFlags::empty();
         body.clear();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         assert_eq!(
             ClientCoreData::decode(&body)
                 .unwrap()
@@ -1108,7 +1195,7 @@ mod tests {
             "the default must advertise the Set Error Info PDU support flag"
         );
         let mut body = Vec::new();
-        core.encode_into(&mut body);
+        core.encode_into(&mut body).unwrap();
         assert!(
             ClientCoreData::decode(&body)
                 .unwrap()
@@ -1487,6 +1574,39 @@ mod tests {
             let decoded = ServerSecurityData::decode(&body).unwrap();
             prop_assert_eq!(decoded.server_random, random);
             prop_assert_eq!(decoded.server_certificate, certificate);
+        }
+
+        #[test]
+        fn client_core_data_refuses_exactly_the_strings_past_their_fields(
+            client_name in "[A-Za-z0-9]{0,20}",
+            ime_file_name in "[A-Za-z0-9]{0,40}",
+            dig_product_id in "[A-Za-z0-9]{0,40}",
+        ) {
+            let core = ClientCoreData {
+                client_name,
+                ime_file_name,
+                dig_product_id,
+                ..ClientCoreData::default()
+            };
+            let refusal = [
+                ("TS_UD_CS_CORE.clientName", &core.client_name, 15),
+                ("TS_UD_CS_CORE.imeFileName", &core.ime_file_name, MAX_CORE_STRING_UNITS),
+                ("TS_UD_CS_CORE.clientDigProductId", &core.dig_product_id, MAX_CORE_STRING_UNITS),
+            ]
+            .into_iter()
+            .find(|(_, s, max)| s.len() > *max)
+            .map(|(field, s, max)| EncodeError::TooLong { field, len: s.len(), max });
+            let mut body = Vec::new();
+            match refusal {
+                None => {
+                    prop_assert_eq!(core.encode_into(&mut body), Ok(()));
+                    prop_assert_eq!(ClientCoreData::decode(&body), Ok(core));
+                }
+                Some(refusal) => {
+                    prop_assert_eq!(core.encode_into(&mut body), Err(refusal));
+                    prop_assert!(body.is_empty());
+                }
+            }
         }
 
         #[test]
