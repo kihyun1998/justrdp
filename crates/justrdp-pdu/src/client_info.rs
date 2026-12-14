@@ -377,8 +377,9 @@ impl ClientInfo {
     ///
     /// Refused with [`EncodeError::TooLong`] when a string is past the 65535 bytes its 16-bit
     /// `cb*` field carries (32767 UTF-16 code units, or 32766 for `address` and `dir`, whose
-    /// length counts the null terminator), or a time zone name past [`MAX_TIME_ZONE_NAME_UNITS`];
-    /// `out` is left as it was then.
+    /// length counts the null terminator), or a time zone name past [`MAX_TIME_ZONE_NAME_UNITS`],
+    /// and with [`EncodeError::InvalidField`] when a time zone name holds U+0000, which would end
+    /// it early; `out` is left as it was then.
     pub fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let start = out.len();
         self.write_body(out).inspect_err(|_| out.truncate(start))

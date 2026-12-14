@@ -28,7 +28,9 @@ hand-rolled here, but it decides the dependency, not the encoders.
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
   build `Vec<u8>` directly. A fixed-width UTF-16 field is written by one helper,
   `cursor::put_utf16_fixed`, and read by `cursor::read_utf16_fixed` beside `utf16_string`: the
-  Client Core Data strings, the time zone names and the clipboard file name (#705).
+  Client Core Data strings, the time zone names and the clipboard file name (#705). The writer
+  refuses a string holding U+0000 with `EncodeError::InvalidField`, since the reader ends the
+  string at the first null unit and would hand back a shorter one (#706).
 - **The encoders named here refuse what their length fields cannot carry; they never truncate.**
   `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
   header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
@@ -57,8 +59,14 @@ hand-rolled here, but it decides the dependency, not the encoders.
   of its 520-byte field with a null terminator; `finalization::encode_persistent_key_lists` more
   than five caches or a cache past the 65535 keys its `totalEntriesCacheN` states;
   `CapabilitySet::encode` a revision 2 Bitmap Cache set past five caches or a cache whose
-  `NumEntries` is past its 31 bits (#705). An `_into` encoder that refuses leaves `out` as it
+  `NumEntries` is past its 31 bits (#705); `encode_persistent_key_lists` refuses five totals
+  past the 262,144 `[MS-RDPBCGR]` 2.2.1.17.1 allows together, which the core, holding the five
+  caches to `BITMAP_CACHE_REV2_MAX_ENTRIES`, cannot reach (#706). An `_into` encoder that refuses leaves `out` as it
   was. Each refusal past a length, a count or a fixed width is an `EncodeError::TooLong`.
+  One encoder cuts, because the spec requires it: `cliprdr::encode_format_list` without long
+  format names writes each name into its 32-byte `formatName` cut to 15 UTF-16 code units and a
+  null terminator, since `[MS-RDPECLIP]` 2.2.3.1.1.1 says a name that does not fit "MUST be
+  truncated" (#706).
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
@@ -67,7 +75,9 @@ hand-rolled here, but it decides the dependency, not the encoders.
   version at most once, and device redirection sends two capability sets. Nor the #705 ones:
   `Clipboard::announce_files` refuses a name past 259 units first,
   `advertise::check_persistent_bitmaps` holds each of the five caches' keys to 65535, and
-  `advertise::check_confirm_active` refuses a revision 2 set past its fields.
+  `advertise::check_confirm_active` refuses a revision 2 set past its fields. Nor the U+0000
+  refusal (#706): `advertise::check` refuses one in the Client Core Data strings and the time zone
+  names (`ConnectConfigError::Nul`), and `Clipboard::announce_files` in a file name, first.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
   Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each

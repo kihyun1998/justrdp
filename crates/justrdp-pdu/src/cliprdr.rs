@@ -620,7 +620,8 @@ pub fn is_contained_file_name(name: &str) -> bool {
 /// `CLIPRDR_FILELIST` data for `files`.
 ///
 /// Refused with [`EncodeError::TooLong`] when a name is past [`FILE_NAME_MAX_UNITS`] UTF-16 code
-/// units, the most its 520-byte field carries with a null terminator.
+/// units, the most its 520-byte field carries with a null terminator, and with
+/// [`EncodeError::InvalidField`] when a name holds U+0000, which would end it early.
 pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(4 + files.len() * FILE_DESCRIPTOR_SIZE);
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
@@ -1193,6 +1194,18 @@ mod tests {
                 field: "CLIPRDR_FILEDESCRIPTOR.fileName",
                 len: FILE_NAME_MAX_UNITS + 1,
                 max: FILE_NAME_MAX_UNITS,
+            })
+        );
+    }
+
+    #[test]
+    fn a_file_name_holding_u0000_is_refused() {
+        let files = vec![file("a", None), file("a\0b.txt", Some(1))];
+        assert_eq!(
+            encode_file_list(&files),
+            Err(EncodeError::InvalidField {
+                field: "CLIPRDR_FILEDESCRIPTOR.fileName",
+                reason: "holds U+0000, which the decoder reads as the string's end",
             })
         );
     }

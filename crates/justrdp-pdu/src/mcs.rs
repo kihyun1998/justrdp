@@ -136,8 +136,8 @@ impl DomainParameters {
 /// The domain selectors, upward flag, and parameter sets are the fixed values every RDP client
 /// sends (protocol shape, not policy — the caller-controlled surface is entirely in `blocks`).
 ///
-/// Refused with [`EncodeError::TooLong`] when `blocks` are longer than the Conference Create
-/// Request carries ([`encode_conference_create_request`]).
+/// Refused as [`encode_conference_create_request`] refuses: with [`EncodeError::TooLong`] when
+/// `blocks` are longer than the Conference Create Request carries.
 pub fn encode_connect_initial(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
     let user_data = encode_conference_create_request(blocks)?;
 

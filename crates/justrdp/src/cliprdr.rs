@@ -352,7 +352,7 @@ impl Clipboard {
             id: list_id,
             count: files.len(),
             encoded: pdu::encode_file_list(&files)
-                .expect("each name past FILE_NAME_MAX_UNITS is refused above")
+                .expect("each name past FILE_NAME_MAX_UNITS or holding U+0000 is refused above")
                 .into(),
         });
         let released = self.replace_current_files(Some(list_id));

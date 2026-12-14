@@ -65,8 +65,8 @@ pub enum EncodeError {
         /// The lower bound of its range.
         base: u16,
     },
-    /// `field` holds a value the wire format refuses, which the decoder of that PDU would refuse
-    /// too.
+    /// `field` holds a value the wire format refuses: one the decoder of that PDU would refuse
+    /// too, or would read back as another value.
     InvalidField {
         /// The field whose value is refused.
         field: &'static str,

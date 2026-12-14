@@ -206,6 +206,13 @@ pub enum ConnectConfigError {
         /// Why.
         reason: &'static str,
     },
+    /// A [`ConnectConfig`] string written into a fixed-width, null-terminated field holds U+0000,
+    /// which the server reads as the string's end: `core.client_name`, `core.ime_file_name`,
+    /// `core.dig_product_id` or a time zone name.
+    Nul {
+        /// The [`ConnectConfig`] field.
+        field: &'static str,
+    },
     /// A [`ConnectConfig`] value, or the [`SessionConfig::capabilities`] a session is built with,
     /// longer than its place on the wire carries.
     ///
@@ -263,6 +270,12 @@ impl core::fmt::Display for ConnectConfigError {
             ),
             Self::PersistentBitmap { index, reason } => {
                 write!(f, "persistent bitmap {index} cannot be cached: {reason}")
+            }
+            Self::Nul { field } => {
+                write!(
+                    f,
+                    "{field} holds U+0000, which its fixed-width field reads as its end"
+                )
             }
             Self::TooLong {
                 field,
@@ -365,7 +378,9 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
 /// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or
 /// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
-/// past the 0x7FFF bytes of a Send Data Request's user data.
+/// past the 0x7FFF bytes of a Send Data Request's user data; and a `core.client_name`,
+/// `core.ime_file_name`, `core.dig_product_id` or time zone name holding U+0000, which its
+/// fixed-width field would read as its end ([`ConnectConfigError::Nul`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -449,7 +464,34 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         })
     };
     let info = &config.client_info;
-    for (field, value, maximum) in [
+    let fixed_width = [
+        (
+            "core.client_name",
+            &config.core.client_name,
+            MAX_CLIENT_NAME_UNITS,
+        ),
+        (
+            "core.ime_file_name",
+            &config.core.ime_file_name,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "core.dig_product_id",
+            &config.core.dig_product_id,
+            gcc::MAX_CORE_STRING_UNITS,
+        ),
+        (
+            "client_info.timezone.standard_name",
+            &info.timezone.standard_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
+        (
+            "client_info.timezone.daylight_name",
+            &info.timezone.daylight_name,
+            client_info::MAX_TIME_ZONE_NAME_UNITS,
+        ),
+    ];
+    let variable = [
         (
             "client_info.domain",
             &info.domain,
@@ -480,35 +522,16 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             &info.client_dir,
             MAX_CLIENT_INFO_STRING_UNITS,
         ),
-        (
-            "core.client_name",
-            &config.core.client_name,
-            MAX_CLIENT_NAME_UNITS,
-        ),
-        (
-            "core.ime_file_name",
-            &config.core.ime_file_name,
-            gcc::MAX_CORE_STRING_UNITS,
-        ),
-        (
-            "core.dig_product_id",
-            &config.core.dig_product_id,
-            gcc::MAX_CORE_STRING_UNITS,
-        ),
-        (
-            "client_info.timezone.standard_name",
-            &info.timezone.standard_name,
-            client_info::MAX_TIME_ZONE_NAME_UNITS,
-        ),
-        (
-            "client_info.timezone.daylight_name",
-            &info.timezone.daylight_name,
-            client_info::MAX_TIME_ZONE_NAME_UNITS,
-        ),
-    ] {
+    ];
+    for (field, value, maximum) in variable.into_iter().chain(fixed_width) {
         let length = value.encode_utf16().count();
         if length > maximum {
             return too_long(field, length, maximum, "UTF-16 code units");
+        }
+    }
+    for (field, value, _) in fixed_width {
+        if value.contains('\0') {
+            return Err(ConnectConfigError::Nul { field });
         }
     }
     if config.channels.len() > gcc::MAX_STATIC_CHANNELS {
@@ -710,18 +733,7 @@ fn check_capability_set(set: &CapabilitySet) -> Result<(), ConnectConfigError> {
                 "CacheFlags outside the waiting list: no Persistent Key List PDU is sent",
             )
         }
-        CapabilitySet::BitmapCacheRev2(c)
-            if c.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS
-                || c.cells
-                    .iter()
-                    .zip(capability::BITMAP_CACHE_REV2_MAX_ENTRIES)
-                    .any(|(cell, max)| cell.entries > max) =>
-        {
-            refuse(
-                capability::CAPSET_BITMAP_CACHE_REV2,
-                "more than five caches, or more entries than 2.2.7.1.4.2 allows",
-            )
-        }
+        CapabilitySet::BitmapCacheRev2(c) => check_bitmap_cache_rev2_set(c),
         CapabilitySet::BitmapCache(c) if c.caches.iter().any(|&(entries, _)| entries != 0) => {
             refuse(
                 capability::CAPSET_BITMAP_CACHE,
@@ -782,6 +794,36 @@ fn check_capability_set(set: &CapabilitySet) -> Result<(), ConnectConfigError> {
         }
         _ => Ok(()),
     }
+}
+
+/// Refuse the first revision 2 Bitmap Cache set in `capabilities` past five caches, or with a
+/// cache past the entries [`capability::BITMAP_CACHE_REV2_MAX_ENTRIES`] gives its cache ID
+/// (2.2.7.1.4.2).
+pub(crate) fn check_bitmap_cache_rev2_entries(
+    capabilities: &[CapabilitySet],
+) -> Result<(), ConnectConfigError> {
+    capabilities.iter().try_for_each(|set| match set {
+        CapabilitySet::BitmapCacheRev2(c) => check_bitmap_cache_rev2_set(c),
+        _ => Ok(()),
+    })
+}
+
+fn check_bitmap_cache_rev2_set(
+    set: &capability::BitmapCacheRev2CapabilitySet,
+) -> Result<(), ConnectConfigError> {
+    if set.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS
+        || set
+            .cells
+            .iter()
+            .zip(capability::BITMAP_CACHE_REV2_MAX_ENTRIES)
+            .any(|(cell, max)| cell.entries > max)
+    {
+        return refuse(
+            capability::CAPSET_BITMAP_CACHE_REV2,
+            "more than five caches, or more entries than 2.2.7.1.4.2 allows",
+        );
+    }
+    Ok(())
 }
 
 /// Refuse a Bitmap Codecs entry the session cannot decode: only NSCodec, at the codec ID
@@ -918,6 +960,35 @@ mod tests {
                         unit: "UTF-16 code units",
                     }),
                     "{name} past {maximum}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_fixed_width_string_holding_u0000_is_refused() {
+        type Field = fn(&mut ConnectConfig) -> &mut String;
+        let fields: [(&str, Field); 5] = [
+            ("core.client_name", |c| &mut c.core.client_name),
+            ("core.ime_file_name", |c| &mut c.core.ime_file_name),
+            ("core.dig_product_id", |c| &mut c.core.dig_product_id),
+            ("client_info.timezone.standard_name", |c| {
+                &mut c.client_info.timezone.standard_name
+            }),
+            ("client_info.timezone.daylight_name", |c| {
+                &mut c.client_info.timezone.daylight_name
+            }),
+        ];
+        for (name, field) in fields {
+            let mut config = config();
+            *field(&mut config) = "a.b".to_string();
+            assert_eq!(check(&config), Ok(()), "{name}");
+            for string in ["a\0b", "\0", "ab\0"] {
+                *field(&mut config) = string.to_string();
+                assert_eq!(
+                    check(&config),
+                    Err(ConnectConfigError::Nul { field: name }),
+                    "{name} {string:?}"
                 );
             }
         }

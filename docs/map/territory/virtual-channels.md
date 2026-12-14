@@ -368,7 +368,10 @@ glossary, which is vocabulary rather than a decision.
   Windows server has been seen doing either. **A 16-character short name with no NUL is
   accepted**: FreeRDP records Windows sending exactly that (`cliprdr_read_format_list`), so it
   is the server's real form rather than a malformation. An ASCII short name may fill all 32
-  bytes the same way, where FreeRDP keeps 31. **A long-name list is counted before it is
+  bytes the same way, where FreeRDP keeps 31. **A short name this side writes is cut to 15
+  UTF-16 code units** and a null terminator, since 2.2.3.1.1.1 says a name that does not fit
+  "MUST be truncated": the one clipboard encoder that cuts rather than refuses
+  ([wire-framing](wire-framing.md), #706). **A long-name list is counted before it is
   allocated** (#323), as FreeRDP's `cliprdr_read_format_list` does; IronRDP grows its vector.
   Neither reference bounds the count. **Choosing exact allocation over a count limit or leaving
   it was the maintainer's call (2026-09-23)**, after they were shown both references. The

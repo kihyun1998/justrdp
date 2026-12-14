@@ -142,6 +142,12 @@ pub(crate) fn put_utf16_fixed(
     if len > max {
         return Err(EncodeError::TooLong { field, len, max });
     }
+    if s.contains('\0') {
+        return Err(EncodeError::InvalidField {
+            field,
+            reason: "holds U+0000, which the decoder reads as the string's end",
+        });
+    }
     for unit in s.encode_utf16() {
         out.extend_from_slice(&unit.to_le_bytes());
     }
@@ -230,5 +236,27 @@ mod tests {
                 got: 0,
             }
         );
+    }
+
+    #[test]
+    fn a_fixed_width_string_holding_u0000_is_refused() {
+        let mut out = Vec::new();
+        put_utf16_fixed(&mut out, "f", "a.b", 8).unwrap();
+        assert_eq!(out.len(), 8);
+        let mut cur = ReadCursor::new(&out, "t");
+        assert_eq!(read_utf16_fixed(&mut cur, 8).unwrap(), "a.b");
+
+        for s in ["a\0b", "\0", "ab\0"] {
+            let mut out = Vec::new();
+            assert_eq!(
+                put_utf16_fixed(&mut out, "f", s, 8),
+                Err(EncodeError::InvalidField {
+                    field: "f",
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                }),
+                "{s:?}"
+            );
+            assert!(out.is_empty(), "{s:?}");
+        }
     }
 }

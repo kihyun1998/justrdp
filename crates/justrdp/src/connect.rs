@@ -35,7 +35,7 @@ pub struct ConnectConfig {
     /// defaulted, derived, or overridden by the machine (except `server_selected_protocol`).
     /// `client_name` is at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
     /// since the New License Request sends it whole, and `ime_file_name` and `dig_product_id` at
-    /// most [`gcc::MAX_CORE_STRING_UNITS`].
+    /// most [`gcc::MAX_CORE_STRING_UNITS`]; none of the three holds U+0000.
     pub core: gcc::ClientCoreData,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
     /// [`Self::standard_security`].
@@ -772,8 +772,9 @@ impl ConnectStateMachine {
         let frame = mcs::encode_connect_initial(&blocks)
             .and_then(|body| tpkt::encode(&x224::encode_data(&body)))
             .expect(
-                "advertise::check holds the static channels to 31 and the rest of the GCC blocks \
-                 is fixed-size, within which the Conference Create Request fits 0x7FFF bytes",
+                "advertise::check holds the static channels to 31 and the Client Core Data strings \
+                 to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
+                 within which the Conference Create Request fits 0x7FFF bytes",
             );
         vec![Action::WriteBytes(frame)]
     }
@@ -1258,7 +1259,8 @@ impl ConnectStateMachine {
         };
         actions.push(payload.and_then(|payload| self.send_clear(&payload)).expect(
             "advertise::check holds the Client Info strings to their MS-RDPBCGR 2.2.1.11.1.1 \
-             maxima, within which each fits its field and the PDU fits 0x7FFF bytes",
+             maxima and the time zone names free of U+0000, within which each fits its field \
+             and the PDU fits 0x7FFF bytes",
         ));
 
         self.stage = Stage::Licensing { selected };
@@ -1596,7 +1598,9 @@ impl ConnectStateMachine {
                     let keys: Vec<&[u64]> = keys.iter().map(Vec::as_slice).collect();
                     let bodies = finalization::encode_persistent_key_lists(&keys).expect(
                         "five caches, and advertise::check_persistent_bitmaps held each to the \
-                         65535 keys its totalEntriesCache field states",
+                         65535 keys its totalEntriesCache field states and to its entries, which \
+                         advertise::check holds to BITMAP_CACHE_REV2_MAX_ENTRIES: 72,879 keys at \
+                         most, inside the 262,144 of the five together",
                     );
                     for body in bodies {
                         batch.push((share::PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST, body));

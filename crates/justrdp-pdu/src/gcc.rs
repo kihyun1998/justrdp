@@ -309,7 +309,8 @@ impl ClientCoreData {
     ///
     /// Refused with [`EncodeError::TooLong`] when `client_name` is past 15 UTF-16 code units or
     /// `ime_file_name` or `dig_product_id` past [`MAX_CORE_STRING_UNITS`], the most their
-    /// fixed fields carry with a null terminator; `out` is left as it was then.
+    /// fixed fields carry with a null terminator, and with [`EncodeError::InvalidField`] when one
+    /// of the three holds U+0000, which would end it early; `out` is left as it was then.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let start = out.len();
         self.write_into(out).inspect_err(|_| out.truncate(start))
@@ -515,7 +516,8 @@ impl ClientGccBlocks {
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
     /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, or
-    /// when a Client Core Data string is past its fixed field ([`ClientCoreData::encode_into`]).
+    /// when a Client Core Data string is past its fixed field, or with [`EncodeError::InvalidField`]
+    /// when one holds U+0000 ([`ClientCoreData::encode_into`]).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
@@ -747,8 +749,9 @@ const REQUEST_CONNECT_PDU_SIZE: usize = 12;
 /// Connect-Initial. The wrapper bytes (T.124 key, conference name "1", the "Duca" H.221 key)
 /// are protocol constants fixed by MS-RDPBCGR 3.2.5.3.3.
 ///
-/// Refused with [`EncodeError::TooLong`] when the blocks encode past what the 15-bit PER length
-/// of the `connectPDU` carries: [`per::MAX_LENGTH`] less the 12 bytes of its fixed prefix.
+/// Refused as [`ClientGccBlocks::encode`] refuses, and with [`EncodeError::TooLong`] when the
+/// blocks encode past what the 15-bit PER length of the `connectPDU` carries: [`per::MAX_LENGTH`]
+/// less the 12 bytes of its fixed prefix.
 pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
     let gcc = blocks.encode()?;
     let mut out = Vec::with_capacity(gcc.len() + 24);

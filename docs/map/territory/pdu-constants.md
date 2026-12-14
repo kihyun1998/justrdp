@@ -36,16 +36,17 @@ sets each flag, not how the constant tables are laid out.
 
 ## Code
 
-- `justrdp-pdu/src/gcc.rs` — `ClientEarlyCapabilityFlags` (14 consts, incl.
+- `justrdp-pdu/src/gcc.rs` — `ClientEarlyCapabilityFlags` (12 associated consts, incl.
   `SUPPORT_DYN_VC_GFX_PROTOCOL = 0x0100`), channel-option flags
-- `justrdp-pdu/src/egfx.rs` — 32 consts (PDU types, caps versions)
-- `justrdp-pdu/src/capability.rs` — 39 consts (capability set type codes and their flags)
-- `justrdp-pdu/src/share.rs` — 17 consts (share control/data PDU types)
+- `justrdp-pdu/src/egfx.rs` — 43 consts (PDU types, caps versions)
+- `justrdp-pdu/src/capability.rs` — 60 consts (capability set type codes and their flags)
+- `justrdp-pdu/src/share.rs` — 27 consts (share control/data PDU types)
 - `justrdp-pdu/src/license.rs` — 16 consts; `justrdp-pdu/src/fastpath.rs` — 16;
   `justrdp-pdu/src/input.rs` — 15 (incl. `SYNC_CAPS_LOCK`, `SYNC_NUM_LOCK`,
   `SYNC_SCROLL_LOCK`); `justrdp-pdu/src/rfx.rs` — 12
-- Derivation of the current counts:
-  `grep -c "^pub const " crates/justrdp-pdu/src/*.rs`
+- Derivation of the current counts (measured 2026-12-14, #706): the module consts by
+  `grep -c "^pub const " crates/justrdp-pdu/src/*.rs`; the `ClientEarlyCapabilityFlags` ones by
+  `sed -n "/^impl ClientEarlyCapabilityFlags/,/^}/p" crates/justrdp-pdu/src/gcc.rs | grep -cE "^    pub const [A-Z0-9_]+:"`
 
 ## Reference behaviour
 

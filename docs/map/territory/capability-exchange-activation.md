@@ -93,6 +93,14 @@ Deactivation–Reactivation, which is how a resize actually happens.
   server-to-client traffic (2.2.1.3.2 points only at client input events), so it is honoured.
   `DYNAMIC_TIME_ZONE` is refused on a different ground than #352 gave: it invites no server
   PDU, but it promises Client Info fields the encoder does not write.
+- **A fixed-width string holding U+0000 is refused at configuration** (#706; the new public
+  variant was the maintainer's call at #706's question, 2026-12-14). `check` returns
+  `ConnectConfigError::Nul { field }` for a `core.client_name`, `core.ime_file_name`,
+  `core.dig_product_id` or time zone name holding one: `cursor::put_utf16_fixed` refuses it
+  ([wire-framing](wire-framing.md)), and the connect sequence's `expect`s on the Client Core Data
+  and Client Info encoders hold because `check` refuses it first. Before `check` did, a probe with
+  `client_name` "a\0b" passed `check` and panicked at the Connect-Initial's `expect`. The
+  variable-length Client Info strings are not held to it.
 - **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
   Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
   maintainer's calls on 2026-12-02: refuse at
@@ -142,7 +150,13 @@ Deactivation–Reactivation, which is how a resize actually happens.
   refused such a set had to, or a session built with one would reach the reactivation's `expect`
   (#704, #705; #673 left out tying the two lists). `check` refuses a revision 2 set past the
   per-cache maxima before that, so on the connect path only the session's measurement can reach the
-  31-bit bound. Both `check` and `SessionStateMachine::new` run `check_confirm_active` before
+  31-bit bound. `SessionStateMachine::new` runs the same per-cache check
+  (`advertise::check_bitmap_cache_rev2_entries`, whose one-set check `check_capability_set` runs) after
+  `check_confirm_active` and before `Orders::new` allocates `entries + 1` slots a cache, and
+  refuses as `SessionError::Capabilities` with `ConnectConfigError::CapabilitySet`: five caches
+  of 0x7FFF_FFFF entries aborted #705's test run on a 64 GiB allocation, which no `catch_unwind`
+  catches (#706, the maintainer's call at #705's ask-it: the bound connect already applies, not a
+  new policy; only the check is shared, and the two lists stay untied as #673 left them). Both `check` and `SessionStateMachine::new` run `check_confirm_active` before
   `check_persistent_bitmaps`, which counts each cache's bitmaps in a five-slot array by cache ID:
   a sixth cache with a bitmap in it is refused there, not indexed past the array (#705, the
   maintainer's call at its check-it). It always counts `SLOW_PATH_HEADER_LEN`, since
@@ -203,7 +217,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `HONOURED_POST_BETA2_COLOR_DEPTHS`, `HONOURED_SUPPORTED_COLOR_DEPTHS`,
   `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
   `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671),
-  `check_confirm_active` (#673), `check_persistent_bitmaps`
+  `check_confirm_active` (#673), `check_persistent_bitmaps`, `check_bitmap_cache_rev2_entries`
+  (#706)
 - `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,

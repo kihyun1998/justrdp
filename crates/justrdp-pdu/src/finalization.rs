@@ -142,6 +142,10 @@ pub const PERSIST_PDU_LAST: u8 = 0x02;
 /// The most keys one Persistent Key List PDU carries (`[MS-RDPBCGR]` 2.2.1.17.1: SHOULD).
 pub const PERSISTENT_KEYS_PER_PDU: usize = 169;
 
+/// The most keys the five `totalEntriesCache` fields may state together (`[MS-RDPBCGR]`
+/// 2.2.1.17.1: MUST NOT exceed).
+const MAX_TOTAL_ENTRIES: usize = 262_144;
+
 const TOTAL_ENTRIES_FIELDS: [&str; BITMAP_CACHE_REV2_MAX_CELLS] = [
     "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache0",
     "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache1",
@@ -156,7 +160,8 @@ const TOTAL_ENTRIES_FIELDS: [&str; BITMAP_CACHE_REV2_MAX_CELLS] = [
 /// of none.
 ///
 /// Refused with [`EncodeError::TooLong`] when `keys` holds more than five caches, the PDU's
-/// five `totalEntriesCache` fields, or a cache more than the 65535 keys its field states.
+/// five `totalEntriesCache` fields, a cache more than the 65535 keys its field states, or more
+/// than the 262,144 keys `[MS-RDPBCGR]` 2.2.1.17.1 allows the five together.
 pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Result<Vec<Vec<u8>>, EncodeError> {
     if keys.len() > TOTAL_ENTRIES_FIELDS.len() {
         return Err(EncodeError::TooLong {
@@ -168,6 +173,14 @@ pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Result<Vec<Vec<u8>>, Enco
     let mut totals = [0u16; 5];
     for ((total, cache), field) in totals.iter_mut().zip(keys).zip(TOTAL_ENTRIES_FIELDS) {
         *total = u16_length(field, cache.len())?;
+    }
+    let total: usize = totals.iter().map(|&total| usize::from(total)).sum();
+    if total > MAX_TOTAL_ENTRIES {
+        return Err(EncodeError::TooLong {
+            field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU total entries",
+            len: total,
+            max: MAX_TOTAL_ENTRIES,
+        });
     }
     let all: Vec<(usize, u64)> = keys
         .iter()
@@ -323,6 +336,29 @@ mod tests {
                 field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU caches",
                 len: 6,
                 max: 5,
+            })
+        );
+    }
+
+    #[test]
+    fn the_five_totals_together_stop_at_262144() {
+        let full: Vec<u64> = (0..u64::from(u16::MAX)).collect();
+        let rest: Vec<u64> = (0..5).collect();
+        let at_limit = [&full[..], &full, &full, &full, &rest[..4]];
+        assert_eq!(at_limit.iter().map(|c| c.len()).sum::<usize>(), 262_144);
+        let pdus = encode_persistent_key_lists(&at_limit).unwrap();
+        assert_eq!(pdus.len(), 262_144usize.div_ceil(PERSISTENT_KEYS_PER_PDU));
+        assert_eq!(
+            pdus.iter().map(|pdu| (pdu.len() - 24) / 8).sum::<usize>(),
+            262_144
+        );
+
+        assert_eq!(
+            encode_persistent_key_lists(&[&full, &full, &full, &full, &rest]),
+            Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU total entries",
+                len: 262_145,
+                max: 262_144,
             })
         );
     }

@@ -575,7 +575,9 @@ pub enum SessionError {
     /// [`capability::MAX_BITMAP_CODECS`] codecs, or a revision 2 Bitmap Cache set past
     /// [`capability::BITMAP_CACHE_REV2_MAX_CELLS`] caches or a cache past
     /// [`capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES`] entries:
-    /// [`crate::ConnectConfigError::TooLong`].
+    /// [`crate::ConnectConfigError::TooLong`]; or hold a revision 2 Bitmap Cache set with a cache
+    /// past the entries [`capability::BITMAP_CACHE_REV2_MAX_ENTRIES`] gives its cache ID, which
+    /// the connect sequence refuses too: [`crate::ConnectConfigError::CapabilitySet`].
     Capabilities(crate::ConnectConfigError),
     /// [`SessionConfig::dynamic_channels`] names a channel the core terminates.
     DynamicChannelConfig(crate::dvc::CoreOwnedDynamicChannel),
@@ -770,6 +772,8 @@ impl SessionStateMachine {
             justrdp_security::standard::SLOW_PATH_HEADER_LEN,
         )
         .map_err(SessionError::Capabilities)?;
+        crate::advertise::check_bitmap_cache_rev2_entries(&config.capabilities)
+            .map_err(SessionError::Capabilities)?;
         crate::advertise::check_persistent_bitmaps(
             &config.capabilities,
             &config.persistent_bitmaps,
@@ -4438,6 +4442,53 @@ mod tests {
                 "entries in a revision 2 bitmap cache"
             )
         );
+    }
+
+    #[test]
+    fn a_bitmap_cache_rev2_set_past_the_spec_maxima_refuses_the_session_before_any_cache() {
+        let with = |entries: [u32; capability::BITMAP_CACHE_REV2_MAX_CELLS]| {
+            let mut capabilities: Vec<CapabilitySet> = config()
+                .capabilities
+                .into_iter()
+                .filter(|set| !matches!(set, CapabilitySet::BitmapCacheRev2(_)))
+                .collect();
+            capabilities.push(CapabilitySet::BitmapCacheRev2(
+                capability::BitmapCacheRev2CapabilitySet {
+                    cache_flags: 0,
+                    cells: entries
+                        .into_iter()
+                        .map(|entries| capability::BitmapCacheCellInfo {
+                            entries,
+                            persistent: false,
+                        })
+                        .collect(),
+                },
+            ));
+            SessionStateMachine::new(
+                SessionConfig {
+                    capabilities,
+                    ..config()
+                },
+                Vec::new(),
+            )
+            .err()
+        };
+        let maxima = capability::BITMAP_CACHE_REV2_MAX_ENTRIES;
+        assert_eq!(with(maxima), None);
+        for cache in 0..maxima.len() {
+            let mut entries = maxima;
+            entries[cache] += 1;
+            assert_eq!(
+                with(entries),
+                Some(SessionError::Capabilities(
+                    crate::ConnectConfigError::CapabilitySet {
+                        set_type: capability::CAPSET_BITMAP_CACHE_REV2,
+                        reason: "more than five caches, or more entries than 2.2.7.1.4.2 allows",
+                    }
+                )),
+                "cache {cache}"
+            );
+        }
     }
 
     #[test]
