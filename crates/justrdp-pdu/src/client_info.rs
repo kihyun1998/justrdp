@@ -13,7 +13,7 @@
 //!
 //! Wire-format reference: ironrdp-pdu `rdp/client_info.rs` (the differential oracle).
 
-use crate::cursor::{ReadCursor, utf16_string};
+use crate::cursor::{ReadCursor, put_utf16_fixed, read_utf16_fixed, utf16_string};
 use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Security Exchange PDU (`SEC_EXCHANGE_PKT`).
@@ -192,17 +192,19 @@ impl TimezoneInfo {
 
     fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.bias.to_le_bytes());
-        put_utf16_padded(
+        put_utf16_fixed(
             out,
             "TS_TIME_ZONE_INFORMATION.StandardName",
             &self.standard_name,
+            TIME_ZONE_NAME_FIELD_LEN,
         )?;
         out.extend(std::iter::repeat_n(0u8, 16)); // StandardDate: no transition
         out.extend_from_slice(&self.standard_bias.to_le_bytes());
-        put_utf16_padded(
+        put_utf16_fixed(
             out,
             "TS_TIME_ZONE_INFORMATION.DaylightName",
             &self.daylight_name,
+            TIME_ZONE_NAME_FIELD_LEN,
         )?;
         out.extend(std::iter::repeat_n(0u8, 16)); // DaylightDate: no transition
         out.extend_from_slice(&self.daylight_bias.to_le_bytes());
@@ -211,10 +213,10 @@ impl TimezoneInfo {
 
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
         let bias = cur.read_u32_le()? as i32;
-        let standard_name = read_utf16_padded(cur, TIME_ZONE_NAME_FIELD_LEN)?;
+        let standard_name = read_utf16_fixed(cur, TIME_ZONE_NAME_FIELD_LEN)?;
         cur.read_slice(16)?; // StandardDate
         let standard_bias = cur.read_u32_le()? as i32;
-        let daylight_name = read_utf16_padded(cur, TIME_ZONE_NAME_FIELD_LEN)?;
+        let daylight_name = read_utf16_fixed(cur, TIME_ZONE_NAME_FIELD_LEN)?;
         cur.read_slice(16)?; // DaylightDate
         let daylight_bias = cur.read_u32_le()? as i32;
         Ok(Self {
@@ -346,31 +348,6 @@ fn put_utf16_nul(out: &mut Vec<u8>, s: &str) -> usize {
 pub const MAX_TIME_ZONE_NAME_UNITS: usize = 31;
 
 const TIME_ZONE_NAME_FIELD_LEN: usize = (MAX_TIME_ZONE_NAME_UNITS + 1) * 2;
-
-/// Write `s` as UTF-16LE into a time zone name's 64 bytes, zero-padded (no separate terminator
-/// convention — the padding is the terminator). A string past [`MAX_TIME_ZONE_NAME_UNITS`] is
-/// refused with [`EncodeError::TooLong`] and nothing is written.
-fn put_utf16_padded(out: &mut Vec<u8>, field: &'static str, s: &str) -> Result<(), EncodeError> {
-    let len = s.encode_utf16().count();
-    if len > MAX_TIME_ZONE_NAME_UNITS {
-        return Err(EncodeError::TooLong {
-            field,
-            len,
-            max: MAX_TIME_ZONE_NAME_UNITS,
-        });
-    }
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out.extend(std::iter::repeat_n(0u8, TIME_ZONE_NAME_FIELD_LEN - len * 2));
-    Ok(())
-}
-
-/// Read a fixed UTF-16LE field of `total` bytes, trimming trailing nulls.
-fn read_utf16_padded(cur: &mut ReadCursor<'_>, total: usize) -> Result<String, DecodeError> {
-    let bytes = cur.read_slice(total)?;
-    Ok(utf16_string(bytes))
-}
 
 impl ClientInfo {
     /// Encode the full Client Info PDU: basic security header ([`SEC_INFO_PKT`]) + `TS_INFO` +

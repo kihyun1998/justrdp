@@ -26,7 +26,9 @@ hand-rolled here, but it decides the dependency, not the encoders.
   A misread here silently reinterprets a graphics stream as a TPKT header.
 - **`ReadCursor` is the single read primitive**, and it is read-side only for now —
   there is no `WriteCursor` and no object-safe `Encode`/`Decode` trait pair; encoders
-  build `Vec<u8>` directly.
+  build `Vec<u8>` directly. A fixed-width UTF-16 field is written by one helper,
+  `cursor::put_utf16_fixed`, and read by `cursor::read_utf16_fixed` beside `utf16_string`: the
+  Client Core Data strings, the time zone names and the clipboard file name (#705).
 - **The encoders named here refuse what their length fields cannot carry; they never truncate.**
   `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
   header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a
@@ -51,14 +53,21 @@ hand-rolled here, but it decides the dependency, not the encoders.
   units; `CapabilitySet::encode` a Bitmap Codecs set past the 255 its `bitmapCodecCount` carries;
   `egfx::encode_caps_advertise` more than 65535 capsets, `egfx::wrap_uncompressed` a blob past
   65535 segments of 65535 bytes, and `rdpdr::encode_client_capabilities` more than 65535 sets
-  (#704). An `_into` encoder that refuses leaves `out` as it was. Each refusal past a length,
-  a count or a fixed width is an `EncodeError::TooLong`.
+  (#704). `cliprdr::encode_file_list` refuses a file name past 259 UTF-16 code units, the width
+  of its 520-byte field with a null terminator; `finalization::encode_persistent_key_lists` more
+  than five caches or a cache past the 65535 keys its `totalEntriesCacheN` states;
+  `CapabilitySet::encode` a revision 2 Bitmap Cache set past five caches or a cache whose
+  `NumEntries` is past its 31 bits (#705). An `_into` encoder that refuses leaves `out` as it
+  was. Each refusal past a length, a count or a fixed width is an `EncodeError::TooLong`.
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
   none of the #704 refusals: `advertise::check` holds the Client Info and Client Core Data
   strings below their fields and the codecs to 255, the Graphics Pipeline advertises each honoured
-  version at most once, and device redirection sends two capability sets.
+  version at most once, and device redirection sends two capability sets. Nor the #705 ones:
+  `Clipboard::announce_files` refuses a name past 259 units first,
+  `advertise::check_persistent_bitmaps` holds each of the five caches' keys to 65535, and
+  `advertise::check_confirm_active` refuses a revision 2 set past its fields.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
   Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
@@ -84,7 +93,7 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `encode_connection_request`, `decode_connection_confirm`
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
-- `justrdp-pdu/src/cursor.rs` — `ReadCursor`
+- `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705)
 - `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,

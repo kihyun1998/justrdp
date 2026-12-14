@@ -4,8 +4,8 @@
 //! Monitor Ready, then client Capabilities and a Format List, answered by a Format List
 //! Response.
 
-use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::cursor::{ReadCursor, put_utf16_fixed};
+use crate::error::{DecodeError, EncodeError};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "cliprdr";
@@ -86,6 +86,8 @@ const FILE_DESCRIPTOR_SIZE: usize = 592;
 const FILE_NAME_BYTES: usize = 520;
 /// The most UTF-16 code units a descriptor's name holds before its NUL.
 pub const FILE_NAME_MAX_UNITS: usize = FILE_NAME_BYTES / 2 - 1;
+const CLSID_SIZEL_POINTL_BYTES: usize = 16 + 8 + 8;
+const CREATION_AND_ACCESS_TIME_BYTES: usize = 8 + 8;
 
 /// One file in a `CLIPRDR_FILELIST` (2.2.5.2.3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -615,30 +617,30 @@ pub fn is_contained_file_name(name: &str) -> bool {
             .any(|part| part.is_empty() || part == "." || part == "..")
 }
 
-/// `CLIPRDR_FILELIST` data for `files`. A name longer than 259 UTF-16 code units is cut.
-pub fn encode_file_list(files: &[FileDescriptor]) -> Vec<u8> {
+/// `CLIPRDR_FILELIST` data for `files`.
+///
+/// Refused with [`EncodeError::TooLong`] when a name is past [`FILE_NAME_MAX_UNITS`] UTF-16 code
+/// units, the most its 520-byte field carries with a null terminator.
+pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(4 + files.len() * FILE_DESCRIPTOR_SIZE);
     out.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for file in files {
-        let mut d = [0u8; FILE_DESCRIPTOR_SIZE];
-        d[0..4].copy_from_slice(&file.flags.to_le_bytes());
-        d[36..40].copy_from_slice(&file.attributes.to_le_bytes());
-        d[56..64].copy_from_slice(&file.last_write_time.to_le_bytes());
+        out.extend_from_slice(&file.flags.to_le_bytes());
+        out.extend_from_slice(&[0; CLSID_SIZEL_POINTL_BYTES]);
+        out.extend_from_slice(&file.attributes.to_le_bytes());
+        out.extend_from_slice(&[0; CREATION_AND_ACCESS_TIME_BYTES]);
+        out.extend_from_slice(&file.last_write_time.to_le_bytes());
         let size = file.size.unwrap_or(0);
-        d[64..68].copy_from_slice(&((size >> 32) as u32).to_le_bytes());
-        d[68..72].copy_from_slice(&(size as u32).to_le_bytes());
-        let name = file.name.encode_utf16().take(FILE_NAME_MAX_UNITS);
-        for (slot, unit) in d[72..72 + FILE_NAME_BYTES]
-            .as_chunks_mut::<2>()
-            .0
-            .iter_mut()
-            .zip(name)
-        {
-            *slot = unit.to_le_bytes();
-        }
-        out.extend_from_slice(&d);
+        out.extend_from_slice(&((size >> 32) as u32).to_le_bytes());
+        out.extend_from_slice(&(size as u32).to_le_bytes());
+        put_utf16_fixed(
+            &mut out,
+            "CLIPRDR_FILEDESCRIPTOR.fileName",
+            &file.name,
+            FILE_NAME_BYTES,
+        )?;
     }
-    out
+    Ok(out)
 }
 
 /// Encode a File Contents Request PDU.
@@ -1150,7 +1152,7 @@ mod tests {
             file("dir\\small.txt", Some(12)),
             file("파일.txt", None),
         ];
-        let data = encode_file_list(&files);
+        let data = encode_file_list(&files).unwrap();
         assert_eq!(data.len(), 4 + 3 * FILE_DESCRIPTOR_SIZE);
         assert_eq!(decode_file_list(&data).unwrap(), files);
     }
@@ -1158,7 +1160,7 @@ mod tests {
     /// The field layout of 2.2.5.2.3.1, checked byte by byte on one descriptor.
     #[test]
     fn a_file_descriptor_is_laid_out_as_the_spec_says() {
-        let data = encode_file_list(&[file("a", Some(0x1_0000_0002))]);
+        let data = encode_file_list(&[file("a", Some(0x1_0000_0002))]).unwrap();
         assert_eq!(&data[..4], &1u32.to_le_bytes());
         let d = &data[4..];
         assert_eq!(
@@ -1175,14 +1177,35 @@ mod tests {
     }
 
     #[test]
+    fn a_file_name_past_its_field_is_refused() {
+        // A surrogate pair counts two code units, the unit the field holds.
+        let name = "\u{1F600}".repeat(FILE_NAME_MAX_UNITS / 2) + "n";
+        assert_eq!(name.encode_utf16().count(), FILE_NAME_MAX_UNITS);
+        let files = vec![file("a", None), file(&name, Some(1))];
+        let data = encode_file_list(&files).unwrap();
+        assert_eq!(data.len(), 4 + 2 * FILE_DESCRIPTOR_SIZE);
+        assert_eq!(decode_file_list(&data).unwrap(), files);
+
+        let files = vec![file("a", None), file(&(name + "n"), Some(1))];
+        assert_eq!(
+            encode_file_list(&files),
+            Err(EncodeError::TooLong {
+                field: "CLIPRDR_FILEDESCRIPTOR.fileName",
+                len: FILE_NAME_MAX_UNITS + 1,
+                max: FILE_NAME_MAX_UNITS,
+            })
+        );
+    }
+
+    #[test]
     fn a_file_list_must_hold_exactly_its_items() {
-        let mut data = encode_file_list(&[file("a", None)]);
+        let mut data = encode_file_list(&[file("a", None)]).unwrap();
         data.push(0);
         assert!(decode_file_list(&data).is_err());
         data.truncate(data.len() - 2);
         assert!(decode_file_list(&data).is_err());
         assert!(decode_file_list(&[1, 0, 0]).is_err());
-        let mut two = encode_file_list(&[file("a", None)]);
+        let mut two = encode_file_list(&[file("a", None)]).unwrap();
         two[0] = 2;
         assert!(decode_file_list(&two).is_err());
         assert_eq!(decode_file_list(&0u32.to_le_bytes()).unwrap(), Vec::new());
@@ -1190,7 +1213,7 @@ mod tests {
 
     #[test]
     fn a_file_name_without_its_terminator_is_refused() {
-        let mut data = encode_file_list(&[file("a", None)]);
+        let mut data = encode_file_list(&[file("a", None)]).unwrap();
         let name = 4 + 72;
         for b in &mut data[name..name + FILE_NAME_BYTES] {
             *b = b'a';
@@ -1206,13 +1229,13 @@ mod tests {
             "", "..", "..\\x", "a\\..\\b", "a/../b", ".", "a\\.\\b", "\\x", "/x", "C:x",
             "a:stream", "a\\",
         ] {
-            let data = encode_file_list(&[file("ok", None), file(name, None)]);
+            let data = encode_file_list(&[file("ok", None), file(name, None)]).unwrap();
             assert!(
                 decode_file_list(&data).is_err(),
                 "{name:?} should be refused"
             );
         }
-        let data = encode_file_list(&[file("dir\\sub\\f.txt", None), file("..x", None)]);
+        let data = encode_file_list(&[file("dir\\sub\\f.txt", None), file("..x", None)]).unwrap();
         assert!(decode_file_list(&data).is_ok());
     }
 

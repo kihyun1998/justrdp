@@ -3,10 +3,11 @@
 //! panicking, so partial frames surface as the sans-IO "wait for more bytes" signal. Little-endian
 //! is the default (RDP's wire default); big-endian variants carry the `_be` suffix.
 //!
-//! Read-side only for now; `WriteCursor` and the object-safe `Encode`/`Decode` traits
-//! arrive when an encoding path needs them.
+//! Read-side only for now, apart from the fixed-width UTF-16 writer beside its reader;
+//! `WriteCursor` and the object-safe `Encode`/`Decode` traits arrive when an encoding path
+//! needs them.
 
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 /// A cursor reading forward through `buf`, tagging underflow errors with `context`.
 #[derive(Debug, Clone)]
@@ -121,6 +122,31 @@ pub(crate) fn utf16_string(bytes: &[u8]) -> String {
     let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
     let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
     String::from_utf16_lossy(&units[..end])
+}
+
+pub(crate) fn read_utf16_fixed(
+    cur: &mut ReadCursor<'_>,
+    total: usize,
+) -> Result<String, DecodeError> {
+    Ok(utf16_string(cur.read_slice(total)?))
+}
+
+pub(crate) fn put_utf16_fixed(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    s: &str,
+    total: usize,
+) -> Result<(), EncodeError> {
+    let max = total / 2 - 1;
+    let len = s.encode_utf16().count();
+    if len > max {
+        return Err(EncodeError::TooLong { field, len, max });
+    }
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_le_bytes());
+    }
+    out.extend(std::iter::repeat_n(0u8, total - len * 2));
+    Ok(())
 }
 
 #[cfg(test)]

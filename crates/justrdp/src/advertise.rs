@@ -404,6 +404,12 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         .capabilities
         .iter()
         .try_for_each(check_capability_set)?;
+    let security_header = if config.standard_security.is_some() {
+        SLOW_PATH_HEADER_LEN
+    } else {
+        0
+    };
+    check_confirm_active(&config.capabilities, security_header)?;
     check_persistent_bitmaps(&config.capabilities, &config.persistent_bitmaps)?;
     let promised = config.capabilities.iter().any(|set| {
         matches!(set, CapabilitySet::BitmapCacheRev2(c)
@@ -513,12 +519,7 @@ fn check_lengths(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             "static channels",
         );
     }
-    let security_header = if config.standard_security.is_some() {
-        SLOW_PATH_HEADER_LEN
-    } else {
-        0
-    };
-    check_confirm_active(&config.capabilities, security_header)
+    Ok(())
 }
 
 pub(crate) fn check_confirm_active(
@@ -526,20 +527,50 @@ pub(crate) fn check_confirm_active(
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
     for set in capabilities {
-        if let CapabilitySet::BitmapCodecs(c) = set
-            && c.codecs.len() > capability::MAX_BITMAP_CODECS
-        {
+        let past = match set {
+            CapabilitySet::BitmapCodecs(c) => (c.codecs.len() > capability::MAX_BITMAP_CODECS)
+                .then_some((
+                    c.codecs.len(),
+                    capability::MAX_BITMAP_CODECS,
+                    "codecs in a Bitmap Codecs set",
+                )),
+            CapabilitySet::BitmapCacheRev2(c)
+                if c.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS =>
+            {
+                Some((
+                    c.cells.len(),
+                    capability::BITMAP_CACHE_REV2_MAX_CELLS,
+                    "caches in a revision 2 Bitmap Cache set",
+                ))
+            }
+            CapabilitySet::BitmapCacheRev2(c) => c
+                .cells
+                .iter()
+                .find(|cell| cell.entries > capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES)
+                .map(|cell| {
+                    (
+                        cell.entries as usize,
+                        capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES as usize,
+                        "entries in a revision 2 bitmap cache",
+                    )
+                }),
+            _ => None,
+        };
+        if let Some((length, maximum, unit)) = past {
             return Err(ConnectConfigError::TooLong {
                 field: "capabilities",
-                length: c.codecs.len(),
-                maximum: capability::MAX_BITMAP_CODECS,
-                unit: "codecs in a Bitmap Codecs set",
+                length,
+                maximum,
+                unit,
             });
         }
     }
     let length = security_header
-        + crate::connect::confirm_active_pdu_len(capabilities)
-            .expect("a Bitmap Codecs set past MAX_BITMAP_CODECS, the one set refused for more than its length, is refused above");
+        + crate::connect::confirm_active_pdu_len(capabilities).expect(
+            "the sets CapabilitySet::encode refuses for more than their length, Bitmap Codecs \
+             past MAX_BITMAP_CODECS and revision 2 Bitmap Cache past its caches or entries, are \
+             refused above",
+        );
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
         return Err(ConnectConfigError::TooLong {

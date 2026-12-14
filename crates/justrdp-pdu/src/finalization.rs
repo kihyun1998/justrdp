@@ -4,8 +4,10 @@
 //! Map is the session-active gate. These are Share **Data** PDU bodies — frame them with
 //! [`crate::share::encode_share_data`].
 
-use crate::DecodeError;
+use crate::capability::BITMAP_CACHE_REV2_MAX_CELLS;
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `messageType` of the Synchronize PDU — always 1 (SYNCMSGTYPE_SYNC).
 const SYNC_MSG_TYPE: u16 = 1;
@@ -140,18 +142,35 @@ pub const PERSIST_PDU_LAST: u8 = 0x02;
 /// The most keys one Persistent Key List PDU carries (`[MS-RDPBCGR]` 2.2.1.17.1: SHOULD).
 pub const PERSISTENT_KEYS_PER_PDU: usize = 169;
 
+const TOTAL_ENTRIES_FIELDS: [&str; BITMAP_CACHE_REV2_MAX_CELLS] = [
+    "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache0",
+    "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache1",
+    "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache2",
+    "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache3",
+    "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache4",
+];
+
 /// Encode the Persistent Key List PDU bodies (TS_BITMAPCACHE_PERSISTENT_LIST_PDU) for `keys`,
-/// one slice per Revision 2 cache, at most five, each key in the order of the entry it fills.
-/// The keys run in cache order across the sequence, [`PERSISTENT_KEYS_PER_PDU`] a PDU; no key at
-/// all is one PDU of none.
-pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Vec<Vec<u8>> {
+/// one slice per Revision 2 cache, each key in the order of the entry it fills. The keys run in
+/// cache order across the sequence, [`PERSISTENT_KEYS_PER_PDU`] a PDU; no key at all is one PDU
+/// of none.
+///
+/// Refused with [`EncodeError::TooLong`] when `keys` holds more than five caches, the PDU's
+/// five `totalEntriesCache` fields, or a cache more than the 65535 keys its field states.
+pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Result<Vec<Vec<u8>>, EncodeError> {
+    if keys.len() > TOTAL_ENTRIES_FIELDS.len() {
+        return Err(EncodeError::TooLong {
+            field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU caches",
+            len: keys.len(),
+            max: TOTAL_ENTRIES_FIELDS.len(),
+        });
+    }
     let mut totals = [0u16; 5];
-    for (total, cache) in totals.iter_mut().zip(keys) {
-        *total = u16::try_from(cache.len()).unwrap_or(u16::MAX);
+    for ((total, cache), field) in totals.iter_mut().zip(keys).zip(TOTAL_ENTRIES_FIELDS) {
+        *total = u16_length(field, cache.len())?;
     }
     let all: Vec<(usize, u64)> = keys
         .iter()
-        .take(5)
         .enumerate()
         .flat_map(|(cache, list)| list.iter().map(move |&key| (cache, key)))
         .collect();
@@ -161,7 +180,7 @@ pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Vec<Vec<u8>> {
         all.chunks(PERSISTENT_KEYS_PER_PDU).collect()
     };
     let last = chunks.len() - 1;
-    chunks
+    Ok(chunks
         .iter()
         .enumerate()
         .map(|(i, chunk)| {
@@ -182,7 +201,7 @@ pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Vec<Vec<u8>> {
             }
             out
         })
-        .collect()
+        .collect())
 }
 
 /// A Font Map PDU (TS_FONT_MAP_PDU) — the server's last finalization message, and on its own the
@@ -235,7 +254,7 @@ mod tests {
             .map(|key| u64::from_le_bytes(key.try_into().unwrap()))
             .collect();
         assert_eq!(keys.len(), 25);
-        let pdus = encode_persistent_key_lists(&[&[], &[], &keys]);
+        let pdus = encode_persistent_key_lists(&[&[], &[], &keys]).unwrap();
         assert_eq!(pdus, [expected]);
     }
 
@@ -245,7 +264,7 @@ mod tests {
     fn a_long_key_list_is_split_at_169_keys() {
         let cache0: Vec<u64> = (0..100).collect();
         let cache2: Vec<u64> = (1000..1250).collect();
-        let pdus = encode_persistent_key_lists(&[&cache0, &[], &cache2]);
+        let pdus = encode_persistent_key_lists(&[&cache0, &[], &cache2]).unwrap();
         assert_eq!(pdus.len(), 3, "350 keys");
         let field = |pdu: &[u8], at: usize| u16::from_le_bytes([pdu[at], pdu[at + 1]]);
         let mut keys = Vec::new();
@@ -270,10 +289,48 @@ mod tests {
         assert_eq!(field(&pdus[0], 4), 69);
     }
 
+    #[test]
+    fn a_key_list_past_its_fields_is_refused() {
+        let field = |pdu: &[u8], at: usize| u16::from_le_bytes([pdu[at], pdu[at + 1]]);
+        let full: Vec<u64> = (0..u64::from(u16::MAX)).collect();
+        let pdus = encode_persistent_key_lists(&[&[7], &[], &[], &[], &full]).unwrap();
+        let mut keys = Vec::new();
+        for pdu in &pdus {
+            assert_eq!(
+                (0..5).map(|c| field(pdu, 10 + 2 * c)).collect::<Vec<_>>(),
+                [1, 0, 0, 0, u16::MAX]
+            );
+            keys.extend(
+                pdu[24..]
+                    .chunks(8)
+                    .map(|key| u64::from_le_bytes(key.try_into().unwrap())),
+            );
+        }
+        assert_eq!(keys, [vec![7], full.clone()].concat());
+
+        let over: Vec<u64> = (0..=u64::from(u16::MAX)).collect();
+        assert_eq!(
+            encode_persistent_key_lists(&[&[7], &[], &over]),
+            Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU.totalEntriesCache2",
+                len: 65536,
+                max: 65535,
+            })
+        );
+        assert_eq!(
+            encode_persistent_key_lists(&[&[], &[], &[], &[], &[], &[7]]),
+            Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_PERSISTENT_LIST_PDU caches",
+                len: 6,
+                max: 5,
+            })
+        );
+    }
+
     /// No key at all is still one PDU, first and last.
     #[test]
     fn an_empty_key_list_is_one_pdu() {
-        let pdus = encode_persistent_key_lists(&[]);
+        let pdus = encode_persistent_key_lists(&[]).unwrap();
         assert_eq!(pdus.len(), 1);
         assert_eq!(pdus[0], {
             let mut pdu = vec![0; 24];

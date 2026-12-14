@@ -351,7 +351,9 @@ impl Clipboard {
         self.announced.push(AnnouncedList {
             id: list_id,
             count: files.len(),
-            encoded: pdu::encode_file_list(&files).into(),
+            encoded: pdu::encode_file_list(&files)
+                .expect("each name past FILE_NAME_MAX_UNITS is refused above")
+                .into(),
         });
         let released = self.replace_current_files(Some(list_id));
         self.local_file_list_format = Some(format_id);
@@ -1562,7 +1564,7 @@ mod tests {
         server_copied(&mut clipboard, &[file_list_format()]);
         clipboard.request_file_list().unwrap();
         let files = vec![a_file("a.txt", 3), a_file("dir\\b.bin", 70_000)];
-        let list = pdu::encode_file_list(&files);
+        let list = pdu::encode_file_list(&files).unwrap();
         assert_eq!(
             clipboard
                 .process(&pdu::encode_format_data_response(Some(&list)))
@@ -1580,7 +1582,7 @@ mod tests {
         let mut clipboard = ready();
         server_copied(&mut clipboard, &[file_list_format()]);
         clipboard.request(FILE_LIST_ID).unwrap();
-        let list = pdu::encode_file_list(&[a_file("..", 1)]);
+        let list = pdu::encode_file_list(&[a_file("..", 1)]).unwrap();
         assert_eq!(
             clipboard
                 .process(&pdu::encode_format_data_response(Some(&list)))
@@ -1597,7 +1599,9 @@ mod tests {
     #[test]
     fn a_failed_file_list_releases_its_lock() {
         let answers = [
-            pdu::encode_format_data_response(Some(&pdu::encode_file_list(&[a_file("..\\x", 1)]))),
+            pdu::encode_format_data_response(Some(
+                &pdu::encode_file_list(&[a_file("..\\x", 1)]).unwrap(),
+            )),
             pdu::encode_format_data_response(None),
             vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         ];
@@ -1824,7 +1828,7 @@ mod tests {
         assert_eq!(
             answer,
             vec![ClipboardOutput::Send(pdu::encode_format_data_response(
-                Some(&pdu::encode_file_list(&host_files()))
+                Some(&pdu::encode_file_list(&host_files()).unwrap())
             ))]
         );
     }
@@ -1849,7 +1853,9 @@ mod tests {
             clipboard.respond(Some(b"t")),
             vec![
                 pdu::encode_format_data_response(Some(b"t")),
-                pdu::encode_format_data_response(Some(&pdu::encode_file_list(&host_files()))),
+                pdu::encode_format_data_response(Some(
+                    &pdu::encode_file_list(&host_files()).unwrap()
+                )),
             ]
         );
     }

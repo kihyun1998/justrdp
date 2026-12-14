@@ -1594,7 +1594,11 @@ impl ConnectStateMachine {
                         keys[usize::from(bitmap.cache_id)].push(bitmap.key);
                     }
                     let keys: Vec<&[u64]> = keys.iter().map(Vec::as_slice).collect();
-                    for body in finalization::encode_persistent_key_lists(&keys) {
+                    let bodies = finalization::encode_persistent_key_lists(&keys).expect(
+                        "five caches, and advertise::check_persistent_bitmaps held each to the \
+                         65535 keys its totalEntriesCache field states",
+                    );
+                    for body in bodies {
                         batch.push((share::PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST, body));
                     }
                     tracing::debug!(
@@ -3229,7 +3233,7 @@ pub(crate) mod tests {
         );
         let key_list = data(
             share::PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST,
-            &finalization::encode_persistent_key_lists(&[&[bitmap.key]])[0],
+            &finalization::encode_persistent_key_lists(&[&[bitmap.key]]).unwrap()[0],
         );
         let font_list = data(
             share::PDU_TYPE2_FONT_LIST,

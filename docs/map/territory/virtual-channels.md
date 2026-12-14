@@ -426,7 +426,8 @@ glossary, which is vocabulary rather than a decision.
     `list_id` the server's requests for those files arrive under. It needs the Monitor Ready
     and `CB_STREAM_FILECLIP_ENABLED` on both sides, and refuses a name that fails the name rule
     above, holds a NUL, or is longer than the 259 units a descriptor holds, which
-    `encode_file_list` would otherwise cut. IronRDP skips such a file and announces the rest.
+    `encode_file_list` refuses too (#705); the helper's refusal comes first and names the file's
+    index. IronRDP skips such a file and announces the rest.
     Without `CB_HUGE_FILE_SUPPORT_ENABLED` on both sides it also refuses a file over
     4,294,967,295 bytes, which 2.2.2.1.1.1 says cannot be exchanged (`TooLarge`).
     `announce` now returns an `Announcement` too, because a plain copy can release a file list.

@@ -146,6 +146,9 @@ pub const BITMAP_CACHE_REV2_MAX_CELLS: usize = 5;
 /// The most entries each revision 2 bitmap cache may hold, by cache ID (2.2.7.1.4.2).
 pub const BITMAP_CACHE_REV2_MAX_ENTRIES: [u32; BITMAP_CACHE_REV2_MAX_CELLS] =
     [600, 600, 65536, 4096, 2048];
+/// The most entries a revision 2 cache's `NumEntries` carries: 31 bits, beside the persistence
+/// bit. [`CapabilitySet::encode`] refuses more.
+pub const BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES: u32 = 0x7FFF_FFFF;
 
 /// General Capability Set (TS_GENERAL_CAPABILITYSET, 2.2.7.1.1).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -532,23 +535,41 @@ pub struct BitmapCacheCellInfo {
 pub struct BitmapCacheRev2CapabilitySet {
     /// `CacheFlags` ([`PERSISTENT_KEYS_EXPECTED_FLAG`], [`ALLOW_CACHE_WAITING_LIST_FLAG`]).
     pub cache_flags: u16,
-    /// The caches in use, by cache ID; `NumCellCaches` is the length. Decoding refuses more
-    /// than [`BITMAP_CACHE_REV2_MAX_CELLS`]; encoding writes the first five.
+    /// The caches in use, by cache ID; `NumCellCaches` is the length. Decoding and
+    /// [`CapabilitySet::encode`] refuse more than [`BITMAP_CACHE_REV2_MAX_CELLS`].
     pub cells: Vec<BitmapCacheCellInfo>,
 }
 
 impl BitmapCacheRev2CapabilitySet {
-    fn encode_body(&self, out: &mut Vec<u8>) {
-        let cells = &self.cells[..self.cells.len().min(BITMAP_CACHE_REV2_MAX_CELLS)];
+    fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if self.cells.len() > BITMAP_CACHE_REV2_MAX_CELLS {
+            return Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
+                len: self.cells.len(),
+                max: BITMAP_CACHE_REV2_MAX_CELLS,
+            });
+        }
+        if let Some(cell) = self
+            .cells
+            .iter()
+            .find(|c| c.entries > BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES)
+        {
+            return Err(EncodeError::TooLong {
+                field: "TS_BITMAPCACHE_CELL_CACHE_INFO.NumEntries",
+                len: cell.entries as usize,
+                max: BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES as usize,
+            });
+        }
         out.extend_from_slice(&self.cache_flags.to_le_bytes());
         out.push(0); // pad2
-        out.push(cells.len() as u8);
+        out.push(self.cells.len() as u8);
         for index in 0..BITMAP_CACHE_REV2_MAX_CELLS {
-            let cell = cells.get(index).copied().unwrap_or_default();
-            let info = (cell.entries & 0x7FFF_FFFF) | (u32::from(cell.persistent) << 31);
+            let cell = self.cells.get(index).copied().unwrap_or_default();
+            let info = cell.entries | (u32::from(cell.persistent) << 31);
             out.extend_from_slice(&info.to_le_bytes());
         }
         out.extend_from_slice(&[0u8; 12]); // pad3
+        Ok(())
     }
 
     fn decode_body(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
@@ -566,7 +587,7 @@ impl BitmapCacheRev2CapabilitySet {
             let info = cur.read_u32_le()?;
             if index < count {
                 cells.push(BitmapCacheCellInfo {
-                    entries: info & 0x7FFF_FFFF,
+                    entries: info & BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES,
                     persistent: info & 0x8000_0000 != 0,
                 });
             }
@@ -826,8 +847,9 @@ impl CapabilitySet {
     /// Encode this set including its 4-byte header.
     ///
     /// Refused with [`EncodeError::TooLong`] when the set is past the 65535 bytes its
-    /// `lengthCapability` carries, or a Bitmap Codecs set holds more than [`MAX_BITMAP_CODECS`]
-    /// codecs; nothing is written then.
+    /// `lengthCapability` carries, a Bitmap Codecs set holds more than [`MAX_BITMAP_CODECS`]
+    /// codecs, or a revision 2 Bitmap Cache set more than [`BITMAP_CACHE_REV2_MAX_CELLS`] caches
+    /// or a cache past the 31 bits of its `NumEntries`; nothing is written then.
     pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let (set_type, body) = self.type_and_body()?;
         let length = u16_length("TS_CAPS_SET.lengthCapability", set_len(&body))?;
@@ -857,7 +879,7 @@ impl CapabilitySet {
                 CAPSET_BITMAP_CACHE
             }
             CapabilitySet::BitmapCacheRev2(c) => {
-                c.encode_body(&mut body);
+                c.encode_body(&mut body)?;
                 CAPSET_BITMAP_CACHE_REV2
             }
             CapabilitySet::Brush(c) => {
@@ -1056,7 +1078,8 @@ pub fn encode_confirm_active(
 /// `source_descriptor` and `capability_sets`, whether or not its length fields carry it.
 ///
 /// Refused as [`CapabilitySet::encode`] refuses a Bitmap Codecs set past
-/// [`MAX_BITMAP_CODECS`] codecs, the one refusal not of a length.
+/// [`MAX_BITMAP_CODECS`] codecs or a revision 2 Bitmap Cache set past its five caches or a
+/// cache's 31 bits of entries, the refusals not of a length.
 pub fn confirm_active_len(
     source_descriptor: &[u8],
     capability_sets: &[CapabilitySet],
@@ -1534,6 +1557,62 @@ mod tests {
             Err(refused.clone())
         );
         assert_eq!(confirm_active_len(b"justrdp\0", &sets), Err(refused));
+    }
+
+    #[test]
+    fn a_bitmap_cache_rev2_set_past_its_fields_is_refused() {
+        let rev2 = |cells: Vec<BitmapCacheCellInfo>| {
+            CapabilitySet::BitmapCacheRev2(BitmapCacheRev2CapabilitySet {
+                cache_flags: PERSISTENT_KEYS_EXPECTED_FLAG,
+                cells,
+            })
+        };
+        let cell = |entries, persistent| BitmapCacheCellInfo {
+            entries,
+            persistent,
+        };
+        let full = rev2(vec![
+            cell(0x7FFF_FFFF, true),
+            cell(600, false),
+            cell(0x7FFF_FFFF, false),
+            cell(1, true),
+            cell(2048, true),
+        ]);
+        let mut out = Vec::new();
+        full.encode(&mut out).unwrap();
+        assert_eq!(out[7], 5, "NumCellCaches");
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), full);
+
+        let refusals = [
+            (
+                rev2(vec![cell(1, false); BITMAP_CACHE_REV2_MAX_CELLS + 1]),
+                EncodeError::TooLong {
+                    field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
+                    len: BITMAP_CACHE_REV2_MAX_CELLS + 1,
+                    max: BITMAP_CACHE_REV2_MAX_CELLS,
+                },
+            ),
+            (
+                rev2(vec![cell(1, true), cell(0x8000_0000, false)]),
+                EncodeError::TooLong {
+                    field: "TS_BITMAPCACHE_CELL_CACHE_INFO.NumEntries",
+                    len: 0x8000_0000,
+                    max: 0x7FFF_FFFF,
+                },
+            ),
+        ];
+        for (set, refused) in refusals {
+            let mut out = vec![0xEE];
+            assert_eq!(set.encode(&mut out), Err(refused.clone()));
+            assert_eq!(out, [0xEE], "nothing is written");
+            let sets = [set];
+            assert_eq!(
+                encode_confirm_active(1002, b"justrdp\0", &sets),
+                Err(refused.clone())
+            );
+            assert_eq!(confirm_active_len(b"justrdp\0", &sets), Err(refused));
+        }
     }
 
     #[test]

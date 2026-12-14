@@ -96,8 +96,8 @@ pub struct SessionConfig {
     /// The negotiated desktop size — the framebuffer's initial dimensions.
     pub desktop_size: (u16, u16),
     /// The Confirm Active capability sets (caller-owned, verbatim — ADR-0016), within a
-    /// reactivation Confirm Active that fits a Send Data Request, which
-    /// [`SessionStateMachine::new`] holds them to.
+    /// reactivation Confirm Active that fits a Send Data Request and sets their encoder carries,
+    /// which [`SessionStateMachine::new`] holds them to.
     pub capabilities: Vec<CapabilitySet>,
     /// What the server's Demand Active announced: build it with
     /// [`ServerAnnouncement::from_capabilities`] over
@@ -571,7 +571,11 @@ pub enum SessionError {
     /// [`SessionConfig::capabilities`] encode a reactivation Confirm Active that, with the
     /// 12-byte Standard RDP Security header counted whether or not
     /// [`SessionStateMachine::with_standard_security`] adds it, is past the 0x7FFF bytes of a
-    /// Send Data Request's user data: [`crate::ConnectConfigError::TooLong`].
+    /// Send Data Request's user data, or hold a set its encoder refuses: a Bitmap Codecs set past
+    /// [`capability::MAX_BITMAP_CODECS`] codecs, or a revision 2 Bitmap Cache set past
+    /// [`capability::BITMAP_CACHE_REV2_MAX_CELLS`] caches or a cache past
+    /// [`capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES`] entries:
+    /// [`crate::ConnectConfigError::TooLong`].
     Capabilities(crate::ConnectConfigError),
     /// [`SessionConfig::dynamic_channels`] names a channel the core terminates.
     DynamicChannelConfig(crate::dvc::CoreOwnedDynamicChannel),
@@ -761,16 +765,16 @@ impl SessionStateMachine {
                 if c.codecs.iter().any(|codec| codec.guid == capability::CODEC_GUID_NSCODEC
                     && codec.id == capability::CODEC_ID_NSCODEC))
         });
-        crate::advertise::check_persistent_bitmaps(
-            &config.capabilities,
-            &config.persistent_bitmaps,
-        )
-        .map_err(SessionError::PersistentBitmap)?;
         crate::advertise::check_confirm_active(
             &config.capabilities,
             justrdp_security::standard::SLOW_PATH_HEADER_LEN,
         )
         .map_err(SessionError::Capabilities)?;
+        crate::advertise::check_persistent_bitmaps(
+            &config.capabilities,
+            &config.persistent_bitmaps,
+        )
+        .map_err(SessionError::PersistentBitmap)?;
         let mut orders = crate::orders::Orders::new(&config.capabilities);
         orders.preload(std::mem::take(&mut config.persistent_bitmaps));
         let channels = config
@@ -4382,6 +4386,102 @@ mod tests {
                     length: 256,
                     maximum: 255,
                     unit: "codecs in a Bitmap Codecs set",
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn capabilities_with_a_bitmap_cache_rev2_set_past_its_fields_refuse_the_session() {
+        let with = |cells| {
+            let mut capabilities = config().capabilities;
+            capabilities.push(CapabilitySet::BitmapCacheRev2(
+                capability::BitmapCacheRev2CapabilitySet {
+                    cache_flags: 0,
+                    cells,
+                },
+            ));
+            SessionStateMachine::new(
+                SessionConfig {
+                    capabilities,
+                    ..config()
+                },
+                Vec::new(),
+            )
+            .err()
+        };
+        let cell = |entries| capability::BitmapCacheCellInfo {
+            entries,
+            persistent: false,
+        };
+        let entries_max = capability::BITMAP_CACHE_REV2_FIELD_MAX_ENTRIES;
+        let refused = |length, maximum, unit| {
+            Some(SessionError::Capabilities(
+                crate::ConnectConfigError::TooLong {
+                    field: "capabilities",
+                    length,
+                    maximum,
+                    unit,
+                },
+            ))
+        };
+        assert_eq!(with(vec![cell(1); 5]), None);
+        assert_eq!(
+            with(vec![cell(1); 6]),
+            refused(6, 5, "caches in a revision 2 Bitmap Cache set")
+        );
+        assert_eq!(
+            with(vec![cell(1), cell(entries_max + 1)]),
+            refused(
+                0x8000_0000,
+                0x7FFF_FFFF,
+                "entries in a revision 2 bitmap cache"
+            )
+        );
+    }
+
+    #[test]
+    fn a_sixth_rev2_cache_with_a_bitmap_in_it_refuses_the_session_without_a_panic() {
+        let mut capabilities: Vec<CapabilitySet> = config()
+            .capabilities
+            .into_iter()
+            .filter(|set| !matches!(set, CapabilitySet::BitmapCacheRev2(_)))
+            .collect();
+        capabilities.push(CapabilitySet::BitmapCacheRev2(
+            capability::BitmapCacheRev2CapabilitySet {
+                cache_flags: capability::PERSISTENT_KEYS_EXPECTED_FLAG,
+                cells: vec![
+                    capability::BitmapCacheCellInfo {
+                        entries: 1,
+                        persistent: true,
+                    };
+                    6
+                ],
+            },
+        ));
+        let result = SessionStateMachine::new(
+            SessionConfig {
+                capabilities,
+                persistent_bitmaps: vec![crate::PersistentBitmap {
+                    cache_id: 5,
+                    cache_index: 0,
+                    key: 7,
+                    width: 1,
+                    height: 1,
+                    rgba: vec![0; 4],
+                }],
+                ..config()
+            },
+            Vec::new(),
+        );
+        assert_eq!(
+            result.err(),
+            Some(SessionError::Capabilities(
+                crate::ConnectConfigError::TooLong {
+                    field: "capabilities",
+                    length: 6,
+                    maximum: 5,
+                    unit: "caches in a revision 2 Bitmap Cache set",
                 }
             ))
         );

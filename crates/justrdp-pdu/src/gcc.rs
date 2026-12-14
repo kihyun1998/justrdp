@@ -10,7 +10,7 @@
 //! critically `earlyCapabilityFlags`, the EGFX gate — is a plain struct field filled by the caller.
 //! This module only serializes; it never decides a flag.
 
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, put_utf16_fixed, read_utf16_fixed};
 use crate::error::{DecodeError, EncodeError, u16_length};
 use crate::nego::SecurityProtocol;
 use crate::per;
@@ -254,35 +254,6 @@ pub const MAX_CORE_STRING_UNITS: usize = 31;
 const CORE_STRING_FIELD_LEN: usize = (MAX_CORE_STRING_UNITS + 1) * 2;
 
 const CLIENT_NAME_FIELD_LEN: usize = 32;
-
-/// Write `s` as UTF-16LE into exactly `total` bytes, zero-padded and null-terminated. A string
-/// past `total/2 - 1` code units is refused with [`EncodeError::TooLong`] and nothing is written.
-fn put_utf16_fixed(
-    out: &mut Vec<u8>,
-    field: &'static str,
-    s: &str,
-    total: usize,
-) -> Result<(), EncodeError> {
-    let max = total / 2 - 1;
-    let len = s.encode_utf16().count();
-    if len > max {
-        return Err(EncodeError::TooLong { field, len, max });
-    }
-    for unit in s.encode_utf16() {
-        out.extend_from_slice(&unit.to_le_bytes());
-    }
-    out.extend(std::iter::repeat_n(0u8, total - len * 2));
-    Ok(())
-}
-
-/// Read a fixed UTF-16LE field of `total` bytes, trimming trailing nulls.
-fn read_utf16_fixed(cur: &mut ReadCursor<'_>, total: usize) -> Result<String, DecodeError> {
-    let bytes = cur.read_slice(total)?;
-    let (pairs, _odd_trailing_byte) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    Ok(String::from_utf16_lossy(&units[..end]))
-}
 
 impl Default for ClientCoreData {
     /// A sensible host-facing starting point that **advertises every early-capability flag

@@ -120,9 +120,10 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `capability::confirm_active_len` of the private `SOURCE_DESCRIPTOR` and the sets;
   `confirm_active_len` and `encode_confirm_active` take the fixed fields' length from one
   constant and the sets' from one helper, which encodes each set's body to measure it (#703), so
-  `confirm_active_len` passes on the encoder's refusal of a Bitmap Codecs set past 255 codecs, the
-  one refusal not of a length; `check_confirm_active` refuses that set first, and its `expect` on
-  the measurement holds (#704).
+  `confirm_active_len` passes on the encoder's refusals not of a length: a Bitmap Codecs set past
+  255 codecs (#704), and a revision 2 Bitmap Cache set past five caches or with a cache's
+  `NumEntries` past 31 bits (#705); `check_confirm_active` refuses those sets first, and its
+  `expect` on the measurement holds.
   The `len` of an `EncodeError::TooLong` names the first field that overflows, not the PDU: `encode_confirm_active` refuses `lengthCombinedCapabilities` with 65544 for a 65568-byte
   Confirm Active.
   Strings count UTF-16 code units,
@@ -136,9 +137,15 @@ Deactivation–Reactivation, which is how a resize actually happens.
   sent. `SessionConfig::capabilities`, which the host sets apart from
   `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
   (`advertise::check_confirm_active`, which `check` calls too), and refused as
-  `SessionError::Capabilities`, the 255-codec bound included: `check` refuses it through the same
-  function, which once the encoder refused such a set had to, or a session built with one would
-  reach the reactivation's `expect` (#704; #673 left out tying the two lists). It always counts `SLOW_PATH_HEADER_LEN`, since
+  `SessionError::Capabilities`, the 255-codec bound and the revision 2 set's five caches and
+  31-bit counts included: `check` refuses them through the same function, which once the encoder
+  refused such a set had to, or a session built with one would reach the reactivation's `expect`
+  (#704, #705; #673 left out tying the two lists). `check` refuses a revision 2 set past the
+  per-cache maxima before that, so on the connect path only the session's measurement can reach the
+  31-bit bound. Both `check` and `SessionStateMachine::new` run `check_confirm_active` before
+  `check_persistent_bitmaps`, which counts each cache's bitmaps in a five-slot array by cache ID:
+  a sixth cache with a bitmap in it is refused there, not indexed past the array (#705, the
+  maintainer's call at its check-it). It always counts `SLOW_PATH_HEADER_LEN`, since
   `with_standard_security` can add the header after the machine is built and stays infallible
   (#673, the maintainer's call at triage, 2026-12-02). The reactivation's `expect` so holds for
   any list the session was built with. Its consequence: under TLS, a list whose Confirm Active is
@@ -196,13 +203,13 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `HONOURED_POST_BETA2_COLOR_DEPTHS`, `HONOURED_SUPPORTED_COLOR_DEPTHS`,
   `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
   `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671),
-  `check_confirm_active` (#673)
+  `check_confirm_active` (#673), `check_persistent_bitmaps`
 - `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,
   `encode_share_control`, `encode_share_data`, `encode_deactivate_all` (#688)
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
-  `Control::check_server_action`, `encode_font_list`
+  `Control::check_server_action`, `encode_font_list`, `encode_persistent_key_lists` (#705)
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671),
   `confirm_active_pdu_len` (#703)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
