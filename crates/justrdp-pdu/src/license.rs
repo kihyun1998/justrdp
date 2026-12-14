@@ -8,9 +8,10 @@
 //! the full Server License Request → New License Request → Platform Challenge → Response →
 //! New/Upgrade License path is the rarer one (MS-RDPELE 1.3.3).
 
-use crate::DecodeError;
 use crate::client_info::{SEC_LICENSE_PKT, encode_basic_security_header};
 use crate::cursor::ReadCursor;
+use crate::error::u16_length;
+use crate::{DecodeError, EncodeError};
 
 /// `bMsgType`: Server License Request.
 pub const MSG_LICENSE_REQUEST: u8 = 0x01;
@@ -92,14 +93,15 @@ impl LicensePreamble {
 }
 
 /// Append security header + preamble + `body` for a client licensing message.
-fn encode_license_message(msg_type: u8, body: &[u8]) -> Vec<u8> {
+fn encode_license_message(msg_type: u8, body: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let msg_size = u16_length("LICENSE_PREAMBLE.wMsgSize", 4 + body.len())?;
     let mut out = Vec::with_capacity(4 + 4 + body.len());
     encode_basic_security_header(&mut out, SEC_LICENSE_PKT);
     out.push(msg_type);
     out.push(PREAMBLE_VERSION_3);
-    out.extend_from_slice(&((4 + body.len()) as u16).to_le_bytes());
+    out.extend_from_slice(&msg_size.to_le_bytes());
     out.extend_from_slice(body);
-    out
+    Ok(out)
 }
 
 /// Read a licensing binary blob header, returning its data slice.
@@ -110,10 +112,12 @@ fn read_blob<'a>(cur: &mut ReadCursor<'a>) -> Result<(u16, &'a [u8]), DecodeErro
 }
 
 /// Append a blob header + data.
-fn write_blob(out: &mut Vec<u8>, blob_type: u16, data: &[u8]) {
+fn write_blob(out: &mut Vec<u8>, blob_type: u16, data: &[u8]) -> Result<(), EncodeError> {
+    let blob_len = u16_length("LICENSE_BINARY_BLOB.wBlobLen", data.len())?;
     out.extend_from_slice(&blob_type.to_le_bytes());
-    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(&blob_len.to_le_bytes());
     out.extend_from_slice(data);
+    Ok(())
 }
 
 /// An RSA public key extracted from the server's licensing certificate: big-endian modulus and
@@ -326,25 +330,28 @@ impl ServerLicenseRequest {
 /// Encode a Client New License Request (MS-RDPELE 2.2.2.2), complete with security header.
 /// `encrypted_premaster_secret` comes from the core's license crypto (RSA against the server
 /// certificate's key); `username` / `machine_name` are sent ANSI, null-terminated.
+///
+/// Refused with [`EncodeError::TooLong`] when a blob is past the 65535 bytes its `wBlobLen`
+/// carries or the message past the 65535 bytes its `wMsgSize` carries.
 pub fn encode_new_license_request(
     platform_id: u32,
     client_random: &[u8; RANDOM_SIZE],
     encrypted_premaster_secret: &[u8],
     username: &str,
     machine_name: &str,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let mut body = Vec::new();
     body.extend_from_slice(&KEY_EXCHANGE_ALGORITHM_RSA.to_le_bytes());
     body.extend_from_slice(&platform_id.to_le_bytes());
     body.extend_from_slice(client_random);
-    write_blob(&mut body, BLOB_RANDOM, encrypted_premaster_secret);
+    write_blob(&mut body, BLOB_RANDOM, encrypted_premaster_secret)?;
 
     let mut name = username.as_bytes().to_vec();
     name.push(0);
-    write_blob(&mut body, BLOB_CLIENT_USER_NAME, &name);
+    write_blob(&mut body, BLOB_CLIENT_USER_NAME, &name)?;
     let mut machine = machine_name.as_bytes().to_vec();
     machine.push(0);
-    write_blob(&mut body, BLOB_CLIENT_MACHINE_NAME, &machine);
+    write_blob(&mut body, BLOB_CLIENT_MACHINE_NAME, &machine)?;
 
     encode_license_message(MSG_NEW_LICENSE_REQUEST, &body)
 }
@@ -376,14 +383,17 @@ impl PlatformChallenge {
 /// Encode a Client Platform Challenge Response (MS-RDPELE 2.2.2.5), complete with security
 /// header. Both blobs arrive already RC4-encrypted from the core; `mac` covers the
 /// concatenated *plaintext* response data + HWID.
+///
+/// Refused with [`EncodeError::TooLong`] when a blob is past the 65535 bytes its `wBlobLen`
+/// carries or the message past the 65535 bytes its `wMsgSize` carries.
 pub fn encode_platform_challenge_response(
     encrypted_response: &[u8],
     encrypted_hwid: &[u8],
     mac: &[u8; MAC_SIZE],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, EncodeError> {
     let mut body = Vec::new();
-    write_blob(&mut body, BLOB_ENCRYPTED_DATA, encrypted_response);
-    write_blob(&mut body, BLOB_ENCRYPTED_DATA, encrypted_hwid);
+    write_blob(&mut body, BLOB_ENCRYPTED_DATA, encrypted_response)?;
+    write_blob(&mut body, BLOB_ENCRYPTED_DATA, encrypted_hwid)?;
     body.extend_from_slice(mac);
     encode_license_message(MSG_PLATFORM_CHALLENGE_RESPONSE, &body)
 }
@@ -598,11 +608,11 @@ mod tests {
         body.extend_from_slice(b"M\0S\0"); // company (UTF-16)
         body.extend_from_slice(&2u32.to_le_bytes());
         body.extend_from_slice(b"A\0"); // product id
-        write_blob(&mut body, 0x000D, &1u32.to_le_bytes()); // KeyExchangeList: RSA
-        write_blob(&mut body, 0x0003, cert);
+        write_blob(&mut body, 0x000D, &1u32.to_le_bytes()).unwrap(); // KeyExchangeList: RSA
+        write_blob(&mut body, 0x0003, cert).unwrap();
         body.extend_from_slice(&1u32.to_le_bytes()); // ScopeCount
         let mut scope = Vec::new();
-        write_blob(&mut scope, 0x000E, b"scope\0");
+        write_blob(&mut scope, 0x000E, b"scope\0").unwrap();
         body.extend_from_slice(&scope);
         body
     }
@@ -642,7 +652,8 @@ mod tests {
 
     #[test]
     fn new_license_request_pins_wire_layout() {
-        let msg = encode_new_license_request(0x0401_0000, &[9; 32], &[0xEE; 16], "user", "host");
+        let msg =
+            encode_new_license_request(0x0401_0000, &[9; 32], &[0xEE; 16], "user", "host").unwrap();
         // Security header: SEC_LICENSE_PKT + flagsHi.
         assert_eq!(&msg[0..2], &SEC_LICENSE_PKT.to_le_bytes());
         assert_eq!(&msg[2..4], &[0, 0]);
@@ -671,14 +682,14 @@ mod tests {
     fn platform_challenge_and_response_round_trip() {
         let mut body = Vec::new();
         body.extend_from_slice(&0u32.to_le_bytes());
-        write_blob(&mut body, BLOB_ENCRYPTED_DATA, &[0x11; 10]);
+        write_blob(&mut body, BLOB_ENCRYPTED_DATA, &[0x11; 10]).unwrap();
         body.extend_from_slice(&[0x22; MAC_SIZE]);
         let mut cur = ReadCursor::new(&body, "test");
         let challenge = PlatformChallenge::decode(&mut cur).unwrap();
         assert_eq!(challenge.encrypted_challenge, vec![0x11; 10]);
         assert_eq!(challenge.mac, [0x22; MAC_SIZE]);
 
-        let msg = encode_platform_challenge_response(&[1, 2], &[3, 4, 5], &[6; MAC_SIZE]);
+        let msg = encode_platform_challenge_response(&[1, 2], &[3, 4, 5], &[6; MAC_SIZE]).unwrap();
         assert_eq!(msg[4], MSG_PLATFORM_CHALLENGE_RESPONSE);
         // Two ENCRYPTED_DATA blobs, then the MAC.
         assert_eq!(&msg[8..10], &BLOB_ENCRYPTED_DATA.to_le_bytes());
@@ -696,10 +707,55 @@ mod tests {
         body.extend_from_slice(&STATUS_VALID_CLIENT.to_le_bytes());
         body.extend_from_slice(&ST_NO_TRANSITION.to_le_bytes());
         // Trailing error-info blob (ignored).
-        write_blob(&mut body, 0x0004, &[]);
+        write_blob(&mut body, 0x0004, &[]).unwrap();
         let mut cur = ReadCursor::new(&body, "test");
         let err = LicenseError::decode(&mut cur).unwrap();
         assert_eq!(err.error_code, STATUS_VALID_CLIENT);
         assert_eq!(err.state_transition, ST_NO_TRANSITION);
+    }
+
+    #[test]
+    fn a_blob_past_its_16_bit_length_is_refused() {
+        let mut out = Vec::new();
+        write_blob(&mut out, BLOB_ENCRYPTED_DATA, &[0xAB; 0xFFFF]).unwrap();
+        assert_eq!(&out[2..4], &0xFFFFu16.to_le_bytes());
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_blob(&mut refused, BLOB_ENCRYPTED_DATA, &[0xAB; 0x1_0000]),
+            Err(EncodeError::TooLong {
+                field: "LICENSE_BINARY_BLOB.wBlobLen",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert!(refused.is_empty());
+        assert_eq!(
+            encode_platform_challenge_response(&[0xAB; 0x1_0000], &[], &[0; MAC_SIZE]),
+            Err(EncodeError::TooLong {
+                field: "LICENSE_BINARY_BLOB.wBlobLen",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_licensing_message_past_its_16_bit_size_is_refused() {
+        // wMsgSize counts the 4-byte preamble, then two blob headers of 4 and the 16-byte MAC.
+        let most = 0xFFFF - 4 - 4 - 4 - MAC_SIZE;
+        let msg =
+            encode_platform_challenge_response(&vec![0xAB; most], &[], &[0; MAC_SIZE]).unwrap();
+        assert_eq!(&msg[6..8], &0xFFFFu16.to_le_bytes());
+        assert_eq!(msg.len(), 4 + 0xFFFF);
+
+        assert_eq!(
+            encode_platform_challenge_response(&vec![0xAB; most + 1], &[], &[0; MAC_SIZE]),
+            Err(EncodeError::TooLong {
+                field: "LICENSE_PREAMBLE.wMsgSize",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
     }
 }

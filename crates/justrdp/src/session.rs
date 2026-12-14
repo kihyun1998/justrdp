@@ -2495,13 +2495,11 @@ impl SessionStateMachine {
             .security
             .as_mut()
             .map(|security| security.protect_slow_path(0, payload));
-        Ok(tpkt::encode(&x224::encode_data(
-            &mcs::encode_send_data_request(
-                self.config.user_channel_id,
-                channel_id,
-                protected.as_deref().unwrap_or(payload),
-            )?,
-        )))
+        tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
+            self.config.user_channel_id,
+            channel_id,
+            protected.as_deref().unwrap_or(payload),
+        )?))
     }
 
     fn wrap_chunk(&mut self, channel: u16, chunk: &[u8]) -> Vec<u8> {
@@ -3734,7 +3732,7 @@ mod tests {
             body.extend_from_slice(&(0x8000u16 | user_data.len() as u16).to_be_bytes());
         }
         body.extend_from_slice(user_data);
-        tpkt::encode(&x224::encode_data(&body))
+        tpkt::encode(&x224::encode_data(&body)).unwrap()
     }
 
     /// Frame a server→client I/O payload.
@@ -3842,7 +3840,7 @@ mod tests {
     fn demand_active_pdu(sets: Vec<CapabilitySet>) -> Vec<u8> {
         let mut caps = Vec::new();
         for set in &sets {
-            set.encode(&mut caps);
+            set.encode(&mut caps).unwrap();
         }
         let mut body = Vec::new();
         body.extend_from_slice(&4u16.to_le_bytes());
@@ -5121,7 +5119,8 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let frame = tpkt::encode(&x224::encode_data(
             &mcs::encode_disconnect_provider_ultimatum(mcs::RN_PROVIDER_INITIATED),
-        ));
+        ))
+        .unwrap();
         let outputs = sm.process_bytes(&frame).unwrap();
         assert!(outputs.is_empty());
         assert_eq!(
@@ -5143,9 +5142,12 @@ mod tests {
             &0x0000_000Cu32.to_le_bytes(),
         ))
         .unwrap();
-        sm.process_bytes(&tpkt::encode(&x224::encode_data(
-            &mcs::encode_disconnect_provider_ultimatum(mcs::RN_PROVIDER_INITIATED),
-        )))
+        sm.process_bytes(
+            &tpkt::encode(&x224::encode_data(
+                &mcs::encode_disconnect_provider_ultimatum(mcs::RN_PROVIDER_INITIATED),
+            ))
+            .unwrap(),
+        )
         .unwrap();
         assert!(matches!(
             sm.disconnect_reason(),
@@ -5155,13 +5157,14 @@ mod tests {
 
     /// TPKT + an X.224 Disconnect Request TPDU (X.224 13.5) with `reason` and no variable part.
     fn disconnect_request_frame(reason: u8) -> Vec<u8> {
-        tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00, reason])
+        tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00, reason]).unwrap()
     }
 
     fn ultimatum_frame() -> Vec<u8> {
         tpkt::encode(&x224::encode_data(
             &mcs::encode_disconnect_provider_ultimatum(mcs::RN_PROVIDER_INITIATED),
         ))
+        .unwrap()
     }
 
     #[test]
@@ -5185,7 +5188,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         assert!(matches!(
-            sm.process_bytes(&tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00])),
+            sm.process_bytes(&tpkt::encode(&[0x06, 0x80, 0x00, 0x00, 0x00, 0x00]).unwrap()),
             Err(SessionError::Decode(_))
         ));
         assert_eq!(
@@ -5479,7 +5482,7 @@ mod tests {
         })];
         let mut caps = Vec::new();
         for s in &sets {
-            s.encode(&mut caps);
+            s.encode(&mut caps).unwrap();
         }
         let mut body = Vec::new();
         body.extend_from_slice(&4u16.to_le_bytes());
@@ -5723,7 +5726,7 @@ mod tests {
         body.push(0x70);
         body.push(2);
         body.extend_from_slice(&[0xAB, 0xCD]);
-        let frame = tpkt::encode(&x224::encode_data(&body));
+        let frame = tpkt::encode(&x224::encode_data(&body)).unwrap();
         assert!(sm.process_bytes(&frame).unwrap().is_empty());
     }
 

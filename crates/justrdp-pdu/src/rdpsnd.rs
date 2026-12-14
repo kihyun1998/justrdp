@@ -4,7 +4,7 @@
 //! so it is decoded with [`decode_wave`] against the WaveInfo PDU that announced it.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "rdpsnd";
@@ -285,13 +285,18 @@ pub fn decode_wave(info: &WaveInfo, message: &[u8]) -> Result<Vec<u8>, DecodeErr
 }
 
 /// A message with its `SNDPROLOG`.
-fn with_header(msg_type: u8, body: Vec<u8>) -> Vec<u8> {
+fn with_header(msg_type: u8, body: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let body_size = u16_length("SNDPROLOG.BodySize", body.len())?;
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(msg_type);
     out.push(0);
-    out.extend_from_slice(&(body.len() as u16).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    out.extend_from_slice(&body_size.to_le_bytes());
+    out.extend_from_slice(body);
+    Ok(out)
+}
+
+fn with_four_byte_header(msg_type: u8, body: [u8; 4]) -> Vec<u8> {
+    with_header(msg_type, &body).expect("a four-byte body fits BodySize")
 }
 
 /// The fields a client sends in its Audio Formats and Version PDU (2.2.2.2). `wDGramPort` is
@@ -311,7 +316,10 @@ pub struct ClientFormats {
 }
 
 /// Encode a Client Audio Formats and Version PDU.
-pub fn encode_client_formats(client: &ClientFormats) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when the formats make the body past the 65535 bytes its
+/// `BodySize` carries.
+pub fn encode_client_formats(client: &ClientFormats) -> Result<Vec<u8>, EncodeError> {
     let formats_len: usize = client.formats.iter().map(AudioFormat::encoded_len).sum();
     let mut body = Vec::with_capacity(FORMATS_FIXED_SIZE + formats_len);
     body.extend_from_slice(&client.flags.to_le_bytes());
@@ -325,29 +333,26 @@ pub fn encode_client_formats(client: &ClientFormats) -> Vec<u8> {
     for format in &client.formats {
         format.encode(&mut body);
     }
-    with_header(SNDC_FORMATS, body)
+    with_header(SNDC_FORMATS, &body)
 }
 
 /// Encode a Quality Mode PDU (2.2.2.3).
 pub fn encode_quality_mode(quality_mode: u16) -> Vec<u8> {
-    let mut body = quality_mode.to_le_bytes().to_vec();
-    body.extend_from_slice(&0u16.to_le_bytes());
-    with_header(SNDC_QUALITYMODE, body)
+    let [q0, q1] = quality_mode.to_le_bytes();
+    with_four_byte_header(SNDC_QUALITYMODE, [q0, q1, 0, 0])
 }
 
 /// Encode a Training Confirm PDU (2.2.3.2), echoing the Training PDU's fields.
 pub fn encode_training_confirm(timestamp: u16, pack_size: u16) -> Vec<u8> {
-    let mut body = timestamp.to_le_bytes().to_vec();
-    body.extend_from_slice(&pack_size.to_le_bytes());
-    with_header(SNDC_TRAINING, body)
+    let [t0, t1] = timestamp.to_le_bytes();
+    let [p0, p1] = pack_size.to_le_bytes();
+    with_four_byte_header(SNDC_TRAINING, [t0, t1, p0, p1])
 }
 
 /// Encode a Wave Confirm PDU (2.2.3.8).
 pub fn encode_wave_confirm(timestamp: u16, block_no: u8) -> Vec<u8> {
-    let mut body = timestamp.to_le_bytes().to_vec();
-    body.push(block_no);
-    body.push(0);
-    with_header(SNDC_WAVECONFIRM, body)
+    let [t0, t1] = timestamp.to_le_bytes();
+    with_four_byte_header(SNDC_WAVECONFIRM, [t0, t1, block_no, 0])
 }
 
 #[cfg(test)]
@@ -418,7 +423,8 @@ mod tests {
             pitch: 0,
             version: 5,
             formats,
-        });
+        })
+        .unwrap();
         assert_eq!(encoded, expected);
     }
 
@@ -574,10 +580,41 @@ mod tests {
                 pitch: 0,
                 version,
                 formats: formats.clone(),
-            });
+            }).unwrap();
             prop_assert_eq!(
                 ServerPdu::decode(&message),
                 Ok(ServerPdu::Formats { last_block_confirmed: 0, version, formats })
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_formats_pdu_past_its_16_bit_body_size_is_refused() {
+        let formats = |extra: usize| ClientFormats {
+            flags: TSSNDCAPS_ALIVE,
+            volume: 0,
+            pitch: 0,
+            version: 6,
+            formats: vec![AudioFormat {
+                extra: vec![0xAB; extra],
+                ..pcm_22050_stereo_16()
+            }],
+        };
+        // The PDU's 20 fixed bytes, then one format's 18 and its extra bytes.
+        let most = 0xFFFF - 20 - 18;
+        let message = encode_client_formats(&formats(most)).unwrap();
+        assert_eq!(&message[2..4], &0xFFFFu16.to_le_bytes());
+        assert_eq!(message.len(), 4 + 0xFFFF);
+
+        for extra in [most + 1, 0x1_0000] {
+            assert_eq!(
+                encode_client_formats(&formats(extra)),
+                Err(EncodeError::TooLong {
+                    field: "SNDPROLOG.BodySize",
+                    len: 20 + 18 + extra,
+                    max: 0xFFFF,
+                }),
+                "cbSize of {extra} is refused with the body it overflows"
             );
         }
     }

@@ -2,7 +2,7 @@
 //! every slow-path RDP PDU; the length counts the header *plus* the payload.
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u16_length};
 
 /// TPKT version byte — always 3 for RDP (RFC 1006 / TPKT over TCP).
 const VERSION: u8 = 3;
@@ -10,13 +10,16 @@ const VERSION: u8 = 3;
 pub const HEADER_LEN: usize = 4;
 
 /// Wrap `payload` in a TPKT frame: the 4-byte RFC 1006 header followed by the payload.
-pub fn encode(payload: &[u8]) -> Vec<u8> {
-    let total = (HEADER_LEN + payload.len()) as u16;
-    let [len_hi, len_lo] = total.to_be_bytes();
-    let mut framed = Vec::with_capacity(total as usize);
+///
+/// Refused with [`EncodeError::TooLong`] when the frame is past the 65535 bytes its 16-bit
+/// length carries, so a payload of at most 65531 bytes.
+pub fn encode(payload: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let total = HEADER_LEN + payload.len();
+    let [len_hi, len_lo] = u16_length("tpkt.length", total)?.to_be_bytes();
+    let mut framed = Vec::with_capacity(total);
     framed.extend_from_slice(&[VERSION, 0x00, len_hi, len_lo]);
     framed.extend_from_slice(payload);
-    framed
+    Ok(framed)
 }
 
 /// Read one TPKT frame from the front of `buf` and return its payload (the bytes after the
@@ -141,9 +144,26 @@ mod tests {
     #[test]
     fn encode_wraps_payload_with_rfc1006_header() {
         let payload = [0xAA, 0xBB, 0xCC];
-        let framed = encode(&payload);
+        let framed = encode(&payload).unwrap();
         // version=3, reserved=0, length=7 (4 header + 3 payload) big-endian, then payload.
         assert_eq!(framed, vec![0x03, 0x00, 0x00, 0x07, 0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn a_frame_past_its_16_bit_length_is_refused() {
+        let most = vec![0xAB; 0xFFFF - HEADER_LEN];
+        let framed = encode(&most).unwrap();
+        assert_eq!(&framed[2..4], &[0xFF, 0xFF]);
+        assert_eq!(decode(&framed).unwrap(), &most[..]);
+
+        assert_eq!(
+            encode(&[0xAB; 0x1_0000 - HEADER_LEN]).unwrap_err(),
+            EncodeError::TooLong {
+                field: "tpkt.length",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            }
+        );
     }
 
     #[test]

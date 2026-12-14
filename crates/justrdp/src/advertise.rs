@@ -10,7 +10,7 @@ use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::{self, ClientInfoFlags};
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
-use justrdp_pdu::{per, share};
+use justrdp_pdu::per;
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
 
 /// The `earlyCapabilityFlags` the core honours.
@@ -537,9 +537,7 @@ pub(crate) fn check_confirm_active(
     capabilities: &[CapabilitySet],
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
-    let length = security_header
-        + share::ShareControlHeader::ENCODED_LEN
-        + capability::confirm_active_len(crate::connect::SOURCE_DESCRIPTOR, capabilities);
+    let length = security_header + crate::connect::confirm_active_pdu_len(capabilities);
     let maximum = usize::from(per::MAX_LENGTH);
     if length > maximum {
         return Err(ConnectConfigError::TooLong {

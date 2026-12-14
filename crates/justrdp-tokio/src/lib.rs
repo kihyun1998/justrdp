@@ -2084,7 +2084,7 @@ mod tests {
     fn confirm_frame(nego: [u8; 8]) -> Vec<u8> {
         let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
         cc.extend_from_slice(&nego);
-        justrdp_pdu::tpkt::encode(&cc)
+        justrdp_pdu::tpkt::encode(&cc).unwrap()
     }
 
     fn server_config(cert: CertificateDer<'static>, key_pkcs8: Vec<u8>) -> rustls::ServerConfig {
@@ -3498,7 +3498,7 @@ mod tests {
         mut protect: impl FnMut(u16, &[u8]) -> Vec<u8>,
     ) -> Vec<u8> {
         use justrdp_pdu::{capability, finalization, license, mcs, per, share, tpkt, x224};
-        let frame = |mcs_pdu: &[u8]| tpkt::encode(&x224::encode_data(mcs_pdu));
+        let frame = |mcs_pdu: &[u8]| tpkt::encode(&x224::encode_data(mcs_pdu)).unwrap();
         let user = 1007;
         let mut script = frame(&session_active_connect_response(config, security));
 
@@ -3547,7 +3547,7 @@ mod tests {
         ];
         let mut caps = Vec::new();
         for set in &sets {
-            set.encode(&mut caps);
+            set.encode(&mut caps).unwrap();
         }
         let mut demand = 4u16.to_le_bytes().to_vec();
         demand.extend_from_slice(&((caps.len() + 4) as u16).to_le_bytes());
@@ -15467,7 +15467,7 @@ mod tests {
         body.push(0x70); // dataPriority + segmentation
         body.push(payload.len() as u8);
         body.extend_from_slice(payload);
-        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&body))
+        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&body)).unwrap()
     }
 
     /// A loopback session server: it writes each frame after waiting its delay, then holds the
@@ -17271,7 +17271,8 @@ mod tests {
             &justrdp_pdu::mcs::encode_disconnect_provider_ultimatum(
                 justrdp_pdu::mcs::RN_PROVIDER_INITIATED,
             ),
-        ));
+        ))
+        .unwrap();
         let addr = mock_session_server(vec![dpum]).await;
 
         let reason = session_terminal_value(addr).await.unwrap();

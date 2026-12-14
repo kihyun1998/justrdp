@@ -334,15 +334,18 @@ impl AudioOutput {
             } else {
                 0
             };
-        let mut events = vec![AudioOutputEvent::Send(pdu::encode_client_formats(
-            &ClientFormats {
-                flags,
-                volume: self.config.volume.unwrap_or(0),
-                pitch: 0,
-                version: CLIENT_VERSION,
-                formats: formats.clone(),
-            },
-        ))];
+        let client_formats = pdu::encode_client_formats(&ClientFormats {
+            flags,
+            volume: self.config.volume.unwrap_or(0),
+            pitch: 0,
+            version: CLIENT_VERSION,
+            formats: formats.clone(),
+        })
+        .expect(
+            "the client's formats are server formats taken at most once each, so its body is no \
+             longer than the server's Formats body, which fit BodySize",
+        );
+        let mut events = vec![AudioOutputEvent::Send(client_formats)];
         if server_version >= QUALITY_MODE_FROM {
             events.push(AudioOutputEvent::Send(pdu::encode_quality_mode(
                 self.config.quality_mode.wire(),
@@ -437,7 +440,8 @@ mod tests {
             pitch: 0,
             version,
             formats: formats.to_vec(),
-        });
+        })
+        .unwrap();
         encoded[1] = 0x2b;
         encoded
     }
@@ -507,7 +511,8 @@ mod tests {
                     pitch: 0,
                     version: 8,
                     formats: expected_formats.clone(),
-                }),
+                })
+                .unwrap(),
                 pdu::encode_quality_mode(pdu::HIGH_QUALITY),
             ]
         );
@@ -532,13 +537,16 @@ mod tests {
             .unwrap();
         assert_eq!(
             sends(&events),
-            vec![pdu::encode_client_formats(&ClientFormats {
-                flags: TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME,
-                volume: 0xFFFF_FFFF,
-                pitch: 0,
-                version: 8,
-                formats: vec![pcm],
-            })]
+            vec![
+                pdu::encode_client_formats(&ClientFormats {
+                    flags: TSSNDCAPS_ALIVE | TSSNDCAPS_VOLUME,
+                    volume: 0xFFFF_FFFF,
+                    pitch: 0,
+                    version: 8,
+                    formats: vec![pcm],
+                })
+                .unwrap()
+            ]
         );
         assert_eq!(
             output.process(&message(SNDC_SETVOLUME, &0x8000_4000u32.to_le_bytes())),

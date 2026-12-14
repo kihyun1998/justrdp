@@ -114,12 +114,13 @@ Deactivation–Reactivation, which is how a resize actually happens.
   terminator, but `StandardName`, `DaylightName` and `clientDigProductId` 32 with none stated
   (read by #674's `lens` review), so a change to the encoders would move those three to 32. The
   Confirm Active bound is the sum of its parts, not a length read from an encoder's error:
-  `share::ShareControlHeader::ENCODED_LEN` plus `capability::confirm_active_len` of
-  `connect::SOURCE_DESCRIPTOR` and the sets, which encodes each set to measure it, for the body
-  `connect::confirm_active_pdu` sends on the connect and the reactivation, plus
-  `SLOW_PATH_HEADER_LEN` under Standard RDP Security (#702, the maintainer's call at #700's
-  close). The `len` of an `EncodeError::TooLong` names the first field that overflows, not the
-  PDU: `encode_confirm_active` refuses `lengthCombinedCapabilities` with 65544 for a 65568-byte
+  `connect::confirm_active_pdu_len`, beside the `connect::confirm_active_pdu` it measures for the
+  connect and the reactivation, plus `SLOW_PATH_HEADER_LEN` under Standard RDP Security (#702,
+  the maintainer's call at #700's close). It is `share::ShareControlHeader::ENCODED_LEN` plus
+  `capability::confirm_active_len` of the private `SOURCE_DESCRIPTOR` and the sets;
+  `confirm_active_len` and `encode_confirm_active` take the fixed fields' length from one
+  constant and the sets' from one helper, which encodes each set's body to measure it (#703).
+  The `len` of an `EncodeError::TooLong` names the first field that overflows, not the PDU: `encode_confirm_active` refuses `lengthCombinedCapabilities` with 65544 for a 65568-byte
   Confirm Active.
   Strings count UTF-16 code units,
   the unit the wire writes, so a surrogate pair counts two. The lower maxima 2.2.1.11.1.1 and
@@ -195,7 +196,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
   `Control::check_server_action`, `encode_font_list`
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671),
-  `SOURCE_DESCRIPTOR` (#702)
+  `confirm_active_pdu_len` (#703)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
 - `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`, `SessionError::Capabilities`
   (#673)

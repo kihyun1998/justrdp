@@ -11,7 +11,7 @@
 //! This module only serializes; it never decides a flag.
 
 use crate::cursor::ReadCursor;
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, u16_length};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -495,26 +495,31 @@ pub struct ClientGccBlocks {
 
 /// Write one user-data block: TS_UD_HEADER (type LE, length LE including the 4-byte header)
 /// followed by the body.
-fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) {
+fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) -> Result<(), EncodeError> {
+    let length = u16_length("TS_UD_HEADER.length", body.len() + 4)?;
     out.extend_from_slice(&block_type.to_le_bytes());
-    out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(body);
+    Ok(())
 }
 
 impl ClientGccBlocks {
     /// Encode all blocks (Core, Security, Network) back to back.
-    pub fn encode(&self) -> Vec<u8> {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
+    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
         self.core.encode_into(&mut body);
-        write_block(&mut out, CS_CORE, &body);
+        write_block(&mut out, CS_CORE, &body)?;
         body.clear();
         self.security.encode_into(&mut body);
-        write_block(&mut out, CS_SECURITY, &body);
+        write_block(&mut out, CS_SECURITY, &body)?;
         body.clear();
         self.network.encode_into(&mut body);
-        write_block(&mut out, CS_NET, &body);
-        out
+        write_block(&mut out, CS_NET, &body)?;
+        Ok(out)
     }
 
     /// Decode a block sequence: the client's, as a relay host reads it through
@@ -737,7 +742,7 @@ const REQUEST_CONNECT_PDU_SIZE: usize = 12;
 /// Refused with [`EncodeError::TooLong`] when the blocks encode past what the 15-bit PER length
 /// of the `connectPDU` carries: [`per::MAX_LENGTH`] less the 12 bytes of its fixed prefix.
 pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
-    let gcc = blocks.encode();
+    let gcc = blocks.encode()?;
     let mut out = Vec::with_capacity(gcc.len() + 24);
     // ConnectData::Key — CHOICE object (0), then the T.124 OBJECT IDENTIFIER.
     per::write_choice(&mut out, 0);
@@ -912,7 +917,7 @@ pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
 
 #[cfg(test)]
 pub(crate) fn connect_pdu_len(blocks: &ClientGccBlocks) -> usize {
-    blocks.encode().len() + REQUEST_CONNECT_PDU_SIZE
+    blocks.encode().unwrap().len() + REQUEST_CONNECT_PDU_SIZE
 }
 
 #[cfg(test)]
@@ -1149,7 +1154,7 @@ mod tests {
                 ],
             },
         };
-        let bytes = blocks.encode();
+        let bytes = blocks.encode().unwrap();
         let decoded = ClientGccBlocks::decode(&bytes).unwrap();
         assert_eq!(decoded, blocks);
         assert_eq!(decoded.network.channels[0].name_str(), "cliprdr");
@@ -1160,6 +1165,37 @@ mod tests {
         let blocks = client_blocks();
         let bytes = encode_conference_create_request(&blocks).unwrap();
         assert_eq!(decode_conference_create_request(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn a_user_data_block_past_its_16_bit_length_is_refused() {
+        // TS_UD_HEADER 4, channelCount 4, then 12 bytes per CHANNEL_DEF.
+        let network_block = |channels: usize| 4 + 4 + 12 * channels;
+        let most = (0xFFFF - 8) / 12;
+        let bytes = blocks_with_channels(most).encode().unwrap();
+        let network = &bytes[bytes.len() - network_block(most)..];
+        assert_eq!(&network[..2], &CS_NET.to_le_bytes());
+        assert_eq!(
+            &network[2..4],
+            &u16::try_from(network_block(most)).unwrap().to_le_bytes()
+        );
+        assert_eq!(
+            ClientGccBlocks::decode(&bytes).unwrap_err(),
+            DecodeError::InvalidField {
+                field: "channelCount",
+                reason: "more than 31 static channels",
+            },
+            "the decoder reads the block whole and refuses its channel count, not its length"
+        );
+
+        assert_eq!(
+            blocks_with_channels(most + 1).encode(),
+            Err(EncodeError::TooLong {
+                field: "TS_UD_HEADER.length",
+                len: network_block(most + 1),
+                max: 0xFFFF,
+            })
+        );
     }
 
     #[test]

@@ -49,7 +49,8 @@ fn our_new_license_request_decodes_identically_in_ironrdp() {
         &encrypted_premaster,
         "diff-user",
         "diff-host",
-    );
+    )
+    .unwrap();
 
     let theirs: iron_license::LicensePdu =
         ironrdp_decode(&ours).expect("ironrdp decodes our New License Request");
@@ -186,7 +187,8 @@ fn our_platform_challenge_response_decodes_identically_in_ironrdp() {
     let encrypted_hwid = vec![0x42; 20];
     let mac = [0x77u8; 16];
     let ours =
-        license::encode_platform_challenge_response(&encrypted_response, &encrypted_hwid, &mac);
+        license::encode_platform_challenge_response(&encrypted_response, &encrypted_hwid, &mac)
+            .unwrap();
 
     let theirs: iron_license::LicensePdu =
         ironrdp_decode(&ours).expect("ironrdp decodes our Platform Challenge Response");

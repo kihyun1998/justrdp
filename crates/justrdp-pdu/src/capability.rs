@@ -818,7 +818,19 @@ pub enum CapabilitySet {
 
 impl CapabilitySet {
     /// Encode this set including its 4-byte header.
-    pub fn encode(&self, out: &mut Vec<u8>) {
+    ///
+    /// Refused with [`EncodeError::TooLong`] when the set is past the 65535 bytes its
+    /// `lengthCapability` carries; nothing is written then.
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let (set_type, body) = self.type_and_body();
+        let length = u16_length("TS_CAPS_SET.lengthCapability", set_len(&body))?;
+        out.extend_from_slice(&set_type.to_le_bytes());
+        out.extend_from_slice(&length.to_le_bytes());
+        out.extend_from_slice(&body);
+        Ok(())
+    }
+
+    fn type_and_body(&self) -> (u16, Vec<u8>) {
         let mut body = Vec::new();
         let set_type = match self {
             CapabilitySet::General(c) => {
@@ -886,9 +898,7 @@ impl CapabilitySet {
                 *set_type
             }
         };
-        out.extend_from_slice(&set_type.to_le_bytes());
-        out.extend_from_slice(&((body.len() + 4) as u16).to_le_bytes());
-        out.extend_from_slice(&body);
+        (set_type, body)
     }
 
     /// Decode one set (header + body). The body is decoded from its own bounded cursor so a
@@ -1016,48 +1026,44 @@ pub fn encode_confirm_active(
         "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
         capability_sets.len(),
     )?;
-    let mut caps = Vec::new();
-    for set in capability_sets {
-        set.encode(&mut caps);
-    }
-    let combined_capabilities = NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps.len();
+    let caps_len = sets_len(capability_sets);
     let length_combined_capabilities = u16_length(
         "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
-        combined_capabilities,
+        NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps_len,
     )?;
-    let mut out = Vec::with_capacity(
-        ORIGINATOR_AND_LENGTHS_LEN + source_descriptor.len() + combined_capabilities,
-    );
+    let mut out = Vec::with_capacity(CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len() + caps_len);
     out.extend_from_slice(&originator_id.to_le_bytes());
     out.extend_from_slice(&length_source_descriptor.to_le_bytes());
     out.extend_from_slice(&length_combined_capabilities.to_le_bytes());
     out.extend_from_slice(source_descriptor);
     out.extend_from_slice(&number_capabilities.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2octets
-    out.extend_from_slice(&caps);
+    for set in capability_sets {
+        set.encode(&mut out)?;
+    }
     Ok(out)
 }
 
 /// The length of the Confirm Active body [`encode_confirm_active`] writes for
 /// `source_descriptor` and `capability_sets`, whether or not its fields carry it.
 pub fn confirm_active_len(source_descriptor: &[u8], capability_sets: &[CapabilitySet]) -> usize {
-    let mut set = Vec::new();
-    let caps: usize = capability_sets
-        .iter()
-        .map(|s| {
-            set.clear();
-            s.encode(&mut set);
-            set.len()
-        })
-        .sum();
-    ORIGINATOR_AND_LENGTHS_LEN
-        + source_descriptor.len()
-        + NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN
-        + caps
+    CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len() + sets_len(capability_sets)
 }
 
-const ORIGINATOR_AND_LENGTHS_LEN: usize = 2 + 2 + 2;
+const SET_HEADER_LEN: usize = 2 + 2;
 const NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN: usize = 2 + 2;
+const CONFIRM_ACTIVE_FIXED_LEN: usize = 2 + 2 + 2 + NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN;
+
+fn set_len(body: &[u8]) -> usize {
+    SET_HEADER_LEN + body.len()
+}
+
+fn sets_len(capability_sets: &[CapabilitySet]) -> usize {
+    capability_sets
+        .iter()
+        .map(|set| set_len(&set.type_and_body().1))
+        .sum()
+}
 
 /// The client capability sets this library can actually honor today: no drawing orders, no
 /// bitmap caches, no glyph support, and NSCodec over Set Surface Bits — so a server outside the
@@ -1164,7 +1170,7 @@ mod tests {
             ..Default::default()
         });
         let mut out = Vec::new();
-        set.encode(&mut out);
+        set.encode(&mut out).unwrap();
         let mut cur = ReadCursor::new(&out, "order set");
         assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
     }
@@ -1217,7 +1223,7 @@ mod tests {
         let sets = default_client_capabilities(&sample_core());
         let mut encoded = Vec::new();
         for s in &sets {
-            s.encode(&mut encoded);
+            s.encode(&mut encoded).unwrap();
         }
         let mut cur = ReadCursor::new(&encoded, "test");
         let mut decoded = Vec::new();
@@ -1300,7 +1306,8 @@ mod tests {
             refresh_rect_support: 1,
             suppress_output_support: 1,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(out.len(), 24);
         assert_eq!(&out[0..2], &CAPSET_GENERAL.to_le_bytes());
         assert_eq!(&out[2..4], &24u16.to_le_bytes());
@@ -1328,7 +1335,7 @@ mod tests {
         ];
         let mut caps = Vec::new();
         for s in &sets {
-            s.encode(&mut caps);
+            s.encode(&mut caps).unwrap();
         }
         let mut body = Vec::new();
         body.extend_from_slice(&4u16.to_le_bytes()); // lengthSourceDescriptor
@@ -1413,6 +1420,67 @@ mod tests {
     }
 
     #[test]
+    fn a_capability_set_past_its_16_bit_length_is_refused() {
+        let unknown = |data: usize| CapabilitySet::Unknown {
+            set_type: 0x0042,
+            data: vec![0; data],
+        };
+        let mut out = Vec::new();
+        unknown(0xFFFF - 4).encode(&mut out).unwrap();
+        assert_eq!(&out[2..4], &0xFFFFu16.to_le_bytes());
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(
+            CapabilitySet::decode(&mut cur).unwrap(),
+            unknown(0xFFFF - 4)
+        );
+
+        let mut refused = Vec::new();
+        assert_eq!(
+            unknown(0x1_0000 - 4).encode(&mut refused),
+            Err(EncodeError::TooLong {
+                field: "TS_CAPS_SET.lengthCapability",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn a_codec_property_past_what_its_set_carries_is_refused_with_the_set() {
+        let codecs = |properties: usize| {
+            CapabilitySet::BitmapCodecs(BitmapCodecsCapabilitySet {
+                codecs: vec![BitmapCodec {
+                    guid: [0x11; 16],
+                    id: 1,
+                    properties: vec![0xAB; properties],
+                }],
+            })
+        };
+        // header 4, bitmapCodecCount 1, codecGUID 16, codecID 1, codecPropertiesLength 2.
+        let most = 0xFFFF - 4 - 1 - 16 - 1 - 2;
+        let mut out = Vec::new();
+        codecs(most).encode(&mut out).unwrap();
+        assert_eq!(&out[2..4], &0xFFFFu16.to_le_bytes());
+        assert_eq!(&out[22..24], &u16::try_from(most).unwrap().to_le_bytes());
+        let mut cur = ReadCursor::new(&out, "test");
+        assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), codecs(most));
+
+        for properties in [most + 1, 0x1_0000] {
+            let mut refused = Vec::new();
+            assert_eq!(
+                codecs(properties).encode(&mut refused),
+                Err(EncodeError::TooLong {
+                    field: "TS_CAPS_SET.lengthCapability",
+                    len: properties + 0xFFFF - most,
+                    max: 0xFFFF,
+                })
+            );
+            assert!(refused.is_empty());
+        }
+    }
+
+    #[test]
     fn confirm_active_refuses_more_than_65535_capability_sets() {
         let sets = |n| {
             vec![
@@ -1475,13 +1543,14 @@ mod tests {
         ] {
             assert!(sets.contains(&set), "the default carries {set:?}");
             let mut typed = Vec::new();
-            set.encode(&mut typed);
+            set.encode(&mut typed).unwrap();
             let mut raw = Vec::new();
             CapabilitySet::Unknown {
                 set_type,
                 data: vec![0; body_len],
             }
-            .encode(&mut raw);
+            .encode(&mut raw)
+            .unwrap();
             assert_eq!(typed, raw, "{set_type:#06x}");
         }
     }
@@ -1507,7 +1576,7 @@ mod tests {
             }),
         ] {
             let mut out = Vec::new();
-            set.encode(&mut out);
+            set.encode(&mut out).unwrap();
             let mut cur = ReadCursor::new(&out, "test");
             assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
             assert_eq!(cur.remaining(), 0);
@@ -1539,7 +1608,9 @@ mod tests {
         );
 
         let mut out = Vec::new();
-        CapabilitySet::Sound(sound.clone()).encode(&mut out);
+        CapabilitySet::Sound(sound.clone())
+            .encode(&mut out)
+            .unwrap();
         assert_eq!(out, [0x0C, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00]);
     }
 
@@ -1548,7 +1619,7 @@ mod tests {
         for sound_flags in [0x0000u16, SOUND_FLAG_BEEPS, 0x8001] {
             let set = CapabilitySet::Sound(SoundCapabilitySet { sound_flags });
             let mut out = Vec::new();
-            set.encode(&mut out);
+            set.encode(&mut out).unwrap();
             let mut cur = ReadCursor::new(&out, "test");
             assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
             assert_eq!(cur.remaining(), 0);
@@ -1571,7 +1642,8 @@ mod tests {
         CapabilitySet::SurfaceCommands(SurfaceCommandsCapabilitySet {
             cmd_flags: SURFCMDS_SET_SURFACE_BITS | SURFCMDS_FRAME_MARKER,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(
             out,
             [
@@ -1582,7 +1654,8 @@ mod tests {
         CapabilitySet::MultifragmentUpdate(MultifragmentUpdateCapabilitySet {
             max_request_size: 0x0011_0000,
         })
-        .encode(&mut out);
+        .encode(&mut out)
+        .unwrap();
         assert_eq!(out, [0x1A, 0x00, 0x08, 0x00, 0x00, 0x00, 0x11, 0x00]);
 
         // A server's reserved field is read past, not kept.

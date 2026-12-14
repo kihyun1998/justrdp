@@ -37,9 +37,25 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `mcs::encode_connect_initial` refuse GCC blocks whose `connectPDU` is past 0x7FFF bytes, which
   holds the Connect-Initial's own BER lengths inside 65535 too; `capability::encode_confirm_active`
   refuses a `lengthSourceDescriptor`, `numberCapabilities` or `lengthCombinedCapabilities` past
-  65535 (#702). Each is an `EncodeError::TooLong`. `input::encode_fastpath_input` needs no
-  check: 1–255 events of at most 7 bytes each make at most 1789 bytes, inside the 15-bit length. A fast-path update too large for one PDU is
-  refused, not split into `FP_FRAGMENT_FIRST/NEXT/LAST` sections: no consumer needs
+  65535 (#702). `tpkt::encode` refuses a frame past 65535 bytes; `CapabilitySet::encode` a set
+  past its `lengthCapability`; `gcc::ClientGccBlocks::encode` a block past its
+  `TS_UD_HEADER.length`, which only the Network block's channels reach (5460 fit);
+  `license::encode_new_license_request` and `encode_platform_challenge_response` a blob past its
+  `wBlobLen` or a message past its `wMsgSize`; `rdpsnd::encode_client_formats` a body past its
+  `BodySize`. `per::write_octet_string` and `write_numeric_string` pass `write_length`'s refusal
+  on as it comes, and refuse a string shorter than its SIZE lower bound with
+  `EncodeError::InvalidField` (#703). Each refusal past a length is an `EncodeError::TooLong`.
+  `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
+  most 1789 bytes, inside the 15-bit length.
+  Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
+  counts bytes inside the length that encloses it, which is refused first, so a codec's properties
+  reach the wire at most 65511 bytes and one format's extra bytes at most 65497 (#703, measured by
+  its boundary tests), and `wNumberOfFormats` counts formats of at least 18 bytes each inside
+  `BodySize`. The core reaches none of these refusals: its TPKT payloads are
+  `mcs::encode_send_data_request`'s, refused past 0x7FFF, the Connect-Initial, whose `connectPDU`
+  is refused past 0x7FFF, or fixed-size, and the client's audio formats are server formats taken
+  at most once each, so its body is no longer than the server's.
+  A fast-path update too large for one PDU is refused, not split into `FP_FRAGMENT_FIRST/NEXT/LAST` sections: no consumer needs
   fragmentation (a host's test server sends 64×64 tiles, which fit). ironrdp-pdu 0.11.0
   does not split either; its `FastPathHeader` refuses only a length past `u16::MAX`
   and writes one in 0x8000..=0xFFFF as `length | 0x8000` (`per::write_long_length`),
@@ -87,8 +103,6 @@ hand-rolled here, but it decides the dependency, not the encoders.
 
 ## Known holes / open
 
-- **`tpkt::encode` still truncates**: it writes `(HEADER_LEN + payload.len()) as u16`, so a
-  70000-byte payload goes out with a header length of 4468 (#702's check-it, measured).
 - **No `WriteCursor` / `Encode` trait pair** — stated in the module doc as "for
   now"; encoders duplicate bounds logic instead.
 - BER/PER coverage is need-driven and undocumented: nothing states which subset is

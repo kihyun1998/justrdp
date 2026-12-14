@@ -172,18 +172,18 @@ pub fn read_octet_string<'a>(
 
 /// Write an OCTET STRING with a SIZE lower bound of `min` (the determinant encodes
 /// `len - min`).
-pub fn write_octet_string(out: &mut Vec<u8>, octets: &[u8], min: usize) -> Result<(), DecodeError> {
+///
+/// Refused with [`EncodeError::InvalidField`] when `octets` is shorter than `min`, and with
+/// [`EncodeError::TooLong`] when `len - min` is past [`MAX_LENGTH`].
+pub fn write_octet_string(out: &mut Vec<u8>, octets: &[u8], min: usize) -> Result<(), EncodeError> {
     let excess = octets
         .len()
         .checked_sub(min)
-        .ok_or(DecodeError::InvalidField {
+        .ok_or(EncodeError::InvalidField {
             field: "per.octet_string",
             reason: "octet string shorter than its SIZE lower bound",
         })?;
-    write_length(out, "per.octet_string", excess).map_err(|_| DecodeError::InvalidField {
-        field: "per.octet_string",
-        reason: "octet string too long for a PER length determinant",
-    })?;
+    write_length(out, "per.octet_string", excess)?;
     out.extend_from_slice(octets);
     Ok(())
 }
@@ -199,22 +199,22 @@ pub fn read_numeric_string(cur: &mut ReadCursor<'_>, min: u16) -> Result<(), Dec
 
 /// Write a NumericString with SIZE lower bound `min`: digits packed two per byte, each digit
 /// stored as `(ascii - '0') % 10` in a nibble.
+///
+/// Refused with [`EncodeError::InvalidField`] when `digits` is shorter than `min`, and with
+/// [`EncodeError::TooLong`] when `len - min` is past [`MAX_LENGTH`].
 pub fn write_numeric_string(
     out: &mut Vec<u8>,
     digits: &[u8],
     min: usize,
-) -> Result<(), DecodeError> {
+) -> Result<(), EncodeError> {
     let excess = digits
         .len()
         .checked_sub(min)
-        .ok_or(DecodeError::InvalidField {
+        .ok_or(EncodeError::InvalidField {
             field: "per.numeric_string",
             reason: "numeric string shorter than its SIZE lower bound",
         })?;
-    write_length(out, "per.numeric_string", excess).map_err(|_| DecodeError::InvalidField {
-        field: "per.numeric_string",
-        reason: "numeric string too long for a PER length determinant",
-    })?;
+    write_length(out, "per.numeric_string", excess)?;
     for pair in digits.chunks(2) {
         let hi = (pair[0].wrapping_sub(0x30)) % 10;
         let lo = (pair.get(1).copied().unwrap_or(0x30).wrapping_sub(0x30)) % 10;
@@ -349,9 +349,10 @@ mod tests {
         let mut refused = Vec::new();
         assert_eq!(
             write_octet_string(&mut refused, &vec![0xAB; 4 + 0x8000], 4),
-            Err(DecodeError::InvalidField {
+            Err(EncodeError::TooLong {
                 field: "per.octet_string",
-                reason: "octet string too long for a PER length determinant",
+                len: 0x8000,
+                max: 0x7FFF,
             })
         );
         assert!(refused.is_empty());
@@ -368,9 +369,30 @@ mod tests {
         let mut refused = Vec::new();
         assert_eq!(
             write_numeric_string(&mut refused, &vec![b'1'; 1 + 0x8000], 1),
-            Err(DecodeError::InvalidField {
+            Err(EncodeError::TooLong {
                 field: "per.numeric_string",
-                reason: "numeric string too long for a PER length determinant",
+                len: 0x8000,
+                max: 0x7FFF,
+            })
+        );
+        assert!(refused.is_empty());
+    }
+
+    #[test]
+    fn strings_shorter_than_their_size_lower_bound_are_refused() {
+        let mut refused = Vec::new();
+        assert_eq!(
+            write_octet_string(&mut refused, b"Duc", 4),
+            Err(EncodeError::InvalidField {
+                field: "per.octet_string",
+                reason: "octet string shorter than its SIZE lower bound",
+            })
+        );
+        assert_eq!(
+            write_numeric_string(&mut refused, b"", 1),
+            Err(EncodeError::InvalidField {
+                field: "per.numeric_string",
+                reason: "numeric string shorter than its SIZE lower bound",
             })
         );
         assert!(refused.is_empty());

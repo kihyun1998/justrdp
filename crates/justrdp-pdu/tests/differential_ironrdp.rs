@@ -19,7 +19,7 @@ use ironrdp_pdu::x224::X224;
 fn our_connection_request(protocols: SecurityProtocol) -> Vec<u8> {
     let neg = NegRequest::new(protocols).encode();
     let tpdu = justrdp_pdu::x224::encode_connection_request(&neg).unwrap();
-    justrdp_pdu::tpkt::encode(&tpdu)
+    justrdp_pdu::tpkt::encode(&tpdu).unwrap()
 }
 
 /// Build a Connection Confirm frame (TPKT + X.224 CC + RDP_NEG_RSP) selecting `selected`.
@@ -27,7 +27,7 @@ fn confirm_frame(selected: SecurityProtocol) -> Vec<u8> {
     let [s0, s1, s2, s3] = selected.bits().to_le_bytes();
     let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
     cc.extend_from_slice(&[0x02, 0x00, 0x08, 0x00, s0, s1, s2, s3]);
-    justrdp_pdu::tpkt::encode(&cc)
+    justrdp_pdu::tpkt::encode(&cc).unwrap()
 }
 
 #[test]
@@ -57,7 +57,8 @@ fn our_correlation_info_decodes_identically_in_ironrdp() {
     };
     let frame = justrdp_pdu::tpkt::encode(
         &justrdp_pdu::x224::encode_connection_request(&neg.encode()).unwrap(),
-    );
+    )
+    .unwrap();
 
     let parsed: X224<IronRequest> = ironrdp_decode(&frame).expect("ironrdp decodes our CR");
     assert_eq!(parsed.0.protocol.bits(), protocols.bits());
@@ -284,7 +285,8 @@ fn our_erect_domain_and_channel_join_requests_decode_in_ironrdp() {
     // decoder parse them.
     let erect = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_erect_domain_request(),
-    ));
+    ))
+    .unwrap();
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&erect).expect("ironrdp decodes our ErectDomainRequest");
     assert!(matches!(
@@ -297,7 +299,8 @@ fn our_erect_domain_and_channel_join_requests_decode_in_ironrdp() {
 
     let join = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_channel_join_request(1007, 1003).unwrap(),
-    ));
+    ))
+    .unwrap();
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&join).expect("ironrdp decodes our ChannelJoinRequest");
     match parsed.0 {
@@ -470,7 +473,8 @@ fn our_send_data_request_decodes_in_ironrdp_with_the_client_info_payload() {
     let payload = info.encode();
     let frame = justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(
         &mcs::encode_send_data_request(1007, 1003, &payload).unwrap(),
-    ));
+    ))
+    .unwrap();
 
     let parsed: X224<iron_mcs::McsMessage<'_>> =
         ironrdp_decode(&frame).expect("ironrdp decodes our SendDataRequest");
