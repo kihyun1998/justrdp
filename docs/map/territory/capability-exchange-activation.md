@@ -44,10 +44,11 @@ Deactivation–Reactivation, which is how a resize actually happens.
   Confirm Active and the Font List** (#687, ADR-0021's 2026-12-09 amendment). `DemandActive::encode`
   and `encode_confirm_active` share one writer for the fields after their first, and
   `DemandActive::decode` and `ConfirmActive::decode` one reader, which reads at most
-  `MAX_CAPABILITY_SETS` (64) sets. `DemandActive::encode` refuses more, so what it writes our
-  reader reads; `encode_confirm_active` does not, so a client configured with more than 64 sets
-  writes a Confirm Active `ConfirmActive::decode` refuses. Capping it would refuse such a
-  configuration in `advertise::check`, a decision #687 left open. The Demand Active ends with `sessionId` 0, which 2.2.1.13.1.1 has the client ignore.
+  `MAX_CAPABILITY_SETS` (64) sets. The writer refuses more, so what either encoder writes our
+  reader reads. `advertise::check_confirm_active` refuses a configuration of more than 64 sets
+  first, as `ConnectConfigError::TooLong` from `check` and `SessionError::Capabilities` from
+  `SessionStateMachine::new`, so the reactivation's `expect` never meets the writer's refusal
+  (#687's ask-it). The Demand Active ends with `sessionId` 0, which 2.2.1.13.1.1 has the client ignore.
   The server's Synchronize and Control are `Synchronize` and `Control`, the client's own.
   `FontMap::encode` writes no entries, the given `mapFlags` and `entrySize` 4: the four values in
   `finalization-replies.bin` and in FreeRDP's server (`libfreerdp/core/activation.c`), whose client
@@ -166,8 +167,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   sent. `SessionConfig::capabilities`, which the host sets apart from
   `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
   (`advertise::check_confirm_active`, which `check` calls too), and refused as
-  `SessionError::Capabilities`, the 255-codec bound and the revision 2 set's five caches and
-  31-bit counts included: `check` refuses them through the same function, which once the encoder
+  `SessionError::Capabilities`, the 64-set bound (#687), the 255-codec bound and the revision 2
+  set's five caches and 31-bit counts included: `check` refuses them through the same function, which once the encoder
   refused such a set had to, or a session built with one would reach the reactivation's `expect`
   (#704, #705; #673 left out tying the two lists). `check` refuses a revision 2 set past the
   per-cache maxima before that, so on the connect path only the session's measurement can reach the

@@ -990,7 +990,7 @@ impl CapabilitySet {
 }
 
 /// The most capability sets [`DemandActive::decode`] and [`ConfirmActive::decode`] read, and
-/// [`DemandActive::encode`] writes.
+/// [`DemandActive::encode`] and [`encode_confirm_active`] write.
 pub const MAX_CAPABILITY_SETS: usize = 64;
 
 const UNUSED_SESSION_ID: u32 = 0;
@@ -1027,13 +1027,6 @@ impl DemandActive {
     /// or the sets' combined length is past the 65535 its 16-bit field carries, or when
     /// [`CapabilitySet::encode`] refuses a set.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        if self.capability_sets.len() > MAX_CAPABILITY_SETS {
-            return Err(EncodeError::TooLong {
-                field: "TS_DEMAND_ACTIVE_PDU.numberCapabilities",
-                len: self.capability_sets.len(),
-                max: MAX_CAPABILITY_SETS,
-            });
-        }
         let mut out = Vec::new();
         write_capabilities(
             &mut out,
@@ -1062,9 +1055,10 @@ impl DemandActive {
 /// `originator_id` echoes the server's `PDUSource` (what mstsc does; the spec's fixed
 /// `0x03EA` is the same value in practice since the server is always MCS user 1002).
 ///
-/// Refused with [`EncodeError::TooLong`] when `source_descriptor`, the number of
-/// `capability_sets` or their combined length is past the 65535 its 16-bit field carries, or
-/// when [`CapabilitySet::encode`] refuses a set.
+/// Refused with [`EncodeError::TooLong`] when `capability_sets` holds more than
+/// [`MAX_CAPABILITY_SETS`], the most [`ConfirmActive::decode`] reads, when `source_descriptor`
+/// or the sets' combined length is past the 65535 its 16-bit field carries, or when
+/// [`CapabilitySet::encode`] refuses a set.
 pub fn encode_confirm_active(
     originator_id: u16,
     source_descriptor: &[u8],
@@ -1117,6 +1111,13 @@ fn write_capabilities(
     source_descriptor: &[u8],
     capability_sets: &[CapabilitySet],
 ) -> Result<(), EncodeError> {
+    if capability_sets.len() > MAX_CAPABILITY_SETS {
+        return Err(EncodeError::TooLong {
+            field: count_field,
+            len: capability_sets.len(),
+            max: MAX_CAPABILITY_SETS,
+        });
+    }
     let length_source_descriptor = u16_length(source_field, source_descriptor.len())?;
     let number_capabilities = u16_length(count_field, capability_sets.len())?;
     let caps_len = sets_len(capability_sets)?;
@@ -1420,6 +1421,36 @@ mod tests {
             sets(65).encode(),
             Err(EncodeError::TooLong {
                 field: "TS_DEMAND_ACTIVE_PDU.numberCapabilities",
+                len: 65,
+                max: 64,
+            })
+        );
+    }
+
+    #[test]
+    fn confirm_active_refuses_more_capability_sets_than_its_decoder_reads() {
+        let sets = |count| {
+            vec![
+                CapabilitySet::Unknown {
+                    set_type: 0x0030,
+                    data: Vec::new(),
+                };
+                count
+            ]
+        };
+        let body = encode_confirm_active(0x03EA, b"MSTSC\0", &sets(64)).unwrap();
+        assert_eq!(
+            ConfirmActive::decode(&mut ReadCursor::new(&body, "64 sets")),
+            Ok(ConfirmActive {
+                originator_id: 0x03EA,
+                source_descriptor: b"MSTSC\0".to_vec(),
+                capability_sets: sets(64),
+            })
+        );
+        assert_eq!(
+            encode_confirm_active(0x03EA, b"MSTSC\0", &sets(65)),
+            Err(EncodeError::TooLong {
+                field: "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
                 len: 65,
                 max: 64,
             })
@@ -1827,31 +1858,18 @@ mod tests {
     }
 
     #[test]
-    fn confirm_active_refuses_more_than_65535_capability_sets() {
-        let sets = |n| {
-            vec![
-                CapabilitySet::Unknown {
-                    set_type: 0x0042,
-                    data: Vec::new()
-                };
-                n
-            ]
+    fn confirm_active_refuses_capability_sets_past_65535_bytes() {
+        let set = CapabilitySet::Unknown {
+            set_type: 0x0042,
+            data: vec![0; 40_000],
         };
         assert!(matches!(
-            encode_confirm_active(1002, b"justrdp\0", &sets(0xFFFF)),
+            encode_confirm_active(1002, b"justrdp\0", &[set.clone(), set]),
             Err(EncodeError::TooLong {
                 field: "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
                 ..
             })
         ));
-        assert_eq!(
-            encode_confirm_active(1002, b"justrdp\0", &sets(0x1_0000)),
-            Err(EncodeError::TooLong {
-                field: "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
-                len: 0x1_0000,
-                max: 0xFFFF,
-            })
-        );
     }
 
     /// Issue #357: the four cache sets the default used to send raw are typed, and encode to

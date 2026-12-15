@@ -4347,28 +4347,45 @@ pub(crate) mod tests {
         let sound = CapabilitySet::Sound(capability::SoundCapabilitySet {
             sound_flags: capability::SOUND_FLAG_BEEPS,
         });
-        let codecs = CapabilitySet::BitmapCodecs(capability::BitmapCodecsCapabilitySet {
-            codecs: vec![capability::BitmapCodec {
-                guid: capability::CODEC_GUID_NSCODEC,
-                id: capability::CODEC_ID_NSCODEC,
-                properties: capability::NsCodecProperties {
-                    allow_dynamic_fidelity: true,
-                    allow_subsampling: true,
-                    color_loss_level: 3,
-                }
-                .encode(),
-            }],
-        });
-        let gap = len - CONFIRM_ACTIVE_FIXED - caps.iter().map(set_len).sum::<usize>();
-        let (sound_len, codecs_len) = (set_len(&sound), set_len(&codecs));
-        let odd = (0..sound_len)
-            .find(|k| gap >= k * codecs_len && (gap - k * codecs_len).is_multiple_of(sound_len))
-            .expect("Sound and Bitmap Codecs set lengths are coprime");
-        caps.extend(std::iter::repeat_n(codecs, odd));
-        caps.extend(std::iter::repeat_n(
-            sound,
-            (gap - odd * codecs_len) / sound_len,
-        ));
+        let codec = capability::BitmapCodec {
+            guid: capability::CODEC_GUID_NSCODEC,
+            id: capability::CODEC_ID_NSCODEC,
+            properties: capability::NsCodecProperties {
+                allow_dynamic_fidelity: true,
+                allow_subsampling: true,
+                color_loss_level: 3,
+            }
+            .encode(),
+        };
+        let codecs = |n| {
+            CapabilitySet::BitmapCodecs(capability::BitmapCodecsCapabilitySet {
+                codecs: vec![codec.clone(); n],
+            })
+        };
+        let full = set_len(&codecs(capability::MAX_BITMAP_CODECS));
+        let (header, per_codec) = (
+            set_len(&codecs(0)),
+            set_len(&codecs(1)) - set_len(&codecs(0)),
+        );
+        let sound_len = set_len(&sound);
+        let mut gap = len - CONFIRM_ACTIVE_FIXED - caps.iter().map(set_len).sum::<usize>();
+        while gap > full {
+            caps.push(codecs(capability::MAX_BITMAP_CODECS));
+            gap -= full;
+        }
+        let (sounds, sets, n) = (0..per_codec)
+            .flat_map(|s| (0..=2).map(move |j| (s, j)))
+            .find_map(|(s, j)| {
+                let rest = gap.checked_sub(s * sound_len + j * header)?;
+                let n = rest / per_codec;
+                (rest % per_codec == 0 && n <= j * capability::MAX_BITMAP_CODECS)
+                    .then_some((s, j, n))
+            })
+            .expect("Sound sets and up to two Bitmap Codecs sets reach every length");
+        for k in 0..sets {
+            caps.push(codecs(n / sets + usize::from(k < n % sets)));
+        }
+        caps.extend(std::iter::repeat_n(sound, sounds));
         caps
     }
 
