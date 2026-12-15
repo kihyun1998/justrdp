@@ -7308,7 +7308,7 @@ mod tests {
                                     assert_eq!(format_id, CF_UNICODETEXT);
                                     host_text_requested.fetch_add(1, Ordering::SeqCst);
                                     let text = encode_unicode_text(OFFERED_BY_HOST);
-                                    for data in clipboard.respond(Some(&text)) {
+                                    for data in clipboard.respond(Some(&text)).unwrap() {
                                         send(data);
                                     }
                                 }
@@ -7812,7 +7812,7 @@ mod tests {
                                 ClipboardOutput::DataRequested { format_id } => {
                                     assert_eq!(format_id, CF_DIB);
                                     dib_requested.fetch_add(1, Ordering::SeqCst);
-                                    for data in clipboard.respond(Some(&dib)) {
+                                    for data in clipboard.respond(Some(&dib)).unwrap() {
                                         send(data);
                                     }
                                 }
@@ -8127,7 +8127,7 @@ mod tests {
                                 ClipboardOutput::DataRequested { format_id } => {
                                     assert_eq!(format_id, CF_UNICODETEXT);
                                     let text = encode_unicode_text(FROM_HOST);
-                                    for data in clipboard.respond(Some(&text)) {
+                                    for data in clipboard.respond(Some(&text)).unwrap() {
                                         send(data);
                                     }
                                 }
@@ -15270,7 +15270,7 @@ mod tests {
         data.extend_from_slice(&egfx::wrap_uncompressed(&frame).unwrap());
         let mut script = drdynvc_capabilities_request();
         for pdu in [create, data] {
-            for chunk in justrdp_pdu::svc::encode_chunks(&pdu) {
+            for chunk in justrdp_pdu::svc::encode_chunks(&pdu).unwrap() {
                 script.extend(server_io_frame(1004, &chunk));
             }
         }

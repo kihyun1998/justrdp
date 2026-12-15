@@ -72,6 +72,14 @@ acknowledge frames. It is server→client only, and it is reachable only if
   rides `RDP_SEGMENTED_DATA`. A client→server PDU wrapped in a segment header gets the connection
   reset — measured on the VM, the server reads `0xE0 0x04` as a garbage `cmdId` and ends the
   session, while the raw PDU proceeds to Caps Confirm.
+- **A client's capset is read by its version, not its length** (#714). `decode_client_all` takes
+  10.1 only at sixteen bytes and every other version 2.2.3 lists only at four, refusing the Caps
+  Advertise otherwise, because `encode_caps_confirm` echoes the shape it was handed: read by
+  length, a four-byte 10.1 came back as a 10.1 Caps Confirm with `capsDataLength` 4, which 2.2.3.4
+  forbids. A capset whose version 2.2.3 does not list (`is_specified_capversion`, so the pre-errata
+  `CAPVERSION_106_ERR` too) is skipped and its declared length consumed, as 3.2.5.19 reads: the
+  server closes the channel only when none of the capsets is specified in 2.2.3, and otherwise
+  confirms the highest it supports. The maintainer chose skipping on 2026-12-15.
 - **The capsets live on the processor and outlive its resets.** `reset_channel` and `close` both
   rebuild from `Default`, so each carries `capsets` across explicitly; forgetting one would make a
   3.3.5.19 reset or a reopened channel silently advertise the default ladder.
@@ -355,7 +363,12 @@ acknowledge frames. It is server→client only, and it is reachable only if
   `EgfxConfig`, `EgfxCacheMode`, `EgfxConfigError`, `HONOURED_VERSIONS`, `ladder`, `capset`,
   `EgfxFrameAcknowledgement`, `FrameAcknowledgeError`, `MAX_PENDING_FRAMES`, `PendingFrame`
 - `justrdp-pdu/src/egfx.rs` — `EgfxPdu`, `Rect16`, `Point16`, `decode_all`,
-  `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`
+  `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`, and for a host's
+  test server `EgfxClientPdu`, `decode_client_all`, `encode_caps_confirm`, `MonitorDef`,
+  `encode_reset_graphics`, `encode_create_surface`, `encode_map_surface_to_output`,
+  `encode_start_frame`, `encode_end_frame`, `encode_wire_to_surface_1`,
+  `encode_wire_to_surface_2`, `Avc420Region`,
+  `Avc420BitmapStream`
 - `justrdp-codecs/src/zgfx.rs` — `Zgfx`, `ZgfxError`, `History`, `BitReader`,
   `TOKEN_TABLE` (self-owned since #189, which deleted the bootstrap wrapper module
   that used to sit here)
@@ -374,6 +387,14 @@ oracle is `ironrdp-graphics`, and its shared lineage is itself an invariant belo
 zgfx is the one case here where the references supplied a genuinely independent
 expectation instead: FreeRDP and `ironrdp-graphics` reproduce the `[MS-RDPEGFX]`
 sample byte-identically, so agreeing with it is not agreeing with either of them.
+
+The R3 oracle for the server-direction encoders, `ironrdp-egfx` 0.5.1's `GfxPdu::decode`
+(`pdu/cmd.rs`), checks `pduLength` only against the 8-byte header and never frames the PDU by
+it, so an encoder that writes a wrong `pduLength` still decodes there: an
+`encode_wire_to_surface_2` writing `pduLength` four bytes short stayed green in its R3 test
+(measured 2026-12-15, #712). `pduLength` is pinned by the wire-shape tests and by the
+`what_a_server_sends_round_trips` property in `justrdp-pdu/src/egfx.rs`, where `decode_all` frames
+a stream of PDUs by it.
 
 ## Cross-cutting invariants
 

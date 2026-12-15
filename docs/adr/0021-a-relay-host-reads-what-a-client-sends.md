@@ -102,6 +102,8 @@ publish `ironrdp-connector`.
      Control Capabilities PDU, and the EGFX Capabilities Confirm, Reset Graphics, Create Surface,
      Map Surface to Output, Start Frame, WireToSurface1 (uncompressed, and AVC420 with its
      metablock) and End Frame;
+     **Note (2026-12-15, #712):** the test server also sends a WireToSurface2 (RemoteFX
+     Progressive), found while building #689; #712 added its encoder.
    - read from the client: the Erect Domain, Attach User and Channel Join requests, the Confirm
      Active, the client's Synchronize, Control and Font List, the Shutdown Request, the Refresh Rect,
      the MCS Disconnect Provider Ultimatum, fast-path input, the DRDYNVC Capabilities Response,

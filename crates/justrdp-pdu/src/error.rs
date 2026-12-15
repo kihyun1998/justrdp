@@ -119,3 +119,11 @@ pub(crate) fn u16_length(field: &'static str, len: usize) -> Result<u16, EncodeE
         max: usize::from(u16::MAX),
     })
 }
+
+pub(crate) fn u32_length(field: &'static str, len: usize) -> Result<u32, EncodeError> {
+    u32::try_from(len).map_err(|_| EncodeError::TooLong {
+        field,
+        len,
+        max: u32::MAX as usize,
+    })
+}

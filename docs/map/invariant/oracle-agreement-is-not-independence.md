@@ -168,6 +168,43 @@ Worked example, 0.9 → 0.11 (#576), both changelogs read entry by entry:
   Client Info checks owned assertions where the relaxation hid a field they read
   ([MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md#reference-behaviour)).
 
+Worked example, `ironrdp-pdu` 0.11.0 → 0.11.1 and `ironrdp-graphics` 0.11.0 → 0.11.2 (the lock
+#689 moved; read in #714, both changelogs entry by entry):
+
+- **Row 1: nothing.** No codec is delegated at runtime.
+- **Row 2, and nothing noticed:** the ClearCodec decoder draws a full V-bar cache hit on a slot
+  it never stored as a column of zero pixels, and a short V-bar hit on one as zero pixel rows,
+  instead of failing the update (IronRDP `9265fde83f`). Ours refuses both (`vbarIndex`,
+  `shortVbarIndex`), as #127 decided against FreeRDP's dummy fill. `clearcodec_corpus` feeds
+  both decoders only real streams, none of which hits an unstored slot, so the two sides now
+  differ on an input no differential walks. That commit says Windows servers send such hits
+  "for example after a cache reset", which #127 did not weigh; no capture of ours shows one. `dwt_extrapolate::decode`, which `differential_progressive_stages`
+  compares against, moved to SIMD with bit-identical output, and the suite agrees.
+- **Row 2, moving only a harness:** RemoteFX quantization and the forward DWT low-pass now round
+  as `[MS-RDPRFX]` specifies. `differential_rfx` uses the oracle's `dwt::encode` and
+  `quantization::encode` only to make its input streams, then feeds the same stream to both
+  decoders stage by stage, so the inputs moved and the comparison did not.
+- **Row 3:** the Progressive decoder reading the DWT variant per REGION and accepting a stream with
+  no CONTEXT block, its REGION clipping budget, and `ProgressiveContextPdu::uses_reduce_extrapolate`'s
+  deprecation (no differential drives `ProgressiveDecoder`); `PointerBitmapTarget::Software`
+  premultiplying (`differential_pointer_ironrdp` uses `Accelerated`); the new `alpha::encode`,
+  `nscodec`, `orders`, `rdstls` and `server_notifications` modules and the NSCodec client
+  capability; the Progressive, `LogonInfoVersion*`, `ClientCoreData` and `ShareDataPdu` raw-bytes
+  encoder fixes (no differential encodes those with theirs); the alpha-plane fix to
+  `encode_bitmap_alpha` and `encode_channels_stream_alpha` (`differential_ironrdp_graphics`
+  encodes with `encode_bitmap`, which calls `encode_channels_stream` with no alpha plane); the
+  licensing PDUs' `Debug` output; `ClientLicenseInfo`'s HWID blob (no
+  differential reads it); the VRDP pointer `totalLength` relaxation (the pointer differentials
+  assert only frames ours accepts); Server Redirection version 1, window support level 3, the
+  Auto-Reconnect and Status Info `pduSource` check, the `FastPathInputHeader` short-length error,
+  and `ChannelName` clearing the bytes after its terminator. That one weakens an instrument a
+  little: `ChannelDef::decode` builds the name with `ChannelName::new`, so a non-ASCII byte our
+  encoder left after a channel name's terminator, which made 0.11.0's `as_str` return `None` and
+  `differential_ironrdp`'s Connect-Initial test fail, is now cleared before `as_str` sees it. The
+  name itself is read up to the terminator in both versions.
+- On the new lock the `justrdp-codecs` suite and every differential in `justrdp-pdu`,
+  `justrdp-security` and `justrdp` pass (2026-12-15).
+
 Concretely:
 
 - Adjudicate a divergence against **FreeRDP source and `clearcodec_corpus`**, not

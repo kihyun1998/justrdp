@@ -481,8 +481,9 @@ impl core::error::Error for OutputControlError {}
 
 /// Why [`SessionStateMachine::send_channel`] or
 /// [`SessionStateMachine::set_channel_message_cap`] was refused (the session itself is
-/// unaffected). Only `send_channel` can return [`ChannelSendError::SuspendedQueueFull`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// unaffected). Only `send_channel` can return [`ChannelSendError::SuspendedQueueFull`] and
+/// [`ChannelSendError::Encode`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelSendError {
     /// The channel is not one of [`SessionConfig::static_channels`].
     NotGranted {
@@ -499,6 +500,14 @@ pub enum ChannelSendError {
     SuspendedQueueFull {
         /// The MCS channel ID asked for.
         channel: u16,
+    },
+    /// The message cannot be encoded: one longer than `u32::MAX` bytes is past the 32-bit
+    /// `length` every chunk's `CHANNEL_PDU_HEADER` repeats (`[MS-RDPBCGR]` 2.2.6.1.1).
+    Encode {
+        /// The MCS channel ID asked for.
+        channel: u16,
+        /// Why the encoder refused it.
+        error: EncodeError,
     },
 }
 
@@ -519,6 +528,12 @@ impl core::fmt::Display for ChannelSendError {
                 "virtual channel traffic is suspended and the held messages would exceed 64 MiB \
                  (channel {channel})"
             ),
+            ChannelSendError::Encode { channel, error } => {
+                write!(
+                    f,
+                    "static channel {channel} cannot carry the message: {error}"
+                )
+            }
         }
     }
 }
@@ -2090,8 +2105,10 @@ impl SessionStateMachine {
         for event in events {
             match event {
                 DvcEvent::Send(pdu) => {
+                    let chunks = svc::encode_chunks(&pdu)
+                        .expect("a drdynvc PDU fits one 1,600-byte chunk, far inside u32");
                     outputs.extend(
-                        self.unless_suspended(mcs_channel_id, svc::encode_chunks(&pdu))
+                        self.unless_suspended(mcs_channel_id, chunks)
                             .into_iter()
                             .map(SessionOutput::WriteBytes),
                     );
@@ -2413,8 +2430,11 @@ impl SessionStateMachine {
             ..displaycontrol::Monitor::primary(width, height)
         }]);
         let chunks = dvc::encode_data(channel_id, &layout)
+            .expect("a one-monitor Monitor Layout is 56 bytes, which one Data PDU carries")
             .iter()
-            .flat_map(|pdu| svc::encode_chunks(pdu))
+            .flat_map(|pdu| {
+                svc::encode_chunks(pdu).expect("a Data PDU of a 56-byte layout is far inside u32")
+            })
             .collect::<Vec<_>>();
         Ok(self.unless_suspended(drdynvc_id, chunks))
     }
@@ -2423,6 +2443,8 @@ impl SessionStateMachine {
     /// (`[MS-RDPBCGR]` 3.1.5.2.1), each a complete outbound frame for the socket. While the
     /// server has suspended virtual channel traffic the frames are held instead, returned
     /// empty here, and surface as [`SessionOutput::WriteBytes`] when it resumes.
+    ///
+    /// Refused with [`ChannelSendError::Encode`] for a message longer than `u32::MAX` bytes.
     pub fn send_channel(
         &mut self,
         channel: u16,
@@ -2434,13 +2456,15 @@ impl SessionStateMachine {
         if !self.channels.iter().any(|(id, _)| *id == channel) {
             return Err(ChannelSendError::NotGranted { channel });
         }
-        if self.suspended.is_some() {
+        let held_bytes = if self.suspended.is_some() {
             let held_bytes = self.held_bytes.saturating_add(message.len());
             if held_bytes > crate::svc::CHANNEL_MESSAGE_CAP {
                 return Err(ChannelSendError::SuspendedQueueFull { channel });
             }
-            self.held_bytes = held_bytes;
-        }
+            Some(held_bytes)
+        } else {
+            None
+        };
         let show_protocol = self.config.static_channels.iter().any(|c| {
             c.id == channel && c.options & justrdp_pdu::gcc::CHANNEL_OPTION_SHOW_PROTOCOL != 0
         });
@@ -2448,7 +2472,11 @@ impl SessionStateMachine {
             svc::encode_chunks_show_protocol(message)
         } else {
             svc::encode_chunks(message)
-        };
+        }
+        .map_err(|error| ChannelSendError::Encode { channel, error })?;
+        if let Some(held_bytes) = held_bytes {
+            self.held_bytes = held_bytes;
+        }
         Ok(self.unless_suspended(channel, chunks))
     }
 
@@ -2492,7 +2520,10 @@ impl SessionStateMachine {
         };
         let chunks = pdus
             .iter()
-            .flat_map(|pdu| svc::encode_chunks(pdu))
+            .flat_map(|pdu| {
+                svc::encode_chunks(pdu)
+                    .expect("a drdynvc PDU fits one 1,600-byte chunk, far inside u32")
+            })
             .collect::<Vec<_>>();
         self.unless_suspended(drdynvc_id, chunks)
     }
@@ -3751,6 +3782,7 @@ mod tests {
     /// Frame one complete drdynvc PDU as server→client SVC chunks on the drdynvc channel.
     fn server_dvc_frames(pdu: &[u8]) -> Vec<Vec<u8>> {
         svc::encode_chunks(pdu)
+            .unwrap()
             .iter()
             .map(|chunk| server_channel_frame(DRDYNVC, chunk))
             .collect()
@@ -3785,7 +3817,7 @@ mod tests {
             caps.extend_from_slice(&v.to_le_bytes());
         }
         let mut ready = false;
-        for pdu in dvc::encode_data(7, &caps) {
+        for pdu in dvc::encode_data(7, &caps).unwrap() {
             for frame in server_dvc_frames(&pdu) {
                 for output in sm.process_bytes(&frame).unwrap() {
                     ready |= output == SessionOutput::DisplayControlReady;
@@ -5941,7 +5973,7 @@ mod tests {
         sm.set_channel_message_cap(CLIPRDR, 3000).unwrap();
         let big = vec![7u8; 5000];
         let mut outputs = Vec::new();
-        for chunk in svc::encode_chunks(&big) {
+        for chunk in svc::encode_chunks(&big).unwrap() {
             outputs.extend(
                 sm.process_bytes(&server_channel_frame(CLIPRDR, &chunk))
                     .unwrap(),
@@ -5954,7 +5986,7 @@ mod tests {
                 total_length: 5000
             }]
         );
-        let small = &svc::encode_chunks(b"next")[0];
+        let small = &svc::encode_chunks(b"next").unwrap()[0];
         assert_eq!(
             sm.process_bytes(&server_channel_frame(CLIPRDR, small))
                 .unwrap(),
@@ -5968,7 +6000,7 @@ mod tests {
         let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
         let deliver = |sm: &mut SessionStateMachine| {
             let mut outputs = Vec::new();
-            for chunk in svc::encode_chunks(&big) {
+            for chunk in svc::encode_chunks(&big).unwrap() {
                 outputs.extend(
                     sm.process_bytes(&server_channel_frame(CLIPRDR, &chunk))
                         .unwrap(),
@@ -6006,7 +6038,7 @@ mod tests {
     #[test]
     fn a_granted_channels_message_reaches_the_host_intact() {
         let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
-        let chunk = &svc::encode_chunks(&VM_RDPDR_SERVER_ANNOUNCE)[0];
+        let chunk = &svc::encode_chunks(&VM_RDPDR_SERVER_ANNOUNCE).unwrap()[0];
         let outputs = sm
             .process_bytes(&server_channel_frame(RDPDR, chunk))
             .unwrap();
@@ -6022,14 +6054,14 @@ mod tests {
     fn chunked_messages_reassemble_per_channel() {
         let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
         let big: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let chunks = svc::encode_chunks(&big);
+        let chunks = svc::encode_chunks(&big).unwrap();
         assert!(chunks.len() > 2);
         assert!(
             sm.process_bytes(&server_channel_frame(CLIPRDR, &chunks[0]))
                 .unwrap()
                 .is_empty()
         );
-        let rdpdr = &svc::encode_chunks(&VM_RDPDR_SERVER_ANNOUNCE)[0];
+        let rdpdr = &svc::encode_chunks(&VM_RDPDR_SERVER_ANNOUNCE).unwrap()[0];
         assert_eq!(
             sm.process_bytes(&server_channel_frame(RDPDR, rdpdr))
                 .unwrap(),
@@ -6232,7 +6264,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
         let message: Vec<u8> = (0..3000u32).map(|i| i as u8).collect();
         let frames = sm.send_channel(CLIPRDR, &message).unwrap();
-        let chunks = svc::encode_chunks(&message);
+        let chunks = svc::encode_chunks(&message).unwrap();
         assert_eq!(frames.len(), chunks.len());
         for (frame, chunk) in frames.iter().zip(&chunks) {
             assert_eq!(tpkt::frame_len(frame).unwrap(), frame.len());
@@ -6403,7 +6435,7 @@ mod tests {
         };
         // A server offering version 3 gets version 2 back (#287), SVC-chunked on the drdynvc
         // channel (big-endian MCS channelId).
-        let expected_chunk = &svc::encode_chunks(&dvc::encode_capabilities_response(2))[0];
+        let expected_chunk = &svc::encode_chunks(&dvc::encode_capabilities_response(2)).unwrap()[0];
         assert!(
             frame
                 .windows(expected_chunk.len())
@@ -6426,7 +6458,8 @@ mod tests {
         assert_eq!(frames.len(), 1, "a 56-byte layout fits one SVC chunk");
         let layout =
             displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)]);
-        let expected_chunk = &svc::encode_chunks(&dvc::encode_data(7, &layout)[0])[0];
+        let expected_chunk =
+            &svc::encode_chunks(&dvc::encode_data(7, &layout).unwrap()[0]).unwrap()[0];
         assert!(
             frames[0]
                 .windows(expected_chunk.len())
@@ -6718,6 +6751,7 @@ mod tests {
         malformed.extend_from_slice(&displaycontrol::TYPE_CAPS.to_le_bytes());
         malformed.extend_from_slice(&4u32.to_le_bytes());
         let results: Vec<_> = dvc::encode_data(7, &malformed)
+            .unwrap()
             .iter()
             .flat_map(|pdu| server_dvc_frames(pdu))
             .map(|frame| sm.process_bytes(&frame))
@@ -6879,6 +6913,7 @@ mod tests {
             blob.extend(header(egfx::CMDID_END_FRAME, &frame_id));
         }
         let mut bytes: Vec<u8> = dvc::encode_data(8, &egfx::wrap_uncompressed(&blob).unwrap())
+            .unwrap()
             .iter()
             .flat_map(|data| server_dvc_frames(data))
             .flatten()
@@ -6937,6 +6972,7 @@ mod tests {
         .concat();
         let mut bytes: Vec<u8> =
             dvc::encode_data(8, &egfx::wrap_uncompressed(&fill.repeat(16)).unwrap())
+                .unwrap()
                 .iter()
                 .flat_map(|data| server_dvc_frames(data))
                 .flatten()
@@ -7516,7 +7552,7 @@ mod tests {
             panic!("expected one refusal frame, got {outputs:?}");
         };
         let refusal = dvc::encode_create_response(9, 0x8000_4005);
-        let expected_chunk = &svc::encode_chunks(&refusal)[0];
+        let expected_chunk = &svc::encode_chunks(&refusal).unwrap()[0];
         assert!(
             frame
                 .windows(expected_chunk.len())
@@ -7604,6 +7640,7 @@ mod tests {
     /// The complete outbound frames that carry drdynvc PDU `pdu` on the drdynvc channel.
     fn client_dvc_frames(sm: &mut SessionStateMachine, pdu: &[u8]) -> Vec<SessionOutput> {
         svc::encode_chunks(pdu)
+            .unwrap()
             .iter()
             .map(|chunk| SessionOutput::WriteBytes(sm.wrap_chunk(DRDYNVC, chunk)))
             .collect()
@@ -7620,6 +7657,7 @@ mod tests {
     /// One drdynvc data message for dynamic channel `channel_id`, as server SVC frames.
     fn server_dvc_data(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
         dvc::encode_data(channel_id, message)
+            .unwrap()
             .iter()
             .flat_map(|pdu| server_dvc_frames(pdu))
             .collect()
@@ -7656,7 +7694,7 @@ mod tests {
         );
         let long: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
         assert!(
-            dvc::encode_data(9, &long).len() > 1,
+            dvc::encode_data(9, &long).unwrap().len() > 1,
             "the message is fragmented"
         );
         assert_eq!(
@@ -7696,7 +7734,7 @@ mod tests {
     fn a_host_message_goes_out_on_its_dynamic_channel() {
         let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
         for message in [b"short".to_vec(), vec![0x5A; 4000]] {
-            let pdus = dvc::encode_data(9, &message);
+            let pdus = dvc::encode_data(9, &message).unwrap();
             let expected: Vec<Vec<u8>> = pdus
                 .iter()
                 .flat_map(|pdu| client_dvc_frames(&mut sm, pdu))
@@ -7780,14 +7818,16 @@ mod tests {
             let sent = sm
                 .send_dynamic_channel(new, b"for the new channel")
                 .unwrap();
-            let expected: Vec<Vec<u8>> =
-                client_dvc_frames(&mut sm, &dvc::encode_data(9, b"for the new channel")[0])
-                    .into_iter()
-                    .map(|output| match output {
-                        SessionOutput::WriteBytes(frame) => frame,
-                        other => panic!("{other:?}"),
-                    })
-                    .collect();
+            let expected: Vec<Vec<u8>> = client_dvc_frames(
+                &mut sm,
+                &dvc::encode_data(9, b"for the new channel").unwrap()[0],
+            )
+            .into_iter()
+            .map(|output| match output {
+                SessionOutput::WriteBytes(frame) => frame,
+                other => panic!("{other:?}"),
+            })
+            .collect();
             assert_eq!(sent, expected);
         }
     }
@@ -7825,7 +7865,7 @@ mod tests {
         let resume = server_channel_frame(DRDYNVC, &flag_chunk(crate::svc::CHANNEL_FLAG_RESUME));
         assert_eq!(
             sm.process_bytes(&resume).unwrap(),
-            client_dvc_frames(&mut sm, &dvc::encode_data(9, b"held")[0])
+            client_dvc_frames(&mut sm, &dvc::encode_data(9, b"held").unwrap()[0])
         );
     }
 
@@ -7875,7 +7915,7 @@ mod tests {
     fn a_host_dynamic_channel_message_is_cut_at_its_declared_length() {
         let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
         let long: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
-        let mut pdus = dvc::encode_data(9, &long);
+        let mut pdus = dvc::encode_data(9, &long).unwrap();
         pdus.last_mut()
             .expect("fragmented")
             .extend_from_slice(b"excess");
@@ -7911,8 +7951,8 @@ mod tests {
         wave2.extend_from_slice(&0x0DAC_B8C2u32.to_le_bytes());
         wave2.extend_from_slice(&sample);
         let messages = [formats, wave2];
-        assert!(svc::encode_chunks(&messages[1]).len() > 1);
-        assert!(dvc::encode_data(9, &messages[1]).len() > 1);
+        assert!(svc::encode_chunks(&messages[1]).unwrap().len() > 1);
+        assert!(dvc::encode_data(9, &messages[1]).unwrap().len() > 1);
 
         let mut config = config();
         config.static_channels.push(crate::StaticChannel {
@@ -7933,7 +7973,7 @@ mod tests {
         let mut on_static = Vec::new();
         let mut on_dynamic = Vec::new();
         for message in &messages {
-            for chunk in svc::encode_chunks(message) {
+            for chunk in svc::encode_chunks(message).unwrap() {
                 for output in sm
                     .process_bytes(&server_channel_frame(RDPSND, &chunk))
                     .unwrap()
@@ -8289,7 +8329,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(cfg.clone(), Vec::new())
             .unwrap()
             .with_standard_security(Some(client));
-        let chunk = svc::encode_chunks(b"to the host");
+        let chunk = svc::encode_chunks(b"to the host").unwrap();
         let frame = server_channel_frame(1009, &server.protect_slow_path(0, &chunk[0]));
         let outputs = sm.process_bytes(&frame).unwrap();
         assert!(
@@ -8305,7 +8345,10 @@ mod tests {
         let pdu = server
             .unprotect_slow_path(&client_user_data(&frames[0]))
             .unwrap();
-        assert_eq!(pdu.payload, svc::encode_chunks(b"to the server")[0]);
+        assert_eq!(
+            pdu.payload,
+            svc::encode_chunks(b"to the server").unwrap()[0]
+        );
     }
 
     /// A held chunk takes its keystream when it goes out, so traffic that was not held can pass it.
@@ -8335,6 +8378,6 @@ mod tests {
         let pdu = server
             .unprotect_slow_path(&client_user_data(released))
             .expect("the held chunk decrypts after it");
-        assert_eq!(pdu.payload, svc::encode_chunks(b"held")[0]);
+        assert_eq!(pdu.payload, svc::encode_chunks(b"held").unwrap()[0]);
     }
 }

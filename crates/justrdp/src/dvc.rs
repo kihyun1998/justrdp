@@ -188,7 +188,7 @@ impl core::fmt::Display for DynamicChannelHandle {
 /// Why [`crate::SessionStateMachine::send_dynamic_channel`] or
 /// [`crate::SessionStateMachine::close_dynamic_channel`] was refused (the session itself is
 /// unaffected).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DynamicChannelError {
     /// The host channel this handle names is not open: never opened, closed, or its id given to
     /// another channel since.
@@ -201,6 +201,14 @@ pub enum DynamicChannelError {
     SuspendedQueueFull {
         /// The channel asked for.
         channel: DynamicChannelHandle,
+    },
+    /// The message cannot be encoded: one longer than `u32::MAX` bytes is past the 32-bit
+    /// `Length` of the Data First PDU that would announce it (`[MS-RDPEDYC]` 2.2.3.1).
+    Encode {
+        /// The channel asked for.
+        channel: DynamicChannelHandle,
+        /// Why the encoder refused it.
+        error: justrdp_pdu::EncodeError,
     },
 }
 
@@ -215,6 +223,12 @@ impl core::fmt::Display for DynamicChannelError {
                 "virtual channel traffic is suspended and the held messages would exceed 64 MiB \
                  (dynamic channel {channel})"
             ),
+            DynamicChannelError::Encode { channel, error } => {
+                write!(
+                    f,
+                    "host dynamic channel {channel} cannot carry the message: {error}"
+                )
+            }
         }
     }
 }
@@ -451,7 +465,10 @@ impl Drdynvc {
         self.processors
             .iter_mut()
             .find_map(|processor| processor.acknowledge_frame(frame_id))
-            .map(|(channel_id, message)| dvc::encode_data(channel_id, &message))
+            .map(|(channel_id, message)| {
+                dvc::encode_data(channel_id, &message)
+                    .expect("a Frame Acknowledge is 20 bytes, which one Data PDU carries")
+            })
             .ok_or(FrameAcknowledgeError::NotPending { frame_id })
     }
 
@@ -646,7 +663,8 @@ impl Drdynvc {
         message: &[u8],
     ) -> Result<Vec<Vec<u8>>, DynamicChannelError> {
         self.host_channel(channel)?;
-        Ok(dvc::encode_data(channel.channel_id, message))
+        dvc::encode_data(channel.channel_id, message)
+            .map_err(|error| DynamicChannelError::Encode { channel, error })
     }
 
     /// Drop the open host channel `channel`'s binding and return the Close PDU to send.
@@ -748,7 +766,10 @@ impl Drdynvc {
         for output in outputs {
             match output {
                 ProcessorOutput::Send(message) => {
-                    for pdu in dvc::encode_data(channel_id, &message) {
+                    for pdu in dvc::encode_data(channel_id, &message).expect(
+                        "a processor sends a Frame Acknowledge or a Caps Advertise, whose capset \
+                         count holds it far inside Data First's 32-bit length",
+                    ) {
                         events.push(DvcEvent::Send(pdu));
                     }
                 }
@@ -775,7 +796,7 @@ mod tests {
     use justrdp_pdu::svc;
 
     fn svc_payloads(message: &[u8]) -> Vec<Vec<u8>> {
-        svc::encode_chunks(message)
+        svc::encode_chunks(message).unwrap()
     }
 
     fn caps_request() -> Vec<u8> {
@@ -840,7 +861,7 @@ mod tests {
 
         let layout = display_caps_pdu(1, 3840, 2160);
         let mut events = Vec::new();
-        for pdu in dvc::encode_data(7, &layout) {
+        for pdu in dvc::encode_data(7, &layout).unwrap() {
             events.extend(feed(&mut manager, &pdu));
         }
         assert_eq!(events, vec![DvcEvent::DisplayControlReady]);
@@ -864,7 +885,7 @@ mod tests {
             &dvc::encode_create_response(9, CREATION_STATUS_REFUSED)
         );
         // Data on the refused channel is skipped without error.
-        assert!(feed(&mut manager, &dvc::encode_data(9, &[1, 2, 3])[0]).is_empty());
+        assert!(feed(&mut manager, &dvc::encode_data(9, &[1, 2, 3]).unwrap()[0]).is_empty());
     }
 
     #[test]
@@ -955,7 +976,7 @@ mod tests {
             &mut manager,
             &create_request(7, displaycontrol::CHANNEL_NAME),
         );
-        for pdu in dvc::encode_data(7, &display_caps_pdu(1, 1024, 768)) {
+        for pdu in dvc::encode_data(7, &display_caps_pdu(1, 1024, 768)).unwrap() {
             feed(&mut manager, &pdu);
         }
         assert!(manager.display_control().is_some());
@@ -972,7 +993,7 @@ mod tests {
             vec![DvcEvent::Send(dvc::encode_create_response(8, 0))]
         );
         assert!(manager.display_control().is_none());
-        for pdu in dvc::encode_data(8, &display_caps_pdu(1, 800, 600)) {
+        for pdu in dvc::encode_data(8, &display_caps_pdu(1, 800, 600)).unwrap() {
             feed(&mut manager, &pdu);
         }
         assert_eq!(manager.display_control().unwrap().0, 8);

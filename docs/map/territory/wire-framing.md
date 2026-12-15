@@ -87,6 +87,37 @@ hand-rolled here, but it decides the dependency, not the encoders.
   truncated" (#706). It cuts after the last whole character within 15 units, so a surrogate pair
   is never split into a unit the receiver reads as U+FFFD, and refuses a name holding U+0000
   wherever it is, kept or cut, so a name is refused in both forms alike (#707).
+  The dynamic channels' server-direction encoders refuse the same way (#689):
+  `egfx::encode_reset_graphics` more than the 16 monitors `[MS-RDPEGFX]` 2.2.2.14 allows,
+  `egfx::encode_wire_to_surface_1` and `egfx::encode_wire_to_surface_2` (#712) a PDU past its
+  32-bit `pduLength`, and
+  `egfx::Avc420BitmapStream::encode` a `qp` past its 6 bits or regions past its 32-bit
+  `numRegionRects`, each an `EncodeError::TooLong`; `dvc::encode_create_request` refuses a
+  channel name holding U+0000 with `EncodeError::InvalidField`. The core calls none of them: they
+  write what a server sends. `dvc::encode_data`, which both directions use for Data, refuses a
+  message past `u32::MAX` bytes, which its Data First's 32-bit `Length` cannot announce, with
+  `EncodeError::TooLong` (#713). The core reaches it only through `send_dynamic_channel`, whose
+  host message nothing else bounds, and passes it on as `DynamicChannelError::Encode`; what the
+  core itself sends on a dynamic channel, a 20-byte Frame Acknowledge, a Caps Advertise held by
+  its capset count and a 56-byte one-monitor Monitor Layout, is far inside it. Its test checks
+  the length, not a 4 GiB message; a call site that writes `message.len() as u32` instead of the
+  checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713), and
+  a message past 4 GiB through `encode_data` itself is not run.
+  The static channel and clipboard encoders refuse the same way, each an `EncodeError::TooLong`
+  (#717): `svc::encode_chunks` and `encode_chunks_show_protocol` a message past `u32::MAX`
+  bytes, which the 32-bit `length` every chunk's `CHANNEL_PDU_HEADER` repeats cannot announce.
+  Every clipboard PDU travels as one such message, so `cliprdr::encode_format_list`,
+  `encode_format_data_response` and `encode_file_contents_response` refuse a body past
+  `u32::MAX` − 8 bytes, the PDU's 8-byte header aside, and check that length before they copy
+  the host's data; `encode_file_list` refuses more than 7,255,012 descriptors, the most whose
+  Format Data Response still fits. A bound at `dataLen`'s own `u32::MAX` let 8 bytes through
+  that `send_channel` then refused after the clipboard helper had acted (#717's lens review,
+  probed). The other clipboard encoders write a fixed body of at most 28 bytes and expect
+  success. How the core passes these refusals to the host is in `virtual-channels.md`. What the
+  core chunks itself, a drdynvc PDU that fits one 1,600-byte chunk, is far inside the limit. As
+  with #713 the tests check the lengths, not a 4 GiB message; writing `message.len() as u32` or
+  `len as u32` in place of the checked length fails `clippy -D warnings` on the unused
+  `total` or `data_len` (measured, #717).
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches

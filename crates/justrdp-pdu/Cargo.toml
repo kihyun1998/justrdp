@@ -21,6 +21,14 @@ repository.workspace = true
 # encoder in this crate, the oracle is still the only grader. This entry carried **no comment at
 # all** until #225, which is why it is spelled out.
 ironrdp-pdu = "0.11.0"
+# The R3 role for the dynamic channels, which `ironrdp-pdu` 0.11 has no module for: their decoders
+# read the DRDYNVC, Display Control and EGFX bytes our server-direction encoders write
+# (`differential_ironrdp.rs` `server_dynamic_channels`, #689). **What ends them (ADR-0011):** a
+# committed real-server capture of those channels' server-to-client leg, as for the other R3 tests.
+# None pulls `picky`, and `ironrdp-egfx`'s default features leave `openh264` off.
+ironrdp-dvc = "0.10"
+ironrdp-displaycontrol = "0.10"
+ironrdp-egfx = "0.5"
 # Property-based robustness tests for the peer-controlled PDU parsers (ADR-0008, issue #97):
 # "decode never panics on arbitrary bytes". The differential oracle only checks correctness on
 # hand-written valid streams; proptest stresses the malformed/adversarial input space. Dev-only —

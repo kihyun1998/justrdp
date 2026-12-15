@@ -10,9 +10,13 @@
 //! `RDPGFX_HEADER` chain. The client speaks first on this channel: a Caps Advertise right
 //! after the DVC opens; the server answers with Caps Confirm and then drives the surface
 //! model (create/map/draw/cache ops bracketed by Start/End Frame).
+//!
+//! [`decode_all`] reads what a server sends and [`decode_client_all`] what a client sends. The
+//! `encode_*` functions named for server PDUs write what a host's in-process test server sends
+//! (ADR-0021 Amendment); it wraps them with [`wrap_uncompressed`].
 
 use crate::cursor::ReadCursor;
-use crate::error::{DecodeError, EncodeError, u16_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 
 /// The dynamic channel name the server uses in its drdynvc Create Request.
 pub const CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
@@ -116,6 +120,8 @@ pub const CODECID_CLEARCODEC: u16 = 0x0008;
 pub const CODECID_CAPROGRESSIVE: u16 = 0x0009;
 /// `RDPGFX_CODECID_PLANAR` — RDP6 planar (WireToSurface1).
 pub const CODECID_PLANAR: u16 = 0x000A;
+/// `RDPGFX_CODECID_AVC420` — H.264 in an [`Avc420BitmapStream`] (WireToSurface1).
+pub const CODECID_AVC420: u16 = 0x000B;
 /// `RDPGFX_CODECID_ALPHA` (WireToSurface1).
 pub const CODECID_ALPHA: u16 = 0x000C;
 
@@ -148,6 +154,12 @@ impl Rect16 {
             right: cur.read_u16_le()?,
             bottom: cur.read_u16_le()?,
         })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        for edge in [self.left, self.top, self.right, self.bottom] {
+            out.extend_from_slice(&edge.to_le_bytes());
+        }
     }
 
     /// Width in pixels (0 if degenerate).
@@ -319,18 +331,22 @@ pub enum EgfxPdu<'a> {
 
 /// Decode every PDU in one decompressed EGFX blob (the `RDPGFX_HEADER` chain).
 pub fn decode_all(blob: &[u8]) -> Result<Vec<EgfxPdu<'_>>, DecodeError> {
-    let mut pdus = Vec::new();
-    let mut rest = blob;
-    while !rest.is_empty() {
-        let (pdu, length) = decode_first(rest)?;
-        pdus.push(pdu);
-        rest = &rest[length..];
-    }
-    Ok(pdus)
+    walk(blob, decode_body)
 }
 
 /// Decode the first PDU of a non-empty `RDPGFX_HEADER` chain, and its `pduLength`.
 pub fn decode_first(blob: &[u8]) -> Result<(EgfxPdu<'_>, usize), DecodeError> {
+    let (cmd_id, body, pdu_length) = split_first(blob)?;
+    Ok((decode_body(cmd_id, body)?, pdu_length))
+}
+
+/// Decode every PDU in one EGFX message a client sent (the `RDPGFX_HEADER` chain, unsegmented),
+/// for a host's test server (ADR-0021 Amendment).
+pub fn decode_client_all(message: &[u8]) -> Result<Vec<EgfxClientPdu>, DecodeError> {
+    walk(message, decode_client_body)
+}
+
+fn split_first(blob: &[u8]) -> Result<(u16, &[u8], usize), DecodeError> {
     let mut cur = ReadCursor::new(blob, "RDPGFX_HEADER");
     let cmd_id = cur.read_u16_le()?;
     let _flags = cur.read_u16_le()?;
@@ -341,7 +357,66 @@ pub fn decode_first(blob: &[u8]) -> Result<(EgfxPdu<'_>, usize), DecodeError> {
             reason: "length does not cover the header or exceeds the blob",
         });
     }
-    Ok((decode_body(cmd_id, &blob[8..pdu_length])?, pdu_length))
+    Ok((cmd_id, &blob[8..pdu_length], pdu_length))
+}
+
+fn walk<'a, T>(
+    blob: &'a [u8],
+    decode: fn(u16, &'a [u8]) -> Result<T, DecodeError>,
+) -> Result<Vec<T>, DecodeError> {
+    let mut pdus = Vec::new();
+    let mut rest = blob;
+    while !rest.is_empty() {
+        let (cmd_id, body, length) = split_first(rest)?;
+        pdus.push(decode(cmd_id, body)?);
+        rest = &rest[length..];
+    }
+    Ok(pdus)
+}
+
+/// One client→server EGFX PDU, for a host's test server (ADR-0021 Amendment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgfxClientPdu {
+    /// The client's Caps Advertise (2.2.2.18): its capability sets, in preference order, each
+    /// read as [`CapSet`] says.
+    CapsAdvertise(Vec<CapSet>),
+    /// The client's Frame Acknowledge (2.2.2.13).
+    FrameAcknowledge {
+        /// `queueDepth`: [`QUEUE_DEPTH_UNAVAILABLE`], a byte count, or
+        /// `SUSPEND_FRAME_ACKNOWLEDGEMENT` (`0xFFFFFFFF`).
+        queue_depth: u32,
+        /// The frame acknowledged, from its Start Frame.
+        frame_id: u32,
+        /// `totalFramesDecoded`.
+        total_frames_decoded: u32,
+    },
+    /// A command this decoder does not read (QoE frame acknowledge, cache import offer, …).
+    Unknown {
+        /// The header's `cmdId`.
+        cmd_id: u16,
+    },
+}
+
+fn decode_client_body(cmd_id: u16, body: &[u8]) -> Result<EgfxClientPdu, DecodeError> {
+    let mut cur = ReadCursor::new(body, "RDPGFX client pdu body");
+    Ok(match cmd_id {
+        CMDID_CAPS_ADVERTISE => {
+            let count = usize::from(cur.read_u16_le()?);
+            let mut capsets = Vec::with_capacity(count.min(cur.remaining() / 12));
+            for _ in 0..count {
+                if let Some(capset) = CapSet::decode(&mut cur)? {
+                    capsets.push(capset);
+                }
+            }
+            EgfxClientPdu::CapsAdvertise(capsets)
+        }
+        CMDID_FRAME_ACKNOWLEDGE => EgfxClientPdu::FrameAcknowledge {
+            queue_depth: cur.read_u32_le()?,
+            frame_id: cur.read_u32_le()?,
+            total_frames_decoded: cur.read_u32_le()?,
+        },
+        cmd_id => EgfxClientPdu::Unknown { cmd_id },
+    })
 }
 
 fn decode_body(cmd_id: u16, body: &[u8]) -> Result<EgfxPdu<'_>, DecodeError> {
@@ -500,12 +575,20 @@ fn decode_body(cmd_id: u16, body: &[u8]) -> Result<EgfxPdu<'_>, DecodeError> {
     })
 }
 
-fn header(cmd_id: u16, body_len: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(8 + body_len);
+fn header(cmd_id: u16, pdu_length: u32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(pdu_length as usize);
     out.extend_from_slice(&cmd_id.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
-    out.extend_from_slice(&((8 + body_len) as u32).to_le_bytes());
+    out.extend_from_slice(&pdu_length.to_le_bytes());
     out
+}
+
+fn pdu_length(body_len: usize) -> Result<u32, EncodeError> {
+    u32::try_from(body_len as u64 + 8).map_err(|_| EncodeError::TooLong {
+        field: "RDPGFX_HEADER.pduLength",
+        len: body_len.saturating_add(8),
+        max: u32::MAX as usize,
+    })
 }
 
 /// One capability set in a Caps Advertise, shaped by its **version** rather than by the
@@ -516,6 +599,10 @@ fn header(cmd_id: u16, body_len: usize) -> Vec<u8> {
 /// zero*. A `(version, flags)` pair cannot express that difference, so a caller could hand
 /// 101 a non-zero flag and emit a MUST violation with nothing to stop it. Making the payload
 /// the variant removes the case instead of checking for it.
+///
+/// [`decode_client_all`] reads a capset by its version the same way: 10.1 must carry sixteen
+/// bytes and every other version 2.2.3 lists four, or the Caps Advertise is refused, and a capset
+/// whose version 2.2.3 does not list is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapSet {
     /// A capset whose `capsData` is the four-byte `flags` word (2.2.3.1-.3, .5-.10).
@@ -544,6 +631,39 @@ impl CapSet {
         match self {
             Self::Flags { .. } => 4,
             Self::Version101 => 0x10,
+        }
+    }
+
+    fn write(self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.version().to_le_bytes());
+        out.extend_from_slice(&self.caps_data_length().to_le_bytes());
+        match self {
+            Self::Flags { flags, .. } => out.extend_from_slice(&flags.to_le_bytes()),
+            Self::Version101 => out.extend(core::iter::repeat_n(0u8, 0x10)),
+        }
+    }
+
+    fn decode(cur: &mut ReadCursor<'_>) -> Result<Option<Self>, DecodeError> {
+        let version = cur.read_u32_le()?;
+        let caps_data_length = cur.read_u32_le()? as usize;
+        let caps_data = cur.read_slice(caps_data_length)?;
+        if !is_specified_capversion(version) {
+            return Ok(None);
+        }
+        match (version, caps_data) {
+            (CAPVERSION_101, data) if data.len() == 0x10 => Ok(Some(Self::Version101)),
+            (CAPVERSION_101, _) => Err(DecodeError::InvalidField {
+                field: "RDPGFX_CAPSET.capsDataLength",
+                reason: "version 10.1 carries sixteen reserved bytes (2.2.3.4)",
+            }),
+            (version, &[a, b, c, d]) => Ok(Some(Self::Flags {
+                version,
+                flags: u32::from_le_bytes([a, b, c, d]),
+            })),
+            _ => Err(DecodeError::InvalidField {
+                field: "RDPGFX_CAPSET.capsDataLength",
+                reason: "this version carries the four-byte flags word (2.2.3)",
+            }),
         }
     }
 }
@@ -586,27 +706,251 @@ pub fn encode_caps_advertise(capsets: &[CapSet]) -> Result<Vec<u8>, EncodeError>
         .iter()
         .map(|c| 8 + c.caps_data_length() as usize)
         .sum::<usize>();
-    let mut out = header(CMDID_CAPS_ADVERTISE, body_len);
+    let mut out = header(CMDID_CAPS_ADVERTISE, pdu_length(body_len)?);
     out.extend_from_slice(&count.to_le_bytes());
     for capset in capsets {
-        out.extend_from_slice(&capset.version().to_le_bytes());
-        out.extend_from_slice(&capset.caps_data_length().to_le_bytes());
-        match capset {
-            CapSet::Flags { flags, .. } => out.extend_from_slice(&flags.to_le_bytes()),
-            // 2.2.3.4: sixteen reserved bytes, all zero.
-            CapSet::Version101 => out.extend(core::iter::repeat_n(0u8, 0x10)),
-        }
+        capset.write(&mut out);
     }
     Ok(out)
 }
 
 /// Encode the client's Frame Acknowledge (2.2.2.13).
 pub fn encode_frame_acknowledge(frame_id: u32, total_frames_decoded: u32) -> Vec<u8> {
-    let mut out = header(CMDID_FRAME_ACKNOWLEDGE, 12);
+    let mut out = header(CMDID_FRAME_ACKNOWLEDGE, 8 + 12);
     out.extend_from_slice(&QUEUE_DEPTH_UNAVAILABLE.to_le_bytes());
     out.extend_from_slice(&frame_id.to_le_bytes());
     out.extend_from_slice(&total_frames_decoded.to_le_bytes());
     out
+}
+
+/// Encode the server's Caps Confirm (server→client, 2.2.2.19): the one capability set it chose.
+pub fn encode_caps_confirm(capset: CapSet) -> Vec<u8> {
+    let mut out = header(CMDID_CAPS_CONFIRM, 8 + 8 + capset.caps_data_length());
+    capset.write(&mut out);
+    out
+}
+
+/// One `TS_MONITOR_DEF` (`[MS-RDPBCGR]` 2.2.1.3.6.1) of a Reset Graphics PDU: inclusive edges in
+/// the virtual desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorDef {
+    /// Left edge (inclusive).
+    pub left: i32,
+    /// Top edge (inclusive).
+    pub top: i32,
+    /// Right edge (inclusive).
+    pub right: i32,
+    /// Bottom edge (inclusive).
+    pub bottom: i32,
+    /// `flags`: `TS_MONITOR_PRIMARY` (`0x00000001`) marks the primary monitor.
+    pub flags: u32,
+}
+
+/// The most monitors a Reset Graphics PDU carries (2.2.2.14).
+pub const RESET_GRAPHICS_MAX_MONITORS: usize = 16;
+
+const RESET_GRAPHICS_PDU_LENGTH: u32 = 340;
+
+/// Encode the server's Reset Graphics (server→client, 2.2.2.14), padded to the 340 bytes the spec
+/// fixes. `width` and `height` are written as given.
+///
+/// Refused with [`EncodeError::TooLong`] when `monitors` holds more than
+/// [`RESET_GRAPHICS_MAX_MONITORS`].
+pub fn encode_reset_graphics(
+    width: u32,
+    height: u32,
+    monitors: &[MonitorDef],
+) -> Result<Vec<u8>, EncodeError> {
+    if monitors.len() > RESET_GRAPHICS_MAX_MONITORS {
+        return Err(EncodeError::TooLong {
+            field: "RDPGFX_RESET_GRAPHICS_PDU.monitorCount",
+            len: monitors.len(),
+            max: RESET_GRAPHICS_MAX_MONITORS,
+        });
+    }
+    let mut out = header(CMDID_RESET_GRAPHICS, RESET_GRAPHICS_PDU_LENGTH);
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.extend_from_slice(&(monitors.len() as u32).to_le_bytes());
+    for m in monitors {
+        for v in [m.left, m.top, m.right, m.bottom] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&m.flags.to_le_bytes());
+    }
+    out.resize(RESET_GRAPHICS_PDU_LENGTH as usize, 0);
+    Ok(out)
+}
+
+/// Encode the server's Create Surface (server→client, 2.2.2.9).
+pub fn encode_create_surface(
+    surface_id: u16,
+    width: u16,
+    height: u16,
+    pixel_format: u8,
+) -> Vec<u8> {
+    let mut out = header(CMDID_CREATE_SURFACE, 8 + 7);
+    out.extend_from_slice(&surface_id.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(pixel_format);
+    out
+}
+
+/// Encode the server's Map Surface to Output (server→client, 2.2.2.15).
+pub fn encode_map_surface_to_output(surface_id: u16, origin_x: u32, origin_y: u32) -> Vec<u8> {
+    let mut out = header(CMDID_MAP_SURFACE_TO_OUTPUT, 8 + 12);
+    out.extend_from_slice(&surface_id.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&origin_x.to_le_bytes());
+    out.extend_from_slice(&origin_y.to_le_bytes());
+    out
+}
+
+/// Encode the server's Start Frame (server→client, 2.2.2.11). `timestamp` is the packed
+/// `RDPGFX_START_FRAME_PDU.timestamp` field as it goes on the wire.
+pub fn encode_start_frame(timestamp: u32, frame_id: u32) -> Vec<u8> {
+    let mut out = header(CMDID_START_FRAME, 8 + 8);
+    out.extend_from_slice(&timestamp.to_le_bytes());
+    out.extend_from_slice(&frame_id.to_le_bytes());
+    out
+}
+
+/// Encode the server's End Frame (server→client, 2.2.2.12).
+pub fn encode_end_frame(frame_id: u32) -> Vec<u8> {
+    let mut out = header(CMDID_END_FRAME, 8 + 4);
+    out.extend_from_slice(&frame_id.to_le_bytes());
+    out
+}
+
+/// Encode the server's WireToSurface1 (server→client, 2.2.2.1): `data` in codec `codec_id` for
+/// `dest_rect` of `surface_id`. For [`CODECID_AVC420`], `data` is an
+/// [`Avc420BitmapStream::encode`].
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU is past the `u32` its `pduLength`
+/// carries.
+pub fn encode_wire_to_surface_1(
+    surface_id: u16,
+    codec_id: u16,
+    pixel_format: u8,
+    dest_rect: Rect16,
+    data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = header(CMDID_WIRE_TO_SURFACE_1, pdu_length(17 + data.len())?);
+    out.extend_from_slice(&surface_id.to_le_bytes());
+    out.extend_from_slice(&codec_id.to_le_bytes());
+    out.push(pixel_format);
+    dest_rect.write(&mut out);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// Encode the server's WireToSurface2 (server→client, 2.2.2.2): `data` in codec `codec_id`
+/// ([`CODECID_CAPROGRESSIVE`]) for codec context `codec_context_id` of `surface_id`. `data` may
+/// be empty.
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU is past the `u32` its `pduLength`
+/// carries.
+pub fn encode_wire_to_surface_2(
+    surface_id: u16,
+    codec_id: u16,
+    codec_context_id: u32,
+    pixel_format: u8,
+    data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = header(CMDID_WIRE_TO_SURFACE_2, pdu_length(13 + data.len())?);
+    out.extend_from_slice(&surface_id.to_le_bytes());
+    out.extend_from_slice(&codec_id.to_le_bytes());
+    out.extend_from_slice(&codec_context_id.to_le_bytes());
+    out.push(pixel_format);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
+/// The largest `qp` an `RDPGFX_H264_QUANT_QUALITY` carries: six bits (2.2.4.4.2).
+pub const AVC420_MAX_QUANTIZATION_PARAMETER: u8 = 0x3F;
+
+/// One region of an `RDPGFX_AVC420_METABLOCK` (2.2.4.4.1): a rectangle of the H.264 picture and
+/// its `RDPGFX_H264_QUANT_QUALITY` (2.2.4.4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Avc420Region {
+    /// The region, in the coordinates of the WireToSurface1 destination rectangle.
+    pub rect: Rect16,
+    /// `qp`: the H.264 quantization parameter, at most [`AVC420_MAX_QUANTIZATION_PARAMETER`].
+    pub quantization_parameter: u8,
+    /// `p`: the region is encoded progressively.
+    pub progressive: bool,
+    /// `qualityVal`: the region's quality, 0 to 100.
+    pub quality: u8,
+}
+
+/// An `RFX_AVC420_BITMAP_STREAM` (2.2.4.4): the metablock and the H.264 bitstream it describes.
+/// The bitstream is the host's; this type only frames it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Avc420BitmapStream<'a> {
+    /// `avc420MetaData`: the regions, in wire order.
+    pub regions: Vec<Avc420Region>,
+    /// `avc420EncodedBitstream`.
+    pub bitstream: &'a [u8],
+}
+
+impl<'a> Avc420BitmapStream<'a> {
+    /// Decode a WireToSurface1 `bitmapData` of codec [`CODECID_AVC420`].
+    pub fn decode(data: &'a [u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(data, "RFX_AVC420_BITMAP_STREAM");
+        let count = cur.read_u32_le()? as usize;
+        let mut rects = Vec::with_capacity(count.min(cur.remaining() / 10));
+        for _ in 0..count {
+            rects.push(Rect16::decode(&mut cur)?);
+        }
+        let mut regions = Vec::with_capacity(rects.len());
+        for rect in rects {
+            let qp_val = cur.read_u8()?;
+            regions.push(Avc420Region {
+                rect,
+                quantization_parameter: qp_val & AVC420_MAX_QUANTIZATION_PARAMETER,
+                progressive: qp_val & 0x80 != 0,
+                quality: cur.read_u8()?,
+            });
+        }
+        Ok(Self {
+            regions,
+            bitstream: cur.read_slice(cur.remaining())?,
+        })
+    }
+
+    /// Encode the stream as a WireToSurface1 `bitmapData` of codec [`CODECID_AVC420`].
+    ///
+    /// Refused with [`EncodeError::TooLong`] when a region's `quantization_parameter` is past
+    /// [`AVC420_MAX_QUANTIZATION_PARAMETER`] or the regions are past the `u32` their
+    /// `numRegionRects` carries.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let count = u32_length("RDPGFX_AVC420_METABLOCK.numRegionRects", self.regions.len())?;
+        if let Some(region) = self
+            .regions
+            .iter()
+            .find(|r| r.quantization_parameter > AVC420_MAX_QUANTIZATION_PARAMETER)
+        {
+            return Err(EncodeError::TooLong {
+                field: "RDPGFX_H264_QUANT_QUALITY.qp",
+                len: usize::from(region.quantization_parameter),
+                max: usize::from(AVC420_MAX_QUANTIZATION_PARAMETER),
+            });
+        }
+        let mut out = Vec::with_capacity(4 + self.regions.len() * 10 + self.bitstream.len());
+        out.extend_from_slice(&count.to_le_bytes());
+        for region in &self.regions {
+            region.rect.write(&mut out);
+        }
+        for region in &self.regions {
+            out.push(region.quantization_parameter | if region.progressive { 0x80 } else { 0 });
+            out.push(region.quality);
+        }
+        out.extend_from_slice(self.bitstream);
+        Ok(out)
+    }
 }
 
 /// Wrap an EGFX blob as RDP_SEGMENTED_DATA carrying **uncompressed** RDP8 bulk segments
@@ -674,7 +1018,7 @@ mod tests {
     }
 
     fn pdu(cmd_id: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = header(cmd_id, body.len());
+        let mut out = header(cmd_id, pdu_length(body.len()).unwrap());
         out.extend_from_slice(body);
         out
     }
@@ -1026,5 +1370,494 @@ mod tests {
                 flags: 0,
             }
         );
+    }
+
+    fn arb_capset() -> impl Strategy<Value = CapSet> {
+        prop_oneof![
+            Just(CapSet::Version101),
+            (
+                prop_oneof![
+                    Just(CAPVERSION_8),
+                    Just(CAPVERSION_10),
+                    Just(CAPVERSION_104),
+                    Just(CAPVERSION_101),
+                    any::<u32>()
+                ],
+                any::<u32>(),
+            )
+                .prop_map(|(version, flags)| CapSet::Flags { version, flags }),
+        ]
+    }
+
+    const FOUR_BYTE_VERSIONS: [u32; 9] = [
+        CAPVERSION_8,
+        CAPVERSION_8_1,
+        CAPVERSION_10,
+        CAPVERSION_102,
+        CAPVERSION_103,
+        CAPVERSION_104,
+        CAPVERSION_105,
+        CAPVERSION_106,
+        CAPVERSION_107,
+    ];
+
+    fn arb_client_capset() -> impl Strategy<Value = (CapSet, bool)> {
+        prop_oneof![
+            Just((CapSet::Version101, true)),
+            (
+                proptest::sample::select(FOUR_BYTE_VERSIONS.to_vec()),
+                any::<u32>()
+            )
+                .prop_map(|(version, flags)| (CapSet::Flags { version, flags }, true)),
+            (
+                any::<u32>().prop_filter("unlisted", |&v| !is_specified_capversion(v)),
+                any::<u32>(),
+            )
+                .prop_map(|(version, flags)| (CapSet::Flags { version, flags }, false)),
+        ]
+    }
+
+    fn arb_rect() -> impl Strategy<Value = Rect16> {
+        any::<[u16; 4]>().prop_map(|[left, top, right, bottom]| Rect16 {
+            left,
+            top,
+            right,
+            bottom,
+        })
+    }
+
+    fn arb_region() -> impl Strategy<Value = Avc420Region> {
+        (
+            arb_rect(),
+            0u8..=AVC420_MAX_QUANTIZATION_PARAMETER,
+            any::<bool>(),
+            any::<u8>(),
+        )
+            .prop_map(|(rect, quantization_parameter, progressive, quality)| {
+                Avc420Region {
+                    rect,
+                    quantization_parameter,
+                    progressive,
+                    quality,
+                }
+            })
+    }
+
+    fn framed(cmd_id: u16, length: Option<u32>, body: &[u8]) -> Vec<u8> {
+        let mut out = pdu(cmd_id, body);
+        if let Some(length) = length {
+            out[4..8].copy_from_slice(&length.to_le_bytes());
+        }
+        out
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #[test]
+        fn decode_client_all_never_panics_on_arbitrary_input(
+            cmd_id in prop_oneof![
+                3 => Just(CMDID_CAPS_ADVERTISE), 2 => Just(CMDID_FRAME_ACKNOWLEDGE), 1 => any::<u16>(),
+            ],
+            length in prop_oneof![4 => Just(None), 1 => any::<u32>().prop_map(Some)],
+            count in prop_oneof![4 => 0u16..4, 1 => any::<u16>()],
+            version in prop_oneof![
+                2 => Just(CAPVERSION_10), 1 => Just(CAPVERSION_101), 1 => any::<u32>(),
+            ],
+            caps_data_length in prop_oneof![2 => Just(4u32), 1 => Just(0x10), 1 => any::<u32>()],
+            tail in proptest::collection::vec(any::<u8>(), 0..=96),
+        ) {
+            let mut body = count.to_le_bytes().to_vec();
+            body.extend_from_slice(&version.to_le_bytes());
+            body.extend_from_slice(&caps_data_length.to_le_bytes());
+            body.extend_from_slice(&tail);
+            let blob = framed(cmd_id, length, &body);
+            let _ = decode_client_all(&blob);
+            let _ = decode_client_all(&tail);
+        }
+
+        #[test]
+        fn avc420_decode_never_panics_on_arbitrary_input(
+            count in prop_oneof![4 => 0u32..6, 1 => any::<u32>()],
+            tail in proptest::collection::vec(any::<u8>(), 0..=96),
+        ) {
+            let mut data = count.to_le_bytes().to_vec();
+            data.extend_from_slice(&tail);
+            let _ = Avc420BitmapStream::decode(&data);
+            let _ = Avc420BitmapStream::decode(&tail);
+        }
+
+        #[test]
+        fn what_a_client_sends_round_trips(
+            sent in proptest::collection::vec(arb_client_capset(), 0..=8),
+            frame_id in any::<u32>(),
+            total_frames_decoded in any::<u32>(),
+        ) {
+            let wire: Vec<CapSet> = sent.iter().map(|&(capset, _)| capset).collect();
+            let capsets: Vec<CapSet> =
+                sent.iter().filter(|&&(_, listed)| listed).map(|&(capset, _)| capset).collect();
+            let mut blob = encode_caps_advertise(&wire).unwrap();
+            blob.extend_from_slice(&encode_frame_acknowledge(frame_id, total_frames_decoded));
+            prop_assert_eq!(
+                decode_client_all(&blob).unwrap(),
+                vec![
+                    EgfxClientPdu::CapsAdvertise(capsets),
+                    EgfxClientPdu::FrameAcknowledge {
+                        queue_depth: QUEUE_DEPTH_UNAVAILABLE,
+                        frame_id,
+                        total_frames_decoded,
+                    },
+                ]
+            );
+        }
+
+        #[test]
+        fn what_a_server_sends_round_trips(
+            capset in arb_capset(),
+            size in any::<[u32; 2]>(),
+            surface in any::<[u16; 3]>(),
+            pixel_format in any::<u8>(),
+            origin in any::<[u32; 2]>(),
+            frame in any::<[u32; 2]>(),
+            codec_id in any::<u16>(),
+            dest_rect in arb_rect(),
+            codec_context_id in any::<u32>(),
+            data in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let [surface_id, width, height] = surface;
+            let [timestamp, frame_id] = frame;
+            let mut blob = encode_caps_confirm(capset);
+            blob.extend_from_slice(&encode_reset_graphics(size[0], size[1], &[]).unwrap());
+            blob.extend_from_slice(&encode_create_surface(surface_id, width, height, pixel_format));
+            blob.extend_from_slice(&encode_map_surface_to_output(surface_id, origin[0], origin[1]));
+            blob.extend_from_slice(&encode_start_frame(timestamp, frame_id));
+            blob.extend_from_slice(
+                &encode_wire_to_surface_1(surface_id, codec_id, pixel_format, dest_rect, &data).unwrap(),
+            );
+            blob.extend_from_slice(
+                &encode_wire_to_surface_2(surface_id, codec_id, codec_context_id, pixel_format, &data)
+                    .unwrap(),
+            );
+            blob.extend_from_slice(&encode_end_frame(frame_id));
+            let flags = match capset {
+                CapSet::Flags { flags, .. } => flags,
+                CapSet::Version101 => 0,
+            };
+            prop_assert_eq!(
+                decode_all(&blob).unwrap(),
+                vec![
+                    EgfxPdu::CapsConfirm { version: capset.version(), flags },
+                    EgfxPdu::ResetGraphics { width: size[0], height: size[1] },
+                    EgfxPdu::CreateSurface { surface_id, width, height, pixel_format },
+                    EgfxPdu::MapSurfaceToOutput { surface_id, origin_x: origin[0], origin_y: origin[1] },
+                    EgfxPdu::StartFrame { frame_id },
+                    EgfxPdu::WireToSurface1 { surface_id, codec_id, pixel_format, dest_rect, data: &data },
+                    EgfxPdu::WireToSurface2 { surface_id, codec_id, codec_context_id, pixel_format, data: &data },
+                    EgfxPdu::EndFrame { frame_id },
+                ]
+            );
+        }
+
+        #[test]
+        fn avc420_bitmap_stream_round_trips(
+            regions in proptest::collection::vec(arb_region(), 0..=6),
+            bitstream in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let stream = Avc420BitmapStream { regions, bitstream: &bitstream };
+            let data = stream.encode().unwrap();
+            prop_assert_eq!(Avc420BitmapStream::decode(&data).unwrap(), stream);
+        }
+    }
+
+    #[test]
+    fn caps_confirm_wire_shape() {
+        let confirm = encode_caps_confirm(CapSet::Flags {
+            version: CAPVERSION_104,
+            flags: CAPS_FLAG_AVC_DISABLED,
+        });
+        let mut expected = pdu(CMDID_CAPS_CONFIRM, &CAPVERSION_104.to_le_bytes());
+        expected.extend_from_slice(&4u32.to_le_bytes());
+        expected.extend_from_slice(&CAPS_FLAG_AVC_DISABLED.to_le_bytes());
+        expected[4..8].copy_from_slice(&20u32.to_le_bytes());
+        assert_eq!(confirm, expected);
+        let confirm_101 = encode_caps_confirm(CapSet::Version101);
+        assert_eq!(confirm_101.len(), 8 + 8 + 0x10);
+        assert_eq!(&confirm_101[4..8], &32u32.to_le_bytes());
+        assert!(confirm_101[16..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn reset_graphics_is_340_bytes_with_its_monitors_and_refuses_a_17th() {
+        let monitor = MonitorDef {
+            left: -1,
+            top: 2,
+            right: 1279,
+            bottom: 1023,
+            flags: 1,
+        };
+        let reset = encode_reset_graphics(1280, 1024, &[monitor; 16]).unwrap();
+        assert_eq!(reset.len(), 340);
+        assert_eq!(&reset[4..8], &340u32.to_le_bytes(), "pduLength");
+        assert_eq!(&reset[16..20], &16u32.to_le_bytes(), "monitorCount");
+        assert_eq!(&reset[20..24], &(-1i32).to_le_bytes(), "left");
+        assert_eq!(&reset[32..36], &1023i32.to_le_bytes(), "bottom");
+        assert_eq!(&reset[36..40], &1u32.to_le_bytes(), "flags");
+        assert_eq!(&reset[320..340], &reset[20..40], "the sixteenth monitor");
+        let empty = encode_reset_graphics(1, 2, &[]).unwrap();
+        assert_eq!(empty.len(), 340);
+        assert!(empty[20..].iter().all(|b| *b == 0), "padding is zero");
+        assert_eq!(
+            encode_reset_graphics(1280, 1024, &[monitor; 17]),
+            Err(EncodeError::TooLong {
+                field: "RDPGFX_RESET_GRAPHICS_PDU.monitorCount",
+                len: 17,
+                max: 16,
+            })
+        );
+    }
+
+    #[test]
+    fn surface_and_frame_pdus_wire_shape() {
+        assert_eq!(
+            encode_create_surface(0x0102, 0x0304, 0x0506, PIXEL_FORMAT_ARGB_8888),
+            pdu(CMDID_CREATE_SURFACE, &[2, 1, 4, 3, 6, 5, 0x21])
+        );
+        assert_eq!(
+            encode_map_surface_to_output(0x0102, 0x0304_0506, 7),
+            pdu(
+                CMDID_MAP_SURFACE_TO_OUTPUT,
+                &[2, 1, 0, 0, 6, 5, 4, 3, 7, 0, 0, 0]
+            )
+        );
+        assert_eq!(
+            encode_start_frame(0x0102_0304, 9),
+            pdu(CMDID_START_FRAME, &[4, 3, 2, 1, 9, 0, 0, 0])
+        );
+        assert_eq!(encode_end_frame(9), pdu(CMDID_END_FRAME, &[9, 0, 0, 0]));
+        let rect = Rect16 {
+            left: 1,
+            top: 2,
+            right: 3,
+            bottom: 4,
+        };
+        assert_eq!(
+            encode_wire_to_surface_1(
+                5,
+                CODECID_AVC420,
+                PIXEL_FORMAT_XRGB_8888,
+                rect,
+                &[0xAA, 0xBB]
+            )
+            .unwrap(),
+            pdu(
+                CMDID_WIRE_TO_SURFACE_1,
+                &[
+                    5, 0, 0x0B, 0, 0x20, 1, 0, 2, 0, 3, 0, 4, 0, 2, 0, 0, 0, 0xAA, 0xBB
+                ]
+            )
+        );
+    }
+
+    #[test]
+    fn wire_to_surface_2_wire_shape() {
+        assert_eq!(
+            encode_wire_to_surface_2(
+                5,
+                CODECID_CAPROGRESSIVE,
+                0x0102_0304,
+                PIXEL_FORMAT_XRGB_8888,
+                &[0xAA, 0xBB]
+            )
+            .unwrap(),
+            pdu(
+                CMDID_WIRE_TO_SURFACE_2,
+                &[5, 0, 9, 0, 4, 3, 2, 1, 0x20, 2, 0, 0, 0, 0xAA, 0xBB]
+            )
+        );
+        assert_eq!(
+            encode_wire_to_surface_2(5, CODECID_CAPROGRESSIVE, 1, PIXEL_FORMAT_XRGB_8888, &[])
+                .unwrap(),
+            pdu(
+                CMDID_WIRE_TO_SURFACE_2,
+                &[5, 0, 9, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0]
+            )
+        );
+    }
+
+    #[test]
+    fn a_pdu_past_the_u32_pdu_length_is_refused() {
+        assert_eq!(pdu_length(u32::MAX as usize - 8), Ok(u32::MAX));
+        assert!(matches!(
+            pdu_length(u32::MAX as usize - 7),
+            Err(EncodeError::TooLong {
+                field: "RDPGFX_HEADER.pduLength",
+                max,
+                ..
+            }) if max == u32::MAX as usize
+        ));
+    }
+
+    #[test]
+    fn avc420_metablock_wire_shape_and_qp_refusal() {
+        let region = |quantization_parameter, progressive| Avc420Region {
+            rect: Rect16 {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 32,
+            },
+            quantization_parameter,
+            progressive,
+            quality: 100,
+        };
+        let stream = Avc420BitmapStream {
+            regions: vec![region(22, false), region(63, true)],
+            bitstream: &[0, 0, 0, 1, 0x67],
+        };
+        assert_eq!(
+            stream.encode().unwrap(),
+            [
+                &[2, 0, 0, 0][..],
+                &[0, 0, 0, 0, 64, 0, 32, 0],
+                &[0, 0, 0, 0, 64, 0, 32, 0],
+                &[22, 100, 63 | 0x80, 100],
+                &[0, 0, 0, 1, 0x67],
+            ]
+            .concat()
+        );
+        assert_eq!(
+            Avc420BitmapStream {
+                regions: vec![region(22, false), region(64, false)],
+                bitstream: &[],
+            }
+            .encode(),
+            Err(EncodeError::TooLong {
+                field: "RDPGFX_H264_QUANT_QUALITY.qp",
+                len: 64,
+                max: 63,
+            })
+        );
+        // The reserved bit 6 of qpVal is not part of qp.
+        let decoded =
+            Avc420BitmapStream::decode(&[1, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 0x40 | 5, 7]).unwrap();
+        assert_eq!(decoded.regions[0].quantization_parameter, 5);
+        assert!(!decoded.regions[0].progressive);
+        assert!(Avc420BitmapStream::decode(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 5, 7]).is_err());
+    }
+
+    #[test]
+    fn u32_counts_past_u32_are_refused() {
+        assert_eq!(
+            crate::error::u32_length("f", u32::MAX as usize),
+            Ok(u32::MAX)
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            crate::error::u32_length("f", u32::MAX as usize + 1),
+            Err(EncodeError::TooLong {
+                field: "f",
+                len: u32::MAX as usize + 1,
+                max: u32::MAX as usize,
+            })
+        );
+    }
+
+    fn advertise(capsets: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut body = (capsets.len() as u16).to_le_bytes().to_vec();
+        for (version, data) in capsets {
+            body.extend_from_slice(&version.to_le_bytes());
+            body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            body.extend_from_slice(data);
+        }
+        pdu(CMDID_CAPS_ADVERTISE, &body)
+    }
+
+    #[test]
+    fn version_10_1_takes_sixteen_bytes_and_nothing_else() {
+        assert_eq!(
+            decode_client_all(&advertise(&[(CAPVERSION_101, &[0; 16])])).unwrap(),
+            vec![EgfxClientPdu::CapsAdvertise(vec![CapSet::Version101])]
+        );
+        for len in [0, 3, 4, 5, 15, 17] {
+            assert_eq!(
+                decode_client_all(&advertise(&[(CAPVERSION_101, &vec![0; len])])),
+                Err(DecodeError::InvalidField {
+                    field: "RDPGFX_CAPSET.capsDataLength",
+                    reason: "version 10.1 carries sixteen reserved bytes (2.2.3.4)",
+                }),
+                "10.1 with {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_listed_version_takes_the_four_byte_flags_word_and_nothing_else() {
+        for version in FOUR_BYTE_VERSIONS {
+            assert_eq!(
+                decode_client_all(&advertise(&[(version, &[1, 2, 3, 4])])).unwrap(),
+                vec![EgfxClientPdu::CapsAdvertise(vec![CapSet::Flags {
+                    version,
+                    flags: 0x0403_0201,
+                }])]
+            );
+            for len in [0, 3, 5, 16] {
+                assert_eq!(
+                    decode_client_all(&advertise(&[(version, &vec![0; len])])),
+                    Err(DecodeError::InvalidField {
+                        field: "RDPGFX_CAPSET.capsDataLength",
+                        reason: "this version carries the four-byte flags word (2.2.3)",
+                    }),
+                    "{version:#010x} with {len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_capset_of_a_version_2_2_3_does_not_list_is_skipped() {
+        let mut message = advertise(&[
+            (CAPVERSION_8, &[0; 4]),
+            (CAPVERSION_106_ERR, &[0; 4]),
+            (0xDEAD_BEEF, &[0xFF; 16]),
+            (0x000A_0800, &[]),
+            (CAPVERSION_104, &[0x20, 0, 0, 0]),
+        ]);
+        message.extend_from_slice(&encode_frame_acknowledge(7, 9));
+        assert_eq!(
+            decode_client_all(&message).unwrap(),
+            vec![
+                EgfxClientPdu::CapsAdvertise(vec![
+                    CapSet::Flags {
+                        version: CAPVERSION_8,
+                        flags: 0,
+                    },
+                    CapSet::Flags {
+                        version: CAPVERSION_104,
+                        flags: 0x20,
+                    },
+                ]),
+                EgfxClientPdu::FrameAcknowledge {
+                    queue_depth: QUEUE_DEPTH_UNAVAILABLE,
+                    frame_id: 7,
+                    total_frames_decoded: 9,
+                },
+            ]
+        );
+        let mut overrun = 1u16.to_le_bytes().to_vec();
+        overrun.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        overrun.extend_from_slice(&5u32.to_le_bytes());
+        overrun.extend_from_slice(&[0; 4]);
+        assert!(
+            decode_client_all(&pdu(CMDID_CAPS_ADVERTISE, &overrun)).is_err(),
+            "a skipped capset still has to fit the message"
+        );
+    }
+
+    #[test]
+    fn client_commands_this_decoder_does_not_read_are_unknown_and_short_bodies_are_refused() {
+        assert_eq!(
+            decode_client_all(&pdu(0x0016, &[0; 12])).unwrap(),
+            vec![EgfxClientPdu::Unknown { cmd_id: 0x0016 }]
+        );
+        assert!(decode_client_all(&pdu(CMDID_FRAME_ACKNOWLEDGE, &[0; 11])).is_err());
     }
 }
