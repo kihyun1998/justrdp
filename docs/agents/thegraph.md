@@ -56,3 +56,12 @@ suspect codec and alternating: `<exe> --bench <codec> --measurement-time 8 --nop
 spread within each side and by the minimum, since interference only adds time: clearcodec read
 1.77–1.81 ms on master against 2.62–2.72 ms on the branch, each side within 4 %, which no single
 three-step run had shown.
+
+## Local fuzz lane
+
+`check-it`'s fuzz lane runs locally as a smoke: each fuzz target the change reaches, 30 s, in a WSL
+copy (libFuzzer does not start on the Windows host). The depth is `fuzz.yml`'s weekly run, 300 s
+per target over the whole roster; a local run does not repeat it. 30 s is enough for a missing
+bound: #689's worker removed `Avc420BitmapStream::decode`'s reservation bound and the `egfx`
+target stopped in seconds with an out-of-memory. Decided 2026-12-15, after #689's run spent
+10–25 min per issue on 300 s local runs.
