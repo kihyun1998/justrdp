@@ -1,7 +1,8 @@
 //! Connection finalization PDUs (MS-RDPBCGR 2.2.1.14–2.2.1.22): Synchronize, Control, Font
 //! List / Font Map — the `activation` stage. The client pipelines Synchronize →
 //! Control(Cooperate) → Control(Request Control) → Font List in one batch; the server's Font
-//! Map is the session-active gate. These are Share **Data** PDU bodies — frame them with
+//! Map is the session-active gate. A host's test server encodes the server's side and decodes the
+//! client's Font List with the same types. These are Share **Data** PDU bodies — frame them with
 //! [`crate::share::encode_share_data`].
 
 use crate::capability::BITMAP_CACHE_REV2_MAX_CELLS;
@@ -127,12 +128,49 @@ const FONTLIST_LAST: u16 = 0x0002;
 /// MS-RDPBCGR mandates for the (only) single-PDU form: no actual font entries, FIRST|LAST,
 /// entry size 0x0032.
 pub fn encode_font_list() -> Vec<u8> {
+    write_font_pdu(FONTLIST_FIRST | FONTLIST_LAST, FONT_LIST_ENTRY_SIZE)
+}
+
+/// `entrySize` of the Font List ([MS-RDPBCGR] 2.2.1.18.1: SHOULD be 0x0032).
+const FONT_LIST_ENTRY_SIZE: u16 = 0x0032;
+/// `entrySize` of the Font Map ([MS-RDPBCGR] 2.2.1.22.1: SHOULD be 0x0004).
+const FONT_MAP_ENTRY_SIZE: u16 = 0x0004;
+
+const NO_FONTS: u16 = 0;
+
+fn write_font_pdu(flags: u16, entry_size: u16) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
-    out.extend_from_slice(&0u16.to_le_bytes()); // numberFonts (SHOULD 0)
-    out.extend_from_slice(&0u16.to_le_bytes()); // totalNumFonts (SHOULD 0)
-    out.extend_from_slice(&(FONTLIST_FIRST | FONTLIST_LAST).to_le_bytes());
-    out.extend_from_slice(&0x0032u16.to_le_bytes()); // entrySize (SHOULD 0x0032)
+    out.extend_from_slice(&NO_FONTS.to_le_bytes());
+    out.extend_from_slice(&NO_FONTS.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&entry_size.to_le_bytes());
     out
+}
+
+fn read_font_pdu_flags(cur: &mut ReadCursor<'_>) -> Result<u16, DecodeError> {
+    let _number = cur.read_u16_le()?;
+    let _total_number = cur.read_u16_le()?;
+    let flags = cur.read_u16_le()?;
+    let _entry_size = cur.read_u16_le()?;
+    Ok(flags)
+}
+
+/// A Font List PDU (TS_FONT_LIST_PDU), as a host's test server reads it from its client;
+/// [`encode_font_list`] writes it. Only `listFlags` is kept, as [`FontMap`] keeps only
+/// `mapFlags`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FontList {
+    /// `listFlags` — FIRST|LAST (0x0003) in practice.
+    pub list_flags: u16,
+}
+
+impl FontList {
+    /// Decode the Share Data body: 8 bytes, all but `listFlags` ignored.
+    pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            list_flags: read_font_pdu_flags(cur)?,
+        })
+    }
 }
 
 /// `bBitMask`: the first Persistent Key List PDU of a sequence.
@@ -232,11 +270,15 @@ pub struct FontMap {
 impl FontMap {
     /// Decode the Share Data body. Windows sends 8 bytes; all but `mapFlags` are ignored.
     pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
-        cur.read_u16_le()?; // numberEntries (ignored)
-        cur.read_u16_le()?; // totalNumEntries (ignored)
-        let map_flags = cur.read_u16_le()?;
-        cur.read_u16_le()?; // entrySize (ignored)
-        Ok(Self { map_flags })
+        Ok(Self {
+            map_flags: read_font_pdu_flags(cur)?,
+        })
+    }
+
+    /// Encode the Share Data body, as a host's test server sends it: no entries, `mapFlags`, and
+    /// `entrySize` 0x0004, the values Windows and FreeRDP's server write.
+    pub fn encode(&self) -> Vec<u8> {
+        write_font_pdu(self.map_flags, FONT_MAP_ENTRY_SIZE)
     }
 }
 
@@ -462,6 +504,30 @@ mod tests {
             let mut cur = ReadCursor::new(&body, "proptest font map");
             let _ = FontMap::decode(&mut cur);
         }
+
+        #[test]
+        fn font_list_decode_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let mut cur = ReadCursor::new(&body, "proptest font list");
+            let _ = FontList::decode(&mut cur);
+        }
+
+        #[test]
+        fn the_server_finalization_pdus_round_trip(
+            target_user in any::<u16>(),
+            action in any::<u16>(),
+            grant_id in any::<u16>(),
+            control_id in any::<u32>(),
+            map_flags in any::<u16>(),
+        ) {
+            let sync = Synchronize { target_user };
+            prop_assert_eq!(Synchronize::decode(&mut ReadCursor::new(&sync.encode(), "s")), Ok(sync));
+            let control = Control { action, grant_id, control_id };
+            prop_assert_eq!(Control::decode(&mut ReadCursor::new(&control.encode(), "c")), Ok(control));
+            let map = FontMap { map_flags };
+            prop_assert_eq!(FontMap::decode(&mut ReadCursor::new(&map.encode(), "m")), Ok(map));
+        }
     }
 
     #[test]
@@ -531,6 +597,26 @@ mod tests {
             encode_font_list(),
             [0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x32, 0x00]
         );
+    }
+
+    #[test]
+    fn font_map_encodes_what_a_server_sends_and_font_list_decodes_what_a_client_sends() {
+        let map = FontMap {
+            map_flags: FONTLIST_FIRST | FONTLIST_LAST,
+        };
+        assert_eq!(
+            map.encode(),
+            [0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x04, 0x00]
+        );
+        let list = encode_font_list();
+        assert_eq!(
+            FontList::decode(&mut ReadCursor::new(&list, "font list")),
+            Ok(FontList { list_flags: 0x0003 })
+        );
+        assert!(matches!(
+            FontList::decode(&mut ReadCursor::new(&list[..7], "font list")),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
     }
 
     #[test]

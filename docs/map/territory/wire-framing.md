@@ -87,6 +87,14 @@ hand-rolled here, but it decides the dependency, not the encoders.
   truncated" (#706). It cuts after the last whole character within 15 units, so a surrogate pair
   is never split into a unit the receiver reads as U+FFFD, and refuses a name holding U+0000
   wherever it is, kept or cut, so a name is refused in both forms alike (#707).
+  The connection-setup encoders a host's test server writes refuse the same way (#687):
+  `gcc::ServerNetworkData::encode_into` more channel IDs than its 16-bit `channelCount`,
+  `ServerSecurityData::encode_into` a server random or certificate past its 32-bit length,
+  `ConferenceCreateResponse::encode` blocks whose `connectPDU` is past 0x7FFF bytes, and
+  `capability::DemandActive::encode` a `lengthSourceDescriptor` or `lengthCombinedCapabilities`
+  past 65535, through the writer `encode_confirm_active` shares, and more capability sets than the
+  `MAX_CAPABILITY_SETS` its decoder reads, each an `EncodeError::TooLong`. The values they refuse that fit their fields are in
+  [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
   The dynamic channels' server-direction encoders refuse the same way (#689):
   `egfx::encode_reset_graphics` more than the 16 monitors `[MS-RDPEGFX]` 2.2.2.14 allows,
   `egfx::encode_wire_to_surface_1` and `egfx::encode_wire_to_surface_2` (#712) a PDU past its

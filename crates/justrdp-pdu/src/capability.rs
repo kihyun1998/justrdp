@@ -989,6 +989,12 @@ impl CapabilitySet {
     }
 }
 
+/// The most capability sets [`DemandActive::decode`] and [`ConfirmActive::decode`] read, and
+/// [`DemandActive::encode`] writes.
+pub const MAX_CAPABILITY_SETS: usize = 64;
+
+const UNUSED_SESSION_ID: u32 = 0;
+
 /// A decoded Demand Active body (TS_DEMAND_ACTIVE_PDU after the share control header; the
 /// `shareID` lives in [`crate::share::ShareControlHeader`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1000,24 +1006,10 @@ pub struct DemandActive {
 }
 
 impl DemandActive {
-    /// Decode the body. The trailing `sessionId` is consumed when present (it is ignored by
-    /// clients per MS-RDPBCGR).
+    /// Decode the body, refusing more than [`MAX_CAPABILITY_SETS`] capability sets. The trailing
+    /// `sessionId` is consumed when present (it is ignored by clients per MS-RDPBCGR).
     pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
-        let source_len = cur.read_u16_le()? as usize;
-        cur.read_u16_le()?; // lengthCombinedCapabilities (recomputed from the count below)
-        let source_descriptor = cur.read_slice(source_len)?.to_vec();
-        let count = cur.read_u16_le()? as usize;
-        cur.read_u16_le()?; // pad2octets
-        if count > 64 {
-            return Err(DecodeError::InvalidField {
-                field: "numberCapabilities",
-                reason: "implausible capability set count (cap 64)",
-            });
-        }
-        let mut capability_sets = Vec::with_capacity(count);
-        for _ in 0..count {
-            capability_sets.push(CapabilitySet::decode(cur)?);
-        }
+        let (source_descriptor, capability_sets) = read_capabilities(cur)?;
         if cur.remaining() >= 4 {
             cur.read_u32_le()?; // sessionId (ignored)
         }
@@ -1025,6 +1017,36 @@ impl DemandActive {
             source_descriptor,
             capability_sets,
         })
+    }
+
+    /// Encode the body, as a host's test server sends it (ADR-0021's 2026-12-09 amendment), with
+    /// `sessionId` 0: [MS-RDPBCGR] 2.2.1.13.1.1 has the client ignore it.
+    ///
+    /// Refused with [`EncodeError::TooLong`] when `capability_sets` holds more than
+    /// [`MAX_CAPABILITY_SETS`], the most [`DemandActive::decode`] reads, when `source_descriptor`
+    /// or the sets' combined length is past the 65535 its 16-bit field carries, or when
+    /// [`CapabilitySet::encode`] refuses a set.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        if self.capability_sets.len() > MAX_CAPABILITY_SETS {
+            return Err(EncodeError::TooLong {
+                field: "TS_DEMAND_ACTIVE_PDU.numberCapabilities",
+                len: self.capability_sets.len(),
+                max: MAX_CAPABILITY_SETS,
+            });
+        }
+        let mut out = Vec::new();
+        write_capabilities(
+            &mut out,
+            [
+                "TS_DEMAND_ACTIVE_PDU.lengthSourceDescriptor",
+                "TS_DEMAND_ACTIVE_PDU.numberCapabilities",
+                "TS_DEMAND_ACTIVE_PDU.lengthCombinedCapabilities",
+            ],
+            &self.source_descriptor,
+            &self.capability_sets,
+        )?;
+        out.extend_from_slice(&UNUSED_SESSION_ID.to_le_bytes());
+        Ok(out)
     }
 
     /// Find the server's Bitmap set — the carrier of the negotiated desktop size.
@@ -1048,30 +1070,92 @@ pub fn encode_confirm_active(
     source_descriptor: &[u8],
     capability_sets: &[CapabilitySet],
 ) -> Result<Vec<u8>, EncodeError> {
-    let length_source_descriptor = u16_length(
-        "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
-        source_descriptor.len(),
+    let mut out = Vec::with_capacity(CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len());
+    out.extend_from_slice(&originator_id.to_le_bytes());
+    write_capabilities(
+        &mut out,
+        [
+            "TS_CONFIRM_ACTIVE_PDU.lengthSourceDescriptor",
+            "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
+            "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+        ],
+        source_descriptor,
+        capability_sets,
     )?;
-    let number_capabilities = u16_length(
-        "TS_CONFIRM_ACTIVE_PDU.numberCapabilities",
-        capability_sets.len(),
-    )?;
+    Ok(out)
+}
+
+/// A decoded Confirm Active body (TS_CONFIRM_ACTIVE_PDU after the share control header), as a
+/// host's test server reads it from its client; [`encode_confirm_active`] writes it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmActive {
+    /// `originatorId`: the server's `PDUSource`, echoed.
+    pub originator_id: u16,
+    /// `sourceDescriptor` bytes.
+    pub source_descriptor: Vec<u8>,
+    /// The client's capability sets.
+    pub capability_sets: Vec<CapabilitySet>,
+}
+
+impl ConfirmActive {
+    /// Decode the body, refusing more than [`MAX_CAPABILITY_SETS`] capability sets as
+    /// [`DemandActive::decode`] does.
+    pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        let originator_id = cur.read_u16_le()?;
+        let (source_descriptor, capability_sets) = read_capabilities(cur)?;
+        Ok(Self {
+            originator_id,
+            source_descriptor,
+            capability_sets,
+        })
+    }
+}
+
+fn write_capabilities(
+    out: &mut Vec<u8>,
+    [source_field, count_field, combined_field]: [&'static str; 3],
+    source_descriptor: &[u8],
+    capability_sets: &[CapabilitySet],
+) -> Result<(), EncodeError> {
+    let length_source_descriptor = u16_length(source_field, source_descriptor.len())?;
+    let number_capabilities = u16_length(count_field, capability_sets.len())?;
     let caps_len = sets_len(capability_sets)?;
     let length_combined_capabilities = u16_length(
-        "TS_CONFIRM_ACTIVE_PDU.lengthCombinedCapabilities",
+        combined_field,
         NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps_len,
     )?;
-    let mut out = Vec::with_capacity(CONFIRM_ACTIVE_FIXED_LEN + source_descriptor.len() + caps_len);
-    out.extend_from_slice(&originator_id.to_le_bytes());
+    let mut sets = Vec::with_capacity(caps_len);
+    for set in capability_sets {
+        set.encode(&mut sets)?;
+    }
     out.extend_from_slice(&length_source_descriptor.to_le_bytes());
     out.extend_from_slice(&length_combined_capabilities.to_le_bytes());
     out.extend_from_slice(source_descriptor);
     out.extend_from_slice(&number_capabilities.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2octets
-    for set in capability_sets {
-        set.encode(&mut out)?;
+    out.extend_from_slice(&sets);
+    Ok(())
+}
+
+fn read_capabilities(
+    cur: &mut ReadCursor<'_>,
+) -> Result<(Vec<u8>, Vec<CapabilitySet>), DecodeError> {
+    let source_len = cur.read_u16_le()? as usize;
+    let _combined_length = cur.read_u16_le()?;
+    let source_descriptor = cur.read_slice(source_len)?.to_vec();
+    let count = cur.read_u16_le()? as usize;
+    let _pad = cur.read_u16_le()?;
+    if count > MAX_CAPABILITY_SETS {
+        return Err(DecodeError::InvalidField {
+            field: "numberCapabilities",
+            reason: "implausible capability set count (cap 64)",
+        });
     }
-    Ok(out)
+    let mut capability_sets = Vec::with_capacity(count);
+    for _ in 0..count {
+        capability_sets.push(CapabilitySet::decode(cur)?);
+    }
+    Ok((source_descriptor, capability_sets))
 }
 
 /// The length of the Confirm Active body [`encode_confirm_active`] writes for
@@ -1229,6 +1313,133 @@ mod tests {
             let mut cur = ReadCursor::new(&data, "proptest demand-active");
             let _ = DemandActive::decode(&mut cur);
         }
+
+        #[test]
+        fn confirm_active_decode_never_panics_on_arbitrary_input(
+            data in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let mut cur = ReadCursor::new(&data, "proptest confirm-active");
+            let _ = ConfirmActive::decode(&mut cur);
+        }
+
+        #[test]
+        fn demand_active_round_trips(
+            source_descriptor in proptest::collection::vec(any::<u8>(), 0..=16),
+            capability_sets in arb_capability_sets(),
+        ) {
+            let demand = DemandActive { source_descriptor, capability_sets };
+            let body = demand.encode().unwrap();
+            let mut cur = ReadCursor::new(&body, "demand active");
+            prop_assert_eq!(DemandActive::decode(&mut cur), Ok(demand));
+            prop_assert_eq!(cur.remaining(), 0);
+        }
+
+        #[test]
+        fn confirm_active_round_trips(
+            originator_id in any::<u16>(),
+            source_descriptor in proptest::collection::vec(any::<u8>(), 0..=16),
+            capability_sets in arb_capability_sets(),
+        ) {
+            let body =
+                encode_confirm_active(originator_id, &source_descriptor, &capability_sets).unwrap();
+            let mut cur = ReadCursor::new(&body, "confirm active");
+            prop_assert_eq!(
+                ConfirmActive::decode(&mut cur),
+                Ok(ConfirmActive { originator_id, source_descriptor, capability_sets })
+            );
+            prop_assert_eq!(cur.remaining(), 0);
+        }
+    }
+
+    fn arb_capability_sets() -> impl Strategy<Value = Vec<CapabilitySet>> {
+        let typed = default_client_capabilities(&sample_core());
+        let keep = proptest::collection::vec(any::<bool>(), typed.len());
+        let unknown = proptest::collection::vec(
+            (
+                0x001Eu16..=u16::MAX,
+                proptest::collection::vec(any::<u8>(), 0..=32),
+            )
+                .prop_map(|(set_type, data)| CapabilitySet::Unknown { set_type, data }),
+            0..=8,
+        );
+        (keep, unknown).prop_map(move |(keep, unknown)| {
+            typed
+                .iter()
+                .zip(keep)
+                .filter(|(_, keep)| *keep)
+                .map(|(set, _)| set.clone())
+                .chain(unknown)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn demand_active_pins_wire_layout() {
+        let general = CapabilitySet::General(GeneralCapabilitySet {
+            os_major_type: 1,
+            os_minor_type: 3,
+            extra_flags: 0x0404,
+            refresh_rect_support: 1,
+            suppress_output_support: 1,
+        });
+        let body = DemandActive {
+            source_descriptor: b"RDP\0".to_vec(),
+            capability_sets: vec![general.clone()],
+        }
+        .encode()
+        .unwrap();
+        let mut set = Vec::new();
+        general.encode(&mut set).unwrap();
+        let mut expected = vec![
+            0x04, 0x00, 0x1C, 0x00, b'R', b'D', b'P', 0x00, 0x01, 0x00, 0x00, 0x00,
+        ];
+        expected.extend_from_slice(&set);
+        expected.extend_from_slice(&[0x00; 4]);
+        assert_eq!(body, expected);
+    }
+
+    #[test]
+    fn demand_active_refuses_more_capability_sets_than_its_decoder_reads() {
+        let sets = |count| DemandActive {
+            source_descriptor: b"RDP\0".to_vec(),
+            capability_sets: vec![
+                CapabilitySet::Unknown {
+                    set_type: 0x0030,
+                    data: Vec::new(),
+                };
+                count
+            ],
+        };
+        let at_the_cap = sets(64);
+        let body = at_the_cap.encode().unwrap();
+        assert_eq!(
+            DemandActive::decode(&mut ReadCursor::new(&body, "64 sets")),
+            Ok(at_the_cap)
+        );
+        assert_eq!(
+            sets(65).encode(),
+            Err(EncodeError::TooLong {
+                field: "TS_DEMAND_ACTIVE_PDU.numberCapabilities",
+                len: 65,
+                max: 64,
+            })
+        );
+    }
+
+    #[test]
+    fn demand_active_refuses_a_source_descriptor_past_65535_bytes() {
+        let demand = DemandActive {
+            source_descriptor: vec![b'A'; 0x1_0000],
+            capability_sets: Vec::new(),
+        };
+        assert_eq!(
+            demand.encode(),
+            Err(EncodeError::TooLong {
+                field: "TS_DEMAND_ACTIVE_PDU.lengthSourceDescriptor",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
     }
 
     fn sample_core() -> crate::gcc::ClientCoreData {

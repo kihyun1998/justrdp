@@ -76,6 +76,24 @@ places the sequence in a state machine.
   Whether `mstsc.exe` accepts a length above 0x3FFF is unmeasured. The vectors are 4.1.3, 4.1.10 and 4.1.11
   (`mcs.rs`'s `tests::spec_vectors`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
   annotation says `ELTONS-TEST2`; the test follows the bytes.
+- **A host's test server writes the Connect-Response and the two confirms, and reads the Erect
+  Domain, Attach User and Channel Join Requests** (#687, ADR-0021's 2026-12-09 amendment).
+  `encode_connect_response` writes what `decode_connect_response` reads: the BER fields, then
+  `ConferenceCreateResponse::encode`'s PER wrapper around `ServerGccBlocks::encode`, whose blocks go
+  Core, Network, Security, then the message channel and multitransport blocks when set, the order
+  Windows writes in `connect-response.bin` and IronRDP 0.11 writes. The `connectPDU` length, which
+  the decoder does not read, is the blocks' length plus 14, IronRDP 0.11's value (its encoder adds
+  13 and 1, and its FIXME calls the 1 a bug), so the core's tests compare equal to the frames IronRDP
+  built for them before. The PER content after that length is 13 bytes plus the user data's own
+  PER length and the blocks; Windows writes 0x2A whatever the blocks (`connect-response.bin`, 40
+  bytes of blocks), and so does FreeRDP's server (`libfreerdp/core/gcc.c`). A client that ignores
+  the field reads all three alike; `real_server_connect.rs` re-encodes the capture and finds that
+  byte the only difference. The encoders refuse a `result` past the 16 T.125 values and early
+  capability flags with no echoed protocols, which the decoder would read back as the protocols
+  (`EncodeError::InvalidField`), a `nodeID` or an initiator below 1001 (`EncodeError::BelowBase`),
+  and a server random or certificate with no encryption method and level; the confirms always
+  write their OPTIONAL field. The three request decoders, like the confirm decoders, do not refuse
+  trailing bytes.
 - **The core takes the Send Data writer's `Ok` with `expect` wherever the user data size is
   the core's or the host's, and refuses it where the server sets it** (#670, the maintainer's
   call on 2026-12-01). Fixed in the core: the Security Exchange (a modulus of at most 512 bytes),
@@ -111,12 +129,16 @@ places the sequence in a state machine.
   `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
   `MAX_CORE_STRING_UNITS` (#674), `encode_conference_create_request` (#702),
   `ClientCoreData::encode_into` (#704), `ChannelDef::new`, `ChannelDef::name_holds_nul`,
-  `ClientNetworkData::encode_into` (#708)
+  `ClientNetworkData::encode_into` (#708), `ServerCoreData::encode_into`,
+  `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
+  `ConferenceCreateResponse::encode` (#687)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
   `decode_connect_initial`, `SendDataRequest`, `encode_send_data_indication` (#668),
-  `encode_connect_initial` (#702)
+  `encode_connect_initial` (#702), `encode_connect_response`, `AttachUserConfirm::encode`,
+  `ChannelJoinConfirm::encode`, `ErectDomainRequest`, `AttachUserRequest`, `ChannelJoinRequest`
+  (#687)
 - `justrdp-pdu/src/ber.rs`, `justrdp-pdu/src/per.rs` — the two encodings; `per::MAX_LENGTH` (#670)
 - `justrdp-pdu/src/error.rs` — `EncodeError`, which the Send Data, Connect-Initial and X.224
   connection encoders return (#670, #702), the Client Core Data encoder (#704), and the Client
@@ -175,7 +197,7 @@ recorded.
   — `ServerCoreData.client_requested_protocols` is the server's echo of what we asked for
   and nothing compares it, though `connect.rs` already rejects a *selected* protocol we
   never advertised. Downgrade evidence, unread.
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `gcc` and `mcs` carry both artifacts since #203, the relay host's three decoders joined them in #668, and `ber` / `per` are the recorded
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — `gcc` and `mcs` carry both artifacts since #203, the relay host's three decoders joined them in #668 and the test server's three request decoders in #687, and `ber` / `per` are the recorded
   exception (primitives; their callers are covered). The edge is drawn by #237 because it was
   missing, not because anything here is uncovered — this section read **None.** while the
   territory parsed the whole Connect-Response.

@@ -63,9 +63,39 @@ property of the whole untrusted surface.
 - [Capability exchange & activation](../territory/capability-exchange-activation.md) — the
   Demand Active walk, the Share headers, and the three finalization replies. Added by #237,
   which is also when `finalization` acquired its first artifact; the missing edge is why it
-  had none.
+  had none. `ConfirmActive::decode` and `FontList::decode` read a client's Confirm Active and
+  Font List for a host's test server (#687); each has a proptest. The `capability` target hands
+  its input to `DemandActive::decode` and `ConfirmActive::decode`, whose walk of an arbitrary
+  list of sets drives each set's `CapabilitySet::decode` too. The `finalization` target has no
+  selector: its four decoders are the shallowest in the crate (two, three, four and four
+  fixed-width reads, no length field, no cap), so every input enters all four, the judgement
+  `tpkt` and `fastpath` make for their `frame_len` siblings; since #252 `Synchronize`'s
+  `messageType == SYNCMSGTYPE_SYNC` gate stops most input before its `targetUser` read. Its
+  input is the raw `&[u8]`, so nothing outside the target depends on a layout;
+  `finalization-replies.bin` could seed it through `seed_fuzz_corpus.py`'s `SEEDERS`, which is
+  not done, a decision rather than an omission, and #252's gate is what makes a seed worth more.
+  `Control`, `FontMap` and `FontList` have no exact-match gate, so undirected bytes reach
+  every read: an unchecked read in any of them turns its own proptest red on each of 5 runs
+  (`FontList` measured in #687). A claim that the lane adds `-timeout` and coverage guidance
+  over field combinations fits most targets and is false here: no branch in the four depends on
+  a field value but `Synchronize`'s gate and none loops, so libFuzzer's features are the
+  thirteen length checks in `ReadCursor::ensure`, saturated by inputs of length 0..8, and
+  `-timeout` has no hang to catch. For `Synchronize` the lane is the stronger instrument:
+  libFuzzer's auto-dictionary climbs the two-byte comparison, where the proptest needs its
+  hand-weighted arm. What the target is for is roster uniformity and regression insurance:
+  `fuzz.yml` derives its matrix from the directory, so a parser family with no file reads as a
+  decision nobody made (#237), and one that grows a length field or a loop is already in the
+  matrix, at the cost of one 300 s job guarding thirteen branches.
 - [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md) — the BER and PER length
-  determinants. Edge added by #237; the code has carried both artifacts since #203.
+  determinants. Edge added by #237; the code has carried both artifacts since #203. The `mcs`
+  target is one target with a selector over its ten entry points rather than ten targets: eight
+  are short PER `DomainMCSPDU`s behind a one-byte choice that saturate in seconds, so ten lane
+  jobs would be two doing work and eight idling through a 300 s budget, the reason `rfx` has a
+  selector too. `seed_fuzz_corpus.py`'s `MCS_ARMS` follows the arm count. The Erect Domain, Attach User and Channel Join Request decoders a host's test server reads
+  (#687) share one proptest: undirected bytes open with a decoder's CHOICE once in 64
+  (`read_domain_choice` compares the top six bits), so the generator gives each CHOICE an arm of
+  its own, four unweighted `prop_oneof!` arms with undirected bytes, about a quarter of the
+  cases each.
 - [X.224 negotiation](../territory/x224-negotiation.md) — the connect-sequence entry point.
 - [Logon & Save Session Info](../territory/logon-session-info.md) — three fixed pads (576,
   570, 558) and four server-declared lengths in one PDU, dispatched on both legs. Added by
@@ -228,7 +258,12 @@ that trusts its server too much) rather than as memory safety.
   so `DvcMessage::decode`, `DisplayControlPdu::decode` and `egfx::decode_all` round-trip the PDUs
   a host's test server sends on them, but for the fields those decoders do not read: Reset
   Graphics' monitors, Start Frame's `timestamp` and the Capabilities Request's `PriorityCharge`s,
-  which the R3 tests check instead. With it each
+  which the R3 tests check instead. #687 added the connection setup's, so `decode_connect_response`,
+  the Attach User and Channel Join Confirm decoders, `LicenseError::decode`, `DemandActive::decode`
+  and `FontMap::decode` round-trip, and the decoders of what that server reads from its client,
+  `mcs::ErectDomainRequest`, `AttachUserRequest` and `ChannelJoinRequest`, `capability::ConfirmActive`
+  and `finalization::FontList`, carry a no-panic property each and an entry in the `mcs`,
+  `capability` and `finalization` fuzz targets. With #668 each
   of `gcc`'s two trees has a wire root: `decode_conference_create_request`, which
   `mcs::decode_connect_initial` calls, heads the `Client*` tree as `ConferenceCreateResponse::decode`
   heads the `Server*` one. Two of its no-panic properties needed weighting, the vacuous window of

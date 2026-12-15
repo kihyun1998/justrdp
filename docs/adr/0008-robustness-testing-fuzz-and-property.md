@@ -177,6 +177,13 @@ down is indistinguishable from an absence of one.
   those PDUs. Three fields stay outside the round trip because those decoders do not read them:
   Reset Graphics' monitors, Start Frame's `timestamp` and the Capabilities Request's
   `PriorityCharge`s; the R3 tests in `differential_ironrdp.rs` check them.
+  **Note (2026-12-15, #687):** the same amendment's connection-setup encoders (the Connect-Response
+  with its GCC blocks, the Attach User and Channel Join Confirms, the `STATUS_VALID_CLIENT` Error
+  Alert, the Demand Active and the Font Map) give `decode_connect_response`, the two confirm
+  decoders, `LicenseError::decode`, `DemandActive::decode` and `FontMap::decode` round trips. The
+  obtained bytes keep the half a round trip cannot supply: `real_server_connect.rs` re-encodes
+  `connect-response.bin` and gets its bytes back but the `connectPDU` length the receiver ignores,
+  and each finalization reply back whole.
 - **`justrdp-tokio` — a demo or a fake is a smoke test, not proof.** Its integration tests are
   `#[ignore]`d in CI by design (they need the VM), and `coverage.yml` excludes the crate.
   **Coverage silence here is expected, so it cannot be read as a signal either way.**
