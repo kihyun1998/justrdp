@@ -72,6 +72,14 @@ acknowledge frames. It is server→client only, and it is reachable only if
   rides `RDP_SEGMENTED_DATA`. A client→server PDU wrapped in a segment header gets the connection
   reset — measured on the VM, the server reads `0xE0 0x04` as a garbage `cmdId` and ends the
   session, while the raw PDU proceeds to Caps Confirm.
+- **A client's capset is read by its version, not its length** (#714). `decode_client_all` takes
+  10.1 only at sixteen bytes and every other version 2.2.3 lists only at four, refusing the Caps
+  Advertise otherwise, because `encode_caps_confirm` echoes the shape it was handed: read by
+  length, a four-byte 10.1 came back as a 10.1 Caps Confirm with `capsDataLength` 4, which 2.2.3.4
+  forbids. A capset whose version 2.2.3 does not list (`is_specified_capversion`, so the pre-errata
+  `CAPVERSION_106_ERR` too) is skipped and its declared length consumed, as 3.2.5.19 reads: the
+  server closes the channel only when none of the capsets is specified in 2.2.3, and otherwise
+  confirms the highest it supports. The maintainer chose skipping on 2026-12-15.
 - **The capsets live on the processor and outlive its resets.** `reset_channel` and `close` both
   rebuild from `Default`, so each carries `capsets` across explicitly; forgetting one would make a
   3.3.5.19 reset or a reopened channel silently advertise the default ladder.

@@ -377,7 +377,8 @@ fn walk<'a, T>(
 /// One client→server EGFX PDU, for a host's test server (ADR-0021 Amendment).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EgfxClientPdu {
-    /// The client's Caps Advertise (2.2.2.18): its capability sets, in preference order.
+    /// The client's Caps Advertise (2.2.2.18): its capability sets, in preference order, each
+    /// read as [`CapSet`] says.
     CapsAdvertise(Vec<CapSet>),
     /// The client's Frame Acknowledge (2.2.2.13).
     FrameAcknowledge {
@@ -403,7 +404,9 @@ fn decode_client_body(cmd_id: u16, body: &[u8]) -> Result<EgfxClientPdu, DecodeE
             let count = usize::from(cur.read_u16_le()?);
             let mut capsets = Vec::with_capacity(count.min(cur.remaining() / 12));
             for _ in 0..count {
-                capsets.push(CapSet::decode(&mut cur)?);
+                if let Some(capset) = CapSet::decode(&mut cur)? {
+                    capsets.push(capset);
+                }
             }
             EgfxClientPdu::CapsAdvertise(capsets)
         }
@@ -596,6 +599,10 @@ fn pdu_length(body_len: usize) -> Result<u32, EncodeError> {
 /// zero*. A `(version, flags)` pair cannot express that difference, so a caller could hand
 /// 101 a non-zero flag and emit a MUST violation with nothing to stop it. Making the payload
 /// the variant removes the case instead of checking for it.
+///
+/// [`decode_client_all`] reads a capset by its version the same way: 10.1 must carry sixteen
+/// bytes and every other version 2.2.3 lists four, or the Caps Advertise is refused, and a capset
+/// whose version 2.2.3 does not list is skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CapSet {
     /// A capset whose `capsData` is the four-byte `flags` word (2.2.3.1-.3, .5-.10).
@@ -636,19 +643,26 @@ impl CapSet {
         }
     }
 
-    fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+    fn decode(cur: &mut ReadCursor<'_>) -> Result<Option<Self>, DecodeError> {
         let version = cur.read_u32_le()?;
         let caps_data_length = cur.read_u32_le()? as usize;
         let caps_data = cur.read_slice(caps_data_length)?;
+        if !is_specified_capversion(version) {
+            return Ok(None);
+        }
         match (version, caps_data) {
-            (CAPVERSION_101, data) if data.len() == 0x10 => Ok(Self::Version101),
-            (version, &[a, b, c, d]) => Ok(Self::Flags {
+            (CAPVERSION_101, data) if data.len() == 0x10 => Ok(Some(Self::Version101)),
+            (CAPVERSION_101, _) => Err(DecodeError::InvalidField {
+                field: "RDPGFX_CAPSET.capsDataLength",
+                reason: "version 10.1 carries sixteen reserved bytes (2.2.3.4)",
+            }),
+            (version, &[a, b, c, d]) => Ok(Some(Self::Flags {
                 version,
                 flags: u32::from_le_bytes([a, b, c, d]),
-            }),
+            })),
             _ => Err(DecodeError::InvalidField {
                 field: "RDPGFX_CAPSET.capsDataLength",
-                reason: "neither the four-byte flags word nor version 10.1's sixteen bytes",
+                reason: "this version carries the four-byte flags word (2.2.3)",
             }),
         }
     }
@@ -1375,6 +1389,34 @@ mod tests {
         ]
     }
 
+    const FOUR_BYTE_VERSIONS: [u32; 9] = [
+        CAPVERSION_8,
+        CAPVERSION_8_1,
+        CAPVERSION_10,
+        CAPVERSION_102,
+        CAPVERSION_103,
+        CAPVERSION_104,
+        CAPVERSION_105,
+        CAPVERSION_106,
+        CAPVERSION_107,
+    ];
+
+    fn arb_client_capset() -> impl Strategy<Value = (CapSet, bool)> {
+        prop_oneof![
+            Just((CapSet::Version101, true)),
+            (
+                proptest::sample::select(FOUR_BYTE_VERSIONS.to_vec()),
+                any::<u32>()
+            )
+                .prop_map(|(version, flags)| (CapSet::Flags { version, flags }, true)),
+            (
+                any::<u32>().prop_filter("unlisted", |&v| !is_specified_capversion(v)),
+                any::<u32>(),
+            )
+                .prop_map(|(version, flags)| (CapSet::Flags { version, flags }, false)),
+        ]
+    }
+
     fn arb_rect() -> impl Strategy<Value = Rect16> {
         any::<[u16; 4]>().prop_map(|[left, top, right, bottom]| Rect16 {
             left,
@@ -1418,11 +1460,14 @@ mod tests {
             ],
             length in prop_oneof![4 => Just(None), 1 => any::<u32>().prop_map(Some)],
             count in prop_oneof![4 => 0u16..4, 1 => any::<u16>()],
+            version in prop_oneof![
+                2 => Just(CAPVERSION_10), 1 => Just(CAPVERSION_101), 1 => any::<u32>(),
+            ],
             caps_data_length in prop_oneof![2 => Just(4u32), 1 => Just(0x10), 1 => any::<u32>()],
             tail in proptest::collection::vec(any::<u8>(), 0..=96),
         ) {
             let mut body = count.to_le_bytes().to_vec();
-            body.extend_from_slice(&CAPVERSION_10.to_le_bytes());
+            body.extend_from_slice(&version.to_le_bytes());
             body.extend_from_slice(&caps_data_length.to_le_bytes());
             body.extend_from_slice(&tail);
             let blob = framed(cmd_id, length, &body);
@@ -1443,11 +1488,14 @@ mod tests {
 
         #[test]
         fn what_a_client_sends_round_trips(
-            capsets in proptest::collection::vec(arb_capset(), 0..=8),
+            sent in proptest::collection::vec(arb_client_capset(), 0..=8),
             frame_id in any::<u32>(),
             total_frames_decoded in any::<u32>(),
         ) {
-            let mut blob = encode_caps_advertise(&capsets).unwrap();
+            let wire: Vec<CapSet> = sent.iter().map(|&(capset, _)| capset).collect();
+            let capsets: Vec<CapSet> =
+                sent.iter().filter(|&&(_, listed)| listed).map(|&(capset, _)| capset).collect();
+            let mut blob = encode_caps_advertise(&wire).unwrap();
             blob.extend_from_slice(&encode_frame_acknowledge(frame_id, total_frames_decoded));
             prop_assert_eq!(
                 decode_client_all(&blob).unwrap(),
@@ -1713,38 +1761,99 @@ mod tests {
         );
     }
 
-    #[test]
-    fn a_client_capset_whose_length_fits_neither_shape_is_a_typed_error() {
-        let advertise = |version: u32, data: &[u8]| {
-            let mut body = 1u16.to_le_bytes().to_vec();
+    fn advertise(capsets: &[(u32, &[u8])]) -> Vec<u8> {
+        let mut body = (capsets.len() as u16).to_le_bytes().to_vec();
+        for (version, data) in capsets {
             body.extend_from_slice(&version.to_le_bytes());
             body.extend_from_slice(&(data.len() as u32).to_le_bytes());
             body.extend_from_slice(data);
-            pdu(CMDID_CAPS_ADVERTISE, &body)
-        };
-        let refused = Err(DecodeError::InvalidField {
-            field: "RDPGFX_CAPSET.capsDataLength",
-            reason: "neither the four-byte flags word nor version 10.1's sixteen bytes",
-        });
+        }
+        pdu(CMDID_CAPS_ADVERTISE, &body)
+    }
+
+    #[test]
+    fn version_10_1_takes_sixteen_bytes_and_nothing_else() {
         assert_eq!(
-            decode_client_all(&advertise(CAPVERSION_8, &[0; 3])),
-            refused
+            decode_client_all(&advertise(&[(CAPVERSION_101, &[0; 16])])).unwrap(),
+            vec![EgfxClientPdu::CapsAdvertise(vec![CapSet::Version101])]
         );
+        for len in [0, 3, 4, 5, 15, 17] {
+            assert_eq!(
+                decode_client_all(&advertise(&[(CAPVERSION_101, &vec![0; len])])),
+                Err(DecodeError::InvalidField {
+                    field: "RDPGFX_CAPSET.capsDataLength",
+                    reason: "version 10.1 carries sixteen reserved bytes (2.2.3.4)",
+                }),
+                "10.1 with {len} bytes"
+            );
+        }
+    }
+
+    #[test]
+    fn every_other_listed_version_takes_the_four_byte_flags_word_and_nothing_else() {
+        for version in FOUR_BYTE_VERSIONS {
+            assert_eq!(
+                decode_client_all(&advertise(&[(version, &[1, 2, 3, 4])])).unwrap(),
+                vec![EgfxClientPdu::CapsAdvertise(vec![CapSet::Flags {
+                    version,
+                    flags: 0x0403_0201,
+                }])]
+            );
+            for len in [0, 3, 5, 16] {
+                assert_eq!(
+                    decode_client_all(&advertise(&[(version, &vec![0; len])])),
+                    Err(DecodeError::InvalidField {
+                        field: "RDPGFX_CAPSET.capsDataLength",
+                        reason: "this version carries the four-byte flags word (2.2.3)",
+                    }),
+                    "{version:#010x} with {len} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_capset_of_a_version_2_2_3_does_not_list_is_skipped() {
+        let mut message = advertise(&[
+            (CAPVERSION_8, &[0; 4]),
+            (CAPVERSION_106_ERR, &[0; 4]),
+            (0xDEAD_BEEF, &[0xFF; 16]),
+            (0x000A_0800, &[]),
+            (CAPVERSION_104, &[0x20, 0, 0, 0]),
+        ]);
+        message.extend_from_slice(&encode_frame_acknowledge(7, 9));
         assert_eq!(
-            decode_client_all(&advertise(CAPVERSION_8, &[0; 5])),
-            refused
+            decode_client_all(&message).unwrap(),
+            vec![
+                EgfxClientPdu::CapsAdvertise(vec![
+                    CapSet::Flags {
+                        version: CAPVERSION_8,
+                        flags: 0,
+                    },
+                    CapSet::Flags {
+                        version: CAPVERSION_104,
+                        flags: 0x20,
+                    },
+                ]),
+                EgfxClientPdu::FrameAcknowledge {
+                    queue_depth: QUEUE_DEPTH_UNAVAILABLE,
+                    frame_id: 7,
+                    total_frames_decoded: 9,
+                },
+            ]
         );
-        assert_eq!(
-            decode_client_all(&advertise(CAPVERSION_101, &[0; 15])),
-            refused
+        let mut overrun = 1u16.to_le_bytes().to_vec();
+        overrun.extend_from_slice(&0xDEAD_BEEFu32.to_le_bytes());
+        overrun.extend_from_slice(&5u32.to_le_bytes());
+        overrun.extend_from_slice(&[0; 4]);
+        assert!(
+            decode_client_all(&pdu(CMDID_CAPS_ADVERTISE, &overrun)).is_err(),
+            "a skipped capset still has to fit the message"
         );
-        assert_eq!(
-            decode_client_all(&advertise(CAPVERSION_101, &[0; 4])).unwrap(),
-            vec![EgfxClientPdu::CapsAdvertise(vec![CapSet::Flags {
-                version: CAPVERSION_101,
-                flags: 0,
-            }])]
-        );
+    }
+
+    #[test]
+    fn client_commands_this_decoder_does_not_read_are_unknown_and_short_bodies_are_refused() {
         assert_eq!(
             decode_client_all(&pdu(0x0016, &[0; 12])).unwrap(),
             vec![EgfxClientPdu::Unknown { cmd_id: 0x0016 }]
