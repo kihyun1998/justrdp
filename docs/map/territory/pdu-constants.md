@@ -38,13 +38,13 @@ sets each flag, not how the constant tables are laid out.
 
 - `justrdp-pdu/src/gcc.rs` — `ClientEarlyCapabilityFlags` (12 associated consts, incl.
   `SUPPORT_DYN_VC_GFX_PROTOCOL = 0x0100`), channel-option flags
-- `justrdp-pdu/src/egfx.rs` — 43 consts (PDU types, caps versions)
+- `justrdp-pdu/src/egfx.rs` — 46 consts (PDU types, caps versions, codec IDs, field limits)
 - `justrdp-pdu/src/capability.rs` — 60 consts (capability set type codes and their flags)
 - `justrdp-pdu/src/share.rs` — 27 consts (share control/data PDU types)
 - `justrdp-pdu/src/license.rs` — 16 consts; `justrdp-pdu/src/fastpath.rs` — 16;
   `justrdp-pdu/src/input.rs` — 15 (incl. `SYNC_CAPS_LOCK`, `SYNC_NUM_LOCK`,
   `SYNC_SCROLL_LOCK`); `justrdp-pdu/src/rfx.rs` — 12
-- Derivation of the current counts (measured 2026-12-14, #706): the module consts by
+- Derivation of the current counts (measured 2026-12-14, #706; the `egfx` count re-measured 2026-12-15, #689): the module consts by
   `grep -c "^pub const " crates/justrdp-pdu/src/*.rs`; the `ClientEarlyCapabilityFlags` ones by
   `sed -n "/^impl ClientEarlyCapabilityFlags/,/^}/p" crates/justrdp-pdu/src/gcc.rs | grep -cE "^    pub const [A-Z0-9_]+:"`
 

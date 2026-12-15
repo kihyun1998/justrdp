@@ -764,3 +764,312 @@ mod server_session {
         assert_eq!(shape.and_mask, &color.and_mask[..]);
     }
 }
+
+mod server_dynamic_channels {
+    use ironrdp_displaycontrol::pdu::DisplayControlPdu as IronDisplayControlPdu;
+    use ironrdp_dvc::pdu::{CapabilitiesRequestPdu, CapsVersion, DrdynvcDataPdu, DrdynvcServerPdu};
+    use ironrdp_egfx::pdu::{
+        Avc420BitmapStream as IronAvc420, CapabilitySet as IronCapabilitySet, Codec1Type, GfxPdu,
+        PixelFormat, QuantQuality, Timestamp,
+    };
+    use ironrdp_pdu::decode as ironrdp_decode;
+    use ironrdp_pdu::geometry::ExclusiveRectangle;
+    use justrdp_pdu::{displaycontrol, dvc, egfx};
+
+    fn iron_dvc(pdu: &[u8]) -> DrdynvcServerPdu {
+        ironrdp_decode(pdu).expect("ironrdp decodes it")
+    }
+
+    fn iron_gfx(pdu: &[u8]) -> GfxPdu {
+        ironrdp_decode(pdu).expect("ironrdp decodes it")
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_dvc_capabilities_request() {
+        let charges = [0x0102, 0x0304, 0x0506, 0x0708];
+        for (ours, theirs) in [
+            (
+                dvc::CapsRequest::Version1,
+                CapabilitiesRequestPdu::new(CapsVersion::V1, None),
+            ),
+            (
+                dvc::CapsRequest::Version2 {
+                    priority_charges: charges,
+                },
+                CapabilitiesRequestPdu::new(CapsVersion::V2, Some(charges)),
+            ),
+            (
+                dvc::CapsRequest::Version3 {
+                    priority_charges: charges,
+                },
+                CapabilitiesRequestPdu::new(CapsVersion::V3, Some(charges)),
+            ),
+        ] {
+            let pdu = dvc::encode_capabilities_request(ours);
+            assert_eq!(
+                iron_dvc(&pdu),
+                DrdynvcServerPdu::Capabilities(theirs),
+                "{ours:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_dvc_create_request() {
+        for channel_id in [7, 0x1234, 0x0102_0304] {
+            for name in [displaycontrol::CHANNEL_NAME, egfx::CHANNEL_NAME] {
+                let pdu = dvc::encode_create_request(channel_id, name).unwrap();
+                let DrdynvcServerPdu::Create(create) = iron_dvc(&pdu) else {
+                    panic!("expected a Create Request");
+                };
+                assert_eq!(
+                    (create.channel_id(), create.channel_name()),
+                    (channel_id, name)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_dvc_data_toward_the_client() {
+        let message: Vec<u8> = (0..dvc::MAX_DATA_CHUNK * 2 + 3).map(|i| i as u8).collect();
+        for channel_id in [7, 0x0102_0304] {
+            let mut reassembled = Vec::new();
+            for (i, pdu) in dvc::encode_data(channel_id, &message).iter().enumerate() {
+                let DrdynvcServerPdu::Data(data) = iron_dvc(pdu) else {
+                    panic!("expected a data PDU");
+                };
+                assert_eq!(data.channel_id(), channel_id);
+                match data {
+                    DrdynvcDataPdu::DataFirst(first) => {
+                        assert_eq!(i, 0);
+                        assert_eq!(first.length() as usize, message.len());
+                        reassembled.extend_from_slice(first.data());
+                    }
+                    DrdynvcDataPdu::Data(next) => reassembled.extend_from_slice(next.data()),
+                    other => panic!("unexpected {other:?}"),
+                }
+            }
+            assert_eq!(reassembled, message);
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_display_control_caps() {
+        let caps = displaycontrol::Caps {
+            max_num_monitors: 16,
+            max_monitor_area_factor_a: 3840,
+            max_monitor_area_factor_b: 2160,
+        };
+        let IronDisplayControlPdu::Caps(theirs) =
+            ironrdp_decode(&displaycontrol::encode_caps(&caps)).expect("ironrdp decodes it")
+        else {
+            panic!("expected Caps");
+        };
+        assert_eq!(theirs.max_num_monitors(), 16);
+        assert_eq!(theirs.max_monitor_area(), 16 * 3840 * 2160);
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_egfx_caps_confirm() {
+        let flags = egfx::CapSet::Flags {
+            version: egfx::CAPVERSION_104,
+            flags: egfx::CAPS_FLAG_AVC_DISABLED | egfx::CAPS_FLAG_SMALL_CACHE,
+        };
+        for (ours, theirs) in [
+            (
+                flags,
+                IronCapabilitySet::V10_4 {
+                    flags: ironrdp_egfx::pdu::CapabilitiesV104Flags::AVC_DISABLED
+                        | ironrdp_egfx::pdu::CapabilitiesV104Flags::SMALL_CACHE,
+                },
+            ),
+            (egfx::CapSet::Version101, IronCapabilitySet::V10_1),
+        ] {
+            let GfxPdu::CapabilitiesConfirm(confirm) = iron_gfx(&egfx::encode_caps_confirm(ours))
+            else {
+                panic!("expected Caps Confirm");
+            };
+            assert_eq!(confirm.0.parsed().unwrap(), Some(theirs));
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_egfx_reset_graphics() {
+        let monitors = [
+            egfx::MonitorDef {
+                left: 0,
+                top: 0,
+                right: 1279,
+                bottom: 1023,
+                flags: 1,
+            },
+            egfx::MonitorDef {
+                left: -1024,
+                top: 16,
+                right: -1,
+                bottom: 783,
+                flags: 0,
+            },
+        ];
+        for monitors in [&monitors[..], &[]] {
+            let pdu = egfx::encode_reset_graphics(2304, 1024, monitors).unwrap();
+            let GfxPdu::ResetGraphics(reset) = iron_gfx(&pdu) else {
+                panic!("expected Reset Graphics");
+            };
+            assert_eq!((reset.width, reset.height), (2304, 1024));
+            let theirs: Vec<_> = reset
+                .monitors
+                .iter()
+                .map(|m| (m.left, m.top, m.right, m.bottom, m.flags.bits()))
+                .collect();
+            let ours: Vec<_> = monitors
+                .iter()
+                .map(|m| (m.left, m.top, m.right, m.bottom, m.flags))
+                .collect();
+            assert_eq!(theirs, ours);
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_egfx_surface_and_frame_pdus() {
+        let GfxPdu::CreateSurface(create) = iron_gfx(&egfx::encode_create_surface(
+            3,
+            1280,
+            1024,
+            egfx::PIXEL_FORMAT_ARGB_8888,
+        )) else {
+            panic!("expected Create Surface");
+        };
+        assert_eq!(
+            (
+                create.surface_id,
+                create.width,
+                create.height,
+                create.pixel_format
+            ),
+            (3, 1280, 1024, PixelFormat::ARgb)
+        );
+
+        let GfxPdu::MapSurfaceToOutput(map) =
+            iron_gfx(&egfx::encode_map_surface_to_output(3, 0x0102_0304, 768))
+        else {
+            panic!("expected Map Surface to Output");
+        };
+        assert_eq!(
+            (map.surface_id, map.output_origin_x, map.output_origin_y),
+            (3, 0x0102_0304, 768)
+        );
+
+        let (milliseconds, seconds, minutes, hours) = (999u32, 59u32, 58u32, 1000u32);
+        let timestamp = milliseconds | seconds << 10 | minutes << 16 | hours << 22;
+        let GfxPdu::StartFrame(start) = iron_gfx(&egfx::encode_start_frame(timestamp, 0x00FF_0000))
+        else {
+            panic!("expected Start Frame");
+        };
+        assert_eq!(start.frame_id, 0x00FF_0000);
+        assert_eq!(
+            start.timestamp,
+            Timestamp {
+                milliseconds: 999,
+                seconds: 59,
+                minutes: 58,
+                hours: 1000,
+            }
+        );
+
+        let GfxPdu::EndFrame(end) = iron_gfx(&egfx::encode_end_frame(0x00FF_0000)) else {
+            panic!("expected End Frame");
+        };
+        assert_eq!(end.frame_id, 0x00FF_0000);
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_egfx_wire_to_surface_1_uncompressed_and_avc420() {
+        let rect = egfx::Rect16 {
+            left: 100,
+            top: 100,
+            right: 116,
+            bottom: 116,
+        };
+        let pixels: Vec<u8> = (0..16 * 16 * 4).map(|i| i as u8).collect();
+        let pdu = egfx::encode_wire_to_surface_1(
+            7,
+            egfx::CODECID_UNCOMPRESSED,
+            egfx::PIXEL_FORMAT_XRGB_8888,
+            rect,
+            &pixels,
+        )
+        .unwrap();
+        let GfxPdu::WireToSurface1(wts) = iron_gfx(&pdu) else {
+            panic!("expected WireToSurface1");
+        };
+        assert_eq!(
+            (wts.surface_id, wts.codec_id, wts.pixel_format),
+            (7, Codec1Type::Uncompressed, PixelFormat::XRgb)
+        );
+        assert_eq!(
+            wts.destination_rectangle,
+            ExclusiveRectangle {
+                left: 100,
+                top: 100,
+                right: 116,
+                bottom: 116,
+            }
+        );
+        assert_eq!(wts.bitmap_data, pixels);
+
+        let bitstream = [0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1E];
+        let region = |quantization_parameter, progressive, quality| egfx::Avc420Region {
+            rect: egfx::Rect16 {
+                left: 0,
+                top: 0,
+                right: 64,
+                bottom: 64,
+            },
+            quantization_parameter,
+            progressive,
+            quality,
+        };
+        let stream = egfx::Avc420BitmapStream {
+            regions: vec![region(22, false, 100), region(63, true, 0)],
+            bitstream: &bitstream,
+        };
+        let pdu = egfx::encode_wire_to_surface_1(
+            7,
+            egfx::CODECID_AVC420,
+            egfx::PIXEL_FORMAT_XRGB_8888,
+            stream.regions[0].rect,
+            &stream.encode().unwrap(),
+        )
+        .unwrap();
+        let GfxPdu::WireToSurface1(wts) = iron_gfx(&pdu) else {
+            panic!("expected WireToSurface1");
+        };
+        assert_eq!(wts.codec_id, Codec1Type::Avc420);
+        let theirs: IronAvc420<'_> = ironrdp_decode(&wts.bitmap_data).expect("ironrdp decodes it");
+        let whole = ExclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: 64,
+            bottom: 64,
+        };
+        assert_eq!(theirs.rectangles, vec![whole.clone(), whole]);
+        assert_eq!(
+            theirs.quant_qual_vals,
+            vec![
+                QuantQuality {
+                    quantization_parameter: 22,
+                    progressive: false,
+                    quality: 100,
+                },
+                QuantQuality {
+                    quantization_parameter: 63,
+                    progressive: true,
+                    quality: 0,
+                },
+            ]
+        );
+        assert_eq!(theirs.data, &bitstream);
+    }
+}

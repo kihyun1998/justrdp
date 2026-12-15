@@ -9,9 +9,13 @@
 //! the client accepts or refuses it in the Create Response — there is no "Open" PDU and the
 //! client cannot create channels (MS-RDPEDYC 1.3). Message reassembly (DataFirst + Data) is
 //! stateful and lives in the session machine; this module is the pure codec.
+//!
+//! [`DvcMessage`] reads what a server sends and [`DvcClientMessage`] what a client sends; the
+//! encoders cover both directions, the server's for a host's in-process test server (ADR-0021
+//! Amendment). Data First, Data and Close have one layout in both directions.
 
-use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::cursor::{ReadCursor, put_ansi_nul};
+use crate::error::{DecodeError, EncodeError};
 
 /// `Cmd` — Create Request / Create Response (MS-RDPEDYC 2.2.2.1/2.2.2.2).
 pub const CMD_CREATE: u8 = 0x01;
@@ -83,6 +87,78 @@ pub enum DvcMessage<'a> {
     },
 }
 
+/// One decoded drdynvc message a client sends, for a host's test server (ADR-0021 Amendment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DvcClientMessage<'a> {
+    /// Capabilities Response (MS-RDPEDYC 2.2.1.2): the version the client chose.
+    CapabilitiesResponse {
+        /// `Version` (1, 2 or 3).
+        version: u16,
+    },
+    /// Create Response (2.2.2.2): the client's answer to a Create Request.
+    CreateResponse {
+        /// The channel the server asked to open.
+        channel_id: u32,
+        /// `CreationStatus`, an HRESULT: zero accepts the channel, a negative value refuses it.
+        creation_status: u32,
+    },
+    /// Data First: opens a message of `total_length` bytes; `data` is its first fragment.
+    DataFirst {
+        /// The dynamic channel the message belongs to.
+        channel_id: u32,
+        /// The complete message length across all fragments.
+        total_length: u32,
+        /// The first fragment.
+        data: &'a [u8],
+    },
+    /// Data: a complete message (no Data First in flight) or the next fragment of one.
+    Data {
+        /// The dynamic channel the data belongs to.
+        channel_id: u32,
+        /// The payload bytes.
+        data: &'a [u8],
+    },
+    /// Close: the client is closing `channel_id`.
+    Close {
+        /// The dynamic channel being closed.
+        channel_id: u32,
+    },
+    /// A command this decoder does not read (compressed data, soft-sync) or does not know.
+    Unsupported {
+        /// The header's `Cmd` value.
+        cmd: u8,
+    },
+}
+
+/// What a server's Capabilities Request offers (MS-RDPEDYC 2.2.1.1): the version, and for
+/// versions 2 and 3 the four `PriorityCharge` fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapsRequest {
+    /// `DYNVC_CAPS_VERSION1`: no priority charges.
+    Version1,
+    /// `DYNVC_CAPS_VERSION2`.
+    Version2 {
+        /// `PriorityCharge0` to `PriorityCharge3`.
+        priority_charges: [u16; 4],
+    },
+    /// `DYNVC_CAPS_VERSION3`: version 2 plus compressed data.
+    Version3 {
+        /// `PriorityCharge0` to `PriorityCharge3`.
+        priority_charges: [u16; 4],
+    },
+}
+
+impl CapsRequest {
+    /// The `Version` field this request writes.
+    pub fn version(self) -> u16 {
+        match self {
+            Self::Version1 => 1,
+            Self::Version2 { .. } => 2,
+            Self::Version3 { .. } => 3,
+        }
+    }
+}
+
 /// Read a `cbId`/`Sp`-coded variable-width integer: 0 → u8, 1 → u16 LE, 2 → u32 LE.
 fn read_var(cur: &mut ReadCursor<'_>, code: u8, field: &'static str) -> Result<u32, DecodeError> {
     match code {
@@ -110,13 +186,61 @@ fn push_var(out: &mut Vec<u8>, value: u32) -> u8 {
     }
 }
 
+fn split_header(pdu: &[u8]) -> Result<(u8, u8, u8, ReadCursor<'_>), DecodeError> {
+    let mut cur = ReadCursor::new(pdu, "drdynvc pdu");
+    let header = cur.read_u8()?;
+    Ok((header >> 4, (header >> 2) & 0x03, header & 0x03, cur))
+}
+
+enum Shared<'a> {
+    DataFirst {
+        channel_id: u32,
+        total_length: u32,
+        data: &'a [u8],
+    },
+    Data {
+        channel_id: u32,
+        data: &'a [u8],
+    },
+    Close {
+        channel_id: u32,
+    },
+    Other(u8),
+}
+
+fn decode_shared<'a>(
+    cmd: u8,
+    sp: u8,
+    cb_id: u8,
+    cur: &mut ReadCursor<'a>,
+) -> Result<Shared<'a>, DecodeError> {
+    Ok(match cmd {
+        CMD_DATA_FIRST => {
+            let channel_id = read_var(cur, cb_id, "DYNVC_DATA_FIRST.ChannelId")?;
+            let total_length = read_var(cur, sp, "DYNVC_DATA_FIRST.Length")?;
+            let data = cur.read_slice(cur.remaining())?;
+            Shared::DataFirst {
+                channel_id,
+                total_length,
+                data,
+            }
+        }
+        CMD_DATA => {
+            let channel_id = read_var(cur, cb_id, "DYNVC_DATA.ChannelId")?;
+            let data = cur.read_slice(cur.remaining())?;
+            Shared::Data { channel_id, data }
+        }
+        CMD_CLOSE => Shared::Close {
+            channel_id: read_var(cur, cb_id, "DYNVC_CLOSE.ChannelId")?,
+        },
+        cmd => Shared::Other(cmd),
+    })
+}
+
 impl<'a> DvcMessage<'a> {
     /// Decode one complete (SVC-reassembled) drdynvc PDU.
     pub fn decode(pdu: &'a [u8]) -> Result<Self, DecodeError> {
-        let mut cur = ReadCursor::new(pdu, "drdynvc pdu");
-        let header = cur.read_u8()?;
-        let cb_id = header & 0x03;
-        let cmd = header >> 4;
+        let (cmd, sp, cb_id, mut cur) = split_header(pdu)?;
         match cmd {
             CMD_CAPABILITIES => {
                 cur.read_u8()?; // Pad
@@ -135,29 +259,83 @@ impl<'a> DvcMessage<'a> {
                     })?;
                 Ok(DvcMessage::CreateRequest { channel_id, name })
             }
-            CMD_DATA_FIRST => {
-                let sp = (header >> 2) & 0x03;
-                let channel_id = read_var(&mut cur, cb_id, "DYNVC_DATA_FIRST.ChannelId")?;
-                let total_length = read_var(&mut cur, sp, "DYNVC_DATA_FIRST.Length")?;
-                let data = cur.read_slice(cur.remaining())?;
-                Ok(DvcMessage::DataFirst {
+            cmd => Ok(match decode_shared(cmd, sp, cb_id, &mut cur)? {
+                Shared::DataFirst {
                     channel_id,
                     total_length,
                     data,
-                })
-            }
-            CMD_DATA => {
-                let channel_id = read_var(&mut cur, cb_id, "DYNVC_DATA.ChannelId")?;
-                let data = cur.read_slice(cur.remaining())?;
-                Ok(DvcMessage::Data { channel_id, data })
-            }
-            CMD_CLOSE => {
-                let channel_id = read_var(&mut cur, cb_id, "DYNVC_CLOSE.ChannelId")?;
-                Ok(DvcMessage::Close { channel_id })
-            }
-            cmd => Ok(DvcMessage::Unsupported { cmd }),
+                } => DvcMessage::DataFirst {
+                    channel_id,
+                    total_length,
+                    data,
+                },
+                Shared::Data { channel_id, data } => DvcMessage::Data { channel_id, data },
+                Shared::Close { channel_id } => DvcMessage::Close { channel_id },
+                Shared::Other(cmd) => DvcMessage::Unsupported { cmd },
+            }),
         }
     }
+}
+
+impl<'a> DvcClientMessage<'a> {
+    /// Decode one complete (SVC-reassembled) drdynvc PDU a client sent.
+    pub fn decode(pdu: &'a [u8]) -> Result<Self, DecodeError> {
+        let (cmd, sp, cb_id, mut cur) = split_header(pdu)?;
+        match cmd {
+            CMD_CAPABILITIES => {
+                let _pad = cur.read_u8()?;
+                Ok(DvcClientMessage::CapabilitiesResponse {
+                    version: cur.read_u16_le()?,
+                })
+            }
+            CMD_CREATE => Ok(DvcClientMessage::CreateResponse {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_CREATE_RSP.ChannelId")?,
+                creation_status: cur.read_u32_le()?,
+            }),
+            cmd => Ok(match decode_shared(cmd, sp, cb_id, &mut cur)? {
+                Shared::DataFirst {
+                    channel_id,
+                    total_length,
+                    data,
+                } => DvcClientMessage::DataFirst {
+                    channel_id,
+                    total_length,
+                    data,
+                },
+                Shared::Data { channel_id, data } => DvcClientMessage::Data { channel_id, data },
+                Shared::Close { channel_id } => DvcClientMessage::Close { channel_id },
+                Shared::Other(cmd) => DvcClientMessage::Unsupported { cmd },
+            }),
+        }
+    }
+}
+
+/// Encode the server's Capabilities Request (server→client, MS-RDPEDYC 2.2.1.1).
+pub fn encode_capabilities_request(request: CapsRequest) -> Vec<u8> {
+    let mut out = vec![CMD_CAPABILITIES << 4, 0x00];
+    out.extend_from_slice(&request.version().to_le_bytes());
+    if let CapsRequest::Version2 { priority_charges } | CapsRequest::Version3 { priority_charges } =
+        request
+    {
+        for charge in priority_charges {
+            out.extend_from_slice(&charge.to_le_bytes());
+        }
+    }
+    out
+}
+
+/// Encode the server's Create Request (server→client, 2.2.2.1) opening `name` as
+/// `channel_id`, with `Pri` zero.
+///
+/// Refused with [`EncodeError::InvalidField`] when `name` holds U+0000, which the decoder reads
+/// as the name's end.
+pub fn encode_create_request(channel_id: u32, name: &str) -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::with_capacity(1 + 4 + name.len() + 1);
+    out.push(0);
+    let cb_id = push_var(&mut out, channel_id);
+    put_ansi_nul(&mut out, "DYNVC_CREATE_REQ.ChannelName", name)?;
+    out[0] = (CMD_CREATE << 4) | cb_id;
+    Ok(out)
 }
 
 /// Encode the Capabilities Response (client→server, MS-RDPEDYC 2.2.1.2).
@@ -244,6 +422,139 @@ mod tests {
         ) {
             let _ = DvcMessage::decode(&pdu);
         }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #[test]
+        fn client_decode_never_panics_on_arbitrary_input(
+            cmd in prop_oneof![
+                Just(CMD_CREATE), Just(CMD_DATA_FIRST), Just(CMD_DATA), Just(CMD_CLOSE),
+                Just(CMD_CAPABILITIES), 0u8..16,
+            ],
+            sp in 0u8..4,
+            cb_id in 0u8..4,
+            rest in proptest::collection::vec(any::<u8>(), 0..=64),
+        ) {
+            let mut pdu = vec![(cmd << 4) | (sp << 2) | cb_id];
+            pdu.extend_from_slice(&rest);
+            let _ = DvcClientMessage::decode(&pdu);
+            let _ = DvcClientMessage::decode(&rest);
+        }
+
+        #[test]
+        fn capabilities_request_round_trips(
+            charges in any::<[u16; 4]>(),
+            which in 1u16..=3,
+        ) {
+            let request = match which {
+                1 => CapsRequest::Version1,
+                2 => CapsRequest::Version2 { priority_charges: charges },
+                _ => CapsRequest::Version3 { priority_charges: charges },
+            };
+            let pdu = encode_capabilities_request(request);
+            prop_assert_eq!(
+                DvcMessage::decode(&pdu).unwrap(),
+                DvcMessage::CapabilitiesRequest { version: which }
+            );
+        }
+
+        #[test]
+        fn create_request_round_trips(
+            channel_id in prop_oneof![Just(0u32), Just(0xFF), Just(0x100), Just(0xFFFF),
+                Just(0x1_0000), any::<u32>()],
+            name in "[^\u{0}]{0,48}",
+        ) {
+            let pdu = encode_create_request(channel_id, &name).unwrap();
+            prop_assert_eq!(
+                DvcMessage::decode(&pdu).unwrap(),
+                DvcMessage::CreateRequest { channel_id, name: &name }
+            );
+        }
+
+        #[test]
+        fn what_a_client_sends_round_trips(
+            channel_id in prop_oneof![Just(7u32), Just(0x1234), Just(0x0102_0304), any::<u32>()],
+            version in any::<u16>(),
+            creation_status in any::<u32>(),
+            len in prop_oneof![0usize..8, Just(MAX_DATA_CHUNK), Just(MAX_DATA_CHUNK + 1), 0usize..5000],
+        ) {
+            let caps = encode_capabilities_response(version);
+            prop_assert_eq!(
+                DvcClientMessage::decode(&caps).unwrap(),
+                DvcClientMessage::CapabilitiesResponse { version }
+            );
+            let create = encode_create_response(channel_id, creation_status);
+            prop_assert_eq!(
+                DvcClientMessage::decode(&create).unwrap(),
+                DvcClientMessage::CreateResponse { channel_id, creation_status }
+            );
+            let close = encode_close(channel_id);
+            prop_assert_eq!(
+                DvcClientMessage::decode(&close).unwrap(),
+                DvcClientMessage::Close { channel_id }
+            );
+            let message: Vec<u8> = (0..len).map(|i| i as u8).collect();
+            let pdus = encode_data(channel_id, &message);
+            let mut reassembled = Vec::new();
+            for (i, pdu) in pdus.iter().enumerate() {
+                match DvcClientMessage::decode(pdu).unwrap() {
+                    DvcClientMessage::DataFirst { channel_id: id, total_length, data } => {
+                        prop_assert_eq!((i, id, total_length as usize), (0, channel_id, len));
+                        reassembled.extend_from_slice(data);
+                    }
+                    DvcClientMessage::Data { channel_id: id, data } => {
+                        prop_assert_eq!(id, channel_id);
+                        reassembled.extend_from_slice(data);
+                    }
+                    other => prop_assert!(false, "unexpected {:?}", other),
+                }
+            }
+            prop_assert_eq!(reassembled, message);
+        }
+    }
+
+    #[test]
+    fn capabilities_request_wire_shape() {
+        assert_eq!(
+            encode_capabilities_request(CapsRequest::Version1),
+            vec![0x50, 0x00, 0x01, 0x00]
+        );
+        assert_eq!(
+            encode_capabilities_request(CapsRequest::Version3 {
+                priority_charges: [0x0201, 0x0403, 0x0605, 0x0807],
+            }),
+            vec![0x50, 0x00, 0x03, 0x00, 1, 2, 3, 4, 5, 6, 7, 8]
+        );
+    }
+
+    #[test]
+    fn create_request_wire_shape_and_nul_refusal() {
+        assert_eq!(
+            encode_create_request(7, "ab").unwrap(),
+            vec![0x10, 0x07, b'a', b'b', 0x00]
+        );
+        let wide = encode_create_request(0x0102_0304, "x").unwrap();
+        assert_eq!(wide, vec![0x12, 0x04, 0x03, 0x02, 0x01, b'x', 0x00]);
+        assert_eq!(
+            encode_create_request(7, "a\0b"),
+            Err(EncodeError::InvalidField {
+                field: "DYNVC_CREATE_REQ.ChannelName",
+                reason: crate::cursor::HOLDS_NUL,
+            })
+        );
+    }
+
+    #[test]
+    fn client_capabilities_and_create_responses_are_typed_errors_when_truncated() {
+        assert!(DvcClientMessage::decode(&[]).is_err());
+        assert!(DvcClientMessage::decode(&[0x50, 0x00, 0x02]).is_err());
+        assert!(DvcClientMessage::decode(&[0x10, 0x07, 0x00, 0x00, 0x00]).is_err());
+        assert!(DvcClientMessage::decode(&[0x13, 0x07, 0x00, 0x00, 0x00, 0x00]).is_err());
+        assert_eq!(
+            DvcClientMessage::decode(&[0x60, 0x01]).unwrap(),
+            DvcClientMessage::Unsupported { cmd: 0x06 }
+        );
     }
 
     #[test]

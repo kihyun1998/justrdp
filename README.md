@@ -65,8 +65,9 @@ and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
   (ADR-0021)
 - For a host whose own tests run an RDP server in its process: encoding the session PDUs that
   server sends (Bitmap Update, pointer updates, Set Error Info, Deactivate All, Shutdown Denied)
-  and decoding the client's fast-path input, Refresh Rect and Shutdown Request (ADR-0021
-  Amendment)
+  and decoding the client's fast-path input, Refresh Rect and Shutdown Request; on the dynamic
+  channels, encoding the DRDYNVC, Display Control and EGFX PDUs it sends (AVC420 framing included,
+  the H.264 bitstream being the host's) and decoding what the client answers (ADR-0021 Amendment)
 
 **Graphics**
 - Slow-path and fast-path bitmap updates (interleaved RLE, Planar)

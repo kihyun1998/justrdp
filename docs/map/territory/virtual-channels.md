@@ -62,6 +62,11 @@ glossary, which is vocabulary rather than a decision.
 - **Display Control is pull-capable and gated**: `DisplayControlProcessor` only
   becomes usable once the server's caps arrive, which is the moment the session
   emits `DisplayControlReady`.
+- **A Display Control message's body ends at its header's `Length`**, in both directions
+  (#689): `DisplayControlPdu::decode` and `DisplayControlClientPdu::decode` read through one
+  header reader that cuts the message there, so a server Caps whose `Length` is below 20, or a
+  Monitor Layout whose `Length` stops short of its monitors, is `DecodeError::NotEnoughBytes`
+  rather than read from the bytes after it, and bytes after `Length` are not read.
 - **A resize carries the host's scale factors and orientation** (#356,
   [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) Decision 2): one entry point,
   `request_resize(ResizeRequest)`, whose `new(w, h)` is the old 100 percent, unrotated layout.
@@ -504,9 +509,10 @@ glossary, which is vocabulary rather than a decision.
 
 - `justrdp-pdu/src/svc.rs` — `ChannelChunk`, `encode_chunks`
 - `justrdp-pdu/src/dvc.rs` — `DvcMessage`, `encode_create_response`,
-  `encode_capabilities_response`, `encode_data`, `encode_close`
+  `encode_capabilities_response`, `encode_data`, `encode_close`, and for a host's test server
+  `DvcClientMessage`, `CapsRequest`, `encode_capabilities_request`, `encode_create_request`
 - `justrdp-pdu/src/displaycontrol.rs` — `DisplayControlPdu`, `Caps`, `Monitor`,
-  `encode_monitor_layout`, `Orientation`, `DeviceScaleFactor`, `MIN_DESKTOP_SCALE_FACTOR`,
+  `DisplayControlClientPdu`, `encode_caps`, `encode_monitor_layout`, `Orientation`, `DeviceScaleFactor`, `MIN_DESKTOP_SCALE_FACTOR`,
   `MAX_DESKTOP_SCALE_FACTOR`
 - `justrdp/src/session.rs` — `ResizeRequest`, `request_resize`, `ResizeError`
 - `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `DvcError`, `Endpoint`,

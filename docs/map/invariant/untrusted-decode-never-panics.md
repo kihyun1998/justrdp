@@ -29,7 +29,11 @@ property of the whole untrusted surface.
   `frame_len` / `is_fastpath` / `ReadCursor` see every byte in the process.
 - [Bitmap codecs](../territory/bitmap-codecs.md) — the deepest arithmetic.
 - [EGFX graphics pipeline](../territory/egfx-graphics-pipeline.md) — surface and
-  cache commands.
+  cache commands. `egfx::decode_client_all` reads a client's Caps Advertise and Frame
+  Acknowledge, and `Avc420BitmapStream::decode` an AVC420 metablock, for a host's test server
+  (#689); each has a proptest and an arm of the `egfx` fuzz target. The proptests build the
+  `RDPGFX_HEADER` and the counts, right in most cases and `any` in the rest, since undirected
+  bytes almost never carry a `pduLength` inside the blob.
 - [Audio output](../territory/audio-output.md) — every audio message is server-supplied,
   and a WaveInfo's `BodySize` announces the next message's length; `ServerPdu::decode` has a
   proptest and a fuzz target that also drives the helper and the PCM conversion (#386).
@@ -38,6 +42,14 @@ property of the whole untrusted surface.
 - [Device redirection](../territory/device-redirection.md) — every `rdpdr` message is
   server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest (#336).
 - [Virtual channels](../territory/virtual-channels.md) — chunk reassembly lengths.
+  `DvcClientMessage::decode` and `DisplayControlClientPdu::decode` read what a client sends on
+  the dynamic channels, for a host's test server (#689); each has a proptest and an arm of the
+  `dvc` or `displaycontrol` fuzz target. The Display Control proptest builds `Length`,
+  `MonitorLayoutSize` and `NumMonitors`, the DRDYNVC one weights the command nibble.
+  A reservation bounded by the bytes left (`NumMonitors`, `capsSetCount`, `numRegionRects`) is
+  not something these proptests can see: with `Avc420BitmapStream::decode`'s bound removed, the
+  proptest stayed green on Windows, where the up-to-32 GB reservation succeeded (#689). The
+  fuzz lane's allocation limit is the check that sees it.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md) — the
   dispatcher that hands bytes to all of the above. `output_control::decode_refresh_rect` reads a
   client's Refresh Rect for a host's test server (ADR-0021's 2026-12-09 amendment); its proptest
@@ -212,7 +224,11 @@ that trusts its server too much) rather than as memory safety.
   into the decoders of a client's bytes; neither reaches `decode_connect_response`. #688 added
   encoders for the Bitmap Update, the New Pointer and Set Error Info, so `BitmapUpdate::decode`,
   `PointerUpdate::decode_fastpath` and `decode_set_error_info` are the first server-to-client
-  session decoders with a round trip. With it each
+  session decoders with a round trip. #689 added the dynamic channels' server-direction encoders,
+  so `DvcMessage::decode`, `DisplayControlPdu::decode` and `egfx::decode_all` round-trip the PDUs
+  a host's test server sends on them, but for the fields those decoders do not read: Reset
+  Graphics' monitors, Start Frame's `timestamp` and the Capabilities Request's `PriorityCharge`s,
+  which the R3 tests check instead. With it each
   of `gcc`'s two trees has a wire root: `decode_conference_create_request`, which
   `mcs::decode_connect_initial` calls, heads the `Client*` tree as `ConferenceCreateResponse::decode`
   heads the `Server*` one. Two of its no-panic properties needed weighting, the vacuous window of

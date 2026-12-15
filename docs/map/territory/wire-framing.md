@@ -87,6 +87,13 @@ hand-rolled here, but it decides the dependency, not the encoders.
   truncated" (#706). It cuts after the last whole character within 15 units, so a surrogate pair
   is never split into a unit the receiver reads as U+FFFD, and refuses a name holding U+0000
   wherever it is, kept or cut, so a name is refused in both forms alike (#707).
+  The dynamic channels' server-direction encoders refuse the same way (#689):
+  `egfx::encode_reset_graphics` more than the 16 monitors `[MS-RDPEGFX]` 2.2.2.14 allows,
+  `egfx::encode_wire_to_surface_1` a PDU past its 32-bit `pduLength`, and
+  `egfx::Avc420BitmapStream::encode` a `qp` past its 6 bits or regions past its 32-bit
+  `numRegionRects`, each an `EncodeError::TooLong`; `dvc::encode_create_request` refuses a
+  channel name holding U+0000 with `EncodeError::InvalidField`. The core calls none of them: they
+  write what a server sends.
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches

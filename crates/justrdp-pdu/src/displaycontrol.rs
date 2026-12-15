@@ -3,6 +3,10 @@
 //! Caps PDU (its monitor-count and area limits); after that the **client** may send Monitor
 //! Layout PDUs. The server never sends a Monitor Layout — a server-driven size change arrives
 //! as Deactivation–Reactivation (or an EGFX reset), not on this channel (MS-RDPEDISP 1.3).
+//!
+//! [`DisplayControlPdu`] reads what a server sends and [`DisplayControlClientPdu`] what a client
+//! sends; [`encode_caps`] writes the server's Caps PDU for a host's in-process test server
+//! (ADR-0021 Amendment).
 
 use crate::cursor::ReadCursor;
 use crate::error::DecodeError;
@@ -69,18 +73,27 @@ pub enum DisplayControlPdu {
     },
 }
 
+fn read_header(message: &[u8]) -> Result<(u32, ReadCursor<'_>), DecodeError> {
+    let mut cur = ReadCursor::new(message, "DISPLAYCONTROL_HEADER");
+    let pdu_type = cur.read_u32_le()?;
+    let length = cur.read_u32_le()? as usize;
+    if length < 8 || length > message.len() {
+        return Err(DecodeError::InvalidField {
+            field: "DISPLAYCONTROL_HEADER.Length",
+            reason: "length does not cover the header or exceeds the message",
+        });
+    }
+    Ok((
+        pdu_type,
+        ReadCursor::new(&message[8..length], "DISPLAYCONTROL_HEADER"),
+    ))
+}
+
 impl DisplayControlPdu {
-    /// Decode one complete (DVC-reassembled) Display Control message.
+    /// Decode one complete (DVC-reassembled) Display Control message. Its body ends at the
+    /// header's `Length`.
     pub fn decode(message: &[u8]) -> Result<Self, DecodeError> {
-        let mut cur = ReadCursor::new(message, "DISPLAYCONTROL_HEADER");
-        let pdu_type = cur.read_u32_le()?;
-        let length = cur.read_u32_le()?;
-        if (length as usize) < 8 || (length as usize) > message.len() {
-            return Err(DecodeError::InvalidField {
-                field: "DISPLAYCONTROL_HEADER.Length",
-                reason: "length does not cover the header or exceeds the message",
-            });
-        }
+        let (pdu_type, mut cur) = read_header(message)?;
         match pdu_type {
             TYPE_CAPS => Ok(DisplayControlPdu::Caps(Caps {
                 max_num_monitors: cur.read_u32_le()?,
@@ -90,6 +103,68 @@ impl DisplayControlPdu {
             pdu_type => Ok(DisplayControlPdu::Unknown { pdu_type }),
         }
     }
+}
+
+/// One client→server Display Control message, for a host's test server (ADR-0021 Amendment).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisplayControlClientPdu {
+    /// A Monitor Layout PDU (2.2.2.2): the layout the client asks for. Every field is read
+    /// verbatim; the range rules of 2.2.2.2.1 and the server's Caps limits are the reader's to
+    /// apply.
+    MonitorLayout(Vec<Monitor>),
+    /// A type this decoder does not read.
+    Unknown {
+        /// The header's `Type` field.
+        pdu_type: u32,
+    },
+}
+
+impl DisplayControlClientPdu {
+    /// Decode one complete (DVC-reassembled) Display Control message a client sent.
+    ///
+    /// Its body ends at the header's `Length`. A `MonitorLayoutSize` other than the 40 bytes
+    /// 2.2.2.2 fixes is a typed error.
+    pub fn decode(message: &[u8]) -> Result<Self, DecodeError> {
+        let (pdu_type, mut cur) = read_header(message)?;
+        if pdu_type != TYPE_MONITOR_LAYOUT {
+            return Ok(Self::Unknown { pdu_type });
+        }
+        if cur.read_u32_le()? != MONITOR_LAYOUT_SIZE {
+            return Err(DecodeError::InvalidField {
+                field: "DISPLAYCONTROL_MONITOR_LAYOUT_PDU.MonitorLayoutSize",
+                reason: "2.2.2.2 fixes it at 40",
+            });
+        }
+        let count = cur.read_u32_le()? as usize;
+        let mut monitors =
+            Vec::with_capacity(count.min(cur.remaining() / MONITOR_LAYOUT_SIZE as usize));
+        for _ in 0..count {
+            monitors.push(Monitor {
+                flags: cur.read_u32_le()?,
+                left: cur.read_u32_le()? as i32,
+                top: cur.read_u32_le()? as i32,
+                width: cur.read_u32_le()?,
+                height: cur.read_u32_le()?,
+                physical_width: cur.read_u32_le()?,
+                physical_height: cur.read_u32_le()?,
+                orientation: cur.read_u32_le()?,
+                desktop_scale_factor: cur.read_u32_le()?,
+                device_scale_factor: cur.read_u32_le()?,
+            });
+        }
+        Ok(Self::MonitorLayout(monitors))
+    }
+}
+
+/// Encode the server's Caps PDU (server→client, 2.2.2.1).
+pub fn encode_caps(caps: &Caps) -> Vec<u8> {
+    let mut out = Vec::with_capacity(20);
+    out.extend_from_slice(&TYPE_CAPS.to_le_bytes());
+    out.extend_from_slice(&20u32.to_le_bytes());
+    out.extend_from_slice(&caps.max_num_monitors.to_le_bytes());
+    out.extend_from_slice(&caps.max_monitor_area_factor_a.to_le_bytes());
+    out.extend_from_slice(&caps.max_monitor_area_factor_b.to_le_bytes());
+    out
 }
 
 /// `DesktopScaleFactor` bounds (2.2.2.2.1): outside them the server ignores both scale factors.
@@ -261,6 +336,146 @@ mod tests {
         ) {
             let _ = DisplayControlPdu::decode(&message);
         }
+    }
+
+    fn arb_monitor() -> impl Strategy<Value = Monitor> {
+        (any::<[u32; 8]>(), any::<i32>(), any::<i32>()).prop_map(|(v, left, top)| Monitor {
+            flags: v[0],
+            left,
+            top,
+            width: v[1],
+            height: v[2],
+            physical_width: v[3],
+            physical_height: v[4],
+            orientation: v[5],
+            desktop_scale_factor: v[6],
+            device_scale_factor: v[7],
+        })
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #[test]
+        fn client_decode_never_panics_on_arbitrary_input(
+            pdu_type in prop_oneof![4 => Just(TYPE_MONITOR_LAYOUT), 1 => any::<u32>()],
+            length in prop_oneof![4 => Just(None), 1 => any::<u32>().prop_map(Some)],
+            layout_size in prop_oneof![4 => Just(MONITOR_LAYOUT_SIZE), 1 => any::<u32>()],
+            count in prop_oneof![4 => 0u32..4, 1 => any::<u32>()],
+            tail in proptest::collection::vec(any::<u8>(), 0..=200),
+        ) {
+            let mut body = Vec::new();
+            body.extend_from_slice(&layout_size.to_le_bytes());
+            body.extend_from_slice(&count.to_le_bytes());
+            body.extend_from_slice(&tail);
+            let mut message = pdu_type.to_le_bytes().to_vec();
+            let length = length.unwrap_or(8 + body.len() as u32);
+            message.extend_from_slice(&length.to_le_bytes());
+            message.extend_from_slice(&body);
+            let _ = DisplayControlClientPdu::decode(&message);
+            let _ = DisplayControlClientPdu::decode(&tail);
+        }
+
+        #[test]
+        fn monitor_layout_round_trips(
+            monitors in proptest::collection::vec(arb_monitor(), 0..=4),
+        ) {
+            let pdu = encode_monitor_layout(&monitors);
+            prop_assert_eq!(
+                DisplayControlClientPdu::decode(&pdu).unwrap(),
+                DisplayControlClientPdu::MonitorLayout(monitors)
+            );
+        }
+
+        #[test]
+        fn caps_round_trips(
+            max_num_monitors in any::<u32>(),
+            max_monitor_area_factor_a in any::<u32>(),
+            max_monitor_area_factor_b in any::<u32>(),
+        ) {
+            let caps = Caps { max_num_monitors, max_monitor_area_factor_a, max_monitor_area_factor_b };
+            prop_assert_eq!(DisplayControlPdu::decode(&encode_caps(&caps)).unwrap(), DisplayControlPdu::Caps(caps));
+        }
+
+        #[test]
+        fn a_monitor_layout_whose_length_stops_short_of_its_monitors_is_refused(
+            monitors in proptest::collection::vec(arb_monitor(), 1..=4),
+            cut in any::<prop::sample::Index>(),
+        ) {
+            let mut pdu = encode_monitor_layout(&monitors);
+            let length = 8 + cut.index(pdu.len() - 8);
+            pdu[4..8].copy_from_slice(&(length as u32).to_le_bytes());
+            let refused = matches!(
+                DisplayControlClientPdu::decode(&pdu),
+                Err(DecodeError::NotEnoughBytes { .. })
+            );
+            prop_assert!(refused);
+        }
+    }
+
+    #[test]
+    fn a_server_caps_whose_length_stops_short_of_its_fields_is_refused() {
+        let mut pdu = encode_caps(&Caps {
+            max_num_monitors: 16,
+            max_monitor_area_factor_a: 8192,
+            max_monitor_area_factor_b: 8192,
+        });
+        pdu[4..8].copy_from_slice(&8u32.to_le_bytes());
+        assert!(matches!(
+            DisplayControlPdu::decode(&pdu),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn caps_wire_shape() {
+        let caps = Caps {
+            max_num_monitors: 1,
+            max_monitor_area_factor_a: 3840,
+            max_monitor_area_factor_b: 2160,
+        };
+        let mut expected = Vec::new();
+        for v in [TYPE_CAPS, 20, 1, 3840, 2160] {
+            expected.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(encode_caps(&caps), expected);
+    }
+
+    #[test]
+    fn a_monitor_layout_size_other_than_40_is_a_typed_error() {
+        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]);
+        pdu[8..12].copy_from_slice(&44u32.to_le_bytes());
+        assert_eq!(
+            DisplayControlClientPdu::decode(&pdu),
+            Err(DecodeError::InvalidField {
+                field: "DISPLAYCONTROL_MONITOR_LAYOUT_PDU.MonitorLayoutSize",
+                reason: "2.2.2.2 fixes it at 40",
+            })
+        );
+    }
+
+    #[test]
+    fn a_monitor_layout_counting_more_monitors_than_it_carries_is_a_typed_error() {
+        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]);
+        pdu[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            DisplayControlClientPdu::decode(&pdu),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+    }
+
+    #[test]
+    fn a_client_message_of_another_type_is_surfaced_not_fatal() {
+        assert_eq!(
+            DisplayControlClientPdu::decode(&encode_caps(&Caps {
+                max_num_monitors: 1,
+                max_monitor_area_factor_a: 1,
+                max_monitor_area_factor_b: 1,
+            }))
+            .unwrap(),
+            DisplayControlClientPdu::Unknown {
+                pdu_type: TYPE_CAPS
+            }
+        );
     }
 
     #[test]

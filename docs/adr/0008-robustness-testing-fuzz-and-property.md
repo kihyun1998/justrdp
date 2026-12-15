@@ -170,6 +170,13 @@ down is indistinguishable from an absence of one.
   encoders (the Bitmap Update, the New Pointer, Set Error Info and Deactivate All), so
   `BitmapUpdate::decode`, `PointerUpdate::decode_fastpath` and `decode_set_error_info` now have
   round trips. The connect-sequence decoders still have no encoder of ours.
+  **Note (2026-12-15, #689):** the same amendment's dynamic-channel encoders (the DRDYNVC
+  Capabilities Request and Create Request, the Display Control Caps, and the EGFX Caps Confirm,
+  Reset Graphics, Create Surface, Map Surface to Output, Start Frame, WireToSurface1 and End Frame)
+  give `DvcMessage::decode`, `DisplayControlPdu::decode` and `egfx::decode_all` round trips for
+  those PDUs. Three fields stay outside the round trip because those decoders do not read them:
+  Reset Graphics' monitors, Start Frame's `timestamp` and the Capabilities Request's
+  `PriorityCharge`s; the R3 tests in `differential_ironrdp.rs` check them.
 - **`justrdp-tokio` — a demo or a fake is a smoke test, not proof.** Its integration tests are
   `#[ignore]`d in CI by design (they need the VM), and `coverage.yml` excludes the crate.
   **Coverage silence here is expected, so it cannot be read as a signal either way.**
