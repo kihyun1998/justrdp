@@ -122,6 +122,14 @@ Five canonical triage roles mapped 1:1 to default label strings (`needs-triage`,
 ### Domain docs
 Single-context: one `GLOSSARY.md` + `docs/adr/` at the repo root. See `docs/agents/domain.md`.
 
+### Tests
+
+**The whole `cargo test` runs once, on the tree that is committed.** It takes minutes, and other sessions build and
+test on this machine at the same time. Until that tree, run only the tests that reach the code the change touches
+(`cargo test -p <crate> <filter>`, or one file with `--test <name>`); a red-first or mutation check runs on its own
+test. A review's recheck after a fix runs the same narrower tests, and the whole suite runs after the last fix, before
+the commit. A change to docs only runs no test.
+
 ### CI gates
 The gates are `.github/workflows/*.yml`; each file's header says what it guards and whether it
 gates (`coverage.yml` does not). Gate policy: memory `justrdp_ci_policy`.
