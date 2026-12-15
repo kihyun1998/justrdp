@@ -647,7 +647,7 @@ mod tests {
         ) {
             let message = vec![0x5Au8; len];
             for pdu in encode_data(channel_id, &message).unwrap() {
-                prop_assert_eq!(crate::svc::encode_chunks(&pdu).len(), 1, "{} bytes", pdu.len());
+                prop_assert_eq!(crate::svc::encode_chunks(&pdu).unwrap().len(), 1, "{} bytes", pdu.len());
             }
         }
     }
@@ -659,7 +659,7 @@ mod tests {
         let pdus = encode_data(0x0102_0304, &message).unwrap();
         assert_eq!(pdus[0].len(), 1 + 4 + 4 + MAX_DATA_CHUNK);
         for pdu in &pdus {
-            assert_eq!(crate::svc::encode_chunks(pdu).len(), 1);
+            assert_eq!(crate::svc::encode_chunks(pdu).unwrap().len(), 1);
         }
     }
 

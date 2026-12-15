@@ -471,13 +471,33 @@ fn utf16_to_string(units: impl IntoIterator<Item = u16>) -> String {
         .collect()
 }
 
-fn with_header(msg_type: u16, msg_flags: u16, body: Vec<u8>) -> Vec<u8> {
-    let mut out = Vec::with_capacity(HEADER_SIZE + body.len());
+fn with_header(msg_type: u16, msg_flags: u16, body: &[&[u8]]) -> Result<Vec<u8>, EncodeError> {
+    let len = body
+        .iter()
+        .map(|part| part.len())
+        .fold(0, usize::saturating_add);
+    let data_len = data_len(len)?;
+    let mut out = Vec::with_capacity(HEADER_SIZE + len);
     out.extend_from_slice(&msg_type.to_le_bytes());
     out.extend_from_slice(&msg_flags.to_le_bytes());
-    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
-    out.extend_from_slice(&body);
-    out
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for part in body {
+        out.extend_from_slice(part);
+    }
+    Ok(out)
+}
+
+const MAX_DATA_LEN: usize = u32::MAX as usize - HEADER_SIZE;
+
+fn data_len(len: usize) -> Result<u32, EncodeError> {
+    u32::try_from(len)
+        .ok()
+        .filter(|_| len <= MAX_DATA_LEN)
+        .ok_or(EncodeError::TooLong {
+            field: "CLIPRDR_HEADER.dataLen",
+            len,
+            max: MAX_DATA_LEN,
+        })
 }
 
 /// The bytes of `message` after its header's `dataLen`, which [`ClipboardPdu::decode`] skips.
@@ -503,7 +523,7 @@ pub fn encode_capabilities(general: GeneralCapability) -> Vec<u8> {
     body.extend_from_slice(&GENERAL_CAPABILITY_SIZE.to_le_bytes());
     body.extend_from_slice(&general.version.to_le_bytes());
     body.extend_from_slice(&general.general_flags.to_le_bytes());
-    with_header(CB_CLIP_CAPS, 0, body)
+    with_header(CB_CLIP_CAPS, 0, &[&body]).expect("a 16-byte body fits dataLen")
 }
 
 /// Encode a Format List PDU. With `long_format_names` each name is NUL-terminated UTF-16;
@@ -512,7 +532,8 @@ pub fn encode_capabilities(general: GeneralCapability) -> Vec<u8> {
 ///
 /// Refused with [`EncodeError::InvalidField`] when a name holds U+0000, which the receiver reads
 /// as the name's end, in either form: in a long list the units after it would be read as another
-/// format.
+/// format. Refused with [`EncodeError::TooLong`] when the PDU, its 8-byte header included, is
+/// longer than `u32::MAX` bytes, which the one static channel message carrying it cannot announce.
 pub fn encode_format_list(
     formats: &[Format],
     long_format_names: bool,
@@ -532,7 +553,7 @@ pub fn encode_format_list(
             put_utf16_fixed(&mut body, field, short_name(&format.name), SHORT_NAME_BYTES)?;
         }
     }
-    Ok(with_header(CB_FORMAT_LIST, 0, body))
+    with_header(CB_FORMAT_LIST, 0, &[&body])
 }
 
 fn short_name(name: &str) -> &str {
@@ -549,15 +570,19 @@ fn short_name(name: &str) -> &str {
 
 /// Encode a Format Data Request PDU.
 pub fn encode_format_data_request(format_id: u32) -> Vec<u8> {
-    with_header(CB_FORMAT_DATA_REQUEST, 0, format_id.to_le_bytes().to_vec())
+    with_header(CB_FORMAT_DATA_REQUEST, 0, &[&format_id.to_le_bytes()])
+        .expect("a 4-byte body fits dataLen")
 }
 
 /// Encode a Format Data Response PDU: `Some` is `CB_RESPONSE_OK` with the data, `None` is
 /// `CB_RESPONSE_FAIL` with none.
-pub fn encode_format_data_response(data: Option<&[u8]>) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU, its 8-byte header included, is longer than
+/// `u32::MAX` bytes, which the one static channel message carrying it cannot announce.
+pub fn encode_format_data_response(data: Option<&[u8]>) -> Result<Vec<u8>, EncodeError> {
     match data {
-        Some(data) => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, data.to_vec()),
-        None => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, Vec::new()),
+        Some(data) => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, &[data]),
+        None => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, &[]),
     }
 }
 
@@ -641,10 +666,13 @@ pub fn is_contained_file_name(name: &str) -> bool {
 ///
 /// Refused with [`EncodeError::TooLong`] when a name is past [`FILE_NAME_MAX_UNITS`] UTF-16 code
 /// units, the most its 520-byte field carries with a null terminator, and with
-/// [`EncodeError::InvalidField`] when a name holds U+0000, which would end it early.
+/// [`EncodeError::InvalidField`] when a name holds U+0000, which would end it early. Refused with
+/// [`EncodeError::TooLong`] when the Format Data Response carrying the list would be longer than
+/// `u32::MAX` bytes, which the one static channel message carrying it cannot announce.
 pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError> {
+    let count = file_list_count(files.len())?;
     let mut out = Vec::with_capacity(4 + files.len() * FILE_DESCRIPTOR_SIZE);
-    out.extend_from_slice(&(files.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     for file in files {
         out.extend_from_slice(&file.flags.to_le_bytes());
         out.extend_from_slice(&[0; CLSID_SIZEL_POINTL_BYTES]);
@@ -662,6 +690,19 @@ pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError
         )?;
     }
     Ok(out)
+}
+
+const MAX_FILE_LIST_ITEMS: usize = (MAX_DATA_LEN - 4) / FILE_DESCRIPTOR_SIZE;
+
+fn file_list_count(count: usize) -> Result<u32, EncodeError> {
+    u32::try_from(count)
+        .ok()
+        .filter(|_| count <= MAX_FILE_LIST_ITEMS)
+        .ok_or(EncodeError::TooLong {
+            field: "CLIPRDR_FILELIST.cItems",
+            len: count,
+            max: MAX_FILE_LIST_ITEMS,
+        })
 }
 
 /// Encode a File Contents Request PDU.
@@ -684,37 +725,47 @@ pub fn encode_file_contents_request(request: &FileContentsRequest) -> Vec<u8> {
     if let Some(id) = request.clip_data_id {
         body.extend_from_slice(&id.to_le_bytes());
     }
-    with_header(CB_FILECONTENTS_REQUEST, 0, body)
+    with_header(CB_FILECONTENTS_REQUEST, 0, &[&body])
+        .expect("a body of at most 28 bytes fits dataLen")
 }
 
 /// Encode a File Contents Response PDU: `Some` is `CB_RESPONSE_OK` with the data, `None`
 /// `CB_RESPONSE_FAIL` with none.
-pub fn encode_file_contents_response(stream_id: u32, data: Option<&[u8]>) -> Vec<u8> {
-    let mut body = stream_id.to_le_bytes().to_vec();
-    let flags = match data {
-        Some(data) => {
-            body.extend_from_slice(data);
-            CB_RESPONSE_OK
-        }
-        None => CB_RESPONSE_FAIL,
-    };
-    with_header(CB_FILECONTENTS_RESPONSE, flags, body)
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU, its 8-byte header and 4-byte `streamId`
+/// included, is longer than `u32::MAX` bytes, which the one static channel message carrying it
+/// cannot announce.
+pub fn encode_file_contents_response(
+    stream_id: u32,
+    data: Option<&[u8]>,
+) -> Result<Vec<u8>, EncodeError> {
+    let stream_id = stream_id.to_le_bytes();
+    match data {
+        Some(data) => with_header(
+            CB_FILECONTENTS_RESPONSE,
+            CB_RESPONSE_OK,
+            &[&stream_id, data],
+        ),
+        None => with_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_FAIL, &[&stream_id]),
+    }
 }
 
 /// Encode a Lock Clipboard Data PDU.
 pub fn encode_lock_clip_data(clip_data_id: u32) -> Vec<u8> {
-    with_header(CB_LOCK_CLIPDATA, 0, clip_data_id.to_le_bytes().to_vec())
+    with_header(CB_LOCK_CLIPDATA, 0, &[&clip_data_id.to_le_bytes()])
+        .expect("a 4-byte body fits dataLen")
 }
 
 /// Encode an Unlock Clipboard Data PDU.
 pub fn encode_unlock_clip_data(clip_data_id: u32) -> Vec<u8> {
-    with_header(CB_UNLOCK_CLIPDATA, 0, clip_data_id.to_le_bytes().to_vec())
+    with_header(CB_UNLOCK_CLIPDATA, 0, &[&clip_data_id.to_le_bytes()])
+        .expect("a 4-byte body fits dataLen")
 }
 
 /// Encode a Format List Response PDU.
 pub fn encode_format_list_response(ok: bool) -> Vec<u8> {
     let flags = if ok { CB_RESPONSE_OK } else { CB_RESPONSE_FAIL };
-    with_header(CB_FORMAT_LIST_RESPONSE, flags, Vec::new())
+    with_header(CB_FORMAT_LIST_RESPONSE, flags, &[]).expect("an empty body fits dataLen")
 }
 
 #[cfg(test)]
@@ -1138,7 +1189,7 @@ mod tests {
 
     #[test]
     fn format_data_responses_encode_and_decode() {
-        let ok = encode_format_data_response(Some(b"hi"));
+        let ok = encode_format_data_response(Some(b"hi")).unwrap();
         assert_eq!(
             ok,
             [0x05, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, b'h', b'i']
@@ -1149,7 +1200,7 @@ mod tests {
                 data: Some(b"hi".to_vec())
             }
         );
-        let fail = encode_format_data_response(None);
+        let fail = encode_format_data_response(None).unwrap();
         assert_eq!(fail, [0x05, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
         assert_eq!(
             ClipboardPdu::decode(&fail, true).unwrap(),
@@ -1172,11 +1223,45 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_body_one_channel_message_cannot_carry_is_refused() {
+        let most = 4_294_967_287;
+        assert_eq!(
+            crate::svc::channel_pdu_length(HEADER_SIZE + most),
+            Ok(u32::MAX)
+        );
+        #[cfg(target_pointer_width = "64")]
+        assert!(crate::svc::channel_pdu_length(HEADER_SIZE + most + 1).is_err());
+        assert_eq!(data_len(most), Ok(4_294_967_287));
+        assert_eq!(
+            data_len(most + 1),
+            Err(EncodeError::TooLong {
+                field: "CLIPRDR_HEADER.dataLen",
+                len: most + 1,
+                max: most,
+            })
+        );
+    }
+
+    #[test]
+    fn a_file_list_its_response_cannot_carry_is_refused() {
+        assert_eq!(MAX_FILE_LIST_ITEMS, 7_255_012);
+        assert_eq!(file_list_count(7_255_012), Ok(7_255_012));
+        assert_eq!(
+            file_list_count(7_255_013),
+            Err(EncodeError::TooLong {
+                field: "CLIPRDR_FILELIST.cItems",
+                len: 7_255_013,
+                max: 7_255_012,
+            })
+        );
+    }
+
     /// An empty successful response is data of length zero, not a failure.
     #[test]
     fn an_empty_successful_response_is_empty_data() {
         assert_eq!(
-            ClipboardPdu::decode(&encode_format_data_response(Some(&[])), true).unwrap(),
+            ClipboardPdu::decode(&encode_format_data_response(Some(&[])).unwrap(), true).unwrap(),
             ClipboardPdu::FormatDataResponse {
                 data: Some(Vec::new())
             }
@@ -1375,7 +1460,7 @@ mod tests {
 
     #[test]
     fn file_contents_responses_round_trip() {
-        let ok = encode_file_contents_response(9, Some(b"abc"));
+        let ok = encode_file_contents_response(9, Some(b"abc")).unwrap();
         assert_eq!(
             ok,
             [0x09, 0, 0x01, 0, 7, 0, 0, 0, 9, 0, 0, 0, b'a', b'b', b'c']
@@ -1387,7 +1472,7 @@ mod tests {
                 data: Some(b"abc".to_vec())
             }
         );
-        let fail = encode_file_contents_response(9, None);
+        let fail = encode_file_contents_response(9, None).unwrap();
         assert_eq!(
             ClipboardPdu::decode(&fail, true).unwrap(),
             ClipboardPdu::FileContentsResponse {

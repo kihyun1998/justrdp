@@ -228,7 +228,7 @@ mod tests {
     #[test]
     fn a_chunked_message_is_delivered_once_its_last_chunk_arrives() {
         let message: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
-        let chunks = encode_chunks(&message);
+        let chunks = encode_chunks(&message).unwrap();
         assert_eq!(chunks.len(), 4);
         let mut r = Reassembler::new(1 << 20);
         for c in &chunks[..3] {

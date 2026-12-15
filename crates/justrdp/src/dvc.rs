@@ -796,7 +796,7 @@ mod tests {
     use justrdp_pdu::svc;
 
     fn svc_payloads(message: &[u8]) -> Vec<Vec<u8>> {
-        svc::encode_chunks(message)
+        svc::encode_chunks(message).unwrap()
     }
 
     fn caps_request() -> Vec<u8> {

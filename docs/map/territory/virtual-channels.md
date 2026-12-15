@@ -163,7 +163,9 @@ glossary, which is vocabulary rather than a decision.
 - **Requesting a static channel is the host's declaration of interest, and every granted
   channel but `drdynvc` is delivered** (#307). There is no registration API and no
   per-channel processor: a reassembled message surfaces as `SessionOutput::ChannelData
-  { channel, data }` with the MCS channel ID, and `send_channel` chunks a message onto one.
+  { channel, data }` with the MCS channel ID, and `send_channel` chunks a message onto one,
+  refusing one past `u32::MAX` bytes, which the chunks' `CHANNEL_PDU_HEADER.length` cannot
+  announce, with `ChannelSendError::Encode` (#717).
   So "granted but unconsumed" is not a state the core has; what the host does with a message
   it asked for is policy. **That model, over an IronRDP-style `SvcProcessor` the host
   registers into the core, was the maintainer's call (2026-09-22)**, shown both plus
@@ -192,7 +194,8 @@ glossary, which is vocabulary rather than a decision.
     are released in order as `WriteBytes` by the call that processes the RESUME. Holding
     rather than refusing is what reaches the traffic the machine produces itself, and it spares
     the host from tracking the resume. The host's held messages are bounded by
-    `CHANNEL_MESSAGE_CAP`; past it `send_channel` returns `SuspendedQueueFull`. The machine's
+    `CHANNEL_MESSAGE_CAP`; past it `send_channel` returns `SuspendedQueueFull`, checked before the message is chunked, so a
+    refused message is never copied (measured, #717). The machine's
     own responses are not bounded, because each one answers a server message of similar size.
     **No server has been seen sending either flag**, so this is proven by unit tests only.
   - **a FIRST while a message is in flight is a typed error**, as both references treat it.
@@ -348,7 +351,9 @@ glossary, which is vocabulary rather than a decision.
     `rdp_cliprdr` record.
   - **The server asking.** Every server request gets exactly one response, in the order the
     requests came: the helper queues what it owes, and `respond` answers the oldest
-    `DataRequested` and releases any failures queued behind it. A refusal never jumps ahead of an
+    `DataRequested` and releases any failures queued behind it. Data past `u32::MAX` − 8 bytes,
+    which with the PDU's header no static channel message carries, is refused with an
+    `EncodeError` and the request stays owed, so the host can still answer it (#717). A refusal never jumps ahead of an
     answer the host still owes, or the server would pair the two the wrong way round. FreeRDP's
     X11 client keeps a single `requestedFormatId` slot, which a second request overwrites; the
     VM has not been seen sending two at once. A request that does not decode is answered with a
@@ -441,6 +446,11 @@ glossary, which is vocabulary rather than a decision.
     Without `CB_HUGE_FILE_SUPPORT_ENABLED` on both sides it also refuses a file over
     4,294,967,295 bytes, which 2.2.2.1.1.1 says cannot be exchanged (`TooLarge`).
     `announce` now returns an `Announcement` too, because a plain copy can release a file list.
+    Both refuse, with `AnnounceError::Encode` and `FileAnnounceError::Encode` (#717), a Format
+    List one static channel message could not carry in either form, long names or short, since
+    the server's capabilities pick the form only at Monitor Ready, which an announce can precede;
+    and `announce_files` a list of more than 7,255,012 files, whose Format Data Response one
+    message could not carry.
   - **A format name holding U+0000 is refused before anything changes** (#707): `announce`
     returns `AnnounceError::BadFormatName { index }` and `announce_files`
     `FileAnnounceError::BadFormatName { index }`, and nothing is kept or sent. `encode_format_list`
@@ -462,7 +472,9 @@ glossary, which is vocabulary rather than a decision.
     without from the current list. A valid one reaches the host as `FileContentsRequested
     { stream_id, list_id, index, op }`, answered with `respond_file_size` or
     `respond_file_range`, paired by `streamId` and in any order. The helper refuses an answer
-    of the wrong kind, a range longer than asked, and a `streamId` nothing waits on.
+    of the wrong kind, a range longer than asked, and a `streamId` nothing waits on, and refuses
+    with `FileRespondError::Encode` a range whose response no static channel message could
+    carry, after which the request still waits (#717).
   - **Refused without reaching the host, with a failed response, and the session goes on**
     (ADR-0009): an unknown lock, an index past the list, a `streamId` the host still owes an
     answer to, and every request while the server has refused this side's latest Format List,
