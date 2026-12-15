@@ -89,7 +89,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   wherever it is, kept or cut, so a name is refused in both forms alike (#707).
   The dynamic channels' server-direction encoders refuse the same way (#689):
   `egfx::encode_reset_graphics` more than the 16 monitors `[MS-RDPEGFX]` 2.2.2.14 allows,
-  `egfx::encode_wire_to_surface_1` a PDU past its 32-bit `pduLength`, and
+  `egfx::encode_wire_to_surface_1` and `egfx::encode_wire_to_surface_2` (#712) a PDU past its
+  32-bit `pduLength`, and
   `egfx::Avc420BitmapStream::encode` a `qp` past its 6 bits or regions past its 32-bit
   `numRegionRects`, each an `EncodeError::TooLong`; `dvc::encode_create_request` refuses a
   channel name holding U+0000 with `EncodeError::InvalidField`. The core calls none of them: they

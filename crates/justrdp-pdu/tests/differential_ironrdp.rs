@@ -769,8 +769,8 @@ mod server_dynamic_channels {
     use ironrdp_displaycontrol::pdu::DisplayControlPdu as IronDisplayControlPdu;
     use ironrdp_dvc::pdu::{CapabilitiesRequestPdu, CapsVersion, DrdynvcDataPdu, DrdynvcServerPdu};
     use ironrdp_egfx::pdu::{
-        Avc420BitmapStream as IronAvc420, CapabilitySet as IronCapabilitySet, Codec1Type, GfxPdu,
-        PixelFormat, QuantQuality, Timestamp,
+        Avc420BitmapStream as IronAvc420, CapabilitySet as IronCapabilitySet, Codec1Type,
+        Codec2Type, GfxPdu, PixelFormat, QuantQuality, Timestamp,
     };
     use ironrdp_pdu::decode as ironrdp_decode;
     use ironrdp_pdu::geometry::ExclusiveRectangle;
@@ -1071,5 +1071,37 @@ mod server_dynamic_channels {
             ]
         );
         assert_eq!(theirs.data, &bitstream);
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_egfx_wire_to_surface_2() {
+        for bitmap_data in [&[][..], &[0xC0, 0xCC, 0x0C, 0, 0, 0][..]] {
+            let pdu = egfx::encode_wire_to_surface_2(
+                7,
+                egfx::CODECID_CAPROGRESSIVE,
+                0x0102_0304,
+                egfx::PIXEL_FORMAT_XRGB_8888,
+                bitmap_data,
+            )
+            .unwrap();
+            let GfxPdu::WireToSurface2(wts) = iron_gfx(&pdu) else {
+                panic!("expected WireToSurface2");
+            };
+            assert_eq!(
+                (
+                    wts.surface_id,
+                    wts.codec_id,
+                    wts.codec_context_id,
+                    wts.pixel_format
+                ),
+                (
+                    7,
+                    Codec2Type::RemoteFxProgressive,
+                    0x0102_0304,
+                    PixelFormat::XRgb
+                )
+            );
+            assert_eq!(wts.bitmap_data, bitmap_data);
+        }
     }
 }

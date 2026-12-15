@@ -832,6 +832,29 @@ pub fn encode_wire_to_surface_1(
     Ok(out)
 }
 
+/// Encode the server's WireToSurface2 (server→client, 2.2.2.2): `data` in codec `codec_id`
+/// ([`CODECID_CAPROGRESSIVE`]) for codec context `codec_context_id` of `surface_id`. `data` may
+/// be empty.
+///
+/// Refused with [`EncodeError::TooLong`] when the PDU is past the `u32` its `pduLength`
+/// carries.
+pub fn encode_wire_to_surface_2(
+    surface_id: u16,
+    codec_id: u16,
+    codec_context_id: u32,
+    pixel_format: u8,
+    data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = header(CMDID_WIRE_TO_SURFACE_2, pdu_length(13 + data.len())?);
+    out.extend_from_slice(&surface_id.to_le_bytes());
+    out.extend_from_slice(&codec_id.to_le_bytes());
+    out.extend_from_slice(&codec_context_id.to_le_bytes());
+    out.push(pixel_format);
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    Ok(out)
+}
+
 /// The largest `qp` an `RDPGFX_H264_QUANT_QUALITY` carries: six bits (2.2.4.4.2).
 pub const AVC420_MAX_QUANTIZATION_PARAMETER: u8 = 0x3F;
 
@@ -1449,6 +1472,7 @@ mod tests {
             frame in any::<[u32; 2]>(),
             codec_id in any::<u16>(),
             dest_rect in arb_rect(),
+            codec_context_id in any::<u32>(),
             data in proptest::collection::vec(any::<u8>(), 0..=64),
         ) {
             let [surface_id, width, height] = surface;
@@ -1460,6 +1484,10 @@ mod tests {
             blob.extend_from_slice(&encode_start_frame(timestamp, frame_id));
             blob.extend_from_slice(
                 &encode_wire_to_surface_1(surface_id, codec_id, pixel_format, dest_rect, &data).unwrap(),
+            );
+            blob.extend_from_slice(
+                &encode_wire_to_surface_2(surface_id, codec_id, codec_context_id, pixel_format, &data)
+                    .unwrap(),
             );
             blob.extend_from_slice(&encode_end_frame(frame_id));
             let flags = match capset {
@@ -1475,6 +1503,7 @@ mod tests {
                     EgfxPdu::MapSurfaceToOutput { surface_id, origin_x: origin[0], origin_y: origin[1] },
                     EgfxPdu::StartFrame { frame_id },
                     EgfxPdu::WireToSurface1 { surface_id, codec_id, pixel_format, dest_rect, data: &data },
+                    EgfxPdu::WireToSurface2 { surface_id, codec_id, codec_context_id, pixel_format, data: &data },
                     EgfxPdu::EndFrame { frame_id },
                 ]
             );
@@ -1576,6 +1605,32 @@ mod tests {
                 &[
                     5, 0, 0x0B, 0, 0x20, 1, 0, 2, 0, 3, 0, 4, 0, 2, 0, 0, 0, 0xAA, 0xBB
                 ]
+            )
+        );
+    }
+
+    #[test]
+    fn wire_to_surface_2_wire_shape() {
+        assert_eq!(
+            encode_wire_to_surface_2(
+                5,
+                CODECID_CAPROGRESSIVE,
+                0x0102_0304,
+                PIXEL_FORMAT_XRGB_8888,
+                &[0xAA, 0xBB]
+            )
+            .unwrap(),
+            pdu(
+                CMDID_WIRE_TO_SURFACE_2,
+                &[5, 0, 9, 0, 4, 3, 2, 1, 0x20, 2, 0, 0, 0, 0xAA, 0xBB]
+            )
+        );
+        assert_eq!(
+            encode_wire_to_surface_2(5, CODECID_CAPROGRESSIVE, 1, PIXEL_FORMAT_XRGB_8888, &[])
+                .unwrap(),
+            pdu(
+                CMDID_WIRE_TO_SURFACE_2,
+                &[5, 0, 9, 0, 1, 0, 0, 0, 0x20, 0, 0, 0, 0]
             )
         );
     }

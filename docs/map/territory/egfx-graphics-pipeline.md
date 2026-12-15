@@ -358,7 +358,8 @@ acknowledge frames. It is server→client only, and it is reachable only if
   `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`, and for a host's
   test server `EgfxClientPdu`, `decode_client_all`, `encode_caps_confirm`, `MonitorDef`,
   `encode_reset_graphics`, `encode_create_surface`, `encode_map_surface_to_output`,
-  `encode_start_frame`, `encode_end_frame`, `encode_wire_to_surface_1`, `Avc420Region`,
+  `encode_start_frame`, `encode_end_frame`, `encode_wire_to_surface_1`,
+  `encode_wire_to_surface_2`, `Avc420Region`,
   `Avc420BitmapStream`
 - `justrdp-codecs/src/zgfx.rs` — `Zgfx`, `ZgfxError`, `History`, `BitReader`,
   `TOKEN_TABLE` (self-owned since #189, which deleted the bootstrap wrapper module
@@ -378,6 +379,14 @@ oracle is `ironrdp-graphics`, and its shared lineage is itself an invariant belo
 zgfx is the one case here where the references supplied a genuinely independent
 expectation instead: FreeRDP and `ironrdp-graphics` reproduce the `[MS-RDPEGFX]`
 sample byte-identically, so agreeing with it is not agreeing with either of them.
+
+The R3 oracle for the server-direction encoders, `ironrdp-egfx` 0.5.1's `GfxPdu::decode`
+(`pdu/cmd.rs`), checks `pduLength` only against the 8-byte header and never frames the PDU by
+it, so an encoder that writes a wrong `pduLength` still decodes there: an
+`encode_wire_to_surface_2` writing `pduLength` four bytes short stayed green in its R3 test
+(measured 2026-12-15, #712). `pduLength` is pinned by the wire-shape tests and by the
+`what_a_server_sends_round_trips` property in `justrdp-pdu/src/egfx.rs`, where `decode_all` frames
+a stream of PDUs by it.
 
 ## Cross-cutting invariants
 
