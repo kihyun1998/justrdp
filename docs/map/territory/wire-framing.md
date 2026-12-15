@@ -94,7 +94,15 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `egfx::Avc420BitmapStream::encode` a `qp` past its 6 bits or regions past its 32-bit
   `numRegionRects`, each an `EncodeError::TooLong`; `dvc::encode_create_request` refuses a
   channel name holding U+0000 with `EncodeError::InvalidField`. The core calls none of them: they
-  write what a server sends.
+  write what a server sends. `dvc::encode_data`, which both directions use for Data, refuses a
+  message past `u32::MAX` bytes, which its Data First's 32-bit `Length` cannot announce, with
+  `EncodeError::TooLong` (#713). The core reaches it only through `send_dynamic_channel`, whose
+  host message nothing else bounds, and passes it on as `DynamicChannelError::Encode`; what the
+  core itself sends on a dynamic channel, a 20-byte Frame Acknowledge, a Caps Advertise held by
+  its capset count and a 56-byte one-monitor Monitor Layout, is far inside it. Its test checks
+  the length, not a 4 GiB message; a call site that writes `message.len() as u32` instead of the
+  checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713), and
+  a message past 4 GiB through `encode_data` itself is not run.
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches

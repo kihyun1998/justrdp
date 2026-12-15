@@ -15,7 +15,7 @@
 //! Amendment). Data First, Data and Close have one layout in both directions.
 
 use crate::cursor::{ReadCursor, put_ansi_nul};
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, u32_length};
 
 /// `Cmd` — Create Request / Create Response (MS-RDPEDYC 2.2.2.1/2.2.2.2).
 pub const CMD_CREATE: u8 = 0x01;
@@ -369,7 +369,10 @@ pub fn encode_close(channel_id: u32) -> Vec<u8> {
 
 /// Encode `message` as Data / Data First (+ Data) PDUs, fragmenting at [`MAX_DATA_CHUNK`]
 /// per MS-RDPEDYC 3.1.5.1.2. Each returned PDU still needs SVC chunking + MCS wrapping.
-pub fn encode_data(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
+///
+/// Refused with [`EncodeError::TooLong`] when `message` is longer than `u32::MAX` bytes, which
+/// Data First's 32-bit `Length` (2.2.3.1) cannot announce.
+pub fn encode_data(channel_id: u32, message: &[u8]) -> Result<Vec<Vec<u8>>, EncodeError> {
     if message.len() <= MAX_DATA_CHUNK {
         let mut body = Vec::with_capacity(4);
         let cb_id = push_var(&mut body, channel_id);
@@ -377,15 +380,16 @@ pub fn encode_data(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
         out.push((CMD_DATA << 4) | cb_id);
         out.extend_from_slice(&body);
         out.extend_from_slice(message);
-        return vec![out];
+        return Ok(vec![out]);
     }
+    let total_length = data_first_length(message.len())?;
     let mut pdus = Vec::new();
     let mut chunks = message.chunks(MAX_DATA_CHUNK);
     let first = chunks.next().expect("message is longer than one chunk");
     let mut id_bytes = Vec::with_capacity(4);
     let cb_id = push_var(&mut id_bytes, channel_id);
     let mut len_bytes = Vec::with_capacity(4);
-    let sp = push_var(&mut len_bytes, message.len() as u32);
+    let sp = push_var(&mut len_bytes, total_length);
     let mut out = Vec::with_capacity(1 + id_bytes.len() + len_bytes.len() + first.len());
     out.push((CMD_DATA_FIRST << 4) | (sp << 2) | cb_id);
     out.extend_from_slice(&id_bytes);
@@ -399,7 +403,11 @@ pub fn encode_data(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
         out.extend_from_slice(chunk);
         pdus.push(out);
     }
-    pdus
+    Ok(pdus)
+}
+
+fn data_first_length(len: usize) -> Result<u32, EncodeError> {
+    u32_length("DYNVC_DATA_FIRST.Length", len)
 }
 
 #[cfg(test)]
@@ -495,7 +503,7 @@ mod tests {
                 DvcClientMessage::Close { channel_id }
             );
             let message: Vec<u8> = (0..len).map(|i| i as u8).collect();
-            let pdus = encode_data(channel_id, &message);
+            let pdus = encode_data(channel_id, &message).unwrap();
             let mut reassembled = Vec::new();
             for (i, pdu) in pdus.iter().enumerate() {
                 match DvcClientMessage::decode(pdu).unwrap() {
@@ -617,7 +625,7 @@ mod tests {
 
     #[test]
     fn small_data_is_one_data_pdu() {
-        let pdus = encode_data(3, &[0xAA, 0xBB]);
+        let pdus = encode_data(3, &[0xAA, 0xBB]).unwrap();
         assert_eq!(pdus, vec![vec![0x30, 0x03, 0xAA, 0xBB]]);
         assert_eq!(
             DvcMessage::decode(&pdus[0]).unwrap(),
@@ -638,7 +646,7 @@ mod tests {
             channel_id in prop_oneof![Just(1u32), Just(0x1234), Just(0x0102_0304)],
         ) {
             let message = vec![0x5Au8; len];
-            for pdu in encode_data(channel_id, &message) {
+            for pdu in encode_data(channel_id, &message).unwrap() {
                 prop_assert_eq!(crate::svc::encode_chunks(&pdu).len(), 1, "{} bytes", pdu.len());
             }
         }
@@ -648,7 +656,7 @@ mod tests {
     #[test]
     fn the_widest_data_first_still_fits_one_svc_chunk() {
         let message = vec![0x5Au8; 70_000];
-        let pdus = encode_data(0x0102_0304, &message);
+        let pdus = encode_data(0x0102_0304, &message).unwrap();
         assert_eq!(pdus[0].len(), 1 + 4 + 4 + MAX_DATA_CHUNK);
         for pdu in &pdus {
             assert_eq!(crate::svc::encode_chunks(pdu).len(), 1);
@@ -656,9 +664,23 @@ mod tests {
     }
 
     #[test]
+    fn a_message_data_first_cannot_announce_is_refused() {
+        assert_eq!(data_first_length(u32::MAX as usize), Ok(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            data_first_length(u32::MAX as usize + 1),
+            Err(EncodeError::TooLong {
+                field: "DYNVC_DATA_FIRST.Length",
+                len: u32::MAX as usize + 1,
+                max: u32::MAX as usize,
+            })
+        );
+    }
+
+    #[test]
     fn large_data_fragments_into_data_first_plus_data() {
         let message = vec![9u8; MAX_DATA_CHUNK * 2 + 10];
-        let pdus = encode_data(3, &message);
+        let pdus = encode_data(3, &message).unwrap();
         assert_eq!(pdus.len(), 3);
         let DvcMessage::DataFirst {
             channel_id,

@@ -835,7 +835,11 @@ mod server_dynamic_channels {
         let message: Vec<u8> = (0..dvc::MAX_DATA_CHUNK * 2 + 3).map(|i| i as u8).collect();
         for channel_id in [7, 0x0102_0304] {
             let mut reassembled = Vec::new();
-            for (i, pdu) in dvc::encode_data(channel_id, &message).iter().enumerate() {
+            for (i, pdu) in dvc::encode_data(channel_id, &message)
+                .unwrap()
+                .iter()
+                .enumerate()
+            {
                 let DrdynvcServerPdu::Data(data) = iron_dvc(pdu) else {
                     panic!("expected a data PDU");
                 };

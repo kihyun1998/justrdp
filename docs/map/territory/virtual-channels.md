@@ -114,7 +114,9 @@ glossary, which is vocabulary rather than a decision.
   `DynamicChannelData`; a server Close, or a Create Request that reuses the id, as
   `DynamicChannelClosed`. The host answers with `send_dynamic_channel` and ends one with
   `close_dynamic_channel`, both refused with `DynamicChannelError::NotOpen` for an id that is
-  not an open host channel (a core channel's included). The manager keeps the transport:
+  not an open host channel (a core channel's included); `send_dynamic_channel` also refuses a
+  message past `u32::MAX` bytes with `DynamicChannelError::Encode`, the length Data First cannot
+  announce (#713). The manager keeps the transport:
   fragmentation both ways, the 4 MiB reassembly cap (still a transport error, ADR-0014),
   suspension (a held host message counts against the same 64 MiB bound as a static channel's)
   and the open-channel cap. A name a core processor terminates is

@@ -2413,6 +2413,7 @@ impl SessionStateMachine {
             ..displaycontrol::Monitor::primary(width, height)
         }]);
         let chunks = dvc::encode_data(channel_id, &layout)
+            .expect("a one-monitor Monitor Layout is 56 bytes, which one Data PDU carries")
             .iter()
             .flat_map(|pdu| svc::encode_chunks(pdu))
             .collect::<Vec<_>>();
@@ -3785,7 +3786,7 @@ mod tests {
             caps.extend_from_slice(&v.to_le_bytes());
         }
         let mut ready = false;
-        for pdu in dvc::encode_data(7, &caps) {
+        for pdu in dvc::encode_data(7, &caps).unwrap() {
             for frame in server_dvc_frames(&pdu) {
                 for output in sm.process_bytes(&frame).unwrap() {
                     ready |= output == SessionOutput::DisplayControlReady;
@@ -6426,7 +6427,7 @@ mod tests {
         assert_eq!(frames.len(), 1, "a 56-byte layout fits one SVC chunk");
         let layout =
             displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)]);
-        let expected_chunk = &svc::encode_chunks(&dvc::encode_data(7, &layout)[0])[0];
+        let expected_chunk = &svc::encode_chunks(&dvc::encode_data(7, &layout).unwrap()[0])[0];
         assert!(
             frames[0]
                 .windows(expected_chunk.len())
@@ -6718,6 +6719,7 @@ mod tests {
         malformed.extend_from_slice(&displaycontrol::TYPE_CAPS.to_le_bytes());
         malformed.extend_from_slice(&4u32.to_le_bytes());
         let results: Vec<_> = dvc::encode_data(7, &malformed)
+            .unwrap()
             .iter()
             .flat_map(|pdu| server_dvc_frames(pdu))
             .map(|frame| sm.process_bytes(&frame))
@@ -6879,6 +6881,7 @@ mod tests {
             blob.extend(header(egfx::CMDID_END_FRAME, &frame_id));
         }
         let mut bytes: Vec<u8> = dvc::encode_data(8, &egfx::wrap_uncompressed(&blob).unwrap())
+            .unwrap()
             .iter()
             .flat_map(|data| server_dvc_frames(data))
             .flatten()
@@ -6937,6 +6940,7 @@ mod tests {
         .concat();
         let mut bytes: Vec<u8> =
             dvc::encode_data(8, &egfx::wrap_uncompressed(&fill.repeat(16)).unwrap())
+                .unwrap()
                 .iter()
                 .flat_map(|data| server_dvc_frames(data))
                 .flatten()
@@ -7620,6 +7624,7 @@ mod tests {
     /// One drdynvc data message for dynamic channel `channel_id`, as server SVC frames.
     fn server_dvc_data(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
         dvc::encode_data(channel_id, message)
+            .unwrap()
             .iter()
             .flat_map(|pdu| server_dvc_frames(pdu))
             .collect()
@@ -7656,7 +7661,7 @@ mod tests {
         );
         let long: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
         assert!(
-            dvc::encode_data(9, &long).len() > 1,
+            dvc::encode_data(9, &long).unwrap().len() > 1,
             "the message is fragmented"
         );
         assert_eq!(
@@ -7696,7 +7701,7 @@ mod tests {
     fn a_host_message_goes_out_on_its_dynamic_channel() {
         let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
         for message in [b"short".to_vec(), vec![0x5A; 4000]] {
-            let pdus = dvc::encode_data(9, &message);
+            let pdus = dvc::encode_data(9, &message).unwrap();
             let expected: Vec<Vec<u8>> = pdus
                 .iter()
                 .flat_map(|pdu| client_dvc_frames(&mut sm, pdu))
@@ -7780,14 +7785,16 @@ mod tests {
             let sent = sm
                 .send_dynamic_channel(new, b"for the new channel")
                 .unwrap();
-            let expected: Vec<Vec<u8>> =
-                client_dvc_frames(&mut sm, &dvc::encode_data(9, b"for the new channel")[0])
-                    .into_iter()
-                    .map(|output| match output {
-                        SessionOutput::WriteBytes(frame) => frame,
-                        other => panic!("{other:?}"),
-                    })
-                    .collect();
+            let expected: Vec<Vec<u8>> = client_dvc_frames(
+                &mut sm,
+                &dvc::encode_data(9, b"for the new channel").unwrap()[0],
+            )
+            .into_iter()
+            .map(|output| match output {
+                SessionOutput::WriteBytes(frame) => frame,
+                other => panic!("{other:?}"),
+            })
+            .collect();
             assert_eq!(sent, expected);
         }
     }
@@ -7825,7 +7832,7 @@ mod tests {
         let resume = server_channel_frame(DRDYNVC, &flag_chunk(crate::svc::CHANNEL_FLAG_RESUME));
         assert_eq!(
             sm.process_bytes(&resume).unwrap(),
-            client_dvc_frames(&mut sm, &dvc::encode_data(9, b"held")[0])
+            client_dvc_frames(&mut sm, &dvc::encode_data(9, b"held").unwrap()[0])
         );
     }
 
@@ -7875,7 +7882,7 @@ mod tests {
     fn a_host_dynamic_channel_message_is_cut_at_its_declared_length() {
         let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
         let long: Vec<u8> = (0..4000u32).map(|i| (i % 251) as u8).collect();
-        let mut pdus = dvc::encode_data(9, &long);
+        let mut pdus = dvc::encode_data(9, &long).unwrap();
         pdus.last_mut()
             .expect("fragmented")
             .extend_from_slice(b"excess");
@@ -7912,7 +7919,7 @@ mod tests {
         wave2.extend_from_slice(&sample);
         let messages = [formats, wave2];
         assert!(svc::encode_chunks(&messages[1]).len() > 1);
-        assert!(dvc::encode_data(9, &messages[1]).len() > 1);
+        assert!(dvc::encode_data(9, &messages[1]).unwrap().len() > 1);
 
         let mut config = config();
         config.static_channels.push(crate::StaticChannel {
