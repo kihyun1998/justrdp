@@ -533,3 +533,125 @@ fn ironrdp_font_map_decodes_as_our_session_active_gate() {
     let map = finalization::FontMap::decode(&mut cur).unwrap();
     assert_eq!(map.map_flags, 0x0003);
 }
+
+#[test]
+fn ironrdp_decodes_our_valid_client_error_alert() {
+    let ours = license::LicenseError {
+        error_code: license::STATUS_VALID_CLIENT,
+        state_transition: license::ST_NO_TRANSITION,
+    }
+    .encode();
+    let theirs: iron_license::LicensePdu =
+        ironrdp_decode(&ours).expect("ironrdp decodes our Error Alert");
+    let expected: iron_license::LicensePdu =
+        iron_license::LicensingErrorMessage::new_valid_client()
+            .unwrap()
+            .into();
+    assert_eq!(theirs, expected);
+}
+
+#[test]
+fn ironrdp_decodes_our_demand_active() {
+    let core = sample_core();
+    let sets = capability::default_client_capabilities(&core);
+    let body = capability::DemandActive {
+        source_descriptor: b"RDP\0".to_vec(),
+        capability_sets: sets.clone(),
+    }
+    .encode()
+    .unwrap();
+    let frame =
+        share::encode_share_control(share::PDU_TYPE_DEMAND_ACTIVE, 1002, 0x0001_03EA, &body)
+            .unwrap();
+
+    let theirs: iron_headers::ShareControlHeader =
+        ironrdp_decode(&frame).expect("ironrdp decodes our Demand Active");
+    assert_eq!((theirs.pdu_source, theirs.share_id), (1002, 0x0001_03EA));
+    let iron_headers::ShareControlPdu::ServerDemandActive(demand) = theirs.share_control_pdu else {
+        panic!("ironrdp parsed a different share PDU");
+    };
+    assert_eq!(demand.pdu.source_descriptor, "RDP");
+    assert_eq!(demand.pdu.capability_sets.len(), sets.len());
+    let bitmap = demand
+        .pdu
+        .capability_sets
+        .iter()
+        .find_map(|set| match set {
+            iron_caps::CapabilitySet::Bitmap(bitmap) => Some(bitmap),
+            _ => None,
+        })
+        .expect("a Bitmap set");
+    assert_eq!((bitmap.desktop_width, bitmap.desktop_height), (1280, 800));
+}
+
+#[test]
+fn ironrdp_decodes_our_server_finalization_pdus() {
+    use ironrdp_pdu::rdp::finalization_messages::{ControlAction, SequenceFlags};
+
+    let frame = |pdu_type2, body: Vec<u8>| {
+        share::encode_share_data(1002, 0x0001_03EA, share::STREAM_MED, pdu_type2, &body).unwrap()
+    };
+    let cases = [
+        frame(
+            share::PDU_TYPE2_SYNCHRONIZE,
+            finalization::Synchronize { target_user: 1007 }.encode(),
+        ),
+        frame(
+            share::PDU_TYPE2_CONTROL,
+            finalization::Control::new(finalization::CTRLACTION_COOPERATE).encode(),
+        ),
+        frame(
+            share::PDU_TYPE2_CONTROL,
+            finalization::Control {
+                action: finalization::CTRLACTION_GRANTED_CONTROL,
+                grant_id: 1007,
+                control_id: 0x03EA,
+            }
+            .encode(),
+        ),
+        frame(
+            share::PDU_TYPE2_FONT_MAP,
+            finalization::FontMap { map_flags: 0x0003 }.encode(),
+        ),
+    ];
+    let parsed: Vec<iron_headers::ShareDataPdu> = cases
+        .iter()
+        .map(|frame| {
+            let theirs: iron_headers::ShareControlHeader =
+                ironrdp_decode(frame).expect("ironrdp decodes our finalization PDU");
+            let iron_headers::ShareControlPdu::Data(data) = theirs.share_control_pdu else {
+                panic!("expected a data PDU");
+            };
+            data.share_data_pdu
+        })
+        .collect();
+
+    let [sync, cooperate, granted, map] = &parsed[..] else {
+        panic!("four PDUs");
+    };
+    let iron_headers::ShareDataPdu::Synchronize(sync) = sync else {
+        panic!("expected Synchronize, got {sync:?}");
+    };
+    assert_eq!(sync.target_user_id, 1007);
+    let iron_headers::ShareDataPdu::Control(cooperate) = cooperate else {
+        panic!("expected Control, got {cooperate:?}");
+    };
+    assert_eq!(
+        (cooperate.action, cooperate.grant_id, cooperate.control_id),
+        (ControlAction::Cooperate, 0, 0)
+    );
+    let iron_headers::ShareDataPdu::Control(granted) = granted else {
+        panic!("expected Control, got {granted:?}");
+    };
+    assert_eq!(
+        (granted.action, granted.grant_id, granted.control_id),
+        (ControlAction::GrantedControl, 1007, 0x03EA)
+    );
+    let iron_headers::ShareDataPdu::FontMap(map) = map else {
+        panic!("expected FontMap, got {map:?}");
+    };
+    assert_eq!(
+        (map.number, map.total_number, map.flags, map.entry_size),
+        (0, 0, SequenceFlags::FIRST | SequenceFlags::LAST, 4)
+    );
+}

@@ -26,6 +26,10 @@ decision of its own. That inference has never been written down as a record.
 - **A licensing "error" is the normal path.** Per-device CAL grants are the
   exception; the common outcome is `STATUS_VALID_CLIENT`, and treating a licensing
   error as a connect failure would break almost every real server.
+- **A host's test server sends that error with `LicenseError::encode`** (#687, ADR-0021's
+  2026-12-09 amendment), through the `encode_license_message` the client's messages use: the
+  codes it is given and an empty `BB_ERROR_BLOB`, the bytes IronRDP 0.11's
+  `LicensingErrorMessage::new_valid_client` writes for `STATUS_VALID_CLIENT`.
 - The premaster secret and the derived license keys follow `[MS-RDPELE]` 5.1.x
   verbatim; the entropy is host-supplied (`LicenseEntropy`) so the core stays
   deterministic and testable.
@@ -47,7 +51,8 @@ decision of its own. That inference has never been written down as a record.
 
 - `justrdp-pdu/src/license.rs` — `LicensePreamble`, `ServerLicenseRequest`,
   `ServerCertificate`, `RsaPublicKey`, `PlatformChallenge`, `NewLicense`,
-  `encode_new_license_request`, `encode_platform_challenge_response`, `LicenseError`
+  `encode_new_license_request`, `encode_platform_challenge_response`, `LicenseError`,
+  `LicenseError::encode` (#687)
 - `justrdp-security/src/license_crypto.rs` — `derive_license_keys`,
   `encrypt_premaster_secret`, `usable_modulus`, `salted_hash`, `mac_data`, `rc4`, `md5`, `sha1`,
   `BigUint`, `LicenseKeys`

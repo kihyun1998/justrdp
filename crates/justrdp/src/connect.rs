@@ -2286,48 +2286,107 @@ pub(crate) mod tests {
         );
     }
 
-    // ---- MCS / GCC stage tests (server frames encoded by ironrdp — the differential oracle) --
-
-    /// A TPKT + X.224 DT frame around an ironrdp-encoded MCS BER body.
     fn frame_mcs(body: &[u8]) -> Vec<u8> {
         justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(body)).unwrap()
     }
 
-    /// An ironrdp-encoded server Connect-Response: io channel 1003, channel IDs answering the
-    /// two requested channels, optional skip-channel-join flag, and `clientRequestedProtocols`
-    /// echoing the tests' request.
-    fn iron_connect_response(skip_join: bool, channel_ids: Vec<u16>) -> Vec<u8> {
-        iron_connect_response_echoing(
-            Some(IronProtocol::from_bits_truncate(requested().bits())),
-            skip_join,
-            channel_ids,
-        )
+    fn connect_response(skip_join: bool, channel_ids: Vec<u16>) -> Vec<u8> {
+        connect_response_echoing(Some(requested()), skip_join, channel_ids)
     }
 
-    /// [`iron_connect_response`] with `clientRequestedProtocols` set to `echoed`.
-    fn iron_connect_response_echoing(
-        echoed: Option<IronProtocol>,
+    fn connect_response_echoing(
+        echoed: Option<SecurityProtocol>,
         skip_join: bool,
         channel_ids: Vec<u16>,
     ) -> Vec<u8> {
         let flags = if skip_join {
-            iron_gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED
+            ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED
         } else {
-            iron_gcc::ServerEarlyCapabilityFlags::empty()
+            ServerEarlyCapabilityFlags::from_bits(0)
         };
+        connect_response_with(
+            0,
+            gcc::ServerGccBlocks {
+                core: gcc::ServerCoreData {
+                    version: RDP_VERSION_10_12,
+                    client_requested_protocols: echoed,
+                    early_capability_flags: echoed.map(|_| flags),
+                },
+                network: gcc::ServerNetworkData {
+                    io_channel: 1003,
+                    channel_ids,
+                },
+                security: gcc::ServerSecurityData {
+                    encryption_method: 0,
+                    encryption_level: 0,
+                    server_random: Vec::new(),
+                    server_certificate: Vec::new(),
+                },
+                message_channel_id: None,
+                multi_transport_flags: None,
+            },
+        )
+    }
+
+    fn connect_response_with(result: u8, blocks: gcc::ServerGccBlocks) -> Vec<u8> {
+        frame_mcs(
+            &mcs::encode_connect_response(&mcs::ConnectResponse {
+                result,
+                called_connect_id: 0,
+                domain_parameters: mcs::DomainParameters::target(),
+                conference: gcc::ConferenceCreateResponse {
+                    node_id: 1002,
+                    blocks,
+                },
+            })
+            .unwrap(),
+        )
+    }
+
+    fn attach_user_confirm(initiator_id: u16) -> Vec<u8> {
+        frame_mcs(
+            &mcs::AttachUserConfirm {
+                result: 0,
+                initiator_id,
+            }
+            .encode()
+            .unwrap(),
+        )
+    }
+
+    fn channel_join_confirm(initiator_id: u16, channel_id: u16, result: u8) -> Vec<u8> {
+        frame_mcs(
+            &mcs::ChannelJoinConfirm {
+                result,
+                initiator_id,
+                requested_channel_id: channel_id,
+                channel_id,
+            }
+            .encode()
+            .unwrap(),
+        )
+    }
+
+    fn iron_connect_response_frame(
+        echoed: Option<SecurityProtocol>,
+        flags: Option<iron_gcc::ServerEarlyCapabilityFlags>,
+        channel_ids: Vec<u16>,
+        security: iron_gcc::ServerSecurityData,
+    ) -> Vec<u8> {
         let blocks = iron_gcc::ServerGccBlocks {
             core: iron_gcc::ServerCoreData {
                 version: iron_gcc::RdpVersion::V10_12,
                 optional_data: iron_gcc::ServerCoreOptionalData {
-                    client_requested_protocols: echoed,
-                    early_capability_flags: if echoed.is_some() { Some(flags) } else { None },
+                    client_requested_protocols: echoed
+                        .map(|p| IronProtocol::from_bits_truncate(p.bits())),
+                    early_capability_flags: flags,
                 },
             },
             network: iron_gcc::ServerNetworkData {
                 io_channel: 1003,
                 channel_ids,
             },
-            security: iron_gcc::ServerSecurityData::no_security(),
+            security,
             message_channel: None,
             multi_transport_channel: None,
         };
@@ -2340,24 +2399,58 @@ pub(crate) mod tests {
         frame_mcs(&iron_encode_vec(&response).unwrap())
     }
 
-    /// An ironrdp-encoded Attach User Confirm (already TPKT-framed by ironrdp's X224 wrapper).
-    fn iron_attach_user_confirm(initiator_id: u16) -> Vec<u8> {
-        iron_encode_vec(&IronX224(iron_mcs::AttachUserConfirm {
-            result: 0,
-            initiator_id,
-        }))
-        .unwrap()
+    #[test]
+    fn connect_response_writes_ironrdps_bytes() {
+        for (echoed, skip_join, channel_ids) in [
+            (Some(requested()), false, vec![1004, 1005]),
+            (Some(requested()), true, vec![1004]),
+            (Some(SecurityProtocol::SSL), false, vec![]),
+            (None, false, vec![1004, 1005, 1006]),
+        ] {
+            let flags = echoed.map(|_| {
+                if skip_join {
+                    iron_gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED
+                } else {
+                    iron_gcc::ServerEarlyCapabilityFlags::empty()
+                }
+            });
+            assert_eq!(
+                connect_response_echoing(echoed, skip_join, channel_ids.clone()),
+                iron_connect_response_frame(
+                    echoed,
+                    flags,
+                    channel_ids.clone(),
+                    iron_gcc::ServerSecurityData::no_security()
+                ),
+                "echo {echoed:?}, skip join {skip_join}, channels {channel_ids:?}"
+            );
+        }
     }
 
-    /// An ironrdp-encoded Channel Join Confirm.
-    fn iron_channel_join_confirm(initiator_id: u16, channel_id: u16, result: u8) -> Vec<u8> {
-        iron_encode_vec(&IronX224(iron_mcs::ChannelJoinConfirm {
-            result,
-            initiator_id,
-            requested_channel_id: channel_id,
-            channel_id,
-        }))
-        .unwrap()
+    #[test]
+    fn the_confirm_helpers_write_ironrdps_bytes() {
+        for initiator_id in [1001, 1007, u16::MAX] {
+            assert_eq!(
+                attach_user_confirm(initiator_id),
+                iron_encode_vec(&IronX224(iron_mcs::AttachUserConfirm {
+                    result: 0,
+                    initiator_id,
+                }))
+                .unwrap()
+            );
+            for (channel_id, result) in [(1003, 0), (1004, 3), (0, 0)] {
+                assert_eq!(
+                    channel_join_confirm(initiator_id, channel_id, result),
+                    iron_encode_vec(&IronX224(iron_mcs::ChannelJoinConfirm {
+                        result,
+                        initiator_id,
+                        requested_channel_id: channel_id,
+                        channel_id,
+                    }))
+                    .unwrap()
+                );
+            }
+        }
     }
 
     /// Drive a machine to the GccExchange stage (Connect-Initial written).
@@ -2371,11 +2464,8 @@ pub(crate) mod tests {
     /// Drive a machine through the Connect-Response + Attach User Confirm into ChannelJoin.
     fn joining_channels() -> ConnectStateMachine {
         let mut sm = awaiting_connect_response(config());
-        sm.process(Event::Received(&iron_connect_response(
-            false,
-            vec![1004, 1005],
-        )));
-        let actions = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
         assert_eq!(actions.len(), 4, "user + io + 2 static channel joins");
         sm
     }
@@ -2387,11 +2477,11 @@ pub(crate) mod tests {
     #[test]
     fn a_connect_response_echoing_another_request_fails() {
         for (echoed, as_seen) in [
-            (Some(IronProtocol::SSL), SecurityProtocol::SSL),
+            (Some(SecurityProtocol::SSL), SecurityProtocol::SSL),
             (None, SecurityProtocol::from_bits(0)),
         ] {
             let mut sm = awaiting_connect_response(config());
-            let actions = sm.process(Event::Received(&iron_connect_response_echoing(
+            let actions = sm.process(Event::Received(&connect_response_echoing(
                 echoed,
                 false,
                 vec![1004, 1005],
@@ -2412,10 +2502,7 @@ pub(crate) mod tests {
         let mut sm = awaiting_connect_response(config());
 
         // Connect-Response → Erect Domain + Attach User, both as complete TPKT frames.
-        let actions = sm.process(Event::Received(&iron_connect_response(
-            false,
-            vec![1004, 1005],
-        )));
+        let actions = sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
         assert_eq!(
             actions,
             vec![
@@ -2426,7 +2513,7 @@ pub(crate) mod tests {
         assert_eq!(sm.stage(), "capability-exchange");
 
         // Attach User Confirm → batched join requests for user(1007), io(1003), 1004, 1005.
-        let actions = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
         let expected_joins: Vec<Action> = [1007u16, 1003, 1004, 1005]
             .iter()
             .map(|&id| {
@@ -2441,7 +2528,7 @@ pub(crate) mod tests {
         // loop must process every TPKT frame in the buffer.
         let mut batch = Vec::new();
         for id in [1003u16, 1007, 1005, 1004] {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         // The machine closes the exchange by sending the Client Info PDU (Secure Settings
@@ -2487,11 +2574,8 @@ pub(crate) mod tests {
                 | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN,
         );
         let mut sm = awaiting_connect_response(cfg);
-        sm.process(Event::Received(&iron_connect_response(
-            true,
-            vec![1004, 1005],
-        )));
-        let actions = sm.process(Event::Received(&iron_attach_user_confirm(1009)));
+        sm.process(Event::Received(&connect_response(true, vec![1004, 1005])));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1009)));
         match actions.as_slice() {
             // Even on the skip path the Client Info PDU precedes completion.
             [Action::WriteBytes(_), Action::McsConnected { result }] => {
@@ -2515,11 +2599,8 @@ pub(crate) mod tests {
         // the machine must join normally — honoring the caller's flags, never its own policy.
         let cfg = config_with_flags(ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU);
         let mut sm = awaiting_connect_response(cfg);
-        sm.process(Event::Received(&iron_connect_response(
-            true,
-            vec![1004, 1005],
-        )));
-        let actions = sm.process(Event::Received(&iron_attach_user_confirm(1009)));
+        sm.process(Event::Received(&connect_response(true, vec![1004, 1005])));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1009)));
         assert_eq!(actions.len(), 4, "must send all join requests");
         assert!(actions.iter().all(|a| matches!(a, Action::WriteBytes(_))));
     }
@@ -2528,16 +2609,13 @@ pub(crate) mod tests {
     fn refused_channels_are_omitted_from_the_result_and_joins() {
         // The server refuses "drdynvc" (ID 0): it must not be joined nor reported as granted.
         let mut sm = awaiting_connect_response(config());
-        sm.process(Event::Received(&iron_connect_response(
-            false,
-            vec![1004, 0],
-        )));
-        let actions = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        sm.process(Event::Received(&connect_response(false, vec![1004, 0])));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
         assert_eq!(actions.len(), 3, "user + io + 1 granted static channel");
 
         let mut batch = Vec::new();
         for id in [1007u16, 1003, 1004] {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         match actions.as_slice() {
@@ -2555,25 +2633,23 @@ pub(crate) mod tests {
         }
     }
 
+    const RT_NO_SUCH_CHANNEL: u8 = 3;
+    const RT_UNSPECIFIED_FAILURE: u8 = 14;
+
     #[test]
     fn mcs_connect_failure_result_is_typed() {
         let mut sm = awaiting_connect_response(config());
-        // rt-resources-unavailable-ish: any non-zero result. Build via ironrdp then patch the
-        // BER ENUMERATED result byte (offset: TPKT 4 + X224 3 + tag 2 + len 2..3 — easier to
-        // patch by encoding result through ironrdp is not possible (it hardcodes 0), so flip
-        // the enumerated content byte right after its 0x0A 0x01 header).
-        let mut frame = iron_connect_response(false, vec![1004, 1005]);
-        let pos = frame
-            .windows(2)
-            .position(|w| w == [0x0A, 0x01])
-            .expect("BER ENUMERATED header present")
-            + 2;
-        frame[pos] = 14; // rt-unspecified-failure
+        let accepted = mcs::decode_connect_response(
+            x224::decode_data(&connect_response(false, vec![1004, 1005])[tpkt::HEADER_LEN..])
+                .unwrap(),
+        )
+        .unwrap();
+        let frame = connect_response_with(RT_UNSPECIFIED_FAILURE, accepted.conference.blocks);
         let actions = sm.process(Event::Received(&frame));
         assert_eq!(
             actions,
             vec![Action::FailWith(ConnectError::McsConnectFailed {
-                result: 14
+                result: RT_UNSPECIFIED_FAILURE
             })]
         );
     }
@@ -2581,13 +2657,13 @@ pub(crate) mod tests {
     #[test]
     fn channel_join_failure_is_typed() {
         let mut sm = joining_channels();
-        let frame = iron_channel_join_confirm(1007, 1004, 3); // rt-no-such-channel
+        let frame = channel_join_confirm(1007, 1004, RT_NO_SUCH_CHANNEL);
         let actions = sm.process(Event::Received(&frame));
         assert_eq!(
             actions,
             vec![Action::FailWith(ConnectError::ChannelJoinFailed {
                 channel_id: 1004,
-                result: 3,
+                result: RT_NO_SUCH_CHANNEL,
             })]
         );
     }
@@ -2596,7 +2672,7 @@ pub(crate) mod tests {
     fn unsolicited_channel_join_confirm_is_rejected() {
         let mut sm = joining_channels();
         // 1999 was never requested.
-        let frame = iron_channel_join_confirm(1007, 1999, 0);
+        let frame = channel_join_confirm(1007, 1999, 0);
         let actions = sm.process(Event::Received(&frame));
         assert!(matches!(
             actions.as_slice(),
@@ -2612,7 +2688,7 @@ pub(crate) mod tests {
         let mut sm = joining_channels();
         let mut batch = Vec::new();
         for id in [1007u16, 1003, 1004, 1005] {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         let Action::WriteBytes(frame) = &actions[0] else {
@@ -2668,14 +2744,11 @@ pub(crate) mod tests {
     /// The `autoReconnectCookie` the machine writes for `config`, read back by ironrdp.
     fn sent_reconnect_cookie(config: ConnectConfig) -> Option<[u8; 28]> {
         let mut sm = awaiting_connect_response(config);
-        sm.process(Event::Received(&iron_connect_response(
-            false,
-            vec![1004, 1005],
-        )));
-        sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
+        sm.process(Event::Received(&attach_user_confirm(1007)));
         let mut batch = Vec::new();
         for id in [1007u16, 1003, 1004, 1005] {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         let Action::WriteBytes(frame) = &actions[0] else {
@@ -2807,7 +2880,7 @@ pub(crate) mod tests {
         let mut sm = joining_channels();
         let mut batch = Vec::new();
         for id in [1007u16, 1003, 1004, 1005] {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         assert!(matches!(
@@ -2862,10 +2935,7 @@ pub(crate) mod tests {
             (
                 || {
                     let mut sm = awaiting_connect_response(config());
-                    sm.process(Event::Received(&iron_connect_response(
-                        false,
-                        vec![1004, 1005],
-                    )));
+                    sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
                     sm
                 },
                 "capability-exchange",
@@ -4009,10 +4079,7 @@ pub(crate) mod tests {
     fn each_mcs_stage() -> Vec<(&'static str, ConnectStateMachine)> {
         let attaching = {
             let mut sm = awaiting_connect_response(config());
-            let actions = sm.process(Event::Received(&iron_connect_response(
-                false,
-                vec![1004, 1005],
-            )));
+            let actions = sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
             assert!(
                 matches!(
                     actions.as_slice(),
@@ -4280,28 +4347,45 @@ pub(crate) mod tests {
         let sound = CapabilitySet::Sound(capability::SoundCapabilitySet {
             sound_flags: capability::SOUND_FLAG_BEEPS,
         });
-        let codecs = CapabilitySet::BitmapCodecs(capability::BitmapCodecsCapabilitySet {
-            codecs: vec![capability::BitmapCodec {
-                guid: capability::CODEC_GUID_NSCODEC,
-                id: capability::CODEC_ID_NSCODEC,
-                properties: capability::NsCodecProperties {
-                    allow_dynamic_fidelity: true,
-                    allow_subsampling: true,
-                    color_loss_level: 3,
-                }
-                .encode(),
-            }],
-        });
-        let gap = len - CONFIRM_ACTIVE_FIXED - caps.iter().map(set_len).sum::<usize>();
-        let (sound_len, codecs_len) = (set_len(&sound), set_len(&codecs));
-        let odd = (0..sound_len)
-            .find(|k| gap >= k * codecs_len && (gap - k * codecs_len).is_multiple_of(sound_len))
-            .expect("Sound and Bitmap Codecs set lengths are coprime");
-        caps.extend(std::iter::repeat_n(codecs, odd));
-        caps.extend(std::iter::repeat_n(
-            sound,
-            (gap - odd * codecs_len) / sound_len,
-        ));
+        let codec = capability::BitmapCodec {
+            guid: capability::CODEC_GUID_NSCODEC,
+            id: capability::CODEC_ID_NSCODEC,
+            properties: capability::NsCodecProperties {
+                allow_dynamic_fidelity: true,
+                allow_subsampling: true,
+                color_loss_level: 3,
+            }
+            .encode(),
+        };
+        let codecs = |n| {
+            CapabilitySet::BitmapCodecs(capability::BitmapCodecsCapabilitySet {
+                codecs: vec![codec.clone(); n],
+            })
+        };
+        let full = set_len(&codecs(capability::MAX_BITMAP_CODECS));
+        let (header, per_codec) = (
+            set_len(&codecs(0)),
+            set_len(&codecs(1)) - set_len(&codecs(0)),
+        );
+        let sound_len = set_len(&sound);
+        let mut gap = len - CONFIRM_ACTIVE_FIXED - caps.iter().map(set_len).sum::<usize>();
+        while gap > full {
+            caps.push(codecs(capability::MAX_BITMAP_CODECS));
+            gap -= full;
+        }
+        let (sounds, sets, n) = (0..per_codec)
+            .flat_map(|s| (0..=2).map(move |j| (s, j)))
+            .find_map(|(s, j)| {
+                let rest = gap.checked_sub(s * sound_len + j * header)?;
+                let n = rest / per_codec;
+                (rest % per_codec == 0 && n <= j * capability::MAX_BITMAP_CODECS)
+                    .then_some((s, j, n))
+            })
+            .expect("Sound sets and up to two Bitmap Codecs sets reach every length");
+        for k in 0..sets {
+            caps.push(codecs(n / sets + usize::from(k < n % sets)));
+        }
+        caps.extend(std::iter::repeat_n(sound, sounds));
         caps
     }
 
@@ -4335,12 +4419,12 @@ pub(crate) mod tests {
         let username = config.client_info.username.clone();
         let ids: Vec<u16> = (1004..1004 + 31).collect();
         let mut sm = awaiting_connect_response(config);
-        sm.process(Event::Received(&iron_connect_response(false, ids.clone())));
-        let joins = sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        sm.process(Event::Received(&connect_response(false, ids.clone())));
+        let joins = sm.process(Event::Received(&attach_user_confirm(1007)));
         assert_eq!(joins.len(), 2 + 31, "user + io + 31 static channel joins");
         let mut batch = Vec::new();
         for id in [1007, 1003].into_iter().chain(ids) {
-            batch.extend_from_slice(&iron_channel_join_confirm(1007, id, 0));
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
         }
         let actions = sm.process(Event::Received(&batch));
         let [Action::WriteBytes(info), Action::McsConnected { .. }] = actions.as_slice() else {
@@ -4403,38 +4487,70 @@ pub(crate) mod tests {
     }
 
     /// A Connect-Response selecting `method` and `level`, whose certificate holds [`TEST_MODULUS`].
-    fn standard_connect_response(
-        method: iron_gcc::EncryptionMethod,
-        level: iron_gcc::EncryptionLevel,
-    ) -> Vec<u8> {
-        let blocks = iron_gcc::ServerGccBlocks {
-            core: iron_gcc::ServerCoreData {
-                version: iron_gcc::RdpVersion::V10_12,
-                optional_data: iron_gcc::ServerCoreOptionalData {
+    fn standard_connect_response(method: u32, level: u32) -> Vec<u8> {
+        connect_response_with(
+            0,
+            gcc::ServerGccBlocks {
+                core: gcc::ServerCoreData {
+                    version: RDP_VERSION_10_12,
                     client_requested_protocols: None,
                     early_capability_flags: None,
                 },
+                network: gcc::ServerNetworkData {
+                    io_channel: 1003,
+                    channel_ids: vec![1004, 1005],
+                },
+                security: gcc::ServerSecurityData {
+                    encryption_method: method,
+                    encryption_level: level,
+                    server_random: SERVER_RANDOM.to_vec(),
+                    server_certificate: proprietary_cert(),
+                },
+                message_channel_id: None,
+                multi_transport_flags: None,
             },
-            network: iron_gcc::ServerNetworkData {
-                io_channel: 1003,
-                channel_ids: vec![1004, 1005],
-            },
-            security: iron_gcc::ServerSecurityData {
-                encryption_method: method,
-                encryption_level: level,
-                server_random: Some(SERVER_RANDOM),
-                server_cert: proprietary_cert(),
-            },
-            message_channel: None,
-            multi_transport_channel: None,
-        };
-        let response = iron_mcs::ConnectResponse {
-            conference_create_response: iron_gcc::ConferenceCreateResponse::new(1002, blocks)
-                .unwrap(),
-            called_connect_id: 0,
-            domain_parameters: iron_mcs::DomainParameters::target(),
-        };
-        frame_mcs(&iron_encode_vec(&response).unwrap())
+        )
+    }
+
+    /// `encryptionMethod` and `encryptionLevel` wire values ([MS-RDPBCGR] 2.2.1.4.3).
+    const METHOD_40BIT: u32 = 0x01;
+    const METHOD_128BIT: u32 = 0x02;
+    const METHOD_FIPS: u32 = 0x10;
+    const LEVEL_NONE: u32 = 0;
+    const LEVEL_LOW: u32 = 1;
+    const LEVEL_CLIENT_COMPATIBLE: u32 = 2;
+    const LEVEL_FIPS: u32 = 4;
+
+    #[test]
+    fn standard_connect_response_writes_ironrdps_bytes() {
+        use iron_gcc::{EncryptionLevel as Level, EncryptionMethod as Method};
+        for (method, level, iron_method, iron_level) in [
+            (
+                METHOD_128BIT,
+                LEVEL_CLIENT_COMPATIBLE,
+                Method::BIT_128,
+                Level::ClientCompatible,
+            ),
+            (METHOD_FIPS, LEVEL_FIPS, Method::FIPS, Level::Fips),
+            (METHOD_128BIT, LEVEL_NONE, Method::BIT_128, Level::None),
+            (METHOD_40BIT, LEVEL_LOW, Method::BIT_40, Level::Low),
+        ] {
+            assert_eq!(
+                standard_connect_response(method, level),
+                iron_connect_response_frame(
+                    None,
+                    None,
+                    vec![1004, 1005],
+                    iron_gcc::ServerSecurityData {
+                        encryption_method: iron_method,
+                        encryption_level: iron_level,
+                        server_random: Some(SERVER_RANDOM),
+                        server_cert: proprietary_cert(),
+                    }
+                ),
+                "method {method:#x}, level {level}"
+            );
+        }
     }
 
     /// A machine that asked for Standard RDP Security and whose Connect-Initial is out.
@@ -4467,18 +4583,18 @@ pub(crate) mod tests {
     fn standard_joined_with(config: ConnectConfig) -> (ConnectStateMachine, Vec<Action>) {
         let mut sm = standard_awaiting_connect_response(config);
         let actions = sm.process(Event::Received(&standard_connect_response(
-            iron_gcc::EncryptionMethod::BIT_128,
-            iron_gcc::EncryptionLevel::ClientCompatible,
+            METHOD_128BIT,
+            LEVEL_CLIENT_COMPATIBLE,
         )));
         assert_eq!(actions.len(), 3, "{actions:?}");
         let Action::ServerCertificate { certificate } = &actions[0] else {
             panic!("the certificate goes first, ahead of every later write: {actions:?}");
         };
         assert_eq!(certificate, &proprietary_cert());
-        sm.process(Event::Received(&iron_attach_user_confirm(1007)));
+        sm.process(Event::Received(&attach_user_confirm(1007)));
         let mut last = Vec::new();
         for id in [1007, 1003, 1004, 1005] {
-            last = sm.process(Event::Received(&iron_channel_join_confirm(1007, id, 0)));
+            last = sm.process(Event::Received(&channel_join_confirm(1007, id, 0)));
         }
         (sm, last)
     }
@@ -4763,18 +4879,18 @@ pub(crate) mod tests {
         fips.security.encryption_methods = 0x0B;
         for (method, level, expected) in [
             (
-                iron_gcc::EncryptionMethod::FIPS,
-                iron_gcc::EncryptionLevel::Fips,
+                METHOD_FIPS,
+                LEVEL_FIPS,
                 ConnectError::StandardSecurity(StandardSecurityError::UnsupportedMethod(0x10)),
             ),
             (
-                iron_gcc::EncryptionMethod::BIT_128,
-                iron_gcc::EncryptionLevel::Fips,
+                METHOD_128BIT,
+                LEVEL_FIPS,
                 ConnectError::StandardSecurity(StandardSecurityError::UnsupportedLevel(4)),
             ),
             (
-                iron_gcc::EncryptionMethod::BIT_128,
-                iron_gcc::EncryptionLevel::None,
+                METHOD_128BIT,
+                LEVEL_NONE,
                 ConnectError::StandardSecurity(StandardSecurityError::UnsupportedLevel(0)),
             ),
         ] {
@@ -4791,8 +4907,8 @@ pub(crate) mod tests {
         let mut sm = standard_awaiting_connect_response(standard_config());
         assert_eq!(
             sm.process(Event::Received(&standard_connect_response(
-                iron_gcc::EncryptionMethod::BIT_40,
-                iron_gcc::EncryptionLevel::Low,
+                METHOD_40BIT,
+                LEVEL_LOW,
             ))),
             vec![Action::FailWith(
                 ConnectError::UnadvertisedEncryptionMethod(0x01)

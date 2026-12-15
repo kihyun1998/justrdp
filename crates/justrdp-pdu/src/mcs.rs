@@ -2,7 +2,8 @@
 //! carrying the GCC conference payloads ([`crate::gcc`]), and the ALIGNED-PER domain PDUs that
 //! follow them — Erect Domain, Attach User, Channel Join and Send Data. The core encodes what a
 //! client sends and decodes what a server sends; a relay host decodes the Connect-Initial and the
-//! Send Data Request and encodes the Send Data Indication (ADR-0021).
+//! Send Data Request and encodes the Send Data Indication (ADR-0021), and a host's test server
+//! also encodes the Connect-Response and the two confirms and decodes the three requests.
 //!
 //! All of these ride inside an X.224 Data TPDU ([`crate::x224::encode_data`]) inside a TPKT
 //! frame. This module produces and consumes the MCS payload only.
@@ -41,6 +42,10 @@ const CHOICE_SEND_DATA_INDICATION: u8 = 26;
 /// The `dataPriority` (high) + `segmentation` (begin|end) byte of a Send Data Request and a Send
 /// Data Indication (MS-RDPBCGR 4.1.10, 4.1.11) — a fixed protocol value.
 const SEND_DATA_PRIORITY_AND_SEGMENTATION: u8 = 0x70;
+
+/// The CHOICE byte's preamble bit for a confirm's one OPTIONAL field: the Attach User Confirm's
+/// `initiator` and the Channel Join Confirm's `channelId`, which these encoders always write.
+const OPTIONAL_FIELD_PRESENT: u8 = 0x02;
 
 /// T.125 DomainParameters. The three parameter sets in the Connect-Initial are fixed
 /// protocol-shaped values (every RDP client sends the same shapes); they carry no caller policy.
@@ -222,6 +227,41 @@ pub fn decode_connect_response(body: &[u8]) -> Result<ConnectResponse, DecodeErr
     })
 }
 
+/// Encode an MCS Connect-Response — what a host's test server writes to its client (ADR-0021's
+/// 2026-12-09 amendment). Returns the BER body; the caller wraps it in an X.224 Data TPDU + TPKT.
+///
+/// Refused as [`ConferenceCreateResponse::encode`] refuses, and with
+/// [`EncodeError::InvalidField`] when `result` is past the 16 values of the T.125 `Result`.
+pub fn encode_connect_response(response: &ConnectResponse) -> Result<Vec<u8>, EncodeError> {
+    check_result("Connect-Response.result", response.result)?;
+    let user_data = response.conference.encode()?;
+
+    let mut fields = Vec::with_capacity(user_data.len() + 40);
+    ber::write_enumerated(&mut fields, response.result);
+    ber::write_integer(&mut fields, response.called_connect_id);
+    response.domain_parameters.encode_into(&mut fields);
+    ber::write_octet_string(&mut fields, &user_data)?;
+
+    let mut out = Vec::with_capacity(fields.len() + 5);
+    ber::write_application_tag(
+        &mut out,
+        TAG_CONNECT_RESPONSE,
+        u16_length("Connect-Response", fields.len())?,
+    );
+    out.extend_from_slice(&fields);
+    Ok(out)
+}
+
+fn check_result(field: &'static str, result: u8) -> Result<(), EncodeError> {
+    if result >= RESULT_ENUM_COUNT {
+        return Err(EncodeError::InvalidField {
+            field,
+            reason: "past the 16 values of the T.125 Result enumeration",
+        });
+    }
+    Ok(())
+}
+
 /// Encode an Erect Domain Request (`subHeight` = 0, `subInterval` = 0 — the values every RDP
 /// client sends).
 pub fn encode_erect_domain_request() -> Vec<u8> {
@@ -235,6 +275,41 @@ pub fn encode_erect_domain_request() -> Vec<u8> {
 /// Encode an Attach User Request (a bare CHOICE byte).
 pub fn encode_attach_user_request() -> Vec<u8> {
     vec![CHOICE_ATTACH_USER_REQUEST << 2]
+}
+
+/// A decoded Erect Domain Request, as a host's test server reads it from its client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErectDomainRequest {
+    /// `subHeight` (0 from every RDP client).
+    pub sub_height: u32,
+    /// `subInterval` (0 from every RDP client).
+    pub sub_interval: u32,
+}
+
+impl ErectDomainRequest {
+    /// Decode from the MCS payload of an X.224 Data TPDU.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "erect domain request");
+        read_domain_choice(&mut cur, CHOICE_ERECT_DOMAIN, "ErectDomainRequest")?;
+        Ok(Self {
+            sub_height: per::read_u32(&mut cur)?,
+            sub_interval: per::read_u32(&mut cur)?,
+        })
+    }
+}
+
+/// A decoded Attach User Request, as a host's test server reads it from its client: T.125 gives
+/// it no fields.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachUserRequest;
+
+impl AttachUserRequest {
+    /// Decode from the MCS payload of an X.224 Data TPDU.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "attach user request");
+        read_domain_choice(&mut cur, CHOICE_ATTACH_USER_REQUEST, "AttachUserRequest")?;
+        Ok(Self)
+    }
 }
 
 /// A decoded Attach User Confirm.
@@ -274,6 +349,28 @@ impl AttachUserConfirm {
             initiator_id,
         })
     }
+
+    /// Encode the MCS payload, `initiator` present — what a host's test server writes.
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when `result` is past the 16 values of the
+    /// T.125 `Result`, and with [`EncodeError::BelowBase`] when `initiator_id` is below
+    /// [`USER_CHANNEL_BASE`].
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        check_result("AttachUserConfirm.result", self.result)?;
+        let mut out = Vec::with_capacity(4);
+        per::write_choice(
+            &mut out,
+            CHOICE_ATTACH_USER_CONFIRM << 2 | OPTIONAL_FIELD_PRESENT,
+        );
+        per::write_enum(&mut out, self.result);
+        per::write_u16(
+            &mut out,
+            self.initiator_id,
+            USER_CHANNEL_BASE,
+            "AttachUserConfirm.initiator",
+        )?;
+        Ok(out)
+    }
 }
 
 /// Encode a Channel Join Request for `channel_id` on behalf of `initiator_id`.
@@ -297,6 +394,27 @@ pub fn encode_channel_join_request(
     per::write_u16(&mut out, channel_id, 0, "ChannelJoinRequest.channelId")
         .expect("base 0 cannot underflow");
     Ok(out)
+}
+
+/// A decoded Channel Join Request, as a host's test server reads it from its client.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ChannelJoinRequest {
+    /// The requesting user channel ID.
+    pub initiator_id: u16,
+    /// The channel ID to join.
+    pub channel_id: u16,
+}
+
+impl ChannelJoinRequest {
+    /// Decode from the MCS payload of an X.224 Data TPDU.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "channel join request");
+        read_domain_choice(&mut cur, CHOICE_CHANNEL_JOIN_REQUEST, "ChannelJoinRequest")?;
+        Ok(Self {
+            initiator_id: per::read_u16(&mut cur, USER_CHANNEL_BASE)?,
+            channel_id: per::read_u16(&mut cur, 0)?,
+        })
+    }
 }
 
 /// Encode a Send Data Request: `user_data` sent by `initiator_id` on `channel_id` (e.g. the
@@ -487,6 +605,37 @@ impl ChannelJoinConfirm {
             channel_id,
         })
     }
+
+    /// Encode the MCS payload, `channelId` present — what a host's test server writes.
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when `result` is past the 16 values of the
+    /// T.125 `Result`, and with [`EncodeError::BelowBase`] when `initiator_id` is below
+    /// [`USER_CHANNEL_BASE`].
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        check_result("ChannelJoinConfirm.result", self.result)?;
+        let mut out = Vec::with_capacity(8);
+        per::write_choice(
+            &mut out,
+            CHOICE_CHANNEL_JOIN_CONFIRM << 2 | OPTIONAL_FIELD_PRESENT,
+        );
+        per::write_enum(&mut out, self.result);
+        per::write_u16(
+            &mut out,
+            self.initiator_id,
+            USER_CHANNEL_BASE,
+            "ChannelJoinConfirm.initiator",
+        )?;
+        per::write_u16(
+            &mut out,
+            self.requested_channel_id,
+            0,
+            "ChannelJoinConfirm.requested",
+        )
+        .expect("base 0 cannot underflow");
+        per::write_u16(&mut out, self.channel_id, 0, "ChannelJoinConfirm.channelId")
+            .expect("base 0 cannot underflow");
+        Ok(out)
+    }
 }
 
 /// T.125 `reason`: the domain itself disconnected.
@@ -666,6 +815,86 @@ mod tests {
         }
 
         #[test]
+        fn connect_response_round_trips(
+            result in 0..RESULT_ENUM_COUNT,
+            called_connect_id in any::<u32>(),
+            params in proptest::array::uniform8(any::<u32>()),
+            node_id in 1001..=u16::MAX,
+            blocks in crate::gcc::arb_server_gcc_blocks(),
+        ) {
+            let [a, b, c, d, e, f, g, h] = params;
+            let response = ConnectResponse {
+                result,
+                called_connect_id,
+                domain_parameters: DomainParameters {
+                    max_channel_ids: a,
+                    max_user_ids: b,
+                    max_token_ids: c,
+                    num_priorities: d,
+                    min_throughput: e,
+                    max_height: f,
+                    max_mcs_pdu_size: g,
+                    protocol_version: h,
+                },
+                conference: ConferenceCreateResponse { node_id, blocks },
+            };
+            prop_assert_eq!(
+                decode_connect_response(&encode_connect_response(&response).unwrap()),
+                Ok(response)
+            );
+        }
+
+        #[test]
+        fn attach_user_and_channel_join_confirms_round_trip(
+            result in 0..RESULT_ENUM_COUNT,
+            initiator_id in USER_CHANNEL_BASE..=u16::MAX,
+            requested_channel_id in any::<u16>(),
+            channel_id in any::<u16>(),
+        ) {
+            let attach = AttachUserConfirm { result, initiator_id };
+            prop_assert_eq!(AttachUserConfirm::decode(&attach.encode().unwrap()), Ok(attach));
+            let join = ChannelJoinConfirm { result, initiator_id, requested_channel_id, channel_id };
+            prop_assert_eq!(ChannelJoinConfirm::decode(&join.encode().unwrap()), Ok(join));
+        }
+
+        #[test]
+        fn the_client_requests_round_trip(
+            initiator_id in USER_CHANNEL_BASE..=u16::MAX,
+            channel_id in any::<u16>(),
+        ) {
+            prop_assert_eq!(
+                ErectDomainRequest::decode(&encode_erect_domain_request()),
+                Ok(ErectDomainRequest { sub_height: 0, sub_interval: 0 })
+            );
+            prop_assert_eq!(
+                AttachUserRequest::decode(&encode_attach_user_request()),
+                Ok(AttachUserRequest)
+            );
+            prop_assert_eq!(
+                ChannelJoinRequest::decode(
+                    &encode_channel_join_request(initiator_id, channel_id).unwrap()
+                ),
+                Ok(ChannelJoinRequest { initiator_id, channel_id })
+            );
+        }
+
+        #[test]
+        fn client_request_decode_never_panics_on_arbitrary_input(
+            choice in prop_oneof![
+                any::<u8>(),
+                Just(CHOICE_ERECT_DOMAIN << 2),
+                Just(CHOICE_ATTACH_USER_REQUEST << 2),
+                Just(CHOICE_CHANNEL_JOIN_REQUEST << 2),
+            ],
+            tail in proptest::collection::vec(any::<u8>(), 0..=16),
+        ) {
+            let body: Vec<u8> = std::iter::once(choice).chain(tail).collect();
+            let _ = ErectDomainRequest::decode(&body);
+            let _ = AttachUserRequest::decode(&body);
+            let _ = ChannelJoinRequest::decode(&body);
+        }
+
+        #[test]
         fn channel_join_confirm_decode_never_panics_on_arbitrary_input(
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
@@ -787,6 +1016,132 @@ mod tests {
                 channel_id: 1003,
             }
         );
+    }
+
+    #[test]
+    fn the_confirms_write_the_bytes_their_decode_tests_read() {
+        let attach = AttachUserConfirm {
+            result: 0,
+            initiator_id: 1007,
+        };
+        assert_eq!(attach.encode().unwrap(), [0x2E, 0x00, 0x00, 0x06]);
+        let join = ChannelJoinConfirm {
+            result: 0,
+            initiator_id: 1007,
+            requested_channel_id: 1003,
+            channel_id: 1003,
+        };
+        assert_eq!(
+            join.encode().unwrap(),
+            [0x3E, 0x00, 0x00, 0x06, 0x03, 0xEB, 0x03, 0xEB]
+        );
+    }
+
+    #[test]
+    fn the_server_encoders_refuse_a_result_past_the_t125_enumeration() {
+        let refused = |field| {
+            Err(EncodeError::InvalidField {
+                field,
+                reason: "past the 16 values of the T.125 Result enumeration",
+            })
+        };
+        assert_eq!(
+            AttachUserConfirm {
+                result: 16,
+                initiator_id: 1007,
+            }
+            .encode(),
+            refused("AttachUserConfirm.result")
+        );
+        assert_eq!(
+            ChannelJoinConfirm {
+                result: 16,
+                initiator_id: 1007,
+                requested_channel_id: 1003,
+                channel_id: 1003,
+            }
+            .encode(),
+            refused("ChannelJoinConfirm.result")
+        );
+        let response = ConnectResponse {
+            result: 16,
+            called_connect_id: 0,
+            domain_parameters: DomainParameters::target(),
+            conference: ConferenceCreateResponse {
+                node_id: 1002,
+                blocks: crate::gcc::server_blocks_with_channel_ids(2),
+            },
+        };
+        assert_eq!(
+            encode_connect_response(&response),
+            refused("Connect-Response.result")
+        );
+    }
+
+    #[test]
+    fn the_confirms_refuse_an_initiator_below_1001() {
+        let below = |field| {
+            Err(EncodeError::BelowBase {
+                field,
+                value: 1000,
+                base: 1001,
+            })
+        };
+        assert_eq!(
+            AttachUserConfirm {
+                result: 0,
+                initiator_id: 1000,
+            }
+            .encode(),
+            below("AttachUserConfirm.initiator")
+        );
+        assert_eq!(
+            ChannelJoinConfirm {
+                result: 0,
+                initiator_id: 1000,
+                requested_channel_id: 1003,
+                channel_id: 1003,
+            }
+            .encode(),
+            below("ChannelJoinConfirm.initiator")
+        );
+    }
+
+    #[test]
+    fn the_client_requests_decode_their_canonical_bytes() {
+        assert_eq!(
+            ErectDomainRequest::decode(&[0x04, 0x01, 0x00, 0x01, 0x00]),
+            Ok(ErectDomainRequest {
+                sub_height: 0,
+                sub_interval: 0,
+            })
+        );
+        assert_eq!(AttachUserRequest::decode(&[0x28]), Ok(AttachUserRequest));
+        assert_eq!(
+            ChannelJoinRequest::decode(&[0x38, 0x00, 0x06, 0x03, 0xEB]),
+            Ok(ChannelJoinRequest {
+                initiator_id: 1007,
+                channel_id: 1003,
+            })
+        );
+        assert!(matches!(
+            ChannelJoinRequest::decode(&[0x28]),
+            Err(DecodeError::InvalidField {
+                field: "ChannelJoinRequest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            AttachUserRequest::decode(&[0x38, 0x00, 0x06, 0x03, 0xEB]),
+            Err(DecodeError::InvalidField {
+                field: "AttachUserRequest",
+                ..
+            })
+        ));
+        assert!(matches!(
+            ErectDomainRequest::decode(&[0x04, 0x01, 0x00, 0x01]),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
     }
 
     #[test]

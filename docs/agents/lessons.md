@@ -567,11 +567,11 @@ Read this before starting so the graph does not read as abstractions.
     for that reason rather than merged.
   - **A round-trip cannot reach a decoder whose encoder does not exist.** Every encoder
     in `justrdp-pdu` writes client-to-server, because justrdp is a client (true until #668:
-    ADR-0021 added the server-direction encoders a relay host needs, and #688 and #689 those of
-    the session and dynamic-channel PDUs a host's test server sends; none of them is a
-    Connect-Response) — so the seed
+    ADR-0021 added the server-direction encoders a relay host needs, #688 and #689 those of the
+    session and dynamic-channel PDUs a host's test server sends, and #687 those of its connection
+    setup, the Connect-Response among them) — so the seed
     had to be captured off the VM, and no amount of test-writing substitutes. It is also
-    why #98 gave `decode_connect_response` a no-panic property and no round-trip.
+    why #98 gave `decode_connect_response` a no-panic property and no round-trip; #687 gave it one.
   - **The derivations match by name, and a name can be taken by a covered sibling in
     another crate.** `pointer` and `rfx` appear in both of the invariant's lists.
     `rfx` is genuinely covered (the codec calls the PDU parser); `pointer` is not —

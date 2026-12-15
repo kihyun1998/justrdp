@@ -2551,7 +2551,7 @@ impl SessionStateMachine {
             "the session's I/O PDUs fit 0x7FFF bytes: finalization, Shutdown and Suppress Output \
              are fixed-size, Input and Refresh Rect hold at most 255 entries, and the reactivation \
              Confirm Active fits because SessionStateMachine::new measured its capability sets \
-             with the security header counted",
+             and their count with the security header counted",
         )
     }
 

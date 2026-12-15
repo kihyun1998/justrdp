@@ -1109,3 +1109,152 @@ mod server_dynamic_channels {
         }
     }
 }
+
+mod server_connect {
+    use ironrdp_pdu::decode as ironrdp_decode;
+    use ironrdp_pdu::gcc as iron_gcc;
+    use ironrdp_pdu::mcs as iron_mcs;
+    use ironrdp_pdu::x224::X224;
+    use justrdp_pdu::nego::SecurityProtocol;
+    use justrdp_pdu::{gcc, mcs, tpkt, x224};
+
+    fn blocks(encrypted: bool) -> gcc::ServerGccBlocks {
+        gcc::ServerGccBlocks {
+            core: gcc::ServerCoreData {
+                version: gcc::RDP_VERSION_10_12,
+                client_requested_protocols: Some(SecurityProtocol::HYBRID_EX),
+                early_capability_flags: Some(
+                    gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED,
+                ),
+            },
+            network: gcc::ServerNetworkData {
+                io_channel: 1003,
+                channel_ids: vec![1004, 1005, 1006],
+            },
+            security: if encrypted {
+                gcc::ServerSecurityData {
+                    encryption_method: 0x0000_0002,
+                    encryption_level: 2,
+                    server_random: vec![0x5A; 32],
+                    server_certificate: vec![0xC3; 40],
+                }
+            } else {
+                gcc::ServerSecurityData {
+                    encryption_method: 0,
+                    encryption_level: 0,
+                    server_random: Vec::new(),
+                    server_certificate: Vec::new(),
+                }
+            },
+            message_channel_id: Some(1007),
+            multi_transport_flags: Some(0x0000_0101),
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_connect_response() {
+        for encrypted in [false, true] {
+            let ours = mcs::encode_connect_response(&mcs::ConnectResponse {
+                result: 0,
+                called_connect_id: 7,
+                domain_parameters: mcs::DomainParameters::target(),
+                conference: gcc::ConferenceCreateResponse {
+                    node_id: 1002,
+                    blocks: blocks(encrypted),
+                },
+            })
+            .unwrap();
+            let theirs: iron_mcs::ConnectResponse =
+                ironrdp_decode(&ours).expect("ironrdp decodes our Connect-Response");
+            assert_eq!(theirs.called_connect_id, 7);
+            assert_eq!(
+                theirs.domain_parameters,
+                iron_mcs::DomainParameters::target()
+            );
+            let gcc = theirs.conference_create_response.gcc_blocks();
+            assert_eq!(gcc.core.version, iron_gcc::RdpVersion::V10_12);
+            assert_eq!(
+                gcc.core
+                    .optional_data
+                    .client_requested_protocols
+                    .map(|p| p.bits()),
+                Some(SecurityProtocol::HYBRID_EX.bits())
+            );
+            assert_eq!(
+                gcc.core.optional_data.early_capability_flags,
+                Some(iron_gcc::ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED)
+            );
+            assert_eq!(gcc.network.io_channel, 1003);
+            assert_eq!(gcc.network.channel_ids, vec![1004, 1005, 1006]);
+            assert_eq!(
+                gcc.message_channel
+                    .as_ref()
+                    .map(|m| m.mcs_message_channel_id),
+                Some(1007)
+            );
+            assert_eq!(
+                gcc.multi_transport_channel.as_ref().map(|m| m.flags.bits()),
+                Some(0x0000_0101)
+            );
+            let security = &gcc.security;
+            if encrypted {
+                assert_eq!(
+                    security.encryption_method,
+                    iron_gcc::EncryptionMethod::BIT_128
+                );
+                assert_eq!(
+                    security.encryption_level,
+                    iron_gcc::EncryptionLevel::ClientCompatible
+                );
+                assert_eq!(security.server_random, Some([0x5A; 32]));
+                assert_eq!(security.server_cert, vec![0xC3; 40]);
+            } else {
+                assert_eq!(*security, iron_gcc::ServerSecurityData::no_security());
+            }
+        }
+    }
+
+    #[test]
+    fn ironrdp_decodes_our_attach_user_and_channel_join_confirms() {
+        let frame = |body: Vec<u8>| tpkt::encode(&x224::encode_data(&body)).unwrap();
+        let attach = frame(
+            mcs::AttachUserConfirm {
+                result: 0,
+                initiator_id: 1007,
+            }
+            .encode()
+            .unwrap(),
+        );
+        let parsed: X224<iron_mcs::McsMessage<'_>> =
+            ironrdp_decode(&attach).expect("ironrdp decodes our Attach User Confirm");
+        assert_eq!(
+            parsed.0,
+            iron_mcs::McsMessage::AttachUserConfirm(iron_mcs::AttachUserConfirm {
+                result: 0,
+                initiator_id: 1007,
+            })
+        );
+
+        let join = frame(
+            mcs::ChannelJoinConfirm {
+                result: 3,
+                initiator_id: 1007,
+                requested_channel_id: 1004,
+                channel_id: 1005,
+            }
+            .encode()
+            .unwrap(),
+        );
+        let parsed: X224<iron_mcs::McsMessage<'_>> =
+            ironrdp_decode(&join).expect("ironrdp decodes our Channel Join Confirm");
+        assert_eq!(
+            parsed.0,
+            iron_mcs::McsMessage::ChannelJoinConfirm(iron_mcs::ChannelJoinConfirm {
+                result: 3,
+                initiator_id: 1007,
+                requested_channel_id: 1004,
+                channel_id: 1005,
+            })
+        );
+    }
+}

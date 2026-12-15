@@ -1,15 +1,8 @@
 #![no_main]
-//! Fuzz the MCS (T.125) PDU parsers (issue #203). Sibling of mcs's seven
+//! Fuzz the MCS (T.125) PDU parsers (issue #203). Sibling of mcs's
 //! `*_never_panics_on_arbitrary_input` proptests. `ConnectInitial` and `SendDataRequest` read a
 //! client's bytes in a relay host (ADR-0021); the arms are appended so a seed's selector keeps
 //! naming the arm it was written for.
-//!
-//! ## Why one target with a selector rather than seven
-//!
-//! Unlike `gcc`, these seven really are seven grammars — but five of them are short PER
-//! `DomainMCSPDU`s behind a one-byte choice, and they saturate in seconds. Seven lane jobs would
-//! be two targets doing work and five idling through a 300s budget. The selector is the shape
-//! `rfx.rs` already uses here for the same reason.
 //!
 //! `decode_connect_response` and `decode_connect_initial` are the odd ones: BER rather than PER,
 //! and each recurses into another module (one of the two `gcc` trees hangs off each). The
@@ -54,6 +47,9 @@ enum Entry {
     DisconnectProviderUltimatum,
     ConnectInitial,
     SendDataRequest,
+    ErectDomainRequest,
+    AttachUserRequest,
+    ChannelJoinRequest,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -90,6 +86,15 @@ fuzz_target!(|input: Input<'_>| {
         }
         Entry::SendDataRequest => {
             let _ = SendDataRequest::decode(d);
+        }
+        Entry::ErectDomainRequest => {
+            let _ = ErectDomainRequest::decode(d);
+        }
+        Entry::AttachUserRequest => {
+            let _ = AttachUserRequest::decode(d);
+        }
+        Entry::ChannelJoinRequest => {
+            let _ = ChannelJoinRequest::decode(d);
         }
     }
 });

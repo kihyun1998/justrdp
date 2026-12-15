@@ -40,6 +40,20 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `[MS-RDPBCGR]` 3.2.5.3.13.1 says only that the server's capabilities are processed per
   2.2.7, stored, and used to choose what the client sends; no section of the spec states a
   rule for a set the client does not recognize (read against v20260309, #594).
+- **A host's test server writes the Demand Active and the server's finalization, and reads the
+  Confirm Active and the Font List** (#687, ADR-0021's 2026-12-09 amendment). `DemandActive::encode`
+  and `encode_confirm_active` share one writer for the fields after their first, and
+  `DemandActive::decode` and `ConfirmActive::decode` one reader, which reads at most
+  `MAX_CAPABILITY_SETS` (64) sets. The writer refuses more, so what either encoder writes our
+  reader reads. `advertise::check_confirm_active` refuses a configuration of more than 64 sets
+  first, as `ConnectConfigError::TooLong` from `check` and `SessionError::Capabilities` from
+  `SessionStateMachine::new`, so the reactivation's `expect` never meets the writer's refusal
+  (#687's ask-it). The Demand Active ends with `sessionId` 0, which 2.2.1.13.1.1 has the client ignore.
+  The server's Synchronize and Control are `Synchronize` and `Control`, the client's own.
+  `FontMap::encode` writes no entries, the given `mapFlags` and `entrySize` 4: the four values in
+  `finalization-replies.bin` and in FreeRDP's server (`libfreerdp/core/activation.c`), whose client
+  warns on another `entrySize`. `FontList::decode` keeps `listFlags` alone, as `FontMap::decode`
+  keeps `mapFlags`, through the same reader.
 - **Reactivation is the same exchange with session state alive.** `Phase::Reactivating`
   re-runs it; caches belong to the *connection*, not the share, so they survive.
 - **The Font Map alone gates `session-active`, deliberately.** The server's Synchronize and
@@ -153,8 +167,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   sent. `SessionConfig::capabilities`, which the host sets apart from
   `ConnectConfig`, is measured the same way by `SessionStateMachine::new`
   (`advertise::check_confirm_active`, which `check` calls too), and refused as
-  `SessionError::Capabilities`, the 255-codec bound and the revision 2 set's five caches and
-  31-bit counts included: `check` refuses them through the same function, which once the encoder
+  `SessionError::Capabilities`, the 64-set bound (#687), the 255-codec bound and the revision 2
+  set's five caches and 31-bit counts included: `check` refuses them through the same function, which once the encoder
   refused such a set had to, or a session built with one would reach the reactivation's `expect`
   (#704, #705; #673 left out tying the two lists). `check` refuses a revision 2 set past the
   per-cache maxima before that, so on the connect path only the session's measurement can reach the
@@ -217,7 +231,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `OffscreenCacheCapabilitySet` (#357), `MultifragmentUpdateCapabilitySet`,
   `SurfaceCommandsCapabilitySet`, `NsCodecProperties`, `CODEC_GUID_NSCODEC`, `CODEC_ID_NSCODEC`
   (#150), `MAX_BITMAP_CODECS` (#674, refused by the encoder since #704), `encode_confirm_active`,
-  `confirm_active_len` (#702)
+  `confirm_active_len` (#702), `DemandActive::encode`, `ConfirmActive` (#687)
 - `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
   `HONOURED_CLIENT_INFO_FLAGS`, `HONOURED_CHANNEL_OPTIONS`, `HONOURED_GENERAL_EXTRA_FLAGS`,
   `HONOURED_DRAWING_FLAGS`, `HONOURED_VIRTUAL_CHANNEL_FLAGS`, `HONOURED_SOUND_FLAGS`,
@@ -232,7 +246,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,
   `encode_share_control`, `encode_share_data`, `encode_deactivate_all` (#688)
 - `justrdp-pdu/src/finalization.rs` — `Synchronize`, `Control`, `FontMap`,
-  `Control::check_server_action`, `encode_font_list`, `encode_persistent_key_lists` (#705)
+  `Control::check_server_action`, `encode_font_list`, `encode_persistent_key_lists` (#705),
+  `FontMap::encode`, `FontList` (#687)
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671),
   `confirm_active_pdu_len` (#703)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`

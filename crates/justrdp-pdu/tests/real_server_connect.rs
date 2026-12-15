@@ -13,12 +13,6 @@
 //!   the half of an owned basis a corpus can supply on its own
 //!   (`docs/map/territory/verification-harness.md`). The differential test beside this one
 //!   proves values against `ironrdp`; this proves the real thing parses.
-//!
-//! These are the only server-to-client connect bytes in the repo that no encoder of ours
-//! produced. `justrdp-pdu` encodes no server PDU these fixtures hold (its only server-direction
-//! encoders are the Connection Confirm and the Send Data Indication a relay host writes,
-//! ADR-0021) — so a round-trip test structurally cannot reach these decoders, and this file plus
-//! the no-panic properties are what stands in for it.
 
 use justrdp_pdu::{gcc, mcs, tpkt, x224};
 
@@ -55,6 +49,22 @@ fn a_real_servers_gcc_user_data_decodes_standalone() {
     let ccr = gcc::ConferenceCreateResponse::decode(CONFERENCE_CREATE_RESPONSE)
         .expect("the captured GCC user data decodes standalone");
     assert!(ccr.blocks.network.io_channel != 0);
+}
+
+#[test]
+fn our_encoders_rewrite_a_real_connect_response_but_its_ignored_connect_pdu_length() {
+    const CONNECT_PDU_LENGTH: usize = 7;
+    let response = mcs::decode_connect_response(CONNECT_RESPONSE).unwrap();
+    let ours = mcs::encode_connect_response(&response).unwrap();
+    let ccr_start = CONNECT_RESPONSE.len() - CONFERENCE_CREATE_RESPONSE.len();
+    let length_at = ccr_start + CONNECT_PDU_LENGTH;
+
+    assert_eq!(ours.len(), CONNECT_RESPONSE.len());
+    assert_eq!(CONNECT_RESPONSE[length_at], 0x2A);
+    let blocks_len = response.conference.blocks.encode().unwrap().len();
+    assert_eq!(usize::from(ours[length_at]), blocks_len + 14);
+    assert_eq!(ours[..length_at], CONNECT_RESPONSE[..length_at]);
+    assert_eq!(ours[length_at + 1..], CONNECT_RESPONSE[length_at + 1..]);
 }
 
 #[test]
@@ -178,6 +188,7 @@ fn a_real_servers_finalization_replies_decode_in_order() {
         assert_eq!(control.pdu_type, share::PDU_TYPE_DATA);
         let data = share::ShareDataHeader::decode(&mut cur).expect("a share data header");
         seen.push(data.pdu_type2);
+        let body = &indication.user_data[cur.position()..];
 
         match data.pdu_type2 {
             share::PDU_TYPE2_SYNCHRONIZE => {
@@ -187,6 +198,7 @@ fn a_real_servers_finalization_replies_decode_in_order() {
                 let sync = finalization::Synchronize::decode(&mut cur)
                     .expect("messageType is SYNCMSGTYPE_SYNC");
                 assert_eq!(sync.target_user, 0);
+                assert_eq!(sync.encode(), body);
             }
             share::PDU_TYPE2_CONTROL => {
                 let ctl = finalization::Control::decode(&mut cur).expect("a control body");
@@ -200,10 +212,12 @@ fn a_real_servers_finalization_replies_decode_in_order() {
                     assert_eq!(ctl.grant_id, 1007, "the capture's user channel");
                     assert_eq!(ctl.control_id, 0x03EA);
                 }
+                assert_eq!(ctl.encode(), body);
             }
             share::PDU_TYPE2_FONT_MAP => {
                 let map = finalization::FontMap::decode(&mut cur).expect("a font map body");
                 assert_eq!(map.map_flags, 0x0003, "FONTLIST_FIRST | FONTLIST_LAST");
+                assert_eq!(map.encode(), body);
             }
             other => panic!("unexpected pduType2 {other:#04x} in the finalization capture"),
         }

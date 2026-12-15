@@ -11,7 +11,7 @@
 //! This module only serializes; it never decides a flag.
 
 use crate::cursor::{HOLDS_NUL, ReadCursor, put_ansi_fixed, put_utf16_fixed, read_utf16_fixed};
-use crate::error::{DecodeError, EncodeError, u16_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -633,6 +633,28 @@ impl ServerCoreData {
             early_capability_flags,
         })
     }
+
+    /// Append the block body: `rdpVersion`, then each optional field that is set.
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when `early_capability_flags` is set without
+    /// `client_requested_protocols`, since [`ServerCoreData::decode`] would read the flags back
+    /// as the echoed protocols; nothing is written then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        if self.early_capability_flags.is_some() && self.client_requested_protocols.is_none() {
+            return Err(EncodeError::InvalidField {
+                field: "TS_UD_SC_CORE.earlyCapabilityFlags",
+                reason: "set without clientRequestedProtocols, the optional field before it",
+            });
+        }
+        out.extend_from_slice(&self.version.to_le_bytes());
+        if let Some(protocols) = self.client_requested_protocols {
+            out.extend_from_slice(&protocols.bits().to_le_bytes());
+        }
+        if let Some(flags) = self.early_capability_flags {
+            out.extend_from_slice(&flags.bits().to_le_bytes());
+        }
+        Ok(())
+    }
 }
 
 /// Server Network Data (TS_UD_SC_NET, 0x0C03): the I/O channel ID plus one channel ID per
@@ -659,6 +681,24 @@ impl ServerNetworkData {
             io_channel,
             channel_ids,
         })
+    }
+
+    /// Append the block body, with the 2-byte `Pad` [MS-RDPBCGR] 2.2.1.4.4 requires after an odd
+    /// number of channel IDs.
+    ///
+    /// Refused with [`EncodeError::TooLong`] when there are more channel IDs than the 65535
+    /// `channelCount` carries; nothing is written then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let count = u16_length("TS_UD_SC_NET.channelCount", self.channel_ids.len())?;
+        out.extend_from_slice(&self.io_channel.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for id in &self.channel_ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        if self.channel_ids.len() % 2 == 1 {
+            out.extend_from_slice(&[0, 0]);
+        }
+        Ok(())
     }
 }
 
@@ -695,6 +735,37 @@ impl ServerSecurityData {
             server_random,
             server_certificate,
         })
+    }
+
+    /// Append the block body. The random and certificate, with their lengths, follow only when
+    /// `encryption_method` or `encryption_level` is set, as [`ServerSecurityData::decode`] reads
+    /// them.
+    ///
+    /// Refused with [`EncodeError::InvalidField`] when both are 0 and a server random or
+    /// certificate is given, which the decoder would not read, and with [`EncodeError::TooLong`]
+    /// when either is past the `u32::MAX` bytes of its length field; nothing is written then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let encrypted = self.encryption_method != 0 || self.encryption_level != 0;
+        if !encrypted {
+            if !self.server_random.is_empty() || !self.server_certificate.is_empty() {
+                return Err(EncodeError::InvalidField {
+                    field: "TS_UD_SC_SEC1",
+                    reason: "a server random or certificate with no encryption method or level",
+                });
+            }
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            return Ok(());
+        }
+        let random_len = u32_length("TS_UD_SC_SEC1.serverRandomLen", self.server_random.len())?;
+        let cert_len = u32_length("TS_UD_SC_SEC1.serverCertLen", self.server_certificate.len())?;
+        out.extend_from_slice(&self.encryption_method.to_le_bytes());
+        out.extend_from_slice(&self.encryption_level.to_le_bytes());
+        out.extend_from_slice(&random_len.to_le_bytes());
+        out.extend_from_slice(&cert_len.to_le_bytes());
+        out.extend_from_slice(&self.server_random);
+        out.extend_from_slice(&self.server_certificate);
+        Ok(())
     }
 }
 
@@ -754,6 +825,32 @@ impl ServerGccBlocks {
             multi_transport_flags,
         })
     }
+
+    /// Encode the blocks back to back: Core, Network and Security, then the Message Channel and
+    /// Multitransport blocks when set — the order Windows and `ironrdp` write them in.
+    ///
+    /// Refused as [`ServerCoreData::encode_into`], [`ServerNetworkData::encode_into`] and
+    /// [`ServerSecurityData::encode_into`] refuse, and with [`EncodeError::TooLong`] when a block
+    /// is past the 65535 bytes its `TS_UD_HEADER.length` carries.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let mut out = Vec::with_capacity(64);
+        let mut body = Vec::with_capacity(32);
+        self.core.encode_into(&mut body)?;
+        write_block(&mut out, SC_CORE, &body)?;
+        body.clear();
+        self.network.encode_into(&mut body)?;
+        write_block(&mut out, SC_NET, &body)?;
+        body.clear();
+        self.security.encode_into(&mut body)?;
+        write_block(&mut out, SC_SECURITY, &body)?;
+        if let Some(id) = self.message_channel_id {
+            write_block(&mut out, SC_MCS_MSGCHANNEL, &id.to_le_bytes())?;
+        }
+        if let Some(flags) = self.multi_transport_flags {
+            write_block(&mut out, SC_MULTITRANSPORT, &flags.to_le_bytes())?;
+        }
+        Ok(out)
+    }
 }
 
 /// The T.124 key identifying GCC conference PDUs: `{ itu-t(0) recommendation(0) t(20) t124(124)
@@ -770,6 +867,12 @@ const H221_NON_STANDARD_CHOICE: u8 = 0xC0;
 /// The fixed connectPDU prefix size the oracle counts for the request (choice + selection +
 /// conference name + padding + sets + choice + "Duca" octet string).
 const REQUEST_CONNECT_PDU_SIZE: usize = 12;
+const RESPONSE_CONNECT_PDU_SIZE: usize = 14;
+/// `ConferenceCreateResponse.nodeID` is a T.124 `UserID`, PER-encoded from 1001.
+const NODE_ID_BASE: u16 = 1001;
+/// `ConferenceCreateResponse.tag` and `result` (`success`).
+const CONFERENCE_RESPONSE_TAG: u32 = 1;
+const CONFERENCE_RESPONSE_SUCCESS: u8 = 0;
 
 /// Encode a GCC Conference Create Request wrapping `blocks` — the `userData` payload of the MCS
 /// Connect-Initial. The wrapper bytes (T.124 key, conference name "1", the "Duca" H.221 key)
@@ -912,14 +1015,14 @@ impl ConferenceCreateResponse {
                 reason: "expected the conferenceCreateResponse choice",
             });
         }
-        let node_id = per::read_u16(&mut cur, 1001)?;
-        if per::read_u32(&mut cur)? != 1 {
+        let node_id = per::read_u16(&mut cur, NODE_ID_BASE)?;
+        if per::read_u32(&mut cur)? != CONFERENCE_RESPONSE_TAG {
             return Err(DecodeError::InvalidField {
                 field: "ConferenceCreateResponse.tag",
                 reason: "expected tag 1",
             });
         }
-        if per::read_enum(&mut cur, 16)? != 0 {
+        if per::read_enum(&mut cur, 16)? != CONFERENCE_RESPONSE_SUCCESS {
             return Err(DecodeError::InvalidField {
                 field: "ConferenceCreateResponse.result",
                 reason: "conference create was not successful",
@@ -934,6 +1037,40 @@ impl ConferenceCreateResponse {
         per::read_length(&mut cur)?; // gcc blocks length (the remainder)
         let blocks = ServerGccBlocks::decode(cur.read_slice(cur.remaining())?)?;
         Ok(Self { node_id, blocks })
+    }
+
+    /// Encode the wrapper and the server blocks — the `userData` of the MCS Connect-Response a
+    /// host's test server writes (ADR-0021's 2026-12-09 amendment). The wrapper bytes are the
+    /// constants [`ConferenceCreateResponse::decode`] checks, with `result` `success`.
+    ///
+    /// Refused as [`ServerGccBlocks::encode`] refuses; with [`EncodeError::BelowBase`] when
+    /// `node_id` is below 1001; and with [`EncodeError::TooLong`] when the blocks are past what
+    /// the 15-bit PER length of the `connectPDU` carries, [`per::MAX_LENGTH`] less 14.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let gcc = self.blocks.encode()?;
+        let mut out = Vec::with_capacity(gcc.len() + 24);
+        per::write_choice(&mut out, 0);
+        per::write_object_id(&mut out, T124_OBJECT_ID);
+        per::write_length(
+            &mut out,
+            "ConnectData.connectPDU",
+            gcc.len() + RESPONSE_CONNECT_PDU_SIZE,
+        )?;
+        per::write_choice(&mut out, CONFERENCE_CREATE_RESPONSE_CHOICE);
+        per::write_u16(
+            &mut out,
+            self.node_id,
+            NODE_ID_BASE,
+            "ConferenceCreateResponse.nodeID",
+        )?;
+        per::write_u32(&mut out, CONFERENCE_RESPONSE_TAG);
+        per::write_enum(&mut out, CONFERENCE_RESPONSE_SUCCESS);
+        out.push(USER_DATA_NUMBER_OF_SETS);
+        per::write_choice(&mut out, H221_NON_STANDARD_CHOICE);
+        per::write_octet_string(&mut out, b"McDn", 4).expect("\"McDn\" satisfies SIZE >= 4");
+        per::write_length(&mut out, "UserData.value", gcc.len())?;
+        out.extend_from_slice(&gcc);
+        Ok(out)
     }
 }
 
@@ -1056,6 +1193,90 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
         security,
         network,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn arb_server_gcc_blocks() -> impl proptest::strategy::Strategy<Value = ServerGccBlocks>
+{
+    use proptest::prelude::*;
+    let core = (
+        any::<u32>(),
+        proptest::option::of((any::<u32>(), proptest::option::of(any::<u32>()))),
+    )
+        .prop_map(|(version, optional)| ServerCoreData {
+            version,
+            client_requested_protocols: optional.map(|(p, _)| SecurityProtocol::from_bits(p)),
+            early_capability_flags: optional
+                .and_then(|(_, flags)| flags.map(ServerEarlyCapabilityFlags::from_bits)),
+        });
+    let network = (
+        any::<u16>(),
+        proptest::collection::vec(any::<u16>(), 0..=MAX_STATIC_CHANNELS),
+    )
+        .prop_map(|(io_channel, channel_ids)| ServerNetworkData {
+            io_channel,
+            channel_ids,
+        });
+    let bytes = || proptest::collection::vec(any::<u8>(), 0..=64);
+    let security = prop_oneof![
+        Just(ServerSecurityData {
+            encryption_method: 0,
+            encryption_level: 0,
+            server_random: Vec::new(),
+            server_certificate: Vec::new(),
+        }),
+        (any::<u32>(), 1..=u32::MAX, bytes(), bytes()).prop_map(
+            |(encryption_method, encryption_level, server_random, server_certificate)| {
+                ServerSecurityData {
+                    encryption_method,
+                    encryption_level,
+                    server_random,
+                    server_certificate,
+                }
+            }
+        ),
+    ];
+    (
+        core,
+        network,
+        security,
+        proptest::option::of(any::<u16>()),
+        proptest::option::of(any::<u32>()),
+    )
+        .prop_map(
+            |(core, network, security, message_channel_id, multi_transport_flags)| {
+                ServerGccBlocks {
+                    core,
+                    network,
+                    security,
+                    message_channel_id,
+                    multi_transport_flags,
+                }
+            },
+        )
+}
+
+#[cfg(test)]
+pub(crate) fn server_blocks_with_channel_ids(count: usize) -> ServerGccBlocks {
+    ServerGccBlocks {
+        core: ServerCoreData {
+            version: RDP_VERSION_10_12,
+            client_requested_protocols: None,
+            early_capability_flags: None,
+        },
+        network: ServerNetworkData {
+            io_channel: 1003,
+            channel_ids: vec![1004; count],
+        },
+        security: ServerSecurityData {
+            encryption_method: 0,
+            encryption_level: 0,
+            server_random: Vec::new(),
+            server_certificate: Vec::new(),
+        },
+        message_channel_id: None,
+        multi_transport_flags: None,
+    }
 }
 
 #[cfg(test)]
@@ -1740,6 +1961,145 @@ mod tests {
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = ClientNetworkData::decode(&body);
+        }
+    }
+
+    #[test]
+    fn server_network_data_pads_an_odd_channel_count_to_four_bytes() {
+        let mut odd = Vec::new();
+        ServerNetworkData {
+            io_channel: 1003,
+            channel_ids: vec![1004],
+        }
+        .encode_into(&mut odd)
+        .unwrap();
+        assert_eq!(odd, [0xEB, 0x03, 0x01, 0x00, 0xEC, 0x03, 0x00, 0x00]);
+        let mut even = Vec::new();
+        ServerNetworkData {
+            io_channel: 1003,
+            channel_ids: vec![1004, 1005],
+        }
+        .encode_into(&mut even)
+        .unwrap();
+        assert_eq!(even, [0xEB, 0x03, 0x02, 0x00, 0xEC, 0x03, 0xED, 0x03]);
+    }
+
+    #[test]
+    fn server_core_data_refuses_early_flags_without_the_echo_and_writes_nothing() {
+        let mut out = vec![0xAA];
+        let flags_alone = ServerCoreData {
+            version: RDP_VERSION_10_12,
+            client_requested_protocols: None,
+            early_capability_flags: Some(ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED),
+        };
+        assert_eq!(
+            flags_alone.encode_into(&mut out),
+            Err(EncodeError::InvalidField {
+                field: "TS_UD_SC_CORE.earlyCapabilityFlags",
+                reason: "set without clientRequestedProtocols, the optional field before it",
+            })
+        );
+        assert_eq!(out, [0xAA]);
+    }
+
+    #[test]
+    fn server_security_data_refuses_a_random_or_certificate_with_no_encryption() {
+        for (random, certificate) in [(vec![1], vec![]), (vec![], vec![2])] {
+            let mut out = vec![0xAA];
+            let data = ServerSecurityData {
+                encryption_method: 0,
+                encryption_level: 0,
+                server_random: random,
+                server_certificate: certificate,
+            };
+            assert_eq!(
+                data.encode_into(&mut out),
+                Err(EncodeError::InvalidField {
+                    field: "TS_UD_SC_SEC1",
+                    reason: "a server random or certificate with no encryption method or level",
+                })
+            );
+            assert_eq!(out, [0xAA]);
+        }
+    }
+
+    #[test]
+    fn server_security_data_writes_lengths_when_either_field_is_set() {
+        for (method, level) in [(0x02, 0), (0, 0x02)] {
+            let data = ServerSecurityData {
+                encryption_method: method,
+                encryption_level: level,
+                server_random: vec![0x5A; 32],
+                server_certificate: vec![0xC3; 3],
+            };
+            let mut out = Vec::new();
+            data.encode_into(&mut out).unwrap();
+            assert_eq!(&out[8..16], &[32, 0, 0, 0, 3, 0, 0, 0]);
+            assert_eq!(out.len(), 16 + 32 + 3);
+            assert_eq!(ServerSecurityData::decode(&out), Ok(data));
+        }
+    }
+
+    #[test]
+    fn a_conference_create_response_past_the_15_bit_connect_pdu_length_is_refused() {
+        let gcc_len = |count| {
+            server_blocks_with_channel_ids(count)
+                .encode()
+                .unwrap()
+                .len()
+        };
+        let fits = (0..)
+            .take_while(|&n| gcc_len(n) + 14 <= usize::from(per::MAX_LENGTH))
+            .last()
+            .unwrap();
+        let response = |count| ConferenceCreateResponse {
+            node_id: 1002,
+            blocks: server_blocks_with_channel_ids(count),
+        };
+        let most = response(fits).encode().unwrap();
+        assert_eq!(ConferenceCreateResponse::decode(&most), Ok(response(fits)));
+        assert_eq!(
+            response(fits + 1).encode(),
+            Err(EncodeError::TooLong {
+                field: "ConnectData.connectPDU",
+                len: gcc_len(fits + 1) + 14,
+                max: 0x7FFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_conference_create_response_node_id_below_1001_is_refused() {
+        let response = ConferenceCreateResponse {
+            node_id: 1000,
+            blocks: server_blocks_with_channel_ids(0),
+        };
+        assert_eq!(
+            response.encode(),
+            Err(EncodeError::BelowBase {
+                field: "ConferenceCreateResponse.nodeID",
+                value: 1000,
+                base: 1001,
+            })
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn server_gcc_blocks_round_trip(blocks in arb_server_gcc_blocks()) {
+            prop_assert_eq!(ServerGccBlocks::decode(&blocks.encode().unwrap()), Ok(blocks));
+        }
+
+        #[test]
+        fn conference_create_response_round_trips(
+            node_id in NODE_ID_BASE..=u16::MAX,
+            blocks in arb_server_gcc_blocks(),
+        ) {
+            let response = ConferenceCreateResponse { node_id, blocks };
+            prop_assert_eq!(
+                ConferenceCreateResponse::decode(&response.encode().unwrap()),
+                Ok(response)
+            );
         }
     }
 }

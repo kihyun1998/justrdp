@@ -192,7 +192,7 @@ def seed_progressive_srl(out_dir):
 # of the two selector targets they belong to. See `fuzz_targets/{gcc,mcs}.rs` for the layout.
 CONNECT_FIXTURES = REPO / "crates/justrdp-pdu/tests/fixtures/connect"
 GCC_ARMS = 10
-MCS_ARMS = 7
+MCS_ARMS = 10
 
 
 def _selector(arm, arm_count):

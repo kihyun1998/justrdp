@@ -554,6 +554,14 @@ pub(crate) fn check_confirm_active(
     capabilities: &[CapabilitySet],
     security_header: usize,
 ) -> Result<(), ConnectConfigError> {
+    if capabilities.len() > capability::MAX_CAPABILITY_SETS {
+        return Err(ConnectConfigError::TooLong {
+            field: "capabilities",
+            length: capabilities.len(),
+            maximum: capability::MAX_CAPABILITY_SETS,
+            unit: "capability sets",
+        });
+    }
     for set in capabilities {
         let past = match set {
             CapabilitySet::BitmapCodecs(c) => (c.codecs.len() > capability::MAX_BITMAP_CODECS)
@@ -1072,6 +1080,30 @@ mod tests {
                 length: 32,
                 maximum: 31,
                 unit: "static channels",
+            })
+        );
+    }
+
+    #[test]
+    fn more_capability_sets_than_a_confirm_active_reader_reads_are_refused() {
+        let mut config = config();
+        let filler = CapabilitySet::Sound(capability::SoundCapabilitySet {
+            sound_flags: capability::SOUND_FLAG_BEEPS,
+        });
+        let base = config.capabilities.len();
+        config.capabilities.extend(std::iter::repeat_n(
+            filler.clone(),
+            capability::MAX_CAPABILITY_SETS - base,
+        ));
+        assert_eq!(check(&config), Ok(()));
+        config.capabilities.push(filler);
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::TooLong {
+                field: "capabilities",
+                length: capability::MAX_CAPABILITY_SETS + 1,
+                maximum: capability::MAX_CAPABILITY_SETS,
+                unit: "capability sets",
             })
         );
     }

@@ -51,6 +51,8 @@ const BLOB_ENCRYPTED_DATA: u16 = 0x0009;
 const BLOB_CLIENT_USER_NAME: u16 = 0x000F;
 /// `wBlobType`: client machine name (ANSI, null-terminated).
 const BLOB_CLIENT_MACHINE_NAME: u16 = 0x0010;
+/// `wBlobType`: the License Error Message's `bbErrorInfo` (`BB_ERROR_BLOB`).
+const BLOB_ERROR: u16 = 0x0004;
 
 /// `PreferredKeyExchangeAlg`: RSA (the only algorithm MS-RDPELE defines).
 const KEY_EXCHANGE_ALGORITHM_RSA: u32 = 0x0000_0001;
@@ -92,7 +94,7 @@ impl LicensePreamble {
     }
 }
 
-/// Append security header + preamble + `body` for a client licensing message.
+/// Append security header + preamble + `body` for a licensing message.
 fn encode_license_message(msg_type: u8, body: &[u8]) -> Result<Vec<u8>, EncodeError> {
     let msg_size = u16_length("LICENSE_PREAMBLE.wMsgSize", 4 + body.len())?;
     let mut out = Vec::with_capacity(4 + 4 + body.len());
@@ -433,9 +435,9 @@ impl NewLicense {
     }
 }
 
-/// A decoded License Error Message (MS-RDPBCGR 2.2.1.12.1.3). With
-/// [`STATUS_VALID_CLIENT`]/[`ST_NO_TRANSITION`] this is the licensing short-circuit; any other
-/// error code is a licensing failure.
+/// A License Error Message (MS-RDPBCGR 2.2.1.12.1.3), which a client decodes and a host's test
+/// server encodes. With [`STATUS_VALID_CLIENT`]/[`ST_NO_TRANSITION`] this is the licensing
+/// short-circuit; any other error code is a licensing failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LicenseError {
     /// `dwErrorCode` (e.g. [`STATUS_VALID_CLIENT`]).
@@ -453,6 +455,16 @@ impl LicenseError {
             error_code,
             state_transition,
         })
+    }
+
+    /// Encode the whole message, as a server sends it: the basic security header with
+    /// `SEC_LICENSE_PKT`, the preamble, the two codes and an empty `bbErrorInfo`.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut body = Vec::with_capacity(12);
+        body.extend_from_slice(&self.error_code.to_le_bytes());
+        body.extend_from_slice(&self.state_transition.to_le_bytes());
+        write_blob(&mut body, BLOB_ERROR, &[]).expect("an empty blob fits wBlobLen");
+        encode_license_message(MSG_ERROR_ALERT, &body).expect("a 16-byte message fits wMsgSize")
     }
 }
 
@@ -517,6 +529,21 @@ mod tests {
         ) {
             let mut cur = ReadCursor::new(&data, "proptest license preamble");
             let _ = LicensePreamble::decode(&mut cur);
+        }
+
+        #[test]
+        fn license_error_round_trips(error_code in any::<u32>(), state_transition in any::<u32>()) {
+            let alert = LicenseError { error_code, state_transition };
+            let message = alert.encode();
+            let mut cur = ReadCursor::new(&message, "license error");
+            let flags = crate::client_info::decode_basic_security_header(&mut cur).unwrap();
+            prop_assert_eq!(flags, SEC_LICENSE_PKT);
+            let preamble = LicensePreamble::decode(&mut cur).unwrap();
+            prop_assert_eq!(
+                (preamble.msg_type, usize::from(preamble.msg_size)),
+                (MSG_ERROR_ALERT, message.len() - 4)
+            );
+            prop_assert_eq!(LicenseError::decode(&mut cur), Ok(alert));
         }
 
         #[test]
@@ -744,6 +771,21 @@ mod tests {
         let err = LicenseError::decode(&mut cur).unwrap();
         assert_eq!(err.error_code, STATUS_VALID_CLIENT);
         assert_eq!(err.state_transition, ST_NO_TRANSITION);
+    }
+
+    #[test]
+    fn the_valid_client_alert_encodes_to_its_wire_layout() {
+        let alert = LicenseError {
+            error_code: STATUS_VALID_CLIENT,
+            state_transition: ST_NO_TRANSITION,
+        };
+        assert_eq!(
+            alert.encode(),
+            [
+                0x80, 0x00, 0x00, 0x00, 0xFF, 0x03, 0x10, 0x00, 0x07, 0x00, 0x00, 0x00, 0x02, 0x00,
+                0x00, 0x00, 0x04, 0x00, 0x00, 0x00,
+            ]
+        );
     }
 
     #[test]
