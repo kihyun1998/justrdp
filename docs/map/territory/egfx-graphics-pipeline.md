@@ -588,7 +588,8 @@ a stream of PDUs by it.
     frames. Three events with three different retention rules. ClearCodec measured the
     `ResetGraphics` rule too (#719, 2026-12-16): across four Display Control resizes, 69,225 of
     76,385 full V-bar hits after a resize land on a slot stored before it
-    ([bitmap codecs](bitmap-codecs.md)).
+    ([bitmap codecs](bitmap-codecs.md)); `egfx::tests::reset_graphics_keeps_the_clearcodec_vbar_cache`
+    holds the processor to it.
   - **No real server has produced an error to recover from.** Every `handle` error was logged
     and skipped instead of propagated over four forced-damage sessions: two 120 s (Start menu,
     typed search text, mouse sweeps) and two 170 s (File Explorer and Control Panel, window

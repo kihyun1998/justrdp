@@ -4582,6 +4582,64 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reset_graphics_keeps_the_clearcodec_vbar_cache() {
+        let bands = |vbar: &[u8]| {
+            let mut b = Vec::new();
+            for v in [0u16, 0, 0, 0] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.extend_from_slice(&[0, 0, 0]);
+            b.extend_from_slice(vbar);
+            let mut s = vec![0x00, 0x00];
+            s.extend_from_slice(&0u32.to_le_bytes());
+            s.extend_from_slice(&(b.len() as u32).to_le_bytes());
+            s.extend_from_slice(&0u32.to_le_bytes());
+            s.extend_from_slice(&b);
+            s
+        };
+        let mut p = confirmed(egfx::CAPVERSION_104);
+        feed(
+            &mut p,
+            egfx::CMDID_SOLID_FILL,
+            &solid_fill_body(1, [0x80, 0x80, 0x80, 0], [0, 0, 2, 1]),
+        );
+        let short_miss = bands(&[0x00, 0x01, 0x11, 0x22, 0x33]);
+        feed(
+            &mut p,
+            egfx::CMDID_WIRE_TO_SURFACE_1,
+            &clear_wts1([0, 0, 1, 1], &short_miss),
+        );
+
+        let mut body = vec![0u8; 332];
+        body[0..4].copy_from_slice(&8u32.to_le_bytes());
+        body[4..8].copy_from_slice(&8u32.to_le_bytes());
+        feed(&mut p, egfx::CMDID_RESET_GRAPHICS, &body);
+
+        let full_hit = bands(&0x8000u16.to_le_bytes());
+        feed(
+            &mut p,
+            egfx::CMDID_WIRE_TO_SURFACE_1,
+            &clear_wts1([1, 0, 2, 1], &full_hit),
+        );
+        map_surface(&mut p, 1, 0, 0);
+        let (fb, _) = flush(&mut p);
+        let row = region(
+            &fb,
+            &FrameUpdate {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 1,
+            },
+        );
+        assert_eq!(
+            rgb(&row),
+            vec![[0x33, 0x22, 0x11]; 2],
+            "the V-bar stored before ResetGraphics draws the hit after it"
+        );
+    }
+
     /// **The inverse of the retired `a_new_context_id_on_a_surface_evicts_the_previous`.** That
     /// eviction existed only to cap the id-keyed bootstrap decoder, which would otherwise
     /// accumulate one context per id on a single live surface (#83). Keyed by surface there is
