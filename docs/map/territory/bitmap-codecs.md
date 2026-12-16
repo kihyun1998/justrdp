@@ -145,6 +145,28 @@ fast-path Bitmap Update a host's test server sends (#690).
   (192.168.136.163, 2026-11-19, `capture_clearcodec_text_corpus_against_real_vm` with
   `JUSTRDP_TEST_SERVER=win11`) sent 1634 ClearCodec payloads, 542 glyph stores and 329 glyph hits,
   every one decoded. That capture was not committed.
+- **WS2019 hits no ClearCodec V-bar slot it never stored, across four resizes** (#719,
+  2026-12-16). A full or short V-bar cache hit on an unstored slot is refused (`vbarIndex`,
+  `shortVbarIndex`), as #127 decided; FreeRDP and the `ironrdp-graphics` 0.11.1 oracle draw it
+  as zeroes, the oracle's commit (`9265fde83f`) saying Windows servers send such hits "for example
+  after a cache reset". A refusal costs one region, not the session: `justrdp::egfx` logs
+  `ClearCodec WTS1 decode failed` and skips it. A Notepad session with long text typed into it,
+  a second Notepad opened and closed, and four Display Control resizes, each a `ResetGraphics`,
+  sent 3189 payloads with 83,701 full and 1,831 short V-bar hits, every one on a slot an earlier
+  stream stored, through one decoder. Both decoders accept every payload, byte-identical.
+  `fixtures/clearcodec/replay-reset.bin` keeps the session and `replay-reset-events.tsv` where
+  each resize falls in it; `clearcodec_corpus.rs` asserts the resizes, hits after each, and no
+  unstored hit in any of the three captures. The server sent no FLAG_CACHE_RESET, and the V-bar
+  cursors never wrapped (6,685 of 32,768 full and 4,854 of 16,384 short slots stored), so a hit
+  after a cache reset is unmeasured (Known holes). Both decoders keep stored V-bars across
+  FLAG_CACHE_RESET and reset only the cursors (`VBarCache::reset` in the oracle). **The server
+  keeps its V-bar state across `ResetGraphics` and draws from it**: of the V-bar hits after each
+  resize, 69,225 of 76,385 full and 1,089 of 1,191 short land on a slot stored before that
+  resize (per resize, full 8,565/10,488, 15,696/20,561, 34,441/34,785, 10,523/10,551). So a
+  client that cleared its ClearCodec caches on `ResetGraphics` would miss tens of thousands of
+  hits; `justrdp::egfx` keeps them, since `ResetGraphics` frees nothing
+  ([EGFX graphics pipeline](egfx-graphics-pipeline.md)). `clearcodec_corpus.rs` asserts the
+  totals and a full and a short such hit after each resize.
 - **A ClearCodec stream without GLYPH_HIT and with no composite payload is refused** (#651, the
   maintainer's call, 2026-11-19, ADR-0009's #643 amendment call 16), with GLYPH_INDEX or without,
   CACHE_RESET alone included: `NotEnoughBytes` naming `CompositePayload`. It used to draw an
@@ -611,6 +633,13 @@ reference behaviour as data rather than as citations.
 
 ## Known holes / open
 
+- **No capture holds a ClearCodec stream with FLAG_CACHE_RESET** (#719). The `ironrdp-graphics`
+  commit that draws an unstored V-bar hit as zeroes names a cache reset as when Windows servers
+  send one. Four Display Control resizes, window open and close and long typed text on WS2019
+  did not draw a cache reset (2026-12-16), and none of the three committed captures holds one;
+  what makes a Windows server send it is not known. A capture that does is what would test that
+  claim: `no_capture_hits_a_vbar_slot_it_never_stored` asserts the resize capture holds none, so
+  it reddens when one is added there.
 - **NSCodec arrives two ways since #150**: as the ClearCodec subcodec and as Set Surface Bits
   (`justrdp::session`'s `apply_surface_bits`). The two disagree on orientation: Surface Bits
   planes are bottom-up, which no `[MS-*]` section states (see `## Reference behaviour`).
