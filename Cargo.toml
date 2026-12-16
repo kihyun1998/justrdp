@@ -48,6 +48,8 @@ sspi = "=0.23.1"
 # like tokio itself.
 tokio-util = { version = "0.7", default-features = false }
 zeroize = "1.8.2"
+# The OS CredSSP package on Windows (ADR-0023, ADR-0002's 2026-12-16 amendment).
+windows-sys = "0.61.2"
 # Self-signed certificates for CI tests (dev-dependency only): the mock TLS server's cert and the
 # SPKI-extraction property test both generate a throwaway cert at test time.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs"] }

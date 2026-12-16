@@ -42,12 +42,16 @@ use tokio_rustls::client::TlsStream;
 pub use tokio_util::sync::CancellationToken;
 
 mod gateway;
+#[cfg(windows)]
+mod os_credssp;
 mod trust;
 mod websocket;
 pub use gateway::{
     GatewayClosed, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewayStream,
     STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway,
 };
+#[cfg(windows)]
+pub use os_credssp::OsCredSspStream;
 pub use websocket::{FrameError, UpgradeError};
 
 /// The `fuzz/` lane's door into the WebSocket client's parsers (#613), not host API. Compiled
@@ -92,7 +96,8 @@ pub struct ConnectOutcome {
     pub standard_security: Option<StandardSecurity>,
     /// The key-exchange group the target's TLS handshake negotiated, such as `X25519MLKEM768`
     /// for a hybrid post-quantum exchange, as [`tls_key_exchange_group`] reads it from
-    /// [`ConnectOutcome::stream`]. `None` when no TLS ran, under Standard RDP Security.
+    /// [`ConnectOutcome::stream`]. `None` when no TLS ran, under Standard RDP Security, and on
+    /// `NlaPath::OsCredSsp`, whose handshake is the operating system's and is not read.
     ///
     /// Through an RD Gateway this is the target's handshake inside the tunnel; the gateway's own
     /// hop is [`GatewayStream::tls_key_exchange_group`].
@@ -111,10 +116,14 @@ pub enum SessionStream {
     GatewayTls(Box<TlsStream<GatewayStream>>),
     /// The RD Gateway tunnel itself, whose PDUs the security layer protects.
     Gateway(Box<GatewayStream>),
+    /// The socket to the server under the OS `CREDSSP` package's TLS, after a connect on
+    /// [`NlaPath::OsCredSsp`].
+    #[cfg(windows)]
+    OsCredSsp(Box<OsCredSspStream>),
 }
 
 /// What [`connect_inner`] dials and runs the connect sequence over.
-trait ConnectWire: AsyncRead + AsyncWrite + Unpin + Sized {
+trait ConnectWire: AsyncRead + AsyncWrite + Unpin + Send + Sized + 'static {
     /// The session stream of a connect that upgraded this wire to TLS.
     fn tls_session(stream: Box<TlsStream<Self>>) -> SessionStream;
     /// The session stream of a connect that stayed on this wire.
@@ -152,6 +161,8 @@ impl AsyncRead for SessionStream {
             SessionStream::Tcp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             SessionStream::GatewayTls(s) => std::pin::Pin::new(s).poll_read(cx, buf),
             SessionStream::Gateway(s) => std::pin::Pin::new(s).poll_read(cx, buf),
+            #[cfg(windows)]
+            SessionStream::OsCredSsp(s) => std::pin::Pin::new(s).poll_read(cx, buf),
         }
     }
 }
@@ -167,6 +178,8 @@ impl AsyncWrite for SessionStream {
             SessionStream::Tcp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             SessionStream::GatewayTls(s) => std::pin::Pin::new(s).poll_write(cx, buf),
             SessionStream::Gateway(s) => std::pin::Pin::new(s).poll_write(cx, buf),
+            #[cfg(windows)]
+            SessionStream::OsCredSsp(s) => std::pin::Pin::new(s).poll_write(cx, buf),
         }
     }
 
@@ -179,6 +192,8 @@ impl AsyncWrite for SessionStream {
             SessionStream::Tcp(s) => std::pin::Pin::new(s).poll_flush(cx),
             SessionStream::GatewayTls(s) => std::pin::Pin::new(s).poll_flush(cx),
             SessionStream::Gateway(s) => std::pin::Pin::new(s).poll_flush(cx),
+            #[cfg(windows)]
+            SessionStream::OsCredSsp(s) => std::pin::Pin::new(s).poll_flush(cx),
         }
     }
 
@@ -191,6 +206,8 @@ impl AsyncWrite for SessionStream {
             SessionStream::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             SessionStream::GatewayTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             SessionStream::Gateway(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            #[cfg(windows)]
+            SessionStream::OsCredSsp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
         }
     }
 }
@@ -231,6 +248,9 @@ enum Transport<W> {
     Tcp(W),
     /// From the TLS upgrade onward.
     Tls(Box<TlsStream<W>>),
+    /// From the OS CredSSP package's TLS part onward.
+    #[cfg(windows)]
+    OsCredSsp(Box<OsCredSspStream>),
     /// Transient state while the TLS upgrade owns the socket, and after the terminal action
     /// consumed the stream.
     Absent,
@@ -247,6 +267,8 @@ impl<W: ConnectWire> Transport<W> {
         match self {
             Transport::Tcp(s) => write_frame(s, bytes).await,
             Transport::Tls(s) => write_frame(s, bytes).await,
+            #[cfg(windows)]
+            Transport::OsCredSsp(s) => write_frame(s, bytes).await,
             Transport::Absent => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "write before the socket is connected",
@@ -258,9 +280,23 @@ impl<W: ConnectWire> Transport<W> {
         match self {
             Transport::Tcp(s) => s.read(buf).await,
             Transport::Tls(s) => s.read(buf).await,
+            #[cfg(windows)]
+            Transport::OsCredSsp(s) => s.read(buf).await,
             Transport::Absent => Err(io::Error::new(
                 io::ErrorKind::NotConnected,
                 "read before the socket is connected",
+            )),
+        }
+    }
+
+    async fn read_exact_secured(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        match self {
+            Transport::Tls(s) => s.read_exact(buf).await.map(drop),
+            #[cfg(windows)]
+            Transport::OsCredSsp(s) => s.read_exact(buf).await.map(drop),
+            Transport::Tcp(_) | Transport::Absent => Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "a secured read before the TLS upgrade",
             )),
         }
     }
@@ -274,8 +310,8 @@ impl<W: ConnectWire> Transport<W> {
 }
 
 /// Credentials for NLA (CredSSP / NTLM). The adapter converts these into an `sspi` auth identity and
-/// drives the CredSSP exchange with them; they never enter the sans-IO core (no secrets in the pure
-/// machine — ADR-0002).
+/// drives the CredSSP exchange with them, or on `NlaPath::OsCredSsp` hands them to the operating
+/// system's package; they never enter the sans-IO core (no secrets in the pure machine — ADR-0002).
 #[derive(Clone)]
 pub struct Credentials {
     /// The account name without domain, e.g. `"rdptest"`.
@@ -413,9 +449,14 @@ pub enum ConnectFailure {
         /// tells a login the server refused from every other NLA failure by this field, not by
         /// `reason`. `None` when the server reported no status: a malformed or over-cap
         /// `TSRequest`, an unparseable user name, a required KDC round-trip, or a failure inside
-        /// the client.
+        /// the client. On `NlaPath::OsCredSsp` it is always `None`: the package keeps the
+        /// server's `errorCode` and returns its own status, which `reason` carries.
         status: Option<u32>,
     },
+    /// [`connect_over_gateway`] was asked for [`NlaPath::OsCredSsp`], which it does not run.
+    /// Nothing was sent through the tunnel.
+    #[cfg(windows)]
+    OsCredSspOverGateway,
 }
 
 impl std::fmt::Display for ConnectFailure {
@@ -436,6 +477,11 @@ impl std::fmt::Display for ConnectFailure {
             }
             ConnectFailure::Timeout { stage } => write!(f, "timed out during stage {stage}"),
             ConnectFailure::Nla { reason, .. } => write!(f, "NLA authentication failed: {reason}"),
+            #[cfg(windows)]
+            ConnectFailure::OsCredSspOverGateway => f.write_str(
+                "the OS CredSSP package does not run through an RD Gateway: use \
+                 NlaPath::InProcess",
+            ),
         }
     }
 }
@@ -556,7 +602,13 @@ pub struct ConnectOptions {
     /// other groups, or classical groups only for a server that mishandles a large ClientHello
     /// supplies its own. Through an RD Gateway this is the target's provider;
     /// [`GatewayOptions::crypto_provider`] is the gateway's.
+    ///
+    /// On `NlaPath::OsCredSsp` the handshake of a connect that runs NLA is the operating
+    /// system's, and this provider is not applied to it.
     pub crypto_provider: Arc<rustls::crypto::CryptoProvider>,
+    /// Which code runs NLA, and so where the password is held while it runs. The default,
+    /// [`NlaPath::InProcess`], is the only path off Windows.
+    pub nla: NlaPath,
 }
 
 impl Default for ConnectOptions {
@@ -565,8 +617,68 @@ impl Default for ConnectOptions {
             timeouts: ConnectTimeouts::default(),
             trust: TrustPolicy::default(),
             crypto_provider: trust::default_crypto_provider(),
+            nla: NlaPath::default(),
         }
     }
+}
+
+/// Which code runs NLA (ADR-0023). The choice is the host's: it decides where the password is
+/// held while CredSSP runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NlaPath {
+    /// `sspi` in this process, over the rustls handshake: [`run_credssp`]'s exchange. The
+    /// password is in the host's process while it runs.
+    #[default]
+    InProcess,
+    /// Windows only: the operating system's `CREDSSP` security package (secur32) runs the TLS
+    /// handshake and CredSSP, as mstsc does, so the password is in the host's process only as
+    /// [`Credentials`] holds it, or never with [`OsCredential::Saved`].
+    ///
+    /// The TLS handshake is Schannel's: [`ConnectOptions::crypto_provider`] is not applied and
+    /// [`ConnectOutcome::tls_key_exchange_group`] is `None`. [`ConnectOptions::trust`] still
+    /// decides the server's certificate, which the adapter reads once the handshake completes and
+    /// before any CredSSP message is written; a refusal fails the `tls-handshake` stage as on
+    /// the rustls path. A failed logon is [`ConnectFailure::Nla`] with `status: None`. The
+    /// session runs over [`SessionStream::OsCredSsp`].
+    ///
+    /// This path covers NLA only: where the server selects TLS without NLA, the connect runs the
+    /// rustls handshake as on [`NlaPath::InProcess`]. [`connect_over_gateway`] refuses it with
+    /// [`ConnectFailure::OsCredSspOverGateway`].
+    #[cfg(windows)]
+    OsCredSsp(OsCredential),
+}
+
+impl NlaPath {
+    /// The credential the OS package runs with, when this path hands NLA to it and the server
+    /// selected `selected`.
+    #[cfg(windows)]
+    fn os_credential(self, selected: justrdp_pdu::nego::SecurityProtocol) -> Option<OsCredential> {
+        use justrdp_pdu::nego::SecurityProtocol;
+        match self {
+            NlaPath::OsCredSsp(credential)
+                if selected.contains(SecurityProtocol::HYBRID)
+                    || selected.contains(SecurityProtocol::HYBRID_EX) =>
+            {
+                Some(credential)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Which credential [`NlaPath::OsCredSsp`] hands the operating system's package.
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OsCredential {
+    /// The user name, domain and password of the [`Credentials`] the connect is given. The
+    /// adapter's UTF-16 copy is zeroed once the package has taken it. A `DOMAIN\\user` user
+    /// name with no domain is split into the two.
+    Password,
+    /// What Windows Credential Manager holds for `TERMSRV/<host>`, the host as dialed: a
+    /// credential of the domain-password type, as `cmdkey /add:TERMSRV/<host>` saves it (one of
+    /// the generic type is refused by the default delegation policy). The [`Credentials`] the
+    /// connect is given are not read, and the password never enters the host's process.
+    Saved,
 }
 
 /// [`connect`] with the caller's [`ConnectOptions`] (timeouts, trust policy and crypto provider)
@@ -601,6 +713,10 @@ pub async fn connect_over_gateway(
     on_stage: impl FnMut(&str),
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
+    #[cfg(windows)]
+    if let NlaPath::OsCredSsp(_) = options.nla {
+        return Err(ConnectFailure::OsCredSspOverGateway);
+    }
     let dial = std::future::ready(Ok(tunnel));
     connect_inner(server.into(), dial, config, credentials, on_stage, options).await
 }
@@ -701,6 +817,32 @@ async fn connect_inner<W: ConnectWire>(
                             "TLS upgrade requested without a connected plaintext socket",
                         )));
                     };
+                    #[cfg(windows)]
+                    if let Some(credential) = options.nla.os_credential(selected) {
+                        tracing::debug!(?selected, "starting the OS CredSSP package's TLS part");
+                        let (stream, chain) = tokio::time::timeout(
+                            timeouts.stage,
+                            OsCredSspStream::handshake_tls(
+                                Box::new(stream),
+                                &server.host,
+                                &credentials,
+                                credential,
+                            ),
+                        )
+                        .await
+                        .map_err(|_| ConnectFailure::Timeout {
+                            stage: "tls-handshake",
+                        })??;
+                        trust::evaluate_tls_chain(&options.trust, &server, &chain, || {
+                            rustls_platform_verifier::Verifier::new(options.crypto_provider.clone())
+                        })
+                        .await
+                        .map_err(tls_failure)?;
+                        queue.extend(sm.process(Event::TlsEstablished(&chain[0])));
+                        transport = Transport::OsCredSsp(Box::new(stream));
+                        announce_stage(&mut sm, &mut announced, &mut on_stage);
+                        continue;
+                    }
                     // The trust policy decides the verifier: Chain fails *here*, inside the
                     // handshake, when the cert is untrusted — nothing after it is reached.
                     tracing::debug!(?selected, "starting TLS handshake");
@@ -712,15 +854,7 @@ async fn connect_inner<W: ConnectWire>(
                         timeouts.stage,
                     )
                     .await
-                    .map_err(|failure| match failure {
-                        trust::TlsFailure::Timeout => ConnectFailure::Timeout {
-                            stage: "tls-handshake",
-                        },
-                        failure => ConnectFailure::TlsHandshake {
-                            reason: failure.reason(),
-                            refused_by_host: matches!(failure, trust::TlsFailure::RefusedByHost),
-                        },
-                    })?;
+                    .map_err(tls_failure)?;
                     let cert = peer_certificate(&established)?.clone();
                     tracing::debug!("tls handshake complete; extracting server public key");
                     queue.extend(sm.process(Event::TlsEstablished(cert.as_ref())));
@@ -734,6 +868,15 @@ async fn connect_inner<W: ConnectWire>(
                     // CredSSP runs here, never in the core machine: `sspi` owns the token loop and
                     // we drive it over the TLS stream (ADR-0002). The core only sees the
                     // completion signal, plus — for HYBRID_EX — the early-auth result bytes.
+                    #[cfg(windows)]
+                    if let Transport::OsCredSsp(stream) = &mut transport {
+                        tracing::debug!(?selected, "continuing NLA in the OS CredSSP package");
+                        stream.complete_nla(timeouts.stage).await?;
+                        tracing::debug!("CredSSP exchange complete");
+                        queue.extend(sm.process(Event::NlaComplete));
+                        announce_stage(&mut sm, &mut announced, &mut on_stage);
+                        continue;
+                    }
                     let stream = transport.tls_mut().ok_or_else(|| {
                         ConnectFailure::Io(io::Error::new(
                             io::ErrorKind::NotConnected,
@@ -761,15 +904,13 @@ async fn connect_inner<W: ConnectWire>(
                     // HYBRID_EX: the server sends a 4-byte Early User Authorization Result PDU right
                     // after CredSSP, before MCS. Read it (decrypted, off the TLS stream) and let the
                     // machine decode grant/deny.
-                    let stream = transport.tls_mut().ok_or_else(|| {
-                        ConnectFailure::Io(io::Error::new(
-                            io::ErrorKind::NotConnected,
-                            "early-user-auth read before the TLS upgrade",
-                        ))
-                    })?;
                     let mut pdu = [0u8; 4];
-                    with_stage_timeout("nla-credssp", timeouts.stage, stream.read_exact(&mut pdu))
-                        .await?;
+                    with_stage_timeout(
+                        "nla-credssp",
+                        timeouts.stage,
+                        transport.read_exact_secured(&mut pdu),
+                    )
+                    .await?;
                     tracing::debug!("read HYBRID_EX Early User Authorization Result PDU");
                     queue.extend(sm.process(Event::EarlyUserAuthResult(&pdu)));
                     announce_stage(&mut sm, &mut announced, &mut on_stage);
@@ -807,6 +948,8 @@ async fn connect_inner<W: ConnectWire>(
                             let group = tls_key_exchange_group(&stream);
                             (W::tls_session(stream), group)
                         }
+                        #[cfg(windows)]
+                        Transport::OsCredSsp(stream) => (SessionStream::OsCredSsp(stream), None),
                         Transport::Tcp(stream) if mcs.selected.bits() == 0 => {
                             (stream.plain_session(), None)
                         }
@@ -1000,6 +1143,19 @@ impl OpenFrameRelease {
     fn release(&mut self, machine: &mut SessionStateMachine) -> Vec<SessionOutput> {
         self.at = None;
         machine.release_open_frames()
+    }
+}
+
+/// A failure of the server's TLS handshake, or of the trust policy on it, as the connect reports it.
+fn tls_failure(failure: trust::TlsFailure) -> ConnectFailure {
+    match failure {
+        trust::TlsFailure::Timeout => ConnectFailure::Timeout {
+            stage: "tls-handshake",
+        },
+        failure => ConnectFailure::TlsHandshake {
+            reason: failure.reason(),
+            refused_by_host: matches!(failure, trust::TlsFailure::RefusedByHost),
+        },
     }
 }
 
@@ -13449,7 +13605,18 @@ mod tests {
                 on_stage: impl FnMut(&str),
                 options: ConnectOptions,
             ) -> Result<ConnectOutcome, ConnectFailure> {
-                connect_with_options(self.addr(), config, credentials(), on_stage, options).await
+                self.try_connect_with_options_through(self.addr(), config, on_stage, options)
+                    .await
+            }
+
+            pub(super) async fn try_connect_with_options_through(
+                &self,
+                addr: SocketAddr,
+                config: ConnectConfig,
+                on_stage: impl FnMut(&str),
+                options: ConnectOptions,
+            ) -> Result<ConnectOutcome, ConnectFailure> {
+                connect_with_options(addr, config, credentials(), on_stage, options).await
             }
 
             async fn try_connect_through(
@@ -13460,6 +13627,278 @@ mod tests {
             ) -> Result<ConnectOutcome, ConnectFailure> {
                 connect_danger(addr, config, credentials(), on_stage).await
             }
+
+            /// A connect on [`NlaPath::OsCredSsp`] with the test account's name and a password
+            /// that is not its own.
+            #[cfg(windows)]
+            pub(super) async fn try_connect_os_credssp_with_a_wrong_password(
+                &self,
+                config: ConnectConfig,
+                on_stage: impl FnMut(&str),
+            ) -> Result<ConnectOutcome, ConnectFailure> {
+                let mut wrong = credentials();
+                wrong.password = format!("{}-wrong", wrong.password.as_str()).into();
+                let options =
+                    os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny);
+                connect_with_options(self.addr(), config, wrong, on_stage, options).await
+            }
+
+            /// Run [`os_credssp_child`] in a child process of this test binary, which never
+            /// has the password in its environment: under [`OsCredential::Password`] it reads
+            /// it from its stdin, under [`OsCredential::Saved`] it gets none. It writes its
+            /// memory dumps into `dumps`.
+            #[cfg(windows)]
+            pub(super) fn run_os_credssp_child(
+                &self,
+                credential: OsCredential,
+                child_test: &str,
+                dumps: &std::path::Path,
+            ) {
+                use std::io::Write as _;
+                let mode = OS_CREDSSP_CHILD_MODES
+                    .iter()
+                    .find(|(of, _)| *of == credential)
+                    .map(|(_, mode)| *mode)
+                    .expect("every credential has a child mode");
+                let mut child = std::process::Command::new(
+                    std::env::current_exe().expect("the test binary's path"),
+                )
+                .args([child_test, "--exact", "--ignored", "--nocapture"])
+                .env(OS_CREDSSP_CHILD, mode)
+                .env(OS_CREDSSP_DUMPS, dumps)
+                .env_remove("JUSTRDP_TEST_PASSWORD")
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn the child test process");
+                let mut stdin = child.stdin.take().expect("the child's stdin");
+                if credential == OsCredential::Password {
+                    stdin
+                        .write_all(credentials().password.as_bytes())
+                        .expect("hand the child the password");
+                }
+                drop(stdin);
+                let status = child.wait().expect("the child test process ends");
+                assert!(status.success(), "the child test failed: {status}");
+            }
+
+            /// Save the test account in Windows Credential Manager for `TERMSRV/<VM ip>`, as a
+            /// domain-password credential (`cmdkey /add`), until the returned guard drops. Refuses
+            /// to run where one is saved already, so a credential the machine's user keeps is
+            /// never overwritten or deleted.
+            #[cfg(windows)]
+            pub(super) fn save_credential(&self) -> SavedCredential {
+                let target = format!("TERMSRV/{}", self.addr().ip());
+                let listed = std::process::Command::new("cmdkey")
+                    .arg(format!("/list:{target}"))
+                    .output()
+                    .expect("run cmdkey /list");
+                let listed = String::from_utf8_lossy(&listed.stdout);
+                assert_eq!(
+                    listed.matches(target.as_str()).count(),
+                    1,
+                    "a credential is already saved for {target} (cmdkey /list names it beyond its \
+                     header); remove it before running this test: {listed}"
+                );
+                let account = credentials();
+                let user = match &account.domain {
+                    Some(domain) => format!("{domain}\\{}", account.username),
+                    None => account.username.clone(),
+                };
+                let added = std::process::Command::new("cmdkey")
+                    .arg(format!("/add:{target}"))
+                    .arg(format!("/user:{user}"))
+                    .arg(format!("/pass:{}", account.password.as_str()))
+                    .output()
+                    .expect("run cmdkey /add");
+                let guard = SavedCredential { target };
+                assert!(added.status.success(), "cmdkey /add failed: {added:?}");
+                guard
+            }
+        }
+
+        /// The env var that makes [`os_credssp_child`] run, naming its credential.
+        #[cfg(windows)]
+        pub(super) const OS_CREDSSP_CHILD: &str = "JUSTRDP_OS_CREDSSP_CHILD";
+        /// Each credential and the value of [`OS_CREDSSP_CHILD`] that names it.
+        #[cfg(windows)]
+        const OS_CREDSSP_CHILD_MODES: [(OsCredential, &str); 2] = [
+            (OsCredential::Password, "password"),
+            (OsCredential::Saved, "saved"),
+        ];
+
+        /// The options of a connect on [`NlaPath::OsCredSsp`] with `credential`, under `trust`.
+        #[cfg(windows)]
+        pub(super) fn os_credssp_options(
+            credential: OsCredential,
+            trust: TrustPolicy,
+        ) -> ConnectOptions {
+            ConnectOptions {
+                trust,
+                nla: NlaPath::OsCredSsp(credential),
+                ..ConnectOptions::default()
+            }
+        }
+        /// The env var naming the folder [`os_credssp_child`] writes its dumps into.
+        #[cfg(windows)]
+        pub(super) const OS_CREDSSP_DUMPS: &str = "JUSTRDP_OS_CREDSSP_DUMPS";
+
+        /// A credential [`Vm::save_credential`] saved, deleted when this drops.
+        #[cfg(windows)]
+        pub(super) struct SavedCredential {
+            target: String,
+        }
+
+        #[cfg(windows)]
+        impl Drop for SavedCredential {
+            fn drop(&mut self) {
+                let deleted = std::process::Command::new("cmdkey")
+                    .arg(format!("/delete:{}", self.target))
+                    .status();
+                if !matches!(deleted, Ok(status) if status.success()) {
+                    eprintln!(
+                        "vm harness: cmdkey /delete:{} failed ({deleted:?}); remove it by hand",
+                        self.target
+                    );
+                }
+            }
+        }
+
+        /// The child half of the OS CredSSP memory tests, run by [`Vm::run_os_credssp_child`]:
+        /// read the password from stdin (`password`) or use none (`saved`), dump this process
+        /// to `pre.dmp` while it holds the password, connect on [`NlaPath::OsCredSsp`], require
+        /// the desktop, drop the session, and dump this process to `post.dmp`.
+        #[cfg(windows)]
+        pub(super) async fn os_credssp_child(mode: &str, dumps: &std::path::Path) {
+            use std::io::Read as _;
+            let credential = OS_CREDSSP_CHILD_MODES
+                .iter()
+                .find(|(_, named)| *named == mode)
+                .map(|(credential, _)| *credential)
+                .unwrap_or_else(|| panic!("{OS_CREDSSP_CHILD} is password or saved, not {mode:?}"));
+            let mut password = String::new();
+            if credential == OsCredential::Password {
+                // Read past std's 8 KiB stdin buffer, so no copy stays in it.
+                let mut buf = zeroize::Zeroizing::new(vec![0u8; 64 * 1024]);
+                let mut filled = 0;
+                loop {
+                    let n = std::io::stdin()
+                        .read(&mut buf[filled..])
+                        .expect("read the password from stdin");
+                    if n == 0 {
+                        break;
+                    }
+                    filled += n;
+                }
+                let mut bytes = std::mem::take(&mut *buf);
+                bytes.truncate(filled);
+                password = String::from_utf8(bytes).expect("the password is UTF-8");
+            }
+            let account = Credentials {
+                username: std::env::var("JUSTRDP_TEST_USERNAME")
+                    .expect("set JUSTRDP_TEST_USERNAME"),
+                password: password.into(),
+                domain: std::env::var("JUSTRDP_TEST_DOMAIN").ok(),
+            };
+            if credential == OsCredential::Password {
+                dump_this_process(&dumps.join("pre.dmp"));
+            }
+
+            let vm = Vm {
+                target: Target::Main,
+            };
+            let config = legacy_graphics_config();
+            let session_capabilities = config.capabilities.clone();
+            let options = os_credssp_options(credential, TrustPolicy::DangerAcceptAny);
+            let outcome = connect_with_options(vm.addr(), config, account, |_| {}, options)
+                .await
+                .expect("the OS CredSSP path reaches session-active");
+            assert!(matches!(outcome.stream, SessionStream::OsCredSsp(_)));
+            let mut machine = SessionStateMachine::new(
+                session_config_from(&outcome, session_capabilities),
+                outcome.activation.leftover,
+            )
+            .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+            let (mut frames, mut covered) = (0usize, 0u64);
+            let ended = tokio::time::timeout(
+                Duration::from_secs(8),
+                run_session(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames += 1;
+                        covered += u64::from(frame.width) * u64::from(frame.height);
+                    },
+                    |_| {},
+                ),
+            )
+            .await;
+            assert!(ended.is_err(), "the session ended early: {ended:?}");
+            let fb = machine.framebuffer();
+            let total = u64::from(fb.width()) * u64::from(fb.height());
+            eprintln!(
+                "os credssp child ({mode}): frames={frames} covered={covered}px of {total}px"
+            );
+            assert!(frames >= 1, "no FrameUpdate was emitted");
+            assert!(
+                covered >= total / 2,
+                "the desktop was not painted: {covered} of {total}"
+            );
+            drop(stream);
+            drop(machine);
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            dump_this_process(&dumps.join("post.dmp"));
+        }
+
+        /// Write a full-memory minidump of this process to `path`.
+        #[cfg(windows)]
+        fn dump_this_process(path: &std::path::Path) {
+            use std::os::windows::io::AsRawHandle as _;
+            use windows_sys::Win32::System::Diagnostics::Debug::{
+                MiniDumpWithFullMemory, MiniDumpWriteDump,
+            };
+            use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+            let file = std::fs::File::create(path).expect("create the dump file");
+            // SAFETY: the process pseudo-handle and the file's handle are live for the call; the
+            // three optional parameters are null.
+            let written = unsafe {
+                MiniDumpWriteDump(
+                    GetCurrentProcess(),
+                    GetCurrentProcessId(),
+                    file.as_raw_handle(),
+                    MiniDumpWithFullMemory,
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                )
+            };
+            assert_ne!(
+                written,
+                0,
+                "MiniDumpWriteDump failed for {}",
+                path.display()
+            );
+        }
+
+        /// How often `needle` occurs in the dump at `path`, as UTF-8 and as UTF-16LE.
+        #[cfg(windows)]
+        pub(super) fn occurrences_in_dump(path: &std::path::Path, needle: &str) -> (usize, usize) {
+            let dump = std::fs::read(path).expect("read the dump");
+            let count = |needle: &[u8]| {
+                let first = needle[0];
+                dump.iter()
+                    .enumerate()
+                    .filter(|&(i, &b)| b == first && dump[i..].starts_with(needle))
+                    .count()
+            };
+            let utf16: Vec<u8> = needle.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            (count(needle.as_bytes()), count(&utf16))
+        }
+
+        /// The test account's password, for a scan of a dump.
+        #[cfg(windows)]
+        pub(super) fn test_password() -> zeroize::Zeroizing<String> {
+            credentials().password
         }
 
         /// How long the frame stream must stay quiet before the desktop counts as painted.
@@ -20651,5 +21090,389 @@ mod tests {
             );
         })
         .await
+    }
+
+    /// The OS CredSSP path (ADR-0023, #729): its refusal through a gateway on loopback, and the
+    /// rest against the real VM from a Windows host.
+    #[cfg(windows)]
+    mod os_credssp_path {
+        use super::vm::{self, with_vm_session};
+        use super::*;
+        use std::sync::{Arc, Mutex};
+
+        /// The path [`Vm::run_os_credssp_child`](vm::Vm::run_os_credssp_child) runs.
+        fn child_test() -> String {
+            let module = module_path!();
+            let module = module.split_once("::").map_or(module, |(_, rest)| rest);
+            format!("{module}::os_credssp_child")
+        }
+
+        /// A folder for one test's dumps, deleted when this drops: a full-memory dump is hundreds
+        /// of megabytes.
+        struct Dumps(std::path::PathBuf);
+
+        impl Dumps {
+            fn new(name: &str) -> Self {
+                let dir = std::env::temp_dir()
+                    .join(format!("justrdp-os-credssp-{name}-{}", std::process::id()));
+                std::fs::create_dir_all(&dir).expect("create the dump folder");
+                Self(dir)
+            }
+        }
+
+        impl Drop for Dumps {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        /// The child process [`Vm::run_os_credssp_child`](vm::Vm::run_os_credssp_child) runs.
+        /// Run on its own it does nothing.
+        #[tokio::test]
+        #[ignore = "the child process of the OS CredSSP memory tests; does nothing on its own"]
+        async fn os_credssp_child() {
+            let Ok(mode) = std::env::var(vm::OS_CREDSSP_CHILD) else {
+                return;
+            };
+            let dumps = std::env::var(vm::OS_CREDSSP_DUMPS).expect("the dump folder");
+            vm::os_credssp_child(&mode, std::path::Path::new(&dumps)).await;
+        }
+
+        /// A connect on the OS CredSSP path with the password reaches the desktop, and once the
+        /// session is dropped a full-memory dump of the connecting process holds the password
+        /// neither as UTF-8 nor as UTF-16LE. The positive control is a dump of the same process
+        /// taken while it holds the password before connecting, which finds it. The connect
+        /// runs in a child process, since this one has the password in its environment.
+        #[tokio::test]
+        #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+        async fn the_os_credssp_path_keeps_no_password_in_the_process_against_real_vm() {
+            with_vm_session(|vm| async move {
+                let dumps = Dumps::new("password");
+                vm.run_os_credssp_child(OsCredential::Password, &child_test(), &dumps.0);
+                let password = vm::test_password();
+                let pre = vm::occurrences_in_dump(&dumps.0.join("pre.dmp"), &password);
+                let post = vm::occurrences_in_dump(&dumps.0.join("post.dmp"), &password);
+                eprintln!("password (utf-8, utf-16le): pre {pre:?}, post {post:?}");
+                assert!(
+                    pre.0 + pre.1 >= 1,
+                    "the positive control: the dump taken while holding the password finds it"
+                );
+                assert_eq!(
+                    post,
+                    (0, 0),
+                    "the password is in the process after the connect"
+                );
+            })
+            .await
+        }
+
+        /// A connect on the OS CredSSP path with the credential saved for `TERMSRV/<VM ip>` and
+        /// none passed reaches the desktop, and a full-memory dump of the connecting process
+        /// holds no password. The same dump finds the user name, which the child's environment
+        /// carries, so the scan reads the process's strings.
+        #[tokio::test]
+        #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+        async fn a_saved_credential_keeps_the_password_out_of_the_process_against_real_vm() {
+            with_vm_session(|vm| async move {
+                let dumps = Dumps::new("saved");
+                let saved = vm.save_credential();
+                vm.run_os_credssp_child(OsCredential::Saved, &child_test(), &dumps.0);
+                drop(saved);
+                let post = dumps.0.join("post.dmp");
+                let password = vm::occurrences_in_dump(&post, &vm::test_password());
+                let username = std::env::var("JUSTRDP_TEST_USERNAME").expect("the user name");
+                let user = vm::occurrences_in_dump(&post, &username);
+                eprintln!("password {password:?}, user name {user:?} (utf-8, utf-16le)");
+                assert!(
+                    user.0 + user.1 >= 1,
+                    "the scan finds a string the process holds"
+                );
+                assert_eq!(password, (0, 0), "the password entered the process");
+            })
+            .await
+        }
+
+        /// A TCP relay in front of `target` for one connection, keeping the bytes the client
+        /// sends.
+        async fn recording_relay(target: SocketAddr) -> (SocketAddr, Arc<Mutex<Vec<u8>>>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let local = listener.local_addr().unwrap();
+            let sent = Arc::new(Mutex::new(Vec::new()));
+            let recorded = sent.clone();
+            tokio::spawn(async move {
+                let (client, _) = listener.accept().await.unwrap();
+                let server = TcpStream::connect(target).await.unwrap();
+                let (mut client_read, mut client_write) = client.into_split();
+                let (mut server_read, mut server_write) = server.into_split();
+                let upstream = async move {
+                    let mut buf = [0u8; 16 * 1024];
+                    loop {
+                        let n = client_read.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        recorded.lock().unwrap().extend_from_slice(&buf[..n]);
+                        if server_write.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                };
+                let downstream = tokio::io::copy(&mut server_read, &mut client_write);
+                tokio::select! {
+                    _ = upstream => {}
+                    _ = downstream => {}
+                }
+            });
+            (local, sent)
+        }
+
+        /// A decider that records how many bytes the client had sent when it was asked, and
+        /// refuses.
+        #[derive(Debug)]
+        struct RefusingWitness {
+            sent: Arc<Mutex<Vec<u8>>>,
+            at_decision: Mutex<Option<usize>>,
+        }
+
+        impl TrustDecider for RefusingWitness {
+            fn decide(&self, _: PresentedCertificate) -> DecisionFuture<'_> {
+                *self.at_decision.lock().unwrap() = Some(self.sent.lock().unwrap().len());
+                Box::pin(std::future::ready(TrustDecision::Refuse))
+            }
+        }
+
+        /// The content types of the TLS records in what a client sent after its X.224
+        /// Connection Request, which is one TPKT frame.
+        fn tls_record_types(sent: &[u8]) -> Vec<u8> {
+            let tpkt = usize::from(u16::from_be_bytes([sent[2], sent[3]]));
+            let mut rest = &sent[tpkt..];
+            let mut types = Vec::new();
+            while rest.len() >= 5 {
+                types.push(rest[0]);
+                let len = usize::from(u16::from_be_bytes([rest[3], rest[4]]));
+                rest = &rest[(5 + len).min(rest.len())..];
+            }
+            types
+        }
+
+        /// The trust policy decides the certificate on this path too: a refusing decider ends
+        /// the connect in `tls-handshake`, the client sends nothing after the decider was asked,
+        /// and what it sent holds no TLS application data, which is what carries CredSSP.
+        #[tokio::test]
+        #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+        async fn a_refusing_decider_ends_the_os_credssp_path_before_credssp_against_real_vm() {
+            with_vm_session(|vm| async move {
+                let (relay, sent) = recording_relay(vm.addr()).await;
+                let witness = Arc::new(RefusingWitness {
+                    sent: sent.clone(),
+                    at_decision: Mutex::new(None),
+                });
+                let mut stages = Vec::new();
+                let failed = vm
+                    .try_connect_with_options_through(
+                        relay,
+                        test_config(),
+                        |s| stages.push(s.to_string()),
+                        vm::os_credssp_options(
+                            OsCredential::Password,
+                            TrustPolicy::Decider(witness.clone()),
+                        ),
+                    )
+                    .await;
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                let at_decision = witness
+                    .at_decision
+                    .lock()
+                    .unwrap()
+                    .expect("the decider was asked");
+                let sent = sent.lock().unwrap().clone();
+                let total = sent.len();
+                let types = tls_record_types(&sent);
+                eprintln!(
+                    "stages {stages:?}; sent {at_decision} B when asked, {total} B in all; TLS \
+                     record types {types:?}"
+                );
+                assert!(
+                    matches!(
+                        failed,
+                        Err(ConnectFailure::TlsHandshake {
+                            refused_by_host: true,
+                            ..
+                        })
+                    ),
+                    "{failed:?}"
+                );
+                assert_eq!(stages.last().map(String::as_str), Some("tls-handshake"));
+                assert!(at_decision > 0, "the TLS part was sent before the decision");
+                assert_eq!(
+                    total, at_decision,
+                    "nothing was sent after the decider refused"
+                );
+                assert!(
+                    types.windows(2).any(|pair| pair == [20, 22]),
+                    "TLS 1.2, whose Finished is a handshake record, so a record of type 23 is \
+                     application data: {types:?}"
+                );
+                assert!(!types.contains(&23), "application data was sent: {types:?}");
+            })
+            .await
+        }
+
+        /// A wrong password fails the OS CredSSP path in `nla-credssp` as `Nla` with no status:
+        /// the package returns its own `SEC_E_LOGON_DENIED` (0x8009030C), which `reason` carries.
+        #[tokio::test]
+        #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+        async fn a_wrong_password_fails_the_os_credssp_path_in_nla_against_real_vm() {
+            with_vm_session(|vm| async move {
+                let mut stages = Vec::new();
+                let failed = vm
+                    .try_connect_os_credssp_with_a_wrong_password(test_config(), |s| {
+                        stages.push(s.to_string())
+                    })
+                    .await;
+                eprintln!("stages {stages:?}: {failed:?}");
+                let Err(ConnectFailure::Nla { reason, status }) = failed else {
+                    panic!("an NLA failure: {failed:?}");
+                };
+                assert_eq!(status, None);
+                assert!(reason.contains("0x8009030C"), "{reason}");
+                assert_eq!(stages.last().map(String::as_str), Some("nla-credssp"));
+            })
+            .await
+        }
+
+        /// A connect on the OS CredSSP path whose future also holds the session loop and a second
+        /// connect, as a host's one task can, reaches the desktop on a test thread's 2 MiB stack,
+        /// and the second connect reaches CredSSP.
+        #[tokio::test]
+        #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+        async fn the_os_credssp_path_runs_where_one_future_holds_the_session_and_another_connect_against_real_vm()
+         {
+            with_vm_session(|vm| async move {
+                let config = test_config();
+                let session_capabilities = config.capabilities.clone();
+                let outcome = vm
+                    .try_connect_with_options(
+                        config,
+                        |_| {},
+                        vm::os_credssp_options(
+                            OsCredential::Password,
+                            TrustPolicy::DangerAcceptAny,
+                        ),
+                    )
+                    .await
+                    .expect("the OS CredSSP path reaches session-active");
+                let mut machine = SessionStateMachine::new(
+                    session_config_from(&outcome, session_capabilities),
+                    outcome.activation.leftover,
+                )
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+                let mut stream = outcome.stream;
+                let frames = std::sync::atomic::AtomicUsize::new(0);
+                tokio::select! {
+                    ended = run_session(
+                        &mut stream,
+                        &mut machine,
+                        |_, _| {
+                            frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        },
+                        |_| {},
+                    ) => panic!("the session ended before the desktop settled: {ended:?}"),
+                    settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE) => {
+                        let settled = settled.expect("the desktop paints and settles");
+                        eprintln!("settled at {settled} frames");
+                    }
+                }
+                drop(stream);
+                let mut stages = Vec::new();
+                let second = vm
+                    .try_connect_os_credssp_with_a_wrong_password(test_config(), |s| {
+                        stages.push(s.to_string())
+                    })
+                    .await;
+                assert!(
+                    matches!(second, Err(ConnectFailure::Nla { .. })),
+                    "{stages:?}: {second:?}"
+                );
+            })
+            .await
+        }
+
+        /// The OS CredSSP path covers NLA only: a server that selects TLS without NLA gets the
+        /// rustls handshake, which offers the hybrid group first and so negotiates it with a
+        /// rustls server.
+        #[tokio::test]
+        async fn a_server_selecting_tls_only_gets_the_rustls_handshake_on_the_os_credssp_path() {
+            let config = self_signed_server_config(
+                rustls::crypto::aws_lc_rs::default_provider(),
+                rustls::DEFAULT_VERSIONS,
+            );
+            let nego_ssl = [0x02, 0x00, 0x08, 0x00, 0x01, 0x00, 0x00, 0x00];
+            let (addr, group) = mock_tls_server_observing(config, nego_ssl, |conn| {
+                conn.negotiated_key_exchange_group().map(|g| g.name())
+            })
+            .await;
+            let mut stages = Vec::new();
+            let _ = connect_with_options(
+                addr,
+                test_config(),
+                test_credentials(),
+                |s| stages.push(s.to_string()),
+                vm::os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny),
+            )
+            .await;
+            assert_eq!(
+                group.await.ok().flatten(),
+                Some(rustls::NamedGroup::X25519MLKEM768),
+                "{stages:?}"
+            );
+            assert!(!stages.contains(&"nla-credssp".to_string()), "{stages:?}");
+        }
+
+        /// `connect_over_gateway` refuses the OS CredSSP path before anything goes through the
+        /// tunnel: no stage is entered and the target reads no byte.
+        #[tokio::test]
+        async fn connect_over_gateway_refuses_the_os_credssp_path() {
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let target_addr = target.local_addr().unwrap();
+            let received = tokio::spawn(async move {
+                let (mut sock, _) = target.accept().await.unwrap();
+                let mut buf = [0u8; 64];
+                tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await
+            });
+            let tunnel = open_gateway(
+                relay_gateway().await,
+                gateway_config(target_addr),
+                |_| {},
+                async |_: &str| false,
+                GatewayOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .unwrap();
+
+            let mut stages = Vec::new();
+            let refused = connect_over_gateway(
+                tunnel,
+                ServerAddr::new("localhost", 3389),
+                test_config(),
+                test_credentials(),
+                |s| stages.push(s.to_string()),
+                vm::os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny),
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(ConnectFailure::OsCredSspOverGateway)),
+                "{refused:?}"
+            );
+            assert!(stages.is_empty(), "{stages:?}");
+            let read = received.await.unwrap();
+            assert!(
+                matches!(read, Ok(Ok(0)) | Err(_)),
+                "the target read something: {read:?}"
+            );
+        }
     }
 }

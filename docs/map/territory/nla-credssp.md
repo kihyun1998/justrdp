@@ -19,6 +19,11 @@ and binding the exchange to the server's public key.
   2026-08-10** (Amendment). The long-term direction (*not yet scheduled*, per the
   record itself) moves the ADR-0002 boundary one layer down and owns the RDP-adjacent
   auth layers.
+- [ADR-0023](../../adr/0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) — on Windows a host may choose to run
+  CredSSP through the OS `CREDSSP` package, so the password stays out of its process; the
+  package owns TLS, and the adapter applies the host's `TrustPolicy` to the certificate before
+  any CredSSP message leaves. Decided 2026-12-16 (#728), built by #729; the probe measurements are
+  in the record.
 
 ## Design model
 
@@ -69,6 +74,87 @@ and binding the exchange to the server's public key.
     an NTSTATUS built from its error type, so the tests against it compare with what it sent.
   - The peer's identity is the caller's. The account name and NTLM response are sent before
     `pubKeyAuth` is checked; only the delegated password waits for it.
+- **On Windows a host may hand NLA to the OS `CREDSSP` package** (#729, ADR-0023).
+  `ConnectOptions::nla` is `NlaPath::InProcess` by default, the `sspi` path above;
+  `NlaPath::OsCredSsp(OsCredential)`, `cfg(windows)` only, hands the TLS handshake and CredSSP to
+  `OsCredSspStream` (`os_credssp.rs`), which drives secur32 over the socket.
+  - The credential: `OsCredential::Password` passes the `Credentials` as a
+    `SEC_WINNT_AUTH_IDENTITY_W` in a `CREDSSP_CRED` (`CredsspSubmitBufferBoth`, beside the
+    `SCHANNEL_CRED`), built as UTF-16 copies at their final capacity and zeroed as soon as
+    `AcquireCredentialsHandleW` returns; a `DOMAIN\user` name with no domain is split, since the
+    package takes the two apart. `OsCredential::Saved` passes no identity, and the package takes what
+    Credential Manager holds for `TERMSRV/<host>`: a domain-password credential
+    (`cmdkey /add`); one saved with `/generic` is refused by the default delegation policy (#728).
+  - The order: `OsCredSspStream::handshake_tls` calls `InitializeSecurityContextW` until
+    `SECPKG_ATTR_REMOTE_CERT_CONTEXT` returns the server's certificate, which happens on the call that
+    consumes the server's Finished; that call's output token is the first CredSSP message and is
+    held, unwritten (#728's measurement). The adapter then applies `TrustPolicy`
+    ([TLS transport security](tls-transport-security.md)), feeds `Event::TlsEstablished` the leaf,
+    and only on `Action::StartNla` does `complete_nla` write the held token and run the rest of
+    the exchange. Each read that waits for the server is bounded by `ConnectTimeouts::stage` on its
+    own, as on the `sspi` path; the TLS part is bounded as a whole. `AwaitEarlyUserAuth` reads the
+    4-byte result through `DecryptMessage` (`Transport::read_exact_secured`).
+  - Each `InitializeSecurityContextW` call runs on tokio's blocking pool (`spawn_blocking`): the
+    handles and the unconsumed input move there and back, so a connect future dropped mid-call (a
+    timeout) leaves the call to finish on that thread, which then releases the handles. The call
+    blocks neither the runtime thread nor uses its stack, and the TLS part's stage timeout, which
+    bounds the part as a whole, can fire while a call runs.
+  - Reads from the socket go straight into the stream's buffer: `receive` uses `read_buf`, and
+    `poll_read` grows the buffer, reads into its tail and truncates it to what arrived, `Pending`
+    included. A 16 KiB array on the stack in `receive` overflowed a 2 MiB test thread
+    (`STATUS_STACK_OVERFLOW`, the process ends) in a test whose one future held the connect, a
+    session loop and a second connect. Measured 2026-12-16 against the WS2019 VM with
+    `GetCurrentThreadStackLimits` (#729's check-it): 165 KiB was left at the TLS part's calls and
+    70 KiB at the top of `complete_nla`, whose two `with_stage_timeout(…, receive())` sites a debug
+    build lays out with their own copies of the array; the connect future itself is 46 KiB. Moving
+    `InitializeSecurityContextW` to the blocking pool alone left the test overflowing at the same
+    point; reading into the buffer alone made it pass; `NlaPath::InProcess` passed the same shape
+    throughout. The test keeps the shape
+    (`the_os_credssp_path_runs_where_one_future_holds_the_session_and_another_connect_against_real_vm`);
+    whether it goes red without the fix depends on how large a debug build's frames are.
+  - Two consecutive OS-path connects in one process each ran a full TLS handshake (the server's
+    1206 B flight carried the certificate), and the certificate became readable only at the call
+    that consumed the server's Finished (measured 2026-12-16), so no cached certificate is judged
+    before the server presents it.
+  - The context flags are `DELEGATE | CONFIDENTIALITY | ALLOCATE_MEMORY | STREAM |
+    MANUAL_CRED_VALIDATION`. `ISC_REQ_MUTUAL_AUTH` is left out: against the WS2019 VM it fails the
+    exchange with `SEC_E_MUTUAL_AUTH_FAILED` after the server's `pubKeyAuth` (#728).
+  - The session runs over `SessionStream::OsCredSsp`: `EncryptMessage`/`DecryptMessage` at the
+    `SECPKG_ATTR_STREAM_SIZES` the package reports once CredSSP completes. Shutdown sends no TLS
+    `close_notify`.
+  - A failed logon is `ConnectFailure::Nla { status: None }` with the package's HRESULT in `reason`.
+    The server's `errorCode` travels in TLS records only the package can open, and the package
+    returns its own status: `SEC_E_LOGON_DENIED` (0x8009030C) for a wrong password against the
+    WS2019 VM (measured 2026-12-16). `SECPKG_ATTR_NEGO_STATUS` on the failed context answers
+    `SEC_E_UNSUPPORTED_FUNCTION` (0x80090302, measured the same day by a throwaway probe), and no
+    other `SECPKG_ATTR_` in windows-sys 0.61.2 names a peer status, so the NTSTATUS is not readable
+    on this path.
+  - The path covers NLA only: `NlaPath::os_credential` hands the package a connect whose
+    negotiation selected `HYBRID` or `HYBRID_EX`; a server that selects TLS alone gets the rustls
+    handshake. `connect_over_gateway` refuses `OsCredSsp` before anything enters the tunnel, with
+    `ConnectFailure::OsCredSspOverGateway`, since the scope of #729 left the gateway out.
+  - What the real-VM tests measured against WS2019 on 2026-12-16, each connect in a child process
+    that never had the password in its environment (`run_os_credssp_child`) and was dumped with
+    `MiniDumpWithFullMemory`: with `Password`, the dump before the connect held the password once
+    as UTF-8 (the stdin copy, the positive control) and the dump after the session was dropped held
+    it 0 times in UTF-8 and UTF-16LE; with `Saved`, the password 0 times and the user name 8 times
+    in UTF-8 and twice in UTF-16LE (the control). Both reached the desktop (1469 and 1238 frame
+    updates in 8 s). Keeping the identity alive instead of dropping it after
+    `AcquireCredentialsHandleW` left one UTF-16LE copy in the post-connect dump, so the test sees
+    the copy the adapter makes.
+  - The bindings are `windows-sys` 0.61.2, on Windows only; the features the path turns on are
+    listed in `crates/justrdp-tokio/Cargo.toml`. What the manifest does not say, read from
+    windows-sys 0.61.2's source: `SCHANNEL_CRED` is gated by `Win32_Security_Cryptography`,
+    `SEC_WINNT_AUTH_IDENTITY_W` and `SEC_WINNT_AUTH_IDENTITY_UNICODE` by `Win32_System_Rpc`, and
+    the `SEC_E_`/`SEC_I_` constants by `Win32_Foundation`. Of those features,
+    `Win32_Security_Authentication_Identity` (with its parent `Win32_Security_Authentication`),
+    `Win32_Security_Credentials` and `Win32_System_Rpc` are new to the adapter's Windows graph;
+    `Win32_Foundation` and `Win32_Security_Cryptography` were on already, through
+    rustls-platform-verifier 0.7.1 (measured 2026-12-16 by comparing
+    `cargo tree -e normal --target x86_64-pc-windows-msvc -f '{p} [{f}]' -i windows-sys@0.61.2`
+    before and after #729). ADR-0002's 2026-12-16 amendment names two of the three,
+    `Win32_Security_Authentication_Identity` and `Win32_Security_Credentials`.
+
 - **No secret enters the sans-IO machine.** Credentials are an input to `connect()` or
   `run_credssp` that the adapter holds; the machine's `Action::StartNla` carries only the selected protocol and the
   server key it extracted itself. This is why `justrdp-pdu` has no `TSRequest` codec and the
@@ -95,12 +181,16 @@ and binding the exchange to the server's public key.
 ## Code
 
 - `justrdp-tokio/src/lib.rs` — `run_credssp`, `drive_credssp`, `nla_failure`, `credssp_spn`, `write_ts_request`, `read_ts_request`,
-  `Credentials`, the `Action::StartNla` arm
+  `Credentials`, the `Action::StartNla` arm, `NlaPath`, `OsCredential`,
+  `Transport::read_exact_secured`
+- `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
+  `complete_nla`, the sealed stream), `Handles`, `Identity`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.23.1"`, the exact pin ADR-0004 requires (the
   `[patch.crates-io]` bridge that used to sit here was removed 2026-08-10); `zeroize = "1.8.2"`, which
-  the adapter's `Cargo.toml` takes for the password's type
+  the adapter's `Cargo.toml` takes for the password's type; `windows-sys = "0.61.2"`, the OS
+  package's bindings, which the adapter takes on Windows only
 - Stage string: `nla-credssp`
 
 ## Reference behaviour
@@ -185,6 +275,23 @@ defect), #689 (the maintainer's rework that fixed it).
   was closed against its own comment; Dependabot's "new release is the signal"
   tripwire cannot fire for a condition already met; and ADR-0004's earlier amendment
   asserted the bridge *did not exist*. Nothing greppable disagreed with anything.
+- **The OS CredSSP path is checked on Windows only by hand.** CI runs on ubuntu, where its code
+  does not compile; #729 ran clippy and the tests on a Windows host. Untested there:
+  `DecryptMessage` returning `SEC_I_RENEGOTIATE`, which the sealed stream reports as an I/O error
+  and so ends the session, where curl's `lib/vtls/schannel.c` (read 2026-12-16) runs the handshake
+  again and resumes reading; `SEC_I_INCOMPLETE_CREDENTIALS`, which no server asked for.
+  `EncryptMessage`/`DecryptMessage` run on the async task. In CredSSP no timeout bounds an
+  `InitializeSecurityContextW` call, only the reads between them, so a call that blocks (Kerberos to
+  an unreachable KDC, say; unmeasured) holds the connect, though no longer the runtime thread.
+- **The OS CredSSP path offers no TLS 1.3.** It passes the package a `SCHANNEL_CRED`, and with it
+  the package's ClientHello has record and legacy version 0x0303 and no `supported_versions`
+  extension; with a `SCH_CREDENTIALS` in its place the same call offers 0x0304, 0x0303, 0x0302 and
+  0x0301 (measured 2026-12-16 on Windows 11 10.0.26300 by parsing the first
+  `InitializeSecurityContextW` token, no server involved, in #729's check-it). A server that
+  accepts only TLS 1.3 cannot be reached on this path. Microsoft documents `SCHANNEL_CRED` as
+  deprecated in favour of `SCH_CREDENTIALS`. A move to it would also offer TLS 1.0 and 1.1 by
+  default on that host, and bring `DecryptMessage`'s `SEC_I_RENEGOTIATE` (above) within reach;
+  neither change is made.
 - **Kerberos NLA is not built** — epic #45 (sspi `NetworkRequest` driving + KDC
   discovery). Today's path is SPNEGO/NTLM only.
 - ADR-0004's end state ("own the RDP-adjacent auth layers") is explicitly *not
