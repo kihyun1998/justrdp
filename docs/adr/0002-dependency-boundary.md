@@ -150,3 +150,13 @@ dependency of `justrdp-tokio`, and it computes the pin fingerprint, the RD Gatew
 and the WebSocket accept key. Read `aws-lc-rs` for `ring` in both. `Cargo.lock` still lists `ring`
 through `rustls-webpki`'s weak `ring?/alloc` feature, which nothing in the graph enables. Why the
 provider changed, and what it costs a build, is ADR-0022.
+
+## Amendment (2026-12-16, #728): `windows-sys` features for the OS CredSSP package
+
+- Kind: **judgement**, the maintainer's in #728 ([ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md)).
+
+On Windows `justrdp-tokio` calls secur32's `CREDSSP` package through `windows-sys`, when the host
+chooses that path. `windows-sys` 0.61.2 was already in the adapter's graph through `tokio`, `mio`,
+`socket2` and `rustls-platform-verifier`; the path adds its `Win32_Security_Authentication_Identity`
+and `Win32_Security_Credentials` features, and no crate. It is a leaf OS binding, security-critical
+and non-RDP. `sspi` stays the in-process path and the only one off Windows.

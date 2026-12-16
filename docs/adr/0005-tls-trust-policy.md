@@ -77,3 +77,9 @@ certificate is remembered.
 What it did not cover: the decider is not told which hop a certificate belongs to, so a host that
 judges the gateway and the target differently gives each its own decider; revocation (#425); and
 what `Tofu` pins.
+
+## Amendment (2026-12-16, #728): the OS CredSSP path applies the same policy
+
+On the Windows path of [ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) the TLS handshake is the OS package's, not rustls's. The
+adapter reads the server certificate from the package before any CredSSP message is written and
+applies `TrustPolicy` to it, so the Decision's guarantee holds for `connect` on that path too.

@@ -20,6 +20,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - [ADR-0022](../../adr/0022-the-tls-crypto-provider-is-the-hosts-and-prefers-hybrid-post-quantum-key-exchange.md)
   — the crypto provider is the host's policy, and the default (aws-lc-rs) offers hybrid
   post-quantum key exchange first.
+- [ADR-0023](../../adr/0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) — on the
+  host-chosen Windows NLA path the handshake is Schannel's inside the OS `CREDSSP` package: the
+  trust policy still decides the certificate, the crypto provider is not applied. Not built (#729).
 
 ## Design model
 

@@ -19,6 +19,11 @@ and binding the exchange to the server's public key.
   2026-08-10** (Amendment). The long-term direction (*not yet scheduled*, per the
   record itself) moves the ADR-0002 boundary one layer down and owns the RDP-adjacent
   auth layers.
+- [ADR-0023](../../adr/0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) — on Windows a host may choose to run
+  CredSSP through the OS `CREDSSP` package, so the password stays out of its process; the
+  package owns TLS, and the adapter applies the host's `TrustPolicy` to the certificate before
+  any CredSSP message leaves. Decided 2026-12-16 (#728), not built (#729); the probe measurements are
+  in the record.
 
 ## Design model
 

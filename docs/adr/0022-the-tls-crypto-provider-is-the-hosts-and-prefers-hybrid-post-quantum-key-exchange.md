@@ -101,3 +101,9 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
   provider "used for the whole handshake under every `TrustPolicy`"; this was found by its
   review afterwards, so whether it matters to a FIPS host is not decided here.
 - Proof against a real server offering the hybrid groups (#680). The WS2019 test VM speaks TLS 1.2.
+
+## Amendment (2026-12-16, #728): not applied on the OS CredSSP path
+
+On the Windows path of [ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) the TLS handshake is Schannel's, inside the OS `CREDSSP`
+package, and `ConnectOptions::crypto_provider` is not applied: groups, cipher suites and TLS
+versions are the OS's. The host chooses that path, and with it this trade.
