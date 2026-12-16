@@ -17856,6 +17856,289 @@ mod tests {
         .await
     }
 
+    /// Corpus-capture harness for #719: does a Windows server send a ClearCodec V-bar cache hit on
+    /// a slot it never stored? An EGFX session with `JUSTRDP_CLEAR_CAPTURE_DIR` set that opens
+    /// Notepad, types long repeated text, sends Win+D twice, opens and closes a second Notepad,
+    /// and resizes the desktop through Display Control four times, each a `ResetGraphics`. Writes `replay-reset.bin` in the format
+    /// `justrdp-codecs/tests/fixtures/clearcodec/README.md` documents, in arrival order, and
+    /// `replay-reset-events.tsv` beside it: each `ResetGraphics`, caps confirm, EGFX channel
+    /// reset and ClearCodec refusal, with the number of ClearCodec payloads that arrived before it,
+    /// read from the trace records the session wrote. Run with `--nocapture`.
+    #[tokio::test]
+    #[traced_test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn capture_clearcodec_reset_corpus_against_real_vm() {
+        use justrdp::ResizeRequest;
+        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        const SIZES: [(u16, u16); 4] = [(1024, 768), (1600, 900), (1152, 864), (1280, 800)];
+        const LINES: [&str; 3] = [
+            "the quick brown fox jumps over the lazy dog while the cache fills up",
+            "THE QUICK BROWN FOX JUMPS OVER THE LAZY DOG 0123456789 AGAIN AND AGAIN",
+            "every column of these letters should come back as a cache hit later on",
+        ];
+
+        with_vm_session(|vm| async move {
+            let dump = std::env::temp_dir().join("justrdp-clearcodec-reset");
+            let _ = std::fs::remove_dir_all(&dump);
+            std::fs::create_dir_all(&dump).expect("create the capture dir");
+            // SAFETY: set before the session task spins up and removed after it ends; the harness
+            // lock serialises real-VM tests and nothing else touches this var, so no concurrent
+            // reader/writer races the process environment.
+            unsafe {
+                std::env::set_var("JUSTRDP_CLEAR_CAPTURE_DIR", &dump);
+            }
+            let config = test_config(); // EGFX flag ON + drdynvc channel
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let session_config = session_config_from(&outcome, session_capabilities);
+            let desktop = session_config.desktop_size;
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let cancel = CancellationToken::new();
+            let frames = Arc::new(AtomicUsize::new(0));
+            let size = Arc::new(AtomicU32::new(
+                u32::from(desktop.0) << 16 | u32::from(desktop.1),
+            ));
+            let display_ready = Arc::new(AtomicBool::new(false));
+            let logged_on = Arc::new(AtomicBool::new(false));
+            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
+            {
+                let commands_tx = commands_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(events) = input_rx.recv().await {
+                        if commands_tx
+                            .send(SessionCommand::Input(events))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+            let chord = |modifier: u16, key: u16| {
+                let (m, k) = (
+                    justrdp::input::scancode_from_windows_vk(modifier).unwrap(),
+                    justrdp::input::scancode_from_windows_vk(key).unwrap(),
+                );
+                vec![m.press(), k.press(), k.release(), m.release()]
+            };
+
+            let driver = {
+                let (frames, size, cancel) = (frames.clone(), size.clone(), cancel.clone());
+                let (display_ready, logged_on) = (display_ready.clone(), logged_on.clone());
+                tokio::spawn(async move {
+                    let closed = || "the session closed".to_string();
+                    let current = |size: &AtomicU32| {
+                        let packed = size.load(Ordering::SeqCst);
+                        ((packed >> 16) as u16, packed as u16)
+                    };
+                    let result = async {
+                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                        let start = tokio::time::Instant::now();
+                        while !display_ready.load(Ordering::SeqCst)
+                            || !logged_on.load(Ordering::SeqCst)
+                        {
+                            if start.elapsed() > Duration::from_secs(30) {
+                                return Err("Display Control or the logon never came up".to_string());
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        vm::start_menu_run(&input_tx, &frames, current(&size), "notepad").await?;
+                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+                        for target in SIZES {
+                            for _ in 0..2 {
+                                for line in LINES {
+                                    vm::type_ascii(&input_tx, line).await?;
+                                    input_tx.send(tap(0x0D)).await.map_err(|_| closed())?;
+                                }
+                                vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+                            }
+                            for _ in 0..2 {
+                                input_tx.send(chord(0x5B, 0x44)).await.map_err(|_| closed())?;
+                                vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+                            }
+                            vm::start_menu_run(&input_tx, &frames, current(&size), "notepad")
+                                .await?;
+                            vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+                            input_tx.send(chord(0x12, 0x73)).await.map_err(|_| closed())?;
+                            vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+
+                            commands_tx
+                                .send(SessionCommand::Resize(ResizeRequest::new(
+                                    target.0, target.1,
+                                )))
+                                .await
+                                .map_err(|_| closed())?;
+                            let start = tokio::time::Instant::now();
+                            while current(&size) != target {
+                                if start.elapsed() > Duration::from_secs(30) {
+                                    return Err(format!("no frame at {target:?} within 30 s"));
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                        }
+                        for line in LINES {
+                            vm::type_ascii(&input_tx, line).await?;
+                            input_tx.send(tap(0x0D)).await.map_err(|_| closed())?;
+                        }
+                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
+                        Ok::<(), String>(())
+                    }
+                    .await;
+                    cancel.cancel();
+                    result
+                })
+            };
+
+            let (frames_in_sink, size_in_sink) = (frames.clone(), size.clone());
+            let ended = tokio::time::timeout(
+                Duration::from_secs(330),
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    move |frame: &FrameUpdate, fb: &Framebuffer| {
+                        // A blinking text caret repaints a 1-pixel-wide rect about twice a second
+                        // for as long as it blinks, so it is left out of the settle count.
+                        if frame.width > 2 {
+                            frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                        }
+                        size_in_sink.store(
+                            u32::from(fb.width()) << 16 | u32::from(fb.height()),
+                            Ordering::SeqCst,
+                        );
+                    },
+                    |_| {},
+                    |event| match event {
+                        SessionEvent::DisplayControlReady => {
+                            display_ready.store(true, Ordering::SeqCst);
+                        }
+                        SessionEvent::SaveSessionInfo(_) => logged_on.store(true, Ordering::SeqCst),
+                        _ => {}
+                    },
+                    &mut commands,
+                    &cancel,
+                ),
+            )
+            .await;
+            // SAFETY: see the matching `set_var` above — same serialised, single-writer context.
+            unsafe {
+                std::env::remove_var("JUSTRDP_CLEAR_CAPTURE_DIR");
+            }
+            let shot = dump_ppm(machine.framebuffer(), "justrdp-clearcodec-reset.ppm");
+            eprintln!("ClearCodec reset corpus: last frame -> {}", shot.display());
+            let driven = driver.await.expect("the driver task");
+            ended
+                .expect("the session ended within 330 s")
+                .expect("the session ran without a protocol failure");
+            if let Err(why) = driven {
+                panic!("{why} — the corpus this run would have written is not one to keep");
+            }
+
+            let manifest = std::fs::read_to_string(dump.join("manifest.tsv")).unwrap_or_default();
+            let mut body = Vec::new();
+            let mut entries = 0u32;
+            let mut cache_resets = 0usize;
+            let mut refused: std::collections::BTreeMap<String, usize> =
+                std::collections::BTreeMap::new();
+            for row in manifest.lines() {
+                let f: Vec<&str> = row.split('\t').collect();
+                let (Some(idx), Some(w), Some(h)) = (
+                    f.first(),
+                    f.get(1).and_then(|s| s.parse::<u16>().ok()),
+                    f.get(2).and_then(|s| s.parse::<u16>().ok()),
+                ) else {
+                    continue;
+                };
+                if let Some(msg) = f.get(4).and_then(|s| s.strip_prefix("err:")) {
+                    *refused.entry(msg.to_string()).or_default() += 1;
+                }
+                let bytes = std::fs::read(dump.join(format!("clear-{idx}.bin")))
+                    .expect("a manifest row names a payload file");
+                if bytes.first().is_some_and(|flags| flags & 0x04 != 0) {
+                    cache_resets += 1;
+                }
+                body.extend_from_slice(&w.to_le_bytes());
+                body.extend_from_slice(&h.to_le_bytes());
+                body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                body.extend_from_slice(&bytes);
+                entries += 1;
+            }
+            let mut replay = entries.to_le_bytes().to_vec();
+            replay.extend_from_slice(&body);
+            std::fs::write(dump.join("replay-reset.bin"), &replay).expect("write replay-reset.bin");
+
+            let events: Arc<Mutex<(usize, Vec<String>)>> = Arc::default();
+            let events_in_logs = events.clone();
+            logs_assert(move |lines: &[&str]| {
+                let mut out = events_in_logs.lock().unwrap();
+                let (ref mut payloads, ref mut rows) = *out;
+                for line in lines {
+                    let tokens: Vec<&str> = line.split_whitespace().collect();
+                    let field = |name: &str| {
+                        tokens
+                            .iter()
+                            .find_map(|t| t.strip_prefix(name)?.strip_prefix('='))
+                            .unwrap_or("?")
+                            .to_string()
+                    };
+                    if tokens.contains(&"WireToSurface1") && tokens.contains(&"codec_id=8") {
+                        *payloads += 1;
+                    } else if tokens.contains(&"ResetGraphics") {
+                        rows.push(format!(
+                            "{payloads}\treset-graphics\t{}x{}",
+                            field("width"),
+                            field("height")
+                        ));
+                    } else if line.contains("EGFX caps confirmed") {
+                        rows.push(format!("{payloads}\tcaps-confirm\t{}", field("version")));
+                    } else if line.contains("EGFX channel reset (3.3.5.19)") {
+                        rows.push(format!("{payloads}\tchannel-reset\t-"));
+                    } else if line.contains("ClearCodec WTS1 decode failed") {
+                        rows.push(format!("{payloads}\tclear-refused\t-"));
+                    }
+                }
+                Ok(())
+            });
+            let (traced, rows) = std::mem::take(&mut *events.lock().unwrap());
+            let mut tsv = String::new();
+            for row in &rows {
+                tsv.push_str(row);
+                tsv.push('\n');
+            }
+            std::fs::write(dump.join("replay-reset-events.tsv"), &tsv)
+                .expect("write replay-reset-events.tsv");
+
+            eprintln!(
+                "ClearCodec reset corpus: {entries} payloads ({traced} traced), {cache_resets} with \
+                 FLAG_CACHE_RESET, {} bytes -> {}",
+                replay.len(),
+                dump.display()
+            );
+            for row in &rows {
+                eprintln!("  event: {}", row.replace('\t', " "));
+            }
+            for (msg, n) in &refused {
+                eprintln!("  refused x{n}: {msg}");
+            }
+            assert_eq!(
+                traced as u32, entries,
+                "the trace records and the capture disagree on the payload count"
+            );
+            assert!(
+                rows.iter().any(|r| r.contains("reset-graphics")),
+                "no ResetGraphics was traced"
+            );
+        })
+        .await
+    }
+
     /// DoD ④ for #193: does a WireToSurface2 payload from a real server actually **decode**?
     ///
     /// Before the `bitmapDataLength` fix it could not — the four length bytes reached the codec

@@ -478,6 +478,13 @@ in-session query.
 - **The host's memory is not the suite's.** The 2008 R2 run was reaped four times. A 5 s
   sampler showed the test process at 30–62 MB while another workload took the host from
   13.8 GB free to 0.1 GB. Check the host before a long VM run.
+- **A blinking text caret keeps `vm::await_desktop` from settling** (#719, 2026-12-16). On a
+  fresh WS2019 logon the server sent a 1x19 ClearCodec glyph hit about every 0.5 s, 79 of the
+  first 132 payloads, so the 45 s settle wait failed at 223 frames and the teardown's 90 s one
+  at 1295; the blind sign-out still logged off. What held the caret was not found. The #719
+  capture counts only updates wider than 2 px toward settling; the shared harness counts all.
+  The same run sent Win+D, which reached Notepad as a typed "d", as the Windows-key entry above
+  predicts (#461).
 
 ## Cross-cutting invariants
 
@@ -540,6 +547,9 @@ right (2026-11-09).
   - **The biggest corpora are prefixes.** Planar, RLE at 8 bpp and RemoteFX keep the records
     from a session's first that fit 512 KB, the maintainer's call (2026-10-26) against ~5 MB for
     whole sessions. Planar holds 1016 of 2639 records, RLE 8 bpp 97 of 497, RemoteFX 41 of 162.
+    ClearCodec's `replay-reset.bin` (#719) is a whole session at 954 KB, the maintainer's call
+    (2026-12-16): its four Display Control resizes are what it is evidence of, and a 512 KB
+    prefix keeps two of them; the prefix rule was set against sessions of about 5 MB.
   - **The corpora carved from a committed capture cannot drift from it**, because
     `codec_corpus.rs` re-carves them in CI. The ones from uncommitted captures (planar, RLE at 8
     and 15 bpp, pointer, zgfx, RemoteFX) rest on their README's procedure; regenerating one

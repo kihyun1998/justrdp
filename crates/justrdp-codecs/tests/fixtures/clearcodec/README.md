@@ -39,6 +39,8 @@ count × {
 - A parser in the test, independent of the decoder, counts the shapes #56 fixed: short V-bar
   cache misses the swapped field layout rejects, and full V-bar cache hits. It also asserts that
   every RLEX region and every residual layer fills its rectangle exactly.
+- The same parser finds no full or short V-bar cache hit on a slot no earlier stream stored, in
+  any of the three captures (#719).
 
 ## `replay-text.bin`
 
@@ -55,3 +57,43 @@ equal to the pixels its store decoded to.
 Captured 2026-06-11 from a normal interactive desktop session (taskbar/tray + open windows).
 Which regions a server Clear-codes is non-deterministic; re-running the capture harness yields a
 different mix. This run produced 73 payloads.
+
+## `replay-reset.bin` and `replay-reset-events.tsv`
+
+Captured 2026-12-16 from the same VM (#719) by the
+`capture_clearcodec_reset_corpus_against_real_vm` `#[ignore]` test in `justrdp-tokio`, to see
+whether a Windows server hits a V-bar slot it never stored. The session opens Notepad from the
+Start menu, then runs four rounds: three long lines typed twice, Win+D sent twice, a second
+Notepad opened from the Start menu and closed with Alt+F4, and a Display Control resize, to
+1024x768, 1600x900, 1152x864 and back to 1280x800. Win+D reached Notepad as a typed "d", so no
+window was minimized: the harness's `test_config` leaves out `ENABLE_WINDOWS_KEY`, and the
+Windows key does nothing in its sessions (#461, `docs/map/territory/verification-harness.md`). `replay-reset.bin` is the whole session in the format above: 3189 payloads,
+954,440 bytes, with 83,701 full V-bar cache hits, 1,831 short V-bar cache hits and 2,201 glyph
+hits; no V-bar hit lands on a slot no earlier stream stored. The server keeps its V-bar state
+across each resize and draws from it: of the hits after a resize, 69,225 of 76,385 full and
+1,089 of 1,191 short land on a slot stored before that resize. No stream sets FLAG_CACHE_RESET, and one decoder
+served the session (no EGFX channel reset). The V-bar cursors never wrapped: 6,685 full and 4,854
+short V-bars were stored.
+
+`replay-reset-events.tsv` places the session's EGFX events in it, one per line:
+
+```
+<ClearCodec payloads before it> \t <kind> \t <detail>
+```
+
+The kinds are `caps-confirm` (the confirmed version), `reset-graphics` (`WIDTHxHEIGHT`),
+`channel-reset` and `clear-refused`. The harness reads them from the session's own trace records,
+where each ClearCodec WireToSurface1 counts as one payload, and checks that count against the
+capture's. This session has the connect `ResetGraphics` at 0 and the four resizes at payloads
+812, 1487, 2161 and 2821.
+
+It is a whole session, larger than the 512 KB prefix the biggest corpora keep
+(`docs/map/territory/verification-harness.md`, Known holes). That was the maintainer's call
+(2026-12-16): the four resizes are what the fixture is evidence of, and a 512 KB prefix keeps
+1,503 payloads and two of them. The prefix rule was set against whole sessions of about 5 MB.
+
+The tests replay it through one decoder against the oracle, and assert the four resizes, a full
+and a short V-bar hit after each on a slot stored before it (69,225 and 1,089 in all, counted
+also by an independent Python walk during #719's review), no FLAG_CACHE_RESET, and no hit on an
+unstored slot. With no
+cache reset in it, a hit after one stays unmeasured.

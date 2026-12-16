@@ -178,7 +178,11 @@ Worked example, `ironrdp-pdu` 0.11.0 â†’ 0.11.1 and `ironrdp-graphics` 0.11.0 â†
   `shortVbarIndex`), as #127 decided against FreeRDP's dummy fill. `clearcodec_corpus` feeds
   both decoders only real streams, none of which hits an unstored slot, so the two sides now
   differ on an input no differential walks. That commit says Windows servers send such hits
-  "for example after a cache reset", which #127 did not weigh; no capture of ours shows one. `dwt_extrapolate::decode`, which `differential_progressive_stages`
+  "for example after a cache reset", which #127 did not weigh. #719 measured it on 2026-12-16: a
+  WS2019 session resized four times through Display Control (`replay-reset.bin`, 3189 payloads,
+  83,701 full and 1,831 short V-bar hits) hits no slot it never stored, so the refusal stands. The
+  server sent no FLAG_CACHE_RESET, so the case the commit names is still unreached
+  ([bitmap codecs](../territory/bitmap-codecs.md)). `dwt_extrapolate::decode`, which `differential_progressive_stages`
   compares against, moved to SIMD with bit-identical output, and the suite agrees.
 - **Row 2, moving only a harness:** RemoteFX quantization and the forward DWT low-pass now round
   as `[MS-RDPRFX]` specifies. `differential_rfx` uses the oracle's `dwt::encode` and

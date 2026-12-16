@@ -10,6 +10,10 @@
 //! `fixtures/clearcodec/replay-text.bin` is a second capture in the same format, from a session
 //! with text typed into Notepad; it holds the glyph hits `replay.bin` lacks.
 //!
+//! `fixtures/clearcodec/replay-reset.bin` is a third, from a Notepad session resized four times
+//! through Display Control; `replay-reset-events.tsv` beside it places each `ResetGraphics` in
+//! it (#719).
+//!
 //! What is asserted:
 //!
 //! 1. The self-owned decoder replays each capture without error, and the `ironrdp-graphics`
@@ -18,6 +22,8 @@
 //!    for in `replay.bin` (ADR-0007's coverage rule), and that every RLEX region and every
 //!    residual layer fills exactly.
 //! 3. Every glyph hit in `replay-text.bin` is drawn from the pixels its slot's store decoded to.
+//! 4. No capture hits a full or short V-bar slot that no earlier stream stored, across the four
+//!    resizes of `replay-reset.bin` too (#719).
 
 use justrdp_codecs::clearcodec::{ClearDecoder, ClearError};
 
@@ -41,6 +47,32 @@ fn load_replay() -> Vec<Entry> {
 /// The typed-text capture: a Notepad session with text typed into it, which draws glyph hits.
 fn load_text_replay() -> Vec<Entry> {
     load("replay-text.bin")
+}
+
+/// The resize capture (#719): a Notepad session with text typed into it, resized four times.
+fn load_reset_replay() -> Vec<Entry> {
+    load("replay-reset.bin")
+}
+
+/// `replay-reset-events.tsv`: each EGFX event the resize capture saw, as `(payloads before it,
+/// kind, detail)`.
+fn load_reset_events() -> Vec<(usize, String, String)> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/clearcodec/replay-reset-events.tsv");
+    std::fs::read_to_string(path)
+        .expect("the resize capture's event list must be present")
+        .lines()
+        .map(|line| {
+            let f: Vec<&str> = line.split('\t').collect();
+            assert_eq!(f.len(), 3, "malformed event row {line:?}");
+            (
+                f[0].parse()
+                    .expect("an event row starts with a payload count"),
+                f[1].to_string(),
+                f[2].to_string(),
+            )
+        })
+        .collect()
 }
 
 fn load(name: &str) -> Vec<Entry> {
@@ -170,6 +202,18 @@ struct Census {
     glyph_hits: usize,
     /// Glyph hits whose rectangle differs from the one the slot was stored with.
     glyph_hits_reshaped: usize,
+    /// Streams carrying FLAG_CACHE_RESET.
+    cache_resets: usize,
+    /// Full V-bar cache hits on a slot no stream stored since the decoder began.
+    vbar_hits_unstored: usize,
+    /// Short V-bar cache hits.
+    short_vbar_hits: usize,
+    /// Short V-bar cache hits on a slot no stream stored since the decoder began.
+    short_vbar_hits_unstored: usize,
+    /// Full V-bar cache hits on a slot last stored before the latest resize.
+    vbar_hits_on_pre_resize_store: usize,
+    /// Short V-bar cache hits on a slot last stored before the latest resize.
+    short_vbar_hits_on_pre_resize_store: usize,
 }
 
 /// The cache bookkeeping a walk needs across streams: glyph slots' rectangles, and which stream
@@ -178,11 +222,17 @@ struct Caches {
     glyphs: std::collections::HashMap<u16, (u16, u16)>,
     vbar_owner: Vec<Option<usize>>,
     vbar_cursor: usize,
+    short_vbar_owner: Vec<Option<usize>>,
+    short_vbar_cursor: usize,
     swap_rejected: Vec<bool>,
+    latest_resize: usize,
 }
 
 /// Full V-bar storage capacity (`[MS-RDPEGFX]` 3.3.1.10).
 const VBAR_SLOTS: usize = 32_768;
+
+/// Short V-bar storage capacity (`[MS-RDPEGFX]` 3.3.1.10).
+const SHORT_VBAR_SLOTS: usize = 16_384;
 
 impl Caches {
     fn new() -> Self {
@@ -190,7 +240,10 @@ impl Caches {
             glyphs: std::collections::HashMap::new(),
             vbar_owner: vec![None; VBAR_SLOTS],
             vbar_cursor: 0,
+            short_vbar_owner: vec![None; SHORT_VBAR_SLOTS],
+            short_vbar_cursor: 0,
             swap_rejected: Vec::new(),
+            latest_resize: 0,
         }
     }
 }
@@ -201,6 +254,10 @@ enum VBarEvent {
     Store,
     /// A full V-bar cache hit on a slot.
     Hit(usize),
+    /// A short V-bar stored at the short cursor (a short V-bar cache miss).
+    ShortStore,
+    /// A short V-bar cache hit on a slot.
+    ShortHit(usize),
 }
 
 /// A bounds-checked reader over one layer; every read panics with `ctx` on underflow, since a
@@ -271,7 +328,9 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
     stream.u8(); // seqNumber
     let glyph_index = (flags & 0x01 != 0).then(|| stream.u16());
     if flags & 0x04 != 0 {
-        caches.vbar_cursor = 0; // CACHE_RESET
+        census.cache_resets += 1;
+        caches.vbar_cursor = 0;
+        caches.short_vbar_cursor = 0;
     }
     let mut swap_rejected = false;
     let mut events = Vec::new();
@@ -325,6 +384,8 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
                     events.push(VBarEvent::Hit(usize::from(header & 0x7FFF)));
                 } else if header & 0x4000 != 0 {
                     layer.u8(); // shortVBarYOn
+                    census.short_vbar_hits += 1;
+                    events.push(VBarEvent::ShortHit(usize::from(header & 0x3FFF)));
                     events.push(VBarEvent::Store);
                 } else {
                     let y_on = header & 0x00FF;
@@ -337,6 +398,7 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
                         swap_rejected = true;
                     }
                     layer.bytes(usize::from(y_off.saturating_sub(y_on)) * 3);
+                    events.push(VBarEvent::ShortStore);
                     events.push(VBarEvent::Store);
                 }
             }
@@ -387,6 +449,13 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
                 caches.vbar_cursor = (caches.vbar_cursor + 1) % VBAR_SLOTS;
             }
             VBarEvent::Hit(slot) => {
+                match caches.vbar_owner[slot] {
+                    None => census.vbar_hits_unstored += 1,
+                    Some(owner) if owner < caches.latest_resize => {
+                        census.vbar_hits_on_pre_resize_store += 1;
+                    }
+                    Some(_) => {}
+                }
                 if let Some(owner) = caches.vbar_owner[slot]
                     && owner != i
                     && caches.swap_rejected[owner]
@@ -394,17 +463,36 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
                     census.vbar_hits_on_swap_rejected += 1;
                 }
             }
+            VBarEvent::ShortStore => {
+                caches.short_vbar_owner[caches.short_vbar_cursor] = Some(i);
+                caches.short_vbar_cursor = (caches.short_vbar_cursor + 1) % SHORT_VBAR_SLOTS;
+            }
+            VBarEvent::ShortHit(slot) => match caches.short_vbar_owner[slot] {
+                None => census.short_vbar_hits_unstored += 1,
+                Some(owner) if owner < caches.latest_resize => {
+                    census.short_vbar_hits_on_pre_resize_store += 1;
+                }
+                Some(_) => {}
+            },
         }
     }
 }
 
-fn census(entries: &[Entry]) -> Census {
+/// [`census`], with `resizes` the payload indexes each `ResetGraphics` arrived before.
+fn census_across(entries: &[Entry], resizes: &[usize]) -> Census {
     let mut census = Census::default();
     let mut caches = Caches::new();
     for (i, e) in entries.iter().enumerate() {
+        if let Some(&at) = resizes.iter().filter(|&&at| at <= i).max() {
+            caches.latest_resize = at;
+        }
         walk_stream(i, e, &mut caches, &mut census);
     }
     census
+}
+
+fn census(entries: &[Entry]) -> Census {
+    census_across(entries, &[])
 }
 
 /// ADR-0007's coverage rule for this corpus: it still holds the shapes #56 fixed. A short V-bar
@@ -499,4 +587,81 @@ fn text_capture_draws_each_glyph_hit_from_its_store() {
         }
     }
     assert_eq!(hits, census.glyph_hits);
+}
+
+/// The resize capture replays through one decoder without error, byte-identical to the oracle.
+#[test]
+fn reset_capture_replays_and_matches_the_oracle() {
+    let entries = load_reset_replay();
+    let mut mine = ClearDecoder::new();
+    let mut oracle = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
+    for (i, e) in entries.iter().enumerate() {
+        let ours = decode(&mut mine, e)
+            .unwrap_or_else(|err| panic!("entry {i}: self-owned decoder rejected it: {err}"));
+        let theirs = oracle
+            .decode(&e.data, e.width, e.height)
+            .unwrap_or_else(|err| panic!("entry {i}: oracle rejected it: {err}"));
+        assert_eq!(ours, theirs, "entry {i} ({}x{}) differs", e.width, e.height);
+    }
+}
+
+/// #719: a full or short V-bar cache hit on a slot no earlier stream stored is refused
+/// (`vbarIndex`, `shortVbarIndex`, #127). No capture holds one, the resize capture included: its
+/// four `ResetGraphics` each have V-bar hits after them, and one decoder served the whole session.
+/// The capture holds no FLAG_CACHE_RESET, so hits after a cache reset stay unmeasured.
+#[test]
+fn no_capture_hits_a_vbar_slot_it_never_stored() {
+    let entries = load_reset_replay();
+    let events = load_reset_events();
+    let resizes: Vec<usize> = events
+        .iter()
+        .filter(|(at, kind, _)| kind == "reset-graphics" && *at > 0)
+        .map(|(at, ..)| *at)
+        .collect();
+    assert_eq!(resizes.len(), 4, "{events:?}");
+    assert!(
+        !events
+            .iter()
+            .any(|(_, kind, _)| kind == "channel-reset" || kind == "clear-refused"),
+        "{events:?}"
+    );
+    for (k, &at) in resizes.iter().enumerate() {
+        assert!(at < entries.len(), "a resize after the last payload: {at}");
+        let end = resizes.get(k + 1).copied().unwrap_or(entries.len());
+        let before = census_across(&entries[..at], &resizes[..k]);
+        let through = census_across(&entries[..end], &resizes[..=k]);
+        assert!(
+            through.vbar_hits_on_pre_resize_store > before.vbar_hits_on_pre_resize_store
+                && through.short_vbar_hits_on_pre_resize_store
+                    > before.short_vbar_hits_on_pre_resize_store,
+            "no full and short V-bar hit after the resize at payload {at} on a slot stored \
+             before it"
+        );
+    }
+    let across = census_across(&entries, &resizes);
+    assert_eq!(
+        (
+            across.vbar_hits_on_pre_resize_store,
+            across.short_vbar_hits_on_pre_resize_store
+        ),
+        (69_225, 1_089),
+        "{across:?}"
+    );
+    let reset = census(&entries);
+    assert_eq!(
+        reset.cache_resets, 0,
+        "the capture now holds a FLAG_CACHE_RESET: count the hits after it (#719)"
+    );
+    for (name, entries) in [
+        ("replay.bin", load_replay()),
+        ("replay-text.bin", load_text_replay()),
+        ("replay-reset.bin", entries),
+    ] {
+        let census = census(&entries);
+        assert_eq!(
+            (census.vbar_hits_unstored, census.short_vbar_hits_unstored),
+            (0, 0),
+            "{name}: {census:?}"
+        );
+    }
 }
