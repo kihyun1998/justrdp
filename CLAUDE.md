@@ -57,6 +57,9 @@ real VM).
   **every policy flag**; the core owns implementation flags and refuses an advertisement it cannot
   honour (ADR-0016). The only consumer seam is in-repo (`justrdp-tokio`); there is no
   published consumer.
+- **No consumer is named here.** A downstream product's name or its tracker's issue numbers go in
+  no code, test, map or commit message of this repository: it is public and they are not. A host
+  is "a relay host" or "the host".
 - **When a report says "the core should solve this for me", first ask whose invariant broke.**
   Policy-agnosticism and the dirty-rect `FrameUpdate` (ADR-0010) are contracts; treating a report
   against them as a defect deletes the contract.
