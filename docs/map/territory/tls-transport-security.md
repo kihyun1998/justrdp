@@ -22,7 +22,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   post-quantum key exchange first.
 - [ADR-0023](../../adr/0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) — on the
   host-chosen Windows NLA path the handshake is Schannel's inside the OS `CREDSSP` package: the
-  trust policy still decides the certificate, the crypto provider is not applied. Not built (#729).
+  trust policy still decides the certificate, the crypto provider is not applied. Built by #729.
 
 ## Design model
 
@@ -129,14 +129,39 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   message. KB5089573, the update Microsoft's FAQ names for the hybrid groups, is the 26100/26200
   branch's; it does not apply to build 26300, and the group was enabled without it.
 
+- **On `NlaPath::OsCredSsp` the handshake is Schannel's and the policy is applied to its chain**
+  (#729). `evaluate_tls_chain` takes the DER chain `SECPKG_ATTR_REMOTE_CERT_CONTEXT` returns (the
+  leaf, then the other certificates of its store) and applies the same policy the rustls verifiers
+  apply, through the pieces they share: `Chain` asks the platform verifier for `chain_verdict` on
+  the host as dialed, with the rest of the chain as intermediates; `Tofu` runs `check_pin`, the
+  `subjectPublicKey` pin `TofuVerifier` checks, so a pin taken on one path holds on the other;
+  `Decider` is handed `CertificateKind::Tls { chain, verdict }`; `DangerAcceptAny` accepts. A
+  refusal is `TlsHandshake`, `refused_by_host` set for the decider's, as on the rustls path. It runs
+  after the package's TLS part and before the first CredSSP message is written ([NLA /
+  CredSSP](nla-credssp.md)), outside the stage timeout as the decider is on the rustls path. The platform verifier is built only
+  for `Chain` and `Decider`, the two policies that read its verdict, as `verified_config` does.
+  Against the WS2019 VM a refusing decider ended the connect in `tls-handshake` with 351 B sent,
+  all before the decider was asked, in TLS records of types 22, 22, 20, 22: TLS 1.2, no application
+  data (measured 2026-12-16). Schannel verifies the handshake signatures; the provider does not.
+  `ConnectOptions::crypto_provider` is not applied: the handshake's groups, suites and versions are
+  Schannel's, and with the `SCHANNEL_CRED` the adapter passes it offers no TLS 1.3 at all ([NLA /
+  CredSSP](nla-credssp.md), measured); and the platform verifier it is passed to validates on Windows with the OS
+  (rustls-platform-verifier 0.7.1, `verification/windows.rs`), not with the provider.
+  `ConnectOutcome::tls_key_exchange_group` is `None` on this path: the adapter does not read the
+  group Schannel negotiated. The trust step is tested platform-neutrally in `trust.rs`, against an
+  rcgen chain, so CI on ubuntu covers it.
+
 ## Code
 
 - `justrdp-tokio/src/trust.rs` — `TrustPolicy`, `FilePinStore`, `MemoryPinStore`,
   `pin_fingerprint`, `verified_config` (the config each policy asks for; `client_config` is its
   test-only wrapper), `TrustDecider` and what it is handed, `tls_handshake` (the
-  handshake of the target and of the gateway, and the decider after it), `DeciderVerifier`
+  handshake of the target and of the gateway, and the decider after it), `DeciderVerifier`,
+  `evaluate_tls_chain` (the policy on another stack's chain), `chain_verdict`, `check_pin`
+- `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream::handshake_tls`, the
+  Schannel handshake inside the OS `CREDSSP` package, and `Handles::remote_chain`
 - `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`
-- `justrdp-tokio/src/lib.rs` — `Transport`, the `Action::StartTls` arm, `peer_certificate`,
+- `justrdp-tokio/src/lib.rs` — `Transport`, the `Action::StartTls` arm, `tls_failure`, `peer_certificate`,
   `tls_server_public_key` (the key for a host running `run_credssp` itself; it verifies nothing),
   `tls_key_exchange_group` and `ConnectOutcome::tls_key_exchange_group` (the group the target's
   handshake negotiated), `session_active_server` (the loopback server its tests reach

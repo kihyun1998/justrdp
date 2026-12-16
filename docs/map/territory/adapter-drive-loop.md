@@ -47,6 +47,12 @@ growing a third of its size.
   `SessionStream::GatewayTls` or `SessionStream::Gateway`. The core connect machine is the same
   one ([RD Gateway](rd-gateway.md)).
 
+- **On Windows the OS `CREDSSP` package may own the stream** (#729): with
+  `ConnectOptions::nla = NlaPath::OsCredSsp(_)` the `Action::StartTls` arm hands the socket to
+  `OsCredSspStream`, `Transport::OsCredSsp` carries it through NLA and the Early User Authorization
+  Result, and the session comes back as `SessionStream::OsCredSsp`. `ConnectWire` is `'static`
+  for it, because the package's stream boxes the wire ([NLA / CredSSP](nla-credssp.md)).
+
 - **Policy is injected, never decided here either** — the host supplies credentials,
   the trust policy, the frame sink, the cursor sink and the answer to an RD Gateway's consent
   message; the adapter wires them.
@@ -152,6 +158,7 @@ growing a third of its size.
   `connect_with_options`, `connect_over_gateway`, `connect_inner`, `ConnectWire`, `dial_tcp`,
   `with_stage_timeout`, `announce_stage`,
   `configure_session_socket`, `Transport`, `SessionStream`, `ConnectOutcome`, `ConnectOptions`,
+  `NlaPath`, `OsCredential`,
   `ConnectTimeouts`, `ConnectFailure`, `Credentials`, `ServerAddr`, `run_session`,
   `run_session_with_input`, `run_session_with_commands`, `drive_session_with_input`,
   `drive_session_with_commands`, `SessionCommand`,

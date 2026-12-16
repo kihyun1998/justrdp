@@ -29,6 +29,15 @@ aws-lc-rs = { workspace = true }
 sspi = { workspace = true }
 zeroize = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Rpc",
+] }
+
 [features]
 # The fuzz seam (#613), off by default: re-exports the WebSocket frame reader and the upgrade
 # response check through `justrdp_tokio::fuzzing` for `fuzz/`, as `justrdp`'s `fuzzing` does for
@@ -75,3 +84,14 @@ ironrdp-graphics = "0.11"
 justrdp-codecs.workspace = true
 # No-panic properties for the WebSocket frame reader and the upgrade response check (ADR-0008).
 proptest.workspace = true
+
+[target.'cfg(windows)'.dev-dependencies]
+# The real-VM tests of the OS CredSSP path dump their child process's memory (MiniDumpWriteDump).
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }

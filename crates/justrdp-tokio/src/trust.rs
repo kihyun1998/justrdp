@@ -355,6 +355,114 @@ pub fn pin_fingerprint(pin: &[u8]) -> String {
         })
 }
 
+/// Apply `policy` to a certificate chain a TLS stack other than rustls presented, the OS
+/// CredSSP package's (ADR-0023), as [`tls_handshake`] applies it inside the rustls handshake.
+/// `chain` is DER, leaf first. `verifier` reaches [`TrustPolicy::Chain`]'s verdict for the host
+/// as dialed, and for [`TrustPolicy::Decider`] the verdict it is handed.
+#[cfg(any(windows, test))]
+pub(crate) async fn evaluate_tls_chain(
+    policy: &TrustPolicy,
+    server: &ServerAddr,
+    chain: &[Vec<u8>],
+    platform: impl FnOnce() -> Result<rustls_platform_verifier::Verifier, rustls::Error>,
+) -> Result<(), TlsFailure> {
+    let Some((leaf, intermediates)) = chain.split_first() else {
+        return Err(TlsFailure::Handshake(
+            "server presented no certificate".to_string(),
+        ));
+    };
+    let verdict = move || {
+        let verifier = platform()
+            .map_err(|e| TlsFailure::Handshake(format!("building the platform verifier: {e}")))?;
+        let name = ServerName::try_from(server.host.clone()).map_err(|e| {
+            TlsFailure::Handshake(format!("invalid server name {:?}: {e}", server.host))
+        })?;
+        let intermediates: Vec<CertificateDer<'_>> = intermediates
+            .iter()
+            .map(|der| CertificateDer::from(der.as_slice()))
+            .collect();
+        Ok(chain_verdict(
+            &verifier,
+            &CertificateDer::from(leaf.as_slice()),
+            &intermediates,
+            &name,
+            &[],
+            UnixTime::now(),
+        ))
+    };
+    match policy {
+        TrustPolicy::DangerAcceptAny => Ok(()),
+        TrustPolicy::Chain => match verdict()? {
+            ChainVerdict::Trusted => Ok(()),
+            ChainVerdict::Refused { reason } => Err(TlsFailure::Handshake(reason)),
+        },
+        TrustPolicy::Tofu(store) => check_pin(store.as_ref(), &server.host, leaf)
+            .map_err(|e| TlsFailure::Handshake(e.to_string())),
+        TrustPolicy::Decider(decider) => {
+            ask_decider(decider.as_ref(), server, chain.to_vec(), verdict()?).await
+        }
+    }
+}
+
+/// Hand the host's decider the certificate `server` presented over TLS, with the platform
+/// verifier's verdict on it.
+async fn ask_decider(
+    decider: &dyn TrustDecider,
+    server: &ServerAddr,
+    chain: Vec<Vec<u8>>,
+    verdict: ChainVerdict,
+) -> Result<(), TlsFailure> {
+    let presented = PresentedCertificate {
+        host: server.host.clone(),
+        port: server.port,
+        kind: CertificateKind::Tls { chain, verdict },
+    };
+    match decider.decide(presented).await {
+        TrustDecision::Accept => Ok(()),
+        TrustDecision::Refuse => Err(TlsFailure::RefusedByHost),
+    }
+}
+
+/// What `chain`, the platform verifier, reaches for a certificate and the host as dialed.
+fn chain_verdict(
+    chain: &dyn ServerCertVerifier,
+    end_entity: &CertificateDer<'_>,
+    intermediates: &[CertificateDer<'_>],
+    server_name: &ServerName<'_>,
+    ocsp_response: &[u8],
+    now: UnixTime,
+) -> ChainVerdict {
+    match chain.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
+        Ok(_) => ChainVerdict::Trusted,
+        Err(e) => ChainVerdict::Refused {
+            reason: e.to_string(),
+        },
+    }
+}
+
+/// [`TrustPolicy::Tofu`]'s check of a leaf certificate: its `subjectPublicKey` against the pin
+/// for `host`, stored on first use.
+fn check_pin(store: &dyn PinStore, host: &str, end_entity: &[u8]) -> Result<(), rustls::Error> {
+    let presented = justrdp::tls::extract_subject_public_key(end_entity)
+        .map_err(|_| rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+    let pinned = store
+        .lookup(host)
+        .map_err(|e| rustls::Error::General(format!("TOFU pin lookup for {host} failed: {e}")))?;
+    match pinned {
+        None => store.store(host, &presented).map_err(|e| {
+            rustls::Error::General(format!("TOFU first-use pin store for {host} failed: {e}"))
+        }),
+        Some(pinned) if pinned == presented => Ok(()),
+        Some(pinned) => Err(rustls::Error::General(format!(
+            "TOFU pin mismatch for {host}: pinned key SHA-256 {} but the server presented \
+             SHA-256 {} — the server key changed (possible interception); remove the \
+             stored pin only if the change is expected",
+            pin_fingerprint(&pinned),
+            pin_fingerprint(&presented),
+        ))),
+    }
+}
+
 pub(crate) fn default_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::aws_lc_rs::default_provider())
 }
@@ -427,15 +535,8 @@ async fn handshake_then_decide<IO: AsyncRead + AsyncWrite + Unpin>(
     let verdict = verdict.get().cloned().ok_or_else(|| {
         TlsFailure::Handshake("the server's certificate was never verified".to_string())
     })?;
-    let presented = PresentedCertificate {
-        host: server.host.clone(),
-        port: server.port,
-        kind: CertificateKind::Tls { chain, verdict },
-    };
-    match decider.decide(presented).await {
-        TrustDecision::Accept => Ok(tls),
-        TrustDecision::Refuse => Err(TlsFailure::RefusedByHost),
-    }
+    ask_decider(decider, server, chain, verdict).await?;
+    Ok(tls)
 }
 
 #[cfg(test)]
@@ -549,18 +650,14 @@ impl ServerCertVerifier for DeciderVerifier {
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let verdict = match self.chain.verify_server_cert(
+        let verdict = chain_verdict(
+            self.chain.as_ref(),
             end_entity,
             intermediates,
             server_name,
             ocsp_response,
             now,
-        ) {
-            Ok(_) => ChainVerdict::Trusted,
-            Err(e) => ChainVerdict::Refused {
-                reason: e.to_string(),
-            },
-        };
+        );
         let _ = self.verdict.set(verdict);
         Ok(ServerCertVerified::assertion())
     }
@@ -610,33 +707,8 @@ impl ServerCertVerifier for TofuVerifier {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let presented =
-            justrdp::tls::extract_subject_public_key(end_entity.as_ref()).map_err(|_| {
-                rustls::Error::InvalidCertificate(rustls::CertificateError::BadEncoding)
-            })?;
-        let pinned = self.store.lookup(&self.host).map_err(|e| {
-            rustls::Error::General(format!("TOFU pin lookup for {} failed: {e}", self.host))
-        })?;
-        match pinned {
-            None => {
-                self.store.store(&self.host, &presented).map_err(|e| {
-                    rustls::Error::General(format!(
-                        "TOFU first-use pin store for {} failed: {e}",
-                        self.host
-                    ))
-                })?;
-                Ok(ServerCertVerified::assertion())
-            }
-            Some(pinned) if pinned == presented => Ok(ServerCertVerified::assertion()),
-            Some(pinned) => Err(rustls::Error::General(format!(
-                "TOFU pin mismatch for {}: pinned key SHA-256 {} but the server presented \
-                 SHA-256 {} — the server key changed (possible interception); remove the \
-                 stored pin only if the change is expected",
-                self.host,
-                pin_fingerprint(&pinned),
-                pin_fingerprint(&presented),
-            ))),
-        }
+        check_pin(self.store.as_ref(), &self.host, end_entity.as_ref())?;
+        Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
@@ -710,8 +782,12 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn a_certificate_the_verifier_trusts_reaches_the_decider_trusted() {
+    /// A root and a leaf it issued for `localhost`, with the leaf's key.
+    fn localhost_chain() -> (
+        CertificateDer<'static>,
+        CertificateDer<'static>,
+        rcgen::KeyPair,
+    ) {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair, KeyUsagePurpose,
@@ -733,6 +809,12 @@ mod tests {
         leaf.use_authority_key_identifier_extension = true;
         let leaf_key = KeyPair::generate().unwrap();
         let leaf_der = leaf.signed_by(&leaf_key, &issuer).unwrap().der().clone();
+        (root_der, leaf_der, leaf_key)
+    }
+
+    #[tokio::test]
+    async fn a_certificate_the_verifier_trusts_reaches_the_decider_trusted() {
+        let (root_der, leaf_der, leaf_key) = localhost_chain();
         let server_config = rustls::ServerConfig::builder_with_provider(default_crypto_provider())
             .with_safe_default_protocol_versions()
             .unwrap()
@@ -791,6 +873,210 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The platform verifier given `root` as an extra root, so it trusts what `root` issued, or
+    /// with no extra root, so it trusts nothing the test made.
+    fn platform_verifier(
+        root: Option<&CertificateDer<'static>>,
+    ) -> rustls_platform_verifier::Verifier {
+        let provider = default_crypto_provider();
+        match root {
+            Some(root) => {
+                rustls_platform_verifier::Verifier::new_with_extra_roots([root.clone()], provider)
+            }
+            None => rustls_platform_verifier::Verifier::new(provider),
+        }
+        .unwrap()
+    }
+
+    async fn evaluate_chain(
+        policy: &TrustPolicy,
+        chain: &[Vec<u8>],
+        root: Option<&CertificateDer<'static>>,
+    ) -> Result<(), TlsFailure> {
+        evaluate_tls_chain(policy, &ServerAddr::new("localhost", 3389), chain, || {
+            Ok(platform_verifier(root))
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn only_a_policy_that_reads_a_verdict_builds_the_platform_verifier() {
+        let (_, leaf_der, _) = localhost_chain();
+        let chain = [leaf_der.as_ref().to_vec()];
+        let store: Arc<dyn PinStore> = Arc::new(MemoryPinStore::default());
+        let decider = Arc::new(Recorder::default());
+        for (policy, reads) in [
+            (TrustPolicy::DangerAcceptAny, false),
+            (TrustPolicy::Tofu(store), false),
+            (TrustPolicy::Chain, true),
+            (TrustPolicy::Decider(decider.clone()), true),
+        ] {
+            let built = std::cell::Cell::new(false);
+            let result =
+                evaluate_tls_chain(&policy, &ServerAddr::new("localhost", 3389), &chain, || {
+                    built.set(true);
+                    Err(rustls::Error::General(
+                        "no platform verifier here".to_string(),
+                    ))
+                })
+                .await;
+            assert_eq!(built.get(), reads, "{policy:?}");
+            if reads {
+                let Err(TlsFailure::Handshake(reason)) = result else {
+                    panic!("{policy:?}: {result:?}");
+                };
+                assert!(reason.contains("no platform verifier here"), "{reason}");
+            } else {
+                assert!(result.is_ok(), "{policy:?}: {result:?}");
+            }
+        }
+        assert!(
+            decider.0.lock().unwrap().is_empty(),
+            "the decider is not asked without a verdict"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_stacks_chain_is_refused_under_every_policy_when_it_is_empty() {
+        let store: Arc<dyn PinStore> = Arc::new(MemoryPinStore::default());
+        let decider = Arc::new(Recorder::default());
+        for policy in [
+            TrustPolicy::Chain,
+            TrustPolicy::Tofu(store),
+            TrustPolicy::DangerAcceptAny,
+            TrustPolicy::Decider(decider.clone()),
+        ] {
+            let refused = evaluate_chain(&policy, &[], None).await;
+            assert!(
+                matches!(refused, Err(TlsFailure::Handshake(_))),
+                "{policy:?}: {refused:?}"
+            );
+        }
+        assert!(
+            decider.0.lock().unwrap().is_empty(),
+            "the decider is not asked"
+        );
+    }
+
+    #[tokio::test]
+    async fn danger_accept_any_accepts_another_stacks_chain_unread() {
+        let accepted =
+            evaluate_chain(&TrustPolicy::DangerAcceptAny, &[b"not DER".to_vec()], None).await;
+        assert!(accepted.is_ok(), "{accepted:?}");
+    }
+
+    #[tokio::test]
+    async fn chain_takes_the_platform_verifiers_verdict_on_another_stacks_chain() {
+        let (root_der, leaf_der, _) = localhost_chain();
+        let chain = [leaf_der.as_ref().to_vec()];
+        let trusted = evaluate_chain(&TrustPolicy::Chain, &chain, Some(&root_der)).await;
+        assert!(trusted.is_ok(), "{trusted:?}");
+        let refused = evaluate_chain(&TrustPolicy::Chain, &chain, None).await;
+        assert!(
+            matches!(refused, Err(TlsFailure::Handshake(_))),
+            "a chain refusal is not the host's: {refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn chain_checks_another_stacks_chain_for_the_host_as_dialed() {
+        let (root_der, leaf_der, _) = localhost_chain();
+        let refused = evaluate_tls_chain(
+            &TrustPolicy::Chain,
+            &ServerAddr::new("other.example.test", 3389),
+            &[leaf_der.as_ref().to_vec()],
+            || Ok(platform_verifier(Some(&root_der))),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(TlsFailure::Handshake(_))),
+            "{refused:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn tofu_pins_the_subject_public_key_of_another_stacks_leaf() {
+        let (_, leaf_der, _) = localhost_chain();
+        let (_, other_der, _) = localhost_chain();
+        let store = Arc::new(MemoryPinStore::default());
+        let tofu = TrustPolicy::Tofu(store.clone());
+        let leaf = [leaf_der.as_ref().to_vec()];
+        let pin = justrdp::tls::extract_subject_public_key(leaf_der.as_ref()).unwrap();
+
+        let first = evaluate_chain(&tofu, &leaf, None).await;
+        assert!(first.is_ok(), "first use pins: {first:?}");
+        assert_eq!(store.lookup("localhost").unwrap(), Some(pin.clone()));
+        let again = evaluate_chain(&tofu, &leaf, None).await;
+        assert!(again.is_ok(), "unchanged: {again:?}");
+
+        let changed = evaluate_chain(&tofu, &[other_der.as_ref().to_vec()], None).await;
+        let Err(TlsFailure::Handshake(reason)) = changed else {
+            panic!("a changed key is refused: {changed:?}");
+        };
+        let presented = justrdp::tls::extract_subject_public_key(other_der.as_ref()).unwrap();
+        assert!(reason.contains(&pin_fingerprint(&pin)), "{reason}");
+        assert!(reason.contains(&pin_fingerprint(&presented)), "{reason}");
+        assert_eq!(
+            store.lookup("localhost").unwrap(),
+            Some(pin),
+            "the pin stays"
+        );
+    }
+
+    #[derive(Debug)]
+    struct Refuser;
+
+    impl TrustDecider for Refuser {
+        fn decide(&self, _: PresentedCertificate) -> DecisionFuture<'_> {
+            Box::pin(std::future::ready(TrustDecision::Refuse))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_decider_is_handed_another_stacks_chain_with_the_platform_verdict() {
+        let (root_der, leaf_der, _) = localhost_chain();
+        let chain = vec![leaf_der.as_ref().to_vec(), root_der.as_ref().to_vec()];
+        for trusted in [true, false] {
+            let recorder = Arc::new(Recorder::default());
+            let root = trusted.then_some(&root_der);
+            let accepted = evaluate_tls_chain(
+                &TrustPolicy::Decider(recorder.clone()),
+                &ServerAddr::new("localhost", 3390),
+                &chain,
+                || Ok(platform_verifier(root)),
+            )
+            .await;
+            assert!(accepted.is_ok(), "{accepted:?}");
+            let seen = recorder.0.lock().unwrap().clone();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!((seen[0].host.as_str(), seen[0].port), ("localhost", 3390));
+            let CertificateKind::Tls {
+                chain: handed,
+                verdict,
+            } = &seen[0].kind
+            else {
+                panic!("a TLS certificate: {seen:?}");
+            };
+            assert_eq!(handed, &chain, "the whole chain, leaf first");
+            assert_eq!(
+                matches!(verdict, ChainVerdict::Trusted),
+                trusted,
+                "{verdict:?}"
+            );
+        }
+
+        let refused = evaluate_chain(
+            &TrustPolicy::Decider(Arc::new(Refuser)),
+            &chain,
+            Some(&root_der),
+        )
+        .await;
+        assert!(
+            matches!(refused, Err(TlsFailure::RefusedByHost)),
+            "{refused:?}"
+        );
     }
 
     #[test]
