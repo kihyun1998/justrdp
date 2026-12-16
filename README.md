@@ -43,7 +43,7 @@ and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
 |---|---|---|
 | [`justrdp-pdu`](crates/justrdp-pdu) | RDP wire-format PDUs: encode what a client sends and decode what it receives, and the reverse for the connection-setup PDUs a relay host needs | nothing |
 | [`justrdp-security`](crates/justrdp-security) | The legacy RDP cryptography, usable without the rest of justrdp | `justrdp-pdu` |
-| [`justrdp-codecs`](crates/justrdp-codecs) | Bitmap and surface codecs, decoding to RGBA8888 | `justrdp-pdu` |
+| [`justrdp-codecs`](crates/justrdp-codecs) | Bitmap and surface codecs, decoding to RGBA8888, and the RDP6 planar encoder a relay host's test server sends bitmaps with | `justrdp-pdu` |
 | [`justrdp`](crates/justrdp) | The sans-IO core: connect and session state machines, virtual channels, framebuffer | `justrdp-pdu`, `justrdp-security`, `justrdp-codecs` |
 | [`justrdp-tokio`](crates/justrdp-tokio) | The Tokio adapter: socket, TLS handshake and trust, CredSSP, per-stage timeouts, session runner | `justrdp`, `tokio`, `rustls`, `sspi` |
 

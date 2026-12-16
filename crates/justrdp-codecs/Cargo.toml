@@ -16,13 +16,16 @@ repository.workspace = true
 justrdp-pdu.workspace = true
 
 [dev-dependencies]
-# The most overloaded entry in the workspace — four of ADR-0011's five roles:
+# The most overloaded entry in the workspace — all five of ADR-0011's roles:
 #   * **R1 verifier** — diff our decode output against ironrdp's on identical bytes.
 #   * **R2 generator** — its compressor/encoder authors the streams our decoders then read
-#     (`tests/differential_zgfx.rs`, `rdp6_planar_decodes_ironrdp_encoder_output_identically` in
-#     `tests/differential_ironrdp_graphics.rs`, `forward_coefficients` in
-#     `tests/differential_rfx.rs`, `round_trips_the_oracle_encoder` in `src/clearcodec.rs`).
-#     **No corpus ends this one.**
+#     (`tests/differential_zgfx.rs`, `forward_coefficients` in `tests/differential_rfx.rs`,
+#     `round_trips_the_oracle_encoder` in `src/clearcodec.rs`). **No corpus ends this one**; we
+#     write the encoder, as #690 did for planar.
+#   * **R3 acceptance** — its decoder reads bytes our encoders wrote
+#     (`rdp6_planar_encoder_output_decodes_identically_in_both_stacks` in
+#     `tests/differential_ironrdp_graphics.rs`, `harness_encoder_is_faithful_by_the_oracles_own_decoder`
+#     in `tests/differential_rfx.rs`).
 #   * **R4 canary** — `oracle_encoder_round_trips_both_modes` in `tests/differential_rfx.rs`, whose
 #     subject is the oracle alone.
 #   * **R5 stage-boundary math** (ADR-0007) — `dwt_extrapolate`, kept deliberately by ADR-0011's
