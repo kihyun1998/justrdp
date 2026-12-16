@@ -157,6 +157,9 @@ provider changed, and what it costs a build, is ADR-0022.
 
 On Windows `justrdp-tokio` calls secur32's `CREDSSP` package through `windows-sys`, when the host
 chooses that path. `windows-sys` 0.61.2 was already in the adapter's graph through `tokio`, `mio`,
-`socket2` and `rustls-platform-verifier`; the path adds its `Win32_Security_Authentication_Identity`
-and `Win32_Security_Credentials` features, and no crate. It is a leaf OS binding, security-critical
+`socket2` and `rustls-platform-verifier`; the path adds its `Win32_Security_Authentication_Identity`,
+`Win32_Security_Credentials` and `Win32_System_Rpc` features (`SEC_WINNT_AUTH_IDENTITY_W` sits behind
+the last), with their parent `Win32_Security_Authentication`, and no crate. Measured in #729 with
+`cargo tree -e features -i windows-sys@0.61.2` before and after; the list the path enables is
+`crates/justrdp-tokio/Cargo.toml`. It is a leaf OS binding, security-critical
 and non-RDP. `sspi` stays the in-process path and the only one off Windows.
