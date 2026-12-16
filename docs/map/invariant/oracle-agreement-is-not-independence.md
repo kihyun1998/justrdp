@@ -192,7 +192,8 @@ Worked example, `ironrdp-pdu` 0.11.0 â†’ 0.11.1 and `ironrdp-graphics` 0.11.0 â†
   capability; the Progressive, `LogonInfoVersion*`, `ClientCoreData` and `ShareDataPdu` raw-bytes
   encoder fixes (no differential encodes those with theirs); the alpha-plane fix to
   `encode_bitmap_alpha` and `encode_channels_stream_alpha` (`differential_ironrdp_graphics`
-  encodes with `encode_bitmap`, which calls `encode_channels_stream` with no alpha plane); the
+  encoded with `encode_bitmap`, which calls `encode_channels_stream` with no alpha plane, until
+  #690 moved that test onto our own encoder); the
   licensing PDUs' `Debug` output; `ClientLicenseInfo`'s HWID blob (no
   differential reads it); the VRDP pointer `totalLength` relaxation (the pointer differentials
   assert only frames ours accepts); Server Redirection version 1, window support level 3, the

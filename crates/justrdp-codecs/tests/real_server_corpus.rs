@@ -82,6 +82,26 @@ fn planar_decodes_every_32_bpp_bitmap_ws2019_sent() {
 }
 
 #[test]
+fn planar_re_encodes_every_32_bpp_bitmap_ws2019_sent() {
+    let records = load("planar/ws2019-32bpp.bin");
+    assert_eq!(records.len(), 1016);
+    for (i, r) in records.iter().enumerate() {
+        let (w, h) = (usize::from(r.a), usize::from(r.b));
+        let bgr = planar::decompress(&r.payload, w, h)
+            .unwrap_or_else(|e| panic!("record {i} ({w}x{h}): {e}"));
+        for rle in [true, false] {
+            let stream = planar::compress(&bgr, w, h, rle)
+                .unwrap_or_else(|e| panic!("record {i} ({w}x{h}) rle={rle}: {e}"));
+            assert_eq!(
+                planar::decompress(&stream, w, h),
+                Ok(bgr.clone()),
+                "record {i} ({w}x{h}) rle={rle}"
+            );
+        }
+    }
+}
+
+#[test]
 fn rle_decodes_every_bitmap_and_cache_fill_the_servers_sent() {
     for (corpus, count, bpp) in [
         ("rle/ws2019-memblt-16bpp.bin", 188, 16),

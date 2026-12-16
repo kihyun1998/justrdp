@@ -1,5 +1,5 @@
-//! RDP6 planar bitmap decompression (`RDP6_BITMAP_STREAM`, MS-RDPEGDI 2.2.2.5.1 /
-//! algorithm 3.1.9) — the format 32-bpp slow-path bitmap data uses.
+//! RDP6 planar bitmap decompression and compression (`RDP6_BITMAP_STREAM`, MS-RDPEGDI
+//! 2.2.2.5.1 / algorithm 3.1.9) — the format 32-bpp slow-path bitmap data uses.
 //!
 //! The stream is one header byte, then color planes: an optional alpha plane, a full-resolution
 //! luma/red plane, and two chroma/green/blue planes (optionally subsampled 2×2). Each plane is
@@ -11,11 +11,13 @@
 //!
 //! Output is BGR24 in the stream's own scanline order — the same byte order and (bottom-up)
 //! orientation slow-path 24-bpp bitmap data carries, so one color seam serves both.
+//! [`compress`] takes that same layout and writes the ARGB definition only.
 //!
 //! Self-owned (ADR-0003 phase 2 from the start); `ironrdp-graphics::rdp6` is the differential
 //! oracle, never a dependency.
 
-/// Why decompression failed. Malformed input is always a typed error, never a panic.
+/// Why a planar stream could not be decompressed or compressed. Malformed input is always a
+/// typed error, never a panic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanarError {
     /// `width` or `height` is zero.
@@ -47,6 +49,13 @@ pub enum PlanarError {
     TruncatedInput,
     /// An RLE segment is malformed (zero control byte, or a segment overrunning its scanline).
     InvalidSegment,
+    /// [`compress`]'s input is not `width × height` BGR24 pixels.
+    WrongInputLength {
+        /// `width × height × 3`.
+        expected: usize,
+        /// The input's length.
+        actual: usize,
+    },
 }
 
 impl core::fmt::Display for PlanarError {
@@ -58,6 +67,12 @@ impl core::fmt::Display for PlanarError {
             }
             PlanarError::TruncatedInput => write!(f, "planar stream ended early"),
             PlanarError::InvalidSegment => write!(f, "malformed RDP6 RLE segment"),
+            PlanarError::WrongInputLength { expected, actual } => {
+                write!(
+                    f,
+                    "{actual} bytes of BGR24 where the image needs {expected}"
+                )
+            }
         }
     }
 }
@@ -182,6 +197,140 @@ pub fn decompress(src: &[u8], width: usize, height: usize) -> Result<Vec<u8>, Pl
     Ok(out)
 }
 
+/// Compress `width × height` BGR24 pixels (scanlines in stream order, as [`decompress`]
+/// returns them) into an RDP6 planar stream: the ARGB definition (CLL 0) with no alpha plane and
+/// no subsampling, the R, G and B planes RLE-compressed when `rle` is set and raw with the
+/// trailing pad byte otherwise.
+///
+/// An RLE stream is at most `1 + 3 × height × (width + width / 15 + 1)` bytes, the capacity
+/// reserved before any plane is written; a raw stream is `3 × width × height + 2`. Where that
+/// size is past what this target can allocate the result is [`PlanarError::DimensionsOverflow`].
+pub fn compress(
+    bgr: &[u8],
+    width: usize,
+    height: usize,
+    rle: bool,
+) -> Result<Vec<u8>, PlanarError> {
+    if width == 0 || height == 0 {
+        return Err(PlanarError::EmptyImage);
+    }
+    let overflow = PlanarError::DimensionsOverflow { width, height };
+    let expected = width
+        .checked_mul(height)
+        .and_then(|pixels| pixels.checked_mul(3))
+        .ok_or_else(|| overflow.clone())?;
+    if bgr.len() != expected {
+        return Err(PlanarError::WrongInputLength {
+            expected,
+            actual: bgr.len(),
+        });
+    }
+    let capacity = if rle {
+        width
+            .checked_add(width / 15 + 1)
+            .and_then(|line| line.checked_mul(height))
+            .and_then(|plane| plane.checked_mul(3))
+            .and_then(|planes| planes.checked_add(1))
+    } else {
+        expected.checked_add(2)
+    }
+    .and_then(crate::allocatable)
+    .ok_or(overflow)?;
+
+    let mut out = Vec::with_capacity(capacity);
+    out.push(if rle {
+        HEADER_NA | HEADER_RLE
+    } else {
+        HEADER_NA
+    });
+    // MS-RDPEGDI 2.2.2.5.1: the ARGB planes go red, green, blue; BGR24 holds them at 2, 1, 0.
+    for channel in [2, 1, 0] {
+        if rle {
+            compress_rle_plane(bgr, channel, width, &mut out);
+        } else {
+            out.extend(bgr.iter().skip(channel).step_by(3));
+        }
+    }
+    if !rle {
+        out.push(0);
+    }
+    Ok(out)
+}
+
+/// RLE-compress one plane of `bgr`, the inverse of [`decode_rle_plane`]: the first scanline
+/// as is, every later one as zigzag-folded deltas to the line above.
+fn compress_rle_plane(bgr: &[u8], channel: usize, width: usize, out: &mut Vec<u8>) {
+    let mut above = vec![0u8; width];
+    let mut line = vec![0u8; width];
+    for (row, pixels) in bgr.chunks_exact(width * 3).enumerate() {
+        for ((value, prior), pixel) in line
+            .iter_mut()
+            .zip(above.iter_mut())
+            .zip(pixels.as_chunks::<3>().0)
+        {
+            let current = pixel[channel];
+            *value = if row == 0 {
+                current
+            } else {
+                fold_delta(current.wrapping_sub(*prior))
+            };
+            *prior = current;
+        }
+        compress_rle_scanline(&line, out);
+    }
+}
+
+/// MS-RDPEGDI 3.1.9.2.1's delta encoding, which [`decode_rle_plane`] unfolds.
+fn fold_delta(delta: u8) -> u8 {
+    if delta < 128 {
+        delta << 1
+    } else {
+        ((255 - delta) << 1) + 1
+    }
+}
+
+/// Write one scanline as RDP6 RLE segments. A run repeats the last raw byte of the scanline,
+/// zero before the first, so a run of it is written as a run-only segment and any other run of
+/// three or more rides on the segment holding the raw byte it repeats.
+fn compress_rle_scanline(line: &[u8], out: &mut Vec<u8>) {
+    let run_of = |value: u8, from: usize, cap: usize| {
+        line[from..]
+            .iter()
+            .take(cap)
+            .take_while(|&&byte| byte == value)
+            .count()
+    };
+    let mut col = 0;
+    let mut last = 0u8;
+    while col < line.len() {
+        let run = run_of(last, col, 47);
+        if run >= 3 {
+            let control = match run {
+                32.. => ((run - 32) << 4) | 2,
+                16.. => ((run - 16) << 4) | 1,
+                _ => run,
+            };
+            out.push(control as u8);
+            col += run;
+            continue;
+        }
+        let mut raw = 0;
+        let mut tail = 0;
+        while raw < 15 && col + raw < line.len() {
+            raw += 1;
+            tail = run_of(line[col + raw - 1], col + raw, 15);
+            if tail >= 3 {
+                break;
+            }
+        }
+        let run = if tail >= 3 { tail } else { 0 };
+        out.push(((raw << 4) | run) as u8);
+        out.extend_from_slice(&line[col..col + raw]);
+        last = line[col + raw - 1];
+        col += raw + run;
+    }
+}
+
 /// Decode one RLE-compressed plane, returning the number of source bytes consumed.
 ///
 /// Each scanline is segments of `[control][raw bytes…]` where the control byte's high nibble
@@ -288,6 +437,135 @@ mod tests {
         ) {
             let _ = decompress(&src, width, height);
         }
+    }
+
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn compress_refuses_dimensions_past_usize_as_a_typed_error() {
+        for (width, height) in [(100_000, 100_000), (40_000, 40_000)] {
+            assert_eq!(
+                compress(&[], width, height, true),
+                Err(PlanarError::DimensionsOverflow { width, height })
+            );
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1024))]
+        #[test]
+        fn compress_then_decompress_gives_back_the_pixels(
+            (width, height, rle, bgr) in (1usize..=100, 1usize..=8, any::<bool>())
+                .prop_flat_map(|(width, height, rle)| {
+                    let len = width * height * 3;
+                    let runs = proptest::collection::vec((any::<u8>(), 1usize..=150), 1..=40)
+                        .prop_map(move |runs| {
+                            let mut bytes: Vec<u8> = runs
+                                .into_iter()
+                                .flat_map(|(value, count)| std::iter::repeat_n(value, count))
+                                .collect();
+                            bytes.resize(len, 0);
+                            bytes
+                        });
+                    (
+                        Just(width),
+                        Just(height),
+                        Just(rle),
+                        prop_oneof![
+                            proptest::collection::vec(any::<u8>(), len),
+                            proptest::collection::vec(0u8..=1, len),
+                            runs,
+                        ],
+                    )
+                }),
+        ) {
+            let stream = compress(&bgr, width, height, rle).unwrap();
+            if rle {
+                prop_assert!(stream.len() <= 1 + 3 * height * (width + width / 15 + 1));
+            }
+            prop_assert_eq!(decompress(&stream, width, height), Ok(bgr));
+        }
+    }
+
+    #[test]
+    fn rle_planes_encode_as_the_spec_examples() {
+        // MS-RDPEGDI 3.1.9.2 (AAAABBCCCCCD), 3.1.9.2.1 (three scanlines) and 3.1.9.2.2 (100 × A).
+        let cases: [(&[u8], usize, &[u8]); 3] = [
+            (
+                b"AAAABBCCCCCD",
+                12,
+                &[0x13, b'A', 0x34, b'B', b'B', b'C', 0x10, b'D'],
+            ),
+            (
+                &[
+                    255, 255, 255, 255, 254, 253, 254, 192, 132, 96, 75, 25, 253, 140, 62, 14, 135,
+                    193,
+                ],
+                6,
+                &[
+                    0x13, 0xFF, 0x20, 0xFE, 0xFD, 0x60, 0x01, 0x7D, 0xF5, 0xC2, 0x9A, 0x38, 0x60,
+                    0x01, 0x67, 0x8B, 0xA3, 0x78, 0xAF,
+                ],
+            ),
+            (&[b'A'; 100], 100, &[0x1F, b'A', 0xF2, 0x52]),
+        ];
+        for (plane, width, segments) in cases {
+            let gray: Vec<u8> = plane.iter().flat_map(|&v| [v, v, v]).collect();
+            let mut expected = vec![HEADER_NA | HEADER_RLE];
+            for _ in 0..3 {
+                expected.extend_from_slice(segments);
+            }
+            assert_eq!(
+                compress(&gray, width, plane.len() / width, true),
+                Ok(expected),
+                "{width}-wide plane"
+            );
+        }
+    }
+
+    #[test]
+    fn a_run_shorter_than_three_stays_raw_and_a_run_of_32_takes_the_long_form() {
+        // MS-RDPEGDI 3.1.9.2 ("BB is too short to be a RUN") and 2.2.2.5.1.2 (nRunLength 2).
+        let cases: [(&[u8], &[u8]); 3] = [
+            (b"ABBB", &[0x40, b'A', b'B', b'B', b'B']),
+            (b"ABCDEFGHIJKLMNOOO", b"\xF0ABCDEFGHIJKLMNO\x20OO"),
+            (&[b'A'; 48], &[0x1F, b'A', 0x02]),
+        ];
+        for (plane, segments) in cases {
+            let gray: Vec<u8> = plane.iter().flat_map(|&v| [v, v, v]).collect();
+            let mut expected = vec![HEADER_NA | HEADER_RLE];
+            for _ in 0..3 {
+                expected.extend_from_slice(segments);
+            }
+            assert_eq!(compress(&gray, plane.len(), 1, true), Ok(expected));
+        }
+    }
+
+    #[test]
+    fn raw_planes_go_red_green_blue_then_a_pad_byte() {
+        assert_eq!(
+            compress(&[5, 3, 1, 6, 4, 2], 2, 1, false),
+            Ok(vec![HEADER_NA, 1, 2, 3, 4, 5, 6, 0])
+        );
+    }
+
+    #[test]
+    fn compress_refuses_what_it_cannot_encode() {
+        assert_eq!(compress(&[], 0, 1, true), Err(PlanarError::EmptyImage));
+        assert_eq!(compress(&[], 1, 0, false), Err(PlanarError::EmptyImage));
+        assert_eq!(
+            compress(&[1, 2, 3, 4, 5], 2, 1, true),
+            Err(PlanarError::WrongInputLength {
+                expected: 6,
+                actual: 5
+            })
+        );
+        assert_eq!(
+            compress(&[0; 9], 2, 1, false),
+            Err(PlanarError::WrongInputLength {
+                expected: 6,
+                actual: 9
+            })
+        );
     }
 
     #[test]

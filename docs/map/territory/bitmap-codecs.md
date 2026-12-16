@@ -6,7 +6,8 @@ Turning compressed pixel payloads into RGBA: interleaved RLE and RDP6 planar (th
 slow path), NSCodec, ClearCodec, RemoteFX (WireToSurface1) with its RLGR entropy
 coder, DWT and quantization stages, and the colour-space conversions every one of
 them ends in. This is the largest concentration of hand-written parsing over
-attacker-controlled bytes in the repo.
+attacker-controlled bytes in the repo. One encoder lives here too: RDP6 planar, for the
+fast-path Bitmap Update a host's test server sends (#690).
 
 ## Governing decisions
 
@@ -24,6 +25,9 @@ attacker-controlled bytes in the repo.
   refusal lives at the consumption site and the threshold is written on the
   quantity the arithmetic uses. Where ADR-0008 governs *whether* a path may panic,
   this governs *which module owns the guarantee* once validation and use are apart.
+- [ADR-0021](../../adr/0021-a-relay-host-reads-what-a-client-sends.md) Amendment
+  (2026-12-09) — server-direction codecs for a host's test server, the RDP6 planar encoder
+  among them, placed in this crate.
 
 ## Design model
 
@@ -497,12 +501,35 @@ attacker-controlled bytes in the repo.
   the first sitting, which is less than that spread, so against master there is no measurable
   difference.
 
+- **The RDP6 planar encoder writes one form: ARGB (CLL 0), no alpha plane, no subsampling**
+  (#690). That is what the host's test server sends today through `ironrdp`'s
+  `BitmapStreamEncoder::encode_bitmap`, and the decoder covers every other form.
+  - **Plane order is red, green, blue.** `[MS-RDPEGDI]` 2.2.2.5.1 names the planes
+    `LumaOrRedPlane`, `OrangeChromaOrGreenPlane`, `GreenChromaOrBluePlane`; the R/B swap of
+    3.1.9.1.2 is a client step after the *YCoCg* inverse transform and does not touch ARGB.
+    Read from the v20240423 PDF, 2026-12-16; `ironrdp-graphics` 0.11.2 encodes and decodes the
+    same order.
+  - **Segmentation**: a run of the scanline's last raw byte (zero before the first) is a
+    run-only segment, 47 at most per segment (2.2.2.5.1.2's long forms); any other run of
+    three or more rides on the segment holding the byte it repeats, 15 at most; a run of one
+    or two stays raw. This reproduces the three worked examples of 3.1.9.2, 3.1.9.2.1 and
+    3.1.9.2.2 byte for byte, which `rle_planes_encode_as_the_spec_examples` asserts.
+  - **The output is reserved once, at its bound.** Every segment but a raw-only one carries a
+    run of at least three, and a raw-only segment holds 15 raw bytes unless it ends its
+    scanline, so a scanline costs at most `width + width / 15 + 1` bytes. `compress`
+    reserves `1 + 3 × height × (width + width / 15 + 1)` through `allocatable` before any
+    plane is written, so no push reallocates; the round-trip property asserts the bound on
+    every case. The `width × height × 3` product is refused on `i686-pc-windows-msvc`
+    (`compress_refuses_dimensions_past_usize_as_a_typed_error`, both factors mutated off once,
+    2026-12-16); the `allocatable` band past it is closed on the contract, since reaching it
+    needs an input of about 2 GB in a 32-bit address space.
+
 ## Code
 
 - `justrdp-codecs/benches/real_server_corpus.rs` — one criterion group per owned codec over its
   real-server corpus (#555)
 - `justrdp-codecs/src/rle.rs` — `decompress`, `RleError`
-- `justrdp-codecs/src/planar.rs` — `decompress`, `PlanarError`
+- `justrdp-codecs/src/planar.rs` — `decompress`, `compress`, `PlanarError`
 - `justrdp-codecs/src/nscodec.rs` — `decode`, `parse_header`, `split_planes`,
   `decode_plane`, `reconstruct`, `plane_sizes`, `NscHeader`, `NscError`
 - `justrdp-codecs/src/clearcodec.rs` — `Clear`, `ClearDecoder`, `ClearError`

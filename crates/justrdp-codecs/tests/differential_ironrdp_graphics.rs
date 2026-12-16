@@ -1,8 +1,8 @@
 //! Differential oracle for the slow-path codecs (ADR-0003): identical bytes through our
 //! decoders and `ironrdp-graphics`' must produce byte-identical pixels. Inputs come from a
 //! seeded synthetic stream generator (interleaved RLE — every order code, all four depths),
-//! from ironrdp's own RDP6 encoder, and from hand-built RDP6 streams covering the AYCoCg and
-//! subsampling variants.
+//! from our RDP6 planar encoder, whose bytes the oracle's decoder must also read back to the
+//! encoded pixels, and from hand-built RDP6 streams covering the AYCoCg and subsampling variants.
 
 use justrdp_codecs::{planar, rle};
 
@@ -192,32 +192,49 @@ fn test_image(width: usize, height: usize, seed: u64) -> Vec<u8> {
 }
 
 #[test]
-fn rdp6_planar_decodes_ironrdp_encoder_output_identically() {
-    use ironrdp_graphics::rdp6::{BitmapStreamDecoder, BitmapStreamEncoder, RgbChannels};
+fn rdp6_planar_encoder_output_decodes_identically_in_both_stacks() {
+    use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 
-    for (width, height, rle_mode, seed) in [
-        (32usize, 64usize, false, 1u64),
-        (32, 64, true, 2),
-        (64, 24, true, 3),
-        (33, 17, true, 4), // odd dimensions
-        (33, 17, false, 5),
+    let solid = |width: usize, height: usize| -> Vec<u8> {
+        (0..width * height)
+            .flat_map(|i| {
+                if i % 97 < 60 {
+                    [12, 200, 77]
+                } else {
+                    [12, 200, 78]
+                }
+            })
+            .collect()
+    };
+    for (width, height, rle_mode, image) in [
+        (32usize, 64usize, false, test_image(32, 64, 1)),
+        (32, 64, true, test_image(32, 64, 2)),
+        (64, 24, true, test_image(64, 24, 3)),
+        (33, 17, true, test_image(33, 17, 4)), // odd dimensions
+        (33, 17, false, test_image(33, 17, 5)),
+        (130, 3, true, solid(130, 3)), // runs past 16 and 32
     ] {
-        let image = test_image(width, height, seed);
-        let mut stream = vec![0u8; width * height * 4 + 2];
-        let written = BitmapStreamEncoder::new(width, height)
-            .encode_bitmap::<RgbChannels>(&image, &mut stream, rle_mode)
-            .expect("ironrdp encodes the test image");
-        let stream = &stream[..written];
+        let bgr: Vec<u8> = image
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .flat_map(|rgb| [rgb[2], rgb[1], rgb[0]])
+            .collect();
+        let stream = planar::compress(&bgr, width, height, rle_mode).expect("ours encodes it");
 
-        // Their decoder (RGB24) on their encoder's bytes…
+        // Their decoder (RGB24) reads our bytes back to the encoded pixels…
         let mut theirs = Vec::new();
         BitmapStreamDecoder::default()
-            .decode_bitmap_stream_to_rgb24(stream, &mut theirs, width, height)
-            .expect("oracle decodes its own stream");
+            .decode_bitmap_stream_to_rgb24(&stream, &mut theirs, width, height)
+            .expect("the oracle decodes our stream");
+        assert_eq!(
+            theirs, image,
+            "the oracle misreads our stream at {width}x{height} rle={rle_mode}"
+        );
 
-        // …and ours (BGR24) on the same bytes: identical pixels modulo the documented
+        // …and ours (BGR24) reads the same bytes to the same pixels, modulo the documented
         // channel order of each API.
-        let ours = planar::decompress(stream, width, height).expect("ours decodes the stream");
+        let ours = planar::decompress(&stream, width, height).expect("ours decodes the stream");
         let ours_as_rgb: Vec<u8> = ours
             .as_chunks::<3>()
             .0
