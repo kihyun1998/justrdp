@@ -597,7 +597,46 @@ pub async fn open_gateway(
     options: GatewayOptions,
 ) -> Result<GatewayStream, GatewayFailure> {
     let gateway = gateway.into();
-    let timeouts = options.timeouts;
+    let machine = prepared(config, &options)?;
+
+    on_stage(STAGE_TCP_CONNECT);
+    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
+    let tcp = in_stage(STAGE_TCP_CONNECT, options.timeouts.tcp_connect, async {
+        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    })
+    .await?;
+    over_transport(tcp, &gateway, machine, on_stage, on_consent, options).await
+}
+
+/// [`open_gateway`] over `transport`, a connection to the RD Gateway at `gateway` that the host
+/// made itself: everything after the TCP dial, from the TLS handshake on, the gateway's name and
+/// port taken from `gateway` for the certificate check and the `Host` header.
+/// `options.timeouts.tcp_connect` is not used, and `on_stage` is called from
+/// [`STAGE_TLS_HANDSHAKE`] on; a config or a correlation id refused before that is reported
+/// under [`STAGE_TCP_CONNECT`], as [`open_gateway`] reports it. A host that must know who is on the far end of its connection
+/// before the PAA cookie goes out dials it, checks it, and hands it here.
+pub async fn open_gateway_over<T>(
+    transport: T,
+    gateway: impl Into<ServerAddr>,
+    config: GatewayConfig,
+    on_stage: impl FnMut(&str),
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<GatewayStream, GatewayFailure>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    let gateway = gateway.into();
+    let machine = prepared(config, &options)?;
+    over_transport(transport, &gateway, machine, on_stage, on_consent, options).await
+}
+
+fn prepared(
+    config: GatewayConfig,
+    options: &GatewayOptions,
+) -> Result<GatewayStateMachine, GatewayFailure> {
     let machine = GatewayStateMachine::new(config).map_err(|e| GatewayFailure {
         stage: STAGE_TCP_CONNECT,
         kind: GatewayFailureKind::Config(e),
@@ -608,16 +647,21 @@ pub async fn open_gateway(
             kind: GatewayFailureKind::CorrelationId(id),
         })?;
     }
+    Ok(machine)
+}
 
-    on_stage(STAGE_TCP_CONNECT);
-    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
-    let tcp = in_stage(STAGE_TCP_CONNECT, timeouts.tcp_connect, async {
-        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
-    })
-    .await?;
-
+async fn over_transport<T>(
+    transport: T,
+    gateway: &ServerAddr,
+    machine: GatewayStateMachine,
+    mut on_stage: impl FnMut(&str),
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<GatewayStream, GatewayFailure>
+where
+    T: GatewayIo + 'static,
+{
+    let timeouts = options.timeouts;
     on_stage(STAGE_TLS_HANDSHAKE);
     let tls_failure = |reason: String| GatewayFailure {
         stage: STAGE_TLS_HANDSHAKE,
@@ -628,7 +672,8 @@ pub async fn open_gateway(
     let server_name = ServerName::try_from(gateway.host.clone())
         .map_err(|e| tls_failure(format!("invalid gateway name {:?}: {e}", gateway.host)))?;
     let connector = TlsConnector::from(Arc::new(tls_config));
-    let tls = match tokio::time::timeout(timeouts.stage, connector.connect(server_name, tcp)).await
+    let tls = match tokio::time::timeout(timeouts.stage, connector.connect(server_name, transport))
+        .await
     {
         Ok(Ok(tls)) => tls,
         Ok(Err(e)) => return Err(tls_failure(e.to_string())),
@@ -643,7 +688,7 @@ pub async fn open_gateway(
     let group = crate::tls_key_exchange_group(&tls);
     let mut stream = open_over(
         tls,
-        &host_header(&gateway),
+        &host_header(gateway),
         options.correlation_id,
         machine,
         on_stage,
@@ -1301,6 +1346,64 @@ pub(crate) mod tests {
             let utf16: Vec<u8> = cookie.encode_utf16().flat_map(u16::to_le_bytes).collect();
             assert!(requests[1].windows(utf16.len()).any(|w| w == utf16));
         }
+    }
+
+    #[tokio::test]
+    async fn open_gateway_over_starts_with_tls_on_the_host_s_connection() {
+        let (client, mut gateway) = tokio::io::duplex(64 * 1024);
+        let mut stages = Vec::new();
+        let opening = open_gateway_over(
+            client,
+            ServerAddr::new("gw.example", 443),
+            config("tok"),
+            |stage| stages.push(stage.to_string()),
+            never_asked,
+            GatewayOptions::default(),
+        );
+        let hearing = async {
+            let mut record = [0u8; 6];
+            gateway.read_exact(&mut record).await.unwrap();
+            drop(gateway);
+            record
+        };
+        let (failure, record) = within(async { tokio::join!(opening, hearing) }).await;
+        let failure = failure.expect_err("a gateway that hung up opened a tunnel");
+
+        assert_eq!(record[0], 0x16, "not a TLS handshake record: {record:02x?}");
+        assert_eq!(record[5], 0x01, "not a ClientHello: {record:02x?}");
+        assert_eq!(stages, [STAGE_TLS_HANDSHAKE]);
+        assert_eq!(failure.stage, STAGE_TLS_HANDSHAKE, "{failure}");
+    }
+
+    #[tokio::test]
+    async fn open_gateway_over_refuses_a_ruled_out_correlation_id_with_nothing_written() {
+        let (client, mut gateway) = tokio::io::duplex(64 * 1024);
+        let mut id = SPEC_GUID;
+        id[0] = 0x00;
+        let mut stages = Vec::new();
+        let failure = open_gateway_over(
+            client,
+            ServerAddr::new("gw.example", 443),
+            config("tok"),
+            |stage| stages.push(stage.to_string()),
+            never_asked,
+            GatewayOptions {
+                correlation_id: Some(id),
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&failure.kind, GatewayFailureKind::CorrelationId(refused) if *refused == id),
+            "{failure}"
+        );
+        assert_eq!(failure.stage, STAGE_TCP_CONNECT, "{failure}");
+        assert!(stages.is_empty(), "{stages:?}");
+        let mut written = Vec::new();
+        gateway.read_to_end(&mut written).await.unwrap();
+        assert!(written.is_empty(), "{written:02x?}");
     }
 
     /// #666: an id `[MS-RDPBCGR]` 2.2.1.1.2 rules out is refused as the Connection Request

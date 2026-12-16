@@ -271,6 +271,15 @@ already holds. See `## Known holes / open` for the rest.
 - **A failure names the stage the machine was in when it failed.** One read can carry several
   responses, so `open_over` asks the machine after each step, and announces every stage a step
   passed through before it reports the outcome.
+- **A host can hand over its own connection to the gateway** (`open_gateway_over`). A relay host
+  that checks which process owns the far end of its connection to the gateway before the PAA
+  cookie goes out has to dial that connection itself; `open_gateway` dials for itself, so that
+  check had nowhere to run. Everything from the TLS handshake on is the same code
+  (`over_transport`). The config and the correlation id are refused before anything is written on
+  the host's connection, as before a dial, and the refusal still names the stage
+  `gateway-tcp-connect`, as `open_gateway`'s does; that stage is never announced and
+  `timeouts.tcp_connect` is not used. The gateway's name and port still come from the address
+  given, for the certificate check and the `Host` header.
 
 ## Code
 
@@ -282,7 +291,7 @@ already holds. See `## Known holes / open` for the rest.
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `accept_consent`, `decline_consent`
-- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`, `guid_text`,
+- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`, `prepared`, `over_transport`, `open_over`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
   `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
   `GATEWAY_CAPTURE_FILE`

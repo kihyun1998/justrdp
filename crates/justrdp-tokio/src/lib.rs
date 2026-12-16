@@ -49,6 +49,7 @@ mod websocket;
 pub use gateway::{
     GatewayClosed, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewayStream,
     STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway,
+    open_gateway_over,
 };
 pub use websocket::{FrameError, UpgradeError};
 

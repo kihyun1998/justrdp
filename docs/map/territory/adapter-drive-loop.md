@@ -60,8 +60,8 @@ growing a third of its size.
   is under no timeout: the host's answer to a gateway's consent message
   ([RD Gateway](rd-gateway.md)).
 - **Three entry points, increasing in capability**: `connect`,
-  `connect_with_timeouts`, `connect_with_options`; `open_gateway` and `connect_over_gateway`
-  for a server behind an RD Gateway; `run_credssp` for a host that needs only
+  `connect_with_timeouts`, `connect_with_options`; `open_gateway` (or `open_gateway_over`, on a
+  connection the host dialled) and `connect_over_gateway` for a server behind an RD Gateway; `run_credssp` for a host that needs only
   the CredSSP leg; and three session runners:
   `run_session`, `run_session_with_input`, `run_session_with_commands`.
 - **Cancellation is a token, not a drop** — `tokio-util`'s `CancellationToken` lets
