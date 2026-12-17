@@ -794,6 +794,11 @@ impl SessionStateMachine {
             &config.persistent_bitmaps,
         )
         .map_err(SessionError::PersistentBitmap)?;
+        // The connect path refuses a Revision 2 cache past the 2.2.7.1.4.2 maxima; a
+        // machine built straight off a caller's config runs the same bound, because
+        // `Orders::new` below allocates one slot per entry before any PDU arrives.
+        crate::advertise::check_bitmap_cache_rev2(&config.capabilities)
+            .map_err(SessionError::Capabilities)?;
         let mut orders = crate::orders::Orders::new(&config.capabilities);
         orders.preload(std::mem::take(&mut config.persistent_bitmaps));
         let channels = config
@@ -4357,6 +4362,35 @@ mod tests {
         assert!(matches!(
             SessionStateMachine::new(config, Vec::new()),
             Err(SessionError::PersistentBitmap(_))
+        ));
+    }
+
+    #[test]
+    fn a_revision_2_cache_past_the_entry_maxima_refuses_the_session() {
+        // The connect path refuses this per set; `Orders::new` allocates one slot per
+        // entry before any PDU arrives, so a session built straight off the config has
+        // to run the same bound (the issue's five cells of 0x7FFF_FFFF are a 68 GB
+        // request, and that abort is not catchable — the one-entry step pins the bound).
+        let mut capabilities = config().capabilities;
+        capabilities.retain(|set| !matches!(set, CapabilitySet::BitmapCacheRev2(_)));
+        capabilities.push(CapabilitySet::BitmapCacheRev2(
+            capability::BitmapCacheRev2CapabilitySet {
+                cache_flags: capability::ALLOW_CACHE_WAITING_LIST_FLAG,
+                cells: vec![capability::BitmapCacheCellInfo {
+                    entries: capability::BITMAP_CACHE_REV2_MAX_ENTRIES[0] + 1,
+                    persistent: false,
+                }],
+            },
+        ));
+        assert!(matches!(
+            SessionStateMachine::new(
+                SessionConfig {
+                    capabilities,
+                    ..config()
+                },
+                Vec::new(),
+            ),
+            Err(SessionError::Capabilities(_))
         ));
     }
 
