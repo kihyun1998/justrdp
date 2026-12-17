@@ -5459,12 +5459,12 @@ mod tests {
             let mut stream = outcome.stream;
 
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (_tx, mut commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once both channels opened and an echo arrived *and* the desktop
             // has painted and settled, as every other VM test does before it lets go.
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let seen = Arc::new(AtomicBool::new(false));
             let watcher = {
                 let (frames, seen, done) = (frames.clone(), seen.clone(), cancel.clone());
@@ -5487,8 +5487,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -5650,7 +5650,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(256);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let heard = Arc::new(Mutex::new(Heard::default()));
             let blocks = Arc::new(AtomicUsize::new(0));
             let played = Arc::new(Mutex::new(None::<Instant>));
@@ -5735,8 +5735,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -6269,7 +6269,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let drive_ready = Arc::new(AtomicUsize::new(0));
             let run = Arc::new(Mutex::new(AudioInputRun::default()));
             let input = Arc::new(Mutex::new(
@@ -6425,8 +6425,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| match event {
@@ -7034,12 +7034,12 @@ mod tests {
             let mut stream = outcome.stream;
 
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (tx, mut commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once the exchange is done *and* the desktop has painted and
             // settled, as every other VM test does before it lets go of the session.
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let exchanged = Arc::new(AtomicBool::new(false));
             let watcher = {
                 let (frames, exchanged, done) = (frames.clone(), exchanged.clone(), cancel.clone());
@@ -7059,8 +7059,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -7157,12 +7157,12 @@ mod tests {
             let mut stream = outcome.stream;
 
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (tx, mut commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once the server has answered *and* the desktop has painted and
             // settled, as every other VM test does before it lets go of the session.
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let answered = Arc::new(AtomicBool::new(false));
             let watcher = {
                 let (frames, answered, done) = (frames.clone(), answered.clone(), cancel.clone());
@@ -7183,8 +7183,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -7274,7 +7274,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
@@ -7420,8 +7420,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -7728,7 +7728,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let latest_frame = Arc::new(Mutex::new(Vec::<u8>::new()));
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
@@ -7906,8 +7906,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, fb| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, fb| {
+                        frames_in_sink.count(frame);
                         let mut latest = latest_in_sink.lock().unwrap();
                         latest.clear();
                         latest.extend_from_slice(fb.pixels());
@@ -8057,7 +8057,7 @@ mod tests {
             CB_USE_LONG_FORMAT_NAMES, CF_UNICODETEXT, FILE_GROUP_DESCRIPTOR_W, Format,
             decode_unicode_text, encode_unicode_text,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
         const COPY_FILE: &str = "$d=\"$env:TEMP\\cliptest355\";ni $d -it d -f|out-null;\
@@ -8094,7 +8094,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::without_file_transfer()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
@@ -8239,8 +8239,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -8333,7 +8333,7 @@ mod tests {
     async fn files_copied_on_the_server_reach_the_host_on_the_real_vm() {
         use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{FILE_GROUP_DESCRIPTOR_W, FileContentsOp, FileDescriptor};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
         const BIG: usize = 300_000;
@@ -8375,7 +8375,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
@@ -8581,8 +8581,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -8674,7 +8674,7 @@ mod tests {
             CF_UNICODETEXT, ClipboardPdu, FD_ATTRIBUTES, FD_FILESIZE, FileContentsOp,
             FileDescriptor, decode_unicode_text,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
         const BIG: usize = 300_000;
@@ -8729,7 +8729,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let first_list_id = Arc::new(Mutex::new(None::<u32>));
@@ -8845,8 +8845,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -9023,7 +9023,7 @@ mod tests {
             CF_UNICODETEXT, ClipboardPdu, FD_ATTRIBUTES, FD_FILESIZE, FILE_GROUP_DESCRIPTOR_W,
             FileContentsOp, FileDescriptor, Format, decode_unicode_text,
         };
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
         const BIG: usize = 300_000;
@@ -9085,7 +9085,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let host_list_id = Arc::new(Mutex::new(None::<u32>));
@@ -9310,8 +9310,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -9517,10 +9517,10 @@ mod tests {
             let mut stream = outcome.stream;
 
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             let (tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let answered = Arc::new(AtomicBool::new(false));
             // The session ends once the drive is answered, the server has had 10 s more to send
             // requests of its own, and the desktop has painted and settled.
@@ -9554,8 +9554,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -9719,7 +9719,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let ready = Arc::new(AtomicUsize::new(0));
             let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<String>();
             let requests = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -9831,8 +9831,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -10062,7 +10062,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard_ready = Arc::new(AtomicBool::new(false));
             let accepted = Arc::new(AtomicBool::new(false));
             let removed = Arc::new(Mutex::new(None::<Vec<DeviceRedirectionOutput>>));
@@ -10196,8 +10196,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |event| {
@@ -10541,7 +10541,6 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn auto_reconnect_cookie_is_accepted_on_reconnect_against_real_vm() {
         use justrdp_pdu::session_info::{SaveSessionInfo, ServerAutoReconnect};
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         /// Connect with `cookie`, let the desktop settle, and return the session ID and the
@@ -10561,7 +10560,7 @@ mod tests {
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let seen_in_event = seen.clone();
@@ -10577,8 +10576,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    move |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    move |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     move |event| {
@@ -10634,7 +10633,6 @@ mod tests {
             KeyboardIndicators, PTRFLAGS_BUTTON1, PTRFLAGS_DOWN, PTRFLAGS_MOVE, SYNC_CAPS_LOCK,
             SYNC_NUM_LOCK, SYNC_SCROLL_LOCK,
         };
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         with_vm_session(|vm| async move {
@@ -10646,7 +10644,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let seen: Arc<Mutex<Vec<(&'static str, KeyboardIndicators)>>> =
                 Arc::new(Mutex::new(Vec::new()));
@@ -10718,8 +10716,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    move |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    move |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     move |event| {
@@ -10760,7 +10758,6 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn play_sound_probe_against_real_vm() {
         use justrdp_pdu::sound::PlaySound;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         with_vm_session(|vm| async move {
@@ -10776,7 +10773,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let beeps: Arc<Mutex<Vec<PlaySound>>> = Arc::new(Mutex::new(Vec::new()));
 
             let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
@@ -10823,8 +10820,8 @@ mod tests {
                     run_session_with_commands(
                         &mut stream,
                         &mut machine,
-                        move |_, _| {
-                            frames.fetch_add(1, Ordering::SeqCst);
+                        move |frame, _| {
+                            frames.count(frame);
                         },
                         |_| {},
                         move |event| {
@@ -12586,7 +12583,7 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let mut stream = outcome.stream;
 
-        let frames = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let frames = Arc::new(vm::Frames::default());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
         let driver = {
             let frames = frames.clone();
@@ -12625,8 +12622,8 @@ mod tests {
         let session = run_session_with_input(
             &mut stream,
             &mut machine,
-            |_, _| {
-                frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            |frame, _| {
+                frames.count(frame);
             },
             |_| {},
             &mut rx,
@@ -12655,7 +12652,7 @@ mod tests {
             let len = std::fs::metadata(&path).map_or(0, |m| m.len());
             eprintln!("{tag}: the session capture holds {len} bytes when this session ends");
         }
-        (frames.load(std::sync::atomic::Ordering::SeqCst), colours)
+        (frames.load(), colours)
     }
 
     /// The account whose logon runs the #556 workload and then signs itself out.
@@ -13933,14 +13930,14 @@ mod tests {
         /// escaped only because it drives the Apps key rather than the Start menu — it needs
         /// no shell, so it never had to notice.
         pub(super) async fn await_desktop(
-            frames: &AtomicUsize,
+            frames: &Frames,
             deadline: Duration,
         ) -> Result<usize, String> {
             let start = tokio::time::Instant::now();
-            let mut last = frames.load(Ordering::SeqCst);
+            let mut last = frames.load();
             loop {
                 tokio::time::sleep(DESKTOP_QUIET).await;
-                let now = frames.load(Ordering::SeqCst);
+                let now = frames.load();
                 if now == last && now > 0 {
                     return Ok(now);
                 }
@@ -13950,6 +13947,26 @@ mod tests {
                     ));
                 }
                 last = now;
+            }
+        }
+
+        /// Updates at most this wide are left out of [`Frames`] (#732).
+        const NARROW_UPDATE_WIDTH: u16 = 2;
+
+        /// The updates a session painted, as [`await_desktop`] and [`painted_since`] read them:
+        /// an update at most [`NARROW_UPDATE_WIDTH`] wide is not counted (#732).
+        #[derive(Debug, Default)]
+        pub(super) struct Frames(AtomicUsize);
+
+        impl Frames {
+            pub(super) fn count(&self, frame: &FrameUpdate) {
+                if frame.width > NARROW_UPDATE_WIDTH {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            pub(super) fn load(&self) -> usize {
+                self.0.load(Ordering::SeqCst)
             }
         }
 
@@ -14001,10 +14018,10 @@ mod tests {
 
         /// True when the frame count rises above `from` within `within` — the acknowledgement
         /// that a synthesised step reached something that draws.
-        async fn painted_since(frames: &AtomicUsize, from: usize, within: Duration) -> bool {
+        async fn painted_since(frames: &Frames, from: usize, within: Duration) -> bool {
             let start = tokio::time::Instant::now();
             while start.elapsed() < within {
-                if frames.load(Ordering::SeqCst) > from {
+                if frames.load() > from {
                     return true;
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -14210,7 +14227,7 @@ mod tests {
         /// the only input class that always lands.
         pub(super) async fn start_menu_run(
             tx: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
-            frames: &AtomicUsize,
+            frames: &Frames,
             desktop: (u16, u16),
             command: &str,
         ) -> Result<StartMenuRun, String> {
@@ -14250,11 +14267,11 @@ mod tests {
             ];
             let mut after_click = None;
             for attempt in 1..=START_ATTEMPTS {
-                let before = frames.load(Ordering::SeqCst);
+                let before = frames.load();
                 sent += click.len();
                 tx.send(click.clone()).await.map_err(|_| closed())?;
                 if painted_since(frames, before, STEP_ACK).await {
-                    after_click = Some(frames.load(Ordering::SeqCst));
+                    after_click = Some(frames.load());
                     break;
                 }
                 eprintln!("vm harness: Start click {attempt} drew nothing — the shell is not up");
@@ -14284,7 +14301,7 @@ mod tests {
 
             // Type the command into the search box. That it draws at all is the proof the
             // keystrokes reached a search box rather than the bare desktop.
-            let before = frames.load(Ordering::SeqCst);
+            let before = frames.load();
             for ch in command.chars() {
                 let vk = vk_for(ch).ok_or_else(|| format!("no VK mapping for {ch:?}"))?;
                 let events = tap(vk);
@@ -14297,7 +14314,7 @@ mod tests {
                     "typing {command:?} drew nothing — the keystrokes reached no search box"
                 ));
             }
-            let after_typing = frames.load(Ordering::SeqCst);
+            let after_typing = frames.load();
             // Let the search settle on its best match before committing to it — the same
             // "finished, not started" distinction as above, and the same reason: Enter
             // commits whatever the highlighted result happens to be at that instant.
@@ -14394,7 +14411,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let display_ready = Arc::new(AtomicBool::new(false));
@@ -14517,7 +14534,7 @@ mod tests {
                     &mut stream,
                     &mut machine,
                     |frame, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                        frames_in_sink.count(frame);
                         if target.is_some_and(|(width, height)| {
                             (frame.x, frame.y, frame.width, frame.height) == (0, 0, width, height)
                         }) {
@@ -14640,7 +14657,7 @@ mod tests {
         /// One that never paints gets nothing.
         async fn sign_out_drive(
             tx: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
-            frames: &AtomicUsize,
+            frames: &Frames,
             desktop: (u16, u16),
             command: &str,
             deadline: Duration,
@@ -14649,7 +14666,7 @@ mod tests {
                 Ok(_) => start_menu_run(tx, frames, desktop, command)
                     .await
                     .map(|_| SignOutPath::Acknowledged),
-                Err(why) if frames.load(Ordering::SeqCst) == 0 => Err(why),
+                Err(why) if frames.load() == 0 => Err(why),
                 Err(why) => {
                     eprintln!("vm harness: {why}; typing the sign-out without acknowledgements");
                     let closed = || "the session loop closed the input channel".to_string();
@@ -14716,7 +14733,7 @@ mod tests {
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(32);
             let driver = tokio::spawn(async move {
@@ -14759,8 +14776,8 @@ mod tests {
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     &mut rx,
@@ -14803,16 +14820,31 @@ mod tests {
             }
         }
 
+        const WHOLE: FrameUpdate = FrameUpdate {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 800,
+        };
+
+        fn painted(updates: usize) -> Frames {
+            let frames = Frames::default();
+            for _ in 0..updates {
+                frames.count(&WHOLE);
+            }
+            frames
+        }
+
         /// A desktop that repaints without pause never settles, and the teardown still has to
         /// sign it out: the sign-out is typed blind, Esc first and Enter last.
         #[tokio::test(start_paused = true)]
         async fn sign_out_drive_types_blind_on_a_desktop_that_never_settles() {
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(Frames::default());
             let painting = frames.clone();
             let animation = tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(100)).await;
-                    painting.fetch_add(1, Ordering::SeqCst);
+                    painting.count(&WHOLE);
                 }
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
@@ -14841,7 +14873,7 @@ mod tests {
         /// A desktop that never paints gets no keystrokes at all.
         #[tokio::test(start_paused = true)]
         async fn sign_out_drive_types_nothing_into_a_desktop_that_never_painted() {
-            let frames = AtomicUsize::new(0);
+            let frames = Frames::default();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             let err = sign_out_drive(&tx, &frames, (1280, 800), SIGN_OUT, Duration::from_secs(10))
                 .await
@@ -14858,7 +14890,7 @@ mod tests {
         /// test #197 measured red.
         #[tokio::test(start_paused = true)]
         async fn await_desktop_refuses_a_desktop_that_never_painted() {
-            let frames = AtomicUsize::new(0);
+            let frames = Frames::default();
             let err = await_desktop(&frames, Duration::from_secs(30))
                 .await
                 .expect_err("a desktop that never painted has not settled");
@@ -14870,12 +14902,14 @@ mod tests {
         /// count read mid-burst would make the next step's acknowledgement unfalsifiable.
         #[tokio::test(start_paused = true)]
         async fn await_desktop_returns_the_count_it_settled_at() {
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(Frames::default());
             let painting = frames.clone();
             tokio::spawn(async move {
                 for _ in 0..3 {
                     tokio::time::sleep(Duration::from_millis(700)).await;
-                    painting.fetch_add(5, Ordering::SeqCst);
+                    for _ in 0..5 {
+                        painting.count(&WHOLE);
+                    }
                 }
             });
             assert_eq!(
@@ -14889,12 +14923,12 @@ mod tests {
         /// the next run can read, and #182's whole cost was a symptom with no message.
         #[tokio::test(start_paused = true)]
         async fn await_desktop_gives_up_on_a_desktop_that_never_settles() {
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(Frames::default());
             let painting = frames.clone();
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_millis(700)).await;
-                    painting.fetch_add(1, Ordering::SeqCst);
+                    painting.count(&WHOLE);
                 }
             });
             let err = await_desktop(&frames, Duration::from_secs(10))
@@ -14903,11 +14937,56 @@ mod tests {
             assert!(err.contains("never painted and settled"), "{err}");
         }
 
+        /// A desktop whose only updates are as narrow as a caret's settles (#732).
+        #[tokio::test(start_paused = true)]
+        async fn await_desktop_settles_while_a_caret_blinks() {
+            let frames = Arc::new(Frames::default());
+            frames.count(&WHOLE);
+            let blinking = frames.clone();
+            let caret = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    blinking.count(&FrameUpdate {
+                        x: 40,
+                        y: 60,
+                        width: NARROW_UPDATE_WIDTH,
+                        height: 19,
+                    });
+                }
+            });
+            let settled = await_desktop(&frames, Duration::from_secs(10)).await;
+            caret.abort();
+            assert_eq!(settled, Ok(1));
+        }
+
+        /// …and an update one pixel wider than a caret is the desktop still painting.
+        #[tokio::test(start_paused = true)]
+        async fn await_desktop_does_not_settle_while_wider_updates_arrive() {
+            let frames = Arc::new(Frames::default());
+            frames.count(&WHOLE);
+            let painting = frames.clone();
+            let animation = tokio::spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    painting.count(&FrameUpdate {
+                        x: 40,
+                        y: 60,
+                        width: NARROW_UPDATE_WIDTH + 1,
+                        height: 19,
+                    });
+                }
+            });
+            let settled = await_desktop(&frames, Duration::from_secs(10)).await;
+            animation.abort();
+            let err = settled.expect_err("updates wider than a caret keep the desktop unsettled");
+            assert!(err.contains("never painted and settled"), "{err}");
+        }
+
         /// The per-step acknowledgement: it is false when nothing draws — which is what makes
         /// a Start click retryable instead of merely sent — and true as soon as something does.
         #[tokio::test(start_paused = true)]
         async fn painted_since_answers_whether_the_step_drew_anything() {
-            let frames = Arc::new(AtomicUsize::new(7));
+            let frames = Arc::new(painted(7));
             assert!(
                 !painted_since(&frames, 7, Duration::from_secs(3)).await,
                 "a step that drew nothing must not read as acknowledged"
@@ -14915,7 +14994,7 @@ mod tests {
             let drawing = frames.clone();
             tokio::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(1)).await;
-                drawing.fetch_add(1, Ordering::SeqCst);
+                drawing.count(&WHOLE);
             });
             assert!(painted_since(&frames, 7, Duration::from_secs(3)).await);
             // A count that rose *before* the step is not the step's acknowledgement: the
@@ -15127,7 +15206,7 @@ mod tests {
         /// window behind the menu instead of the search box.
         #[tokio::test(start_paused = true)]
         async fn start_menu_run_does_not_assume_the_menu_starts_closed() {
-            let frames = Arc::new(AtomicUsize::new(1));
+            let frames = Arc::new(painted(1));
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             let painting = frames.clone();
             let closing = Arc::new(AtomicBool::new(false));
@@ -15141,7 +15220,7 @@ mod tests {
                         // acknowledgement would otherwise read.
                         if !closing.load(Ordering::SeqCst) {
                             open = !open;
-                            painting.fetch_add(1, Ordering::SeqCst);
+                            painting.count(&WHOLE);
                         }
                     } else if events
                         .iter()
@@ -15154,18 +15233,18 @@ mod tests {
                             tokio::spawn(async move {
                                 for _ in 0..5 {
                                     tokio::time::sleep(Duration::from_millis(200)).await;
-                                    painting.fetch_add(1, Ordering::SeqCst);
+                                    painting.count(&WHOLE);
                                 }
                                 closing.store(false, Ordering::SeqCst);
                             });
                         }
                     } else if open {
                         searched += 1;
-                        painting.fetch_add(1, Ordering::SeqCst);
+                        painting.count(&WHOLE);
                     } else {
                         // The window behind the menu takes it, and draws it.
                         misdirected += 1;
-                        painting.fetch_add(1, Ordering::SeqCst);
+                        painting.count(&WHOLE);
                     }
                 }
                 (searched, misdirected)
@@ -15193,7 +15272,7 @@ mod tests {
         /// blind click is exactly what that issue records failing against it.
         #[tokio::test(start_paused = true)]
         async fn start_menu_run_re_clicks_until_the_shell_answers() {
-            let frames = Arc::new(AtomicUsize::new(1)); // the desktop itself has painted
+            let frames = Arc::new(painted(1)); // the desktop itself has painted
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             let painting = frames.clone();
             let shell = tokio::spawn(async move {
@@ -15203,7 +15282,7 @@ mod tests {
                         clicks += 1;
                         // The first two land on a shell that is not up yet: nothing draws.
                         if clicks >= 3 {
-                            painting.fetch_add(1, Ordering::SeqCst);
+                            painting.count(&WHOLE);
                         }
                     } else if events
                         .iter()
@@ -15212,7 +15291,7 @@ mod tests {
                         // Esc with no menu open: nothing to close, nothing drawn.
                     } else {
                         typed += 1;
-                        painting.fetch_add(1, Ordering::SeqCst);
+                        painting.count(&WHOLE);
                     }
                 }
                 (clicks, typed)
@@ -15263,7 +15342,7 @@ mod tests {
         /// which is the only reason it is a guard rather than a decoration.
         #[tokio::test(start_paused = true)]
         async fn start_menu_run_waits_for_the_menu_to_finish_opening_before_typing() {
-            let frames = Arc::new(AtomicUsize::new(1));
+            let frames = Arc::new(painted(1));
             let animating = Arc::new(AtomicBool::new(false));
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             let painting = frames.clone();
@@ -15278,7 +15357,7 @@ mod tests {
                     tokio::spawn(async move {
                         for _ in 0..ticks {
                             tokio::time::sleep(Duration::from_millis(200)).await;
-                            painting.fetch_add(1, Ordering::SeqCst);
+                            painting.count(&WHOLE);
                         }
                         still_opening.store(false, Ordering::SeqCst);
                     });
@@ -15296,7 +15375,7 @@ mod tests {
                         swallowed += 1; // still drawing; the keystroke is lost
                     } else {
                         delivered += 1;
-                        painting.fetch_add(1, Ordering::SeqCst);
+                        painting.count(&WHOLE);
                         if delivered == command_len {
                             busy(10); // the search takes two seconds to resolve
                         }
@@ -15329,7 +15408,7 @@ mod tests {
         /// typed"* — telling those apart is the entire cost #182 paid.
         #[tokio::test(start_paused = true)]
         async fn start_menu_run_reports_a_shell_that_never_comes_up() {
-            let frames = Arc::new(AtomicUsize::new(1));
+            let frames = Arc::new(painted(1));
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             tokio::spawn(async move { while rx.recv().await.is_some() {} });
             let err = start_menu_run(&tx, &frames, (1280, 800), SIGN_OUT)
@@ -18432,7 +18511,7 @@ mod tests {
             let mut stream = outcome.stream;
 
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            let frames = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let frames = std::sync::Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             // The driver is aborted without being joined, so its verdict comes back through here.
             let driver_fault = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
@@ -18468,8 +18547,8 @@ mod tests {
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
-                    move |_: &FrameUpdate, _: &Framebuffer| {
-                        frames_in_sink.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    move |frame: &FrameUpdate, _: &Framebuffer| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     &mut rx,
@@ -18537,7 +18616,7 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn capture_clearcodec_reset_corpus_against_real_vm() {
         use justrdp::ResizeRequest;
-        use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+        use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
 
         const SIZES: [(u16, u16); 4] = [(1024, 768), (1600, 900), (1152, 864), (1280, 800)];
@@ -18568,7 +18647,7 @@ mod tests {
 
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let size = Arc::new(AtomicU32::new(
                 u32::from(desktop.0) << 16 | u32::from(desktop.1),
             ));
@@ -18672,11 +18751,7 @@ mod tests {
                     &mut stream,
                     &mut machine,
                     move |frame: &FrameUpdate, fb: &Framebuffer| {
-                        // A blinking text caret repaints a 1-pixel-wide rect about twice a second
-                        // for as long as it blinks, so it is left out of the settle count.
-                        if frame.width > 2 {
-                            frames_in_sink.fetch_add(1, Ordering::SeqCst);
-                        }
+                        frames_in_sink.count(frame);
                         size_in_sink.store(
                             u32::from(fb.width()) << 16 | u32::from(fb.height()),
                             Ordering::SeqCst,
@@ -20332,7 +20407,6 @@ mod tests {
     /// Connect with `config`, prove the shell answers a Start click, then suppress output,
     /// click Start again, resume, close the menu, and ask for [`REFRESHED`] to be redrawn.
     async fn output_control_on_the_vm(vm: vm::Vm, config: ConnectConfig) -> OutputControlRun {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
 
         let session_capabilities = config.capabilities.clone();
@@ -20348,7 +20422,7 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let mut stream = outcome.stream;
 
-        let frames = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(vm::Frames::default());
         let rects: Arc<Mutex<Vec<FrameUpdate>>> = Arc::default();
         let (frames_in_sink, rects_in_sink) = (frames.clone(), rects.clone());
         let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(8);
@@ -20385,10 +20459,10 @@ mod tests {
             // while suppressed would prove nothing.
             let mut shell_up = false;
             for _ in 0..6 {
-                let before = frames.load(Ordering::SeqCst);
+                let before = frames.load();
                 send(click.clone()).await;
                 tokio::time::sleep(Duration::from_secs(5)).await;
-                if frames.load(Ordering::SeqCst) > before {
+                if frames.load() > before {
                     shell_up = true;
                     break;
                 }
@@ -20404,10 +20478,10 @@ mod tests {
 
             send(SessionCommand::SuppressOutput).await;
             tokio::time::sleep(Duration::from_secs(1)).await;
-            let before = frames.load(Ordering::SeqCst);
+            let before = rects.lock().unwrap().len();
             send(click.clone()).await;
             tokio::time::sleep(Duration::from_secs(5)).await;
-            let while_suppressed = frames.load(Ordering::SeqCst) - before;
+            let while_suppressed = rects.lock().unwrap().len() - before;
 
             let before = rects.lock().unwrap().len();
             send(SessionCommand::ResumeOutput).await;
@@ -20438,7 +20512,7 @@ mod tests {
                 &mut stream,
                 &mut machine,
                 |frame, _| {
-                    frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    frames_in_sink.count(frame);
                     rects_in_sink.lock().unwrap().push(*frame);
                 },
                 |_| {},
@@ -20529,7 +20603,6 @@ mod tests {
     async fn a_correlation_id_in_the_connection_request_is_accepted_by_the_real_vm() {
         with_vm_session(|vm| async move {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let mut config = test_config();
             config.correlation_id = Some([
@@ -20548,7 +20621,7 @@ mod tests {
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let (_tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(1);
             let cancel = CancellationToken::new();
@@ -20563,8 +20636,8 @@ mod tests {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |_, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     |_| {},
@@ -20591,7 +20664,6 @@ mod tests {
     async fn logoff_inside_the_session_yields_the_typed_reason() {
         with_vm_session(|vm| async move {
         use std::sync::Arc;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         let config = test_config();
         let session_capabilities = config.capabilities.clone();
@@ -20603,7 +20675,7 @@ mod tests {
         ).expect("the test desktop size is within MAX_DESKTOP_DIM");
         let mut stream = outcome.stream;
 
-        let frames_in_sink = Arc::new(AtomicUsize::new(0));
+        let frames_in_sink = Arc::new(vm::Frames::default());
         let frames_in_driver = frames_in_sink.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(8);
         tokio::spawn(async move {
@@ -20628,8 +20700,8 @@ mod tests {
             run_session_with_input(
                 &mut stream,
                 &mut machine,
-                |_, _fb| {
-                    frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                |frame, _fb| {
+                    frames_in_sink.count(frame);
                 },
                 |_| {},
                 &mut rx,
@@ -20677,7 +20749,6 @@ mod tests {
     async fn tsdiscon_inside_the_session_yields_a_typed_server_disconnect() {
         with_vm_session(|vm| async move {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let config = test_config();
             let session_capabilities = config.capabilities.clone();
@@ -20690,7 +20761,7 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let frames_in_sink = Arc::new(AtomicUsize::new(0));
+            let frames_in_sink = Arc::new(vm::Frames::default());
             let frames_in_driver = frames_in_sink.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(8);
             tokio::spawn(async move {
@@ -20714,8 +20785,8 @@ mod tests {
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
-                    |_, _fb| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _fb| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     &mut rx,
@@ -20768,7 +20839,6 @@ mod tests {
     async fn a_severed_transport_yields_unexpected_disconnect() {
         with_vm_session(|vm| async move {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
 
             // The only test that dials something other than the VM: the kill-switch proxy stands
             // in front of it, which is what [`Vm::addr`] and [`Vm::connect_through`] exist for.
@@ -20784,7 +20854,7 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_watch = frames.clone();
             tokio::spawn(async move {
                 // Wait until the desktop has painted AND settled, then cut the transport.
@@ -20800,8 +20870,8 @@ mod tests {
                 run_session(
                     &mut stream,
                     &mut machine,
-                    |_, _fb| {
-                        frames.fetch_add(1, Ordering::SeqCst);
+                    |frame, _fb| {
+                        frames.count(frame);
                     },
                     |_| {},
                 ),
@@ -20832,7 +20902,7 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn keyboard_and_mouse_input_drive_the_real_vm() {
         with_vm_session(|vm| async move {
-            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::atomic::{AtomicBool, Ordering};
             use std::sync::{Arc, Mutex};
 
             let config = legacy_graphics_config();
@@ -20852,7 +20922,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             // The driver asks for one framebuffer copy; the frame sink takes it on its next frame.
@@ -20968,7 +21038,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(700)).await;
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                let after_app = frames_in_driver.load(Ordering::SeqCst);
+                let after_app = frames_in_driver.load();
                 (sent, run, after_app, (cx, cy))
                 // tx drops here: the input branch disables, the session stays up.
             });
@@ -20981,8 +21051,8 @@ mod tests {
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
-                    |_, fb| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, fb| {
+                        frames_in_sink.count(frame);
                         if want_snapshot.swap(false, Ordering::SeqCst) {
                             *snapshot.lock().unwrap() = Some(fb.pixels().to_vec());
                         }
@@ -21085,7 +21155,6 @@ mod tests {
     async fn slowpath_input_fallback_works_on_the_real_vm() {
         with_vm_session(|vm| async move {
             use std::sync::Arc;
-            use std::sync::atomic::{AtomicUsize, Ordering};
 
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
@@ -21097,7 +21166,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let frames = Arc::new(AtomicUsize::new(0));
+            let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let frames_in_driver = frames.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(16);
@@ -21119,7 +21188,7 @@ mod tests {
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 tx.send(tap(0x1B)).await.expect("session loop alive"); // Escape closes it
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                (idle_frames, frames_in_driver.load(Ordering::SeqCst))
+                (idle_frames, frames_in_driver.load())
             });
 
             let ended = tokio::time::timeout(
@@ -21127,8 +21196,8 @@ mod tests {
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
-                    |_, _fb| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                    |frame, _fb| {
+                        frames_in_sink.count(frame);
                     },
                     |_| {},
                     &mut rx,
@@ -21425,13 +21494,13 @@ mod tests {
                 )
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
                 let mut stream = outcome.stream;
-                let frames = std::sync::atomic::AtomicUsize::new(0);
+                let frames = vm::Frames::default();
                 tokio::select! {
                     ended = run_session(
                         &mut stream,
                         &mut machine,
-                        |_, _| {
-                            frames.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        |frame, _| {
+                            frames.count(frame);
                         },
                         |_| {},
                     ) => panic!("the session ended before the desktop settled: {ended:?}"),

@@ -408,10 +408,13 @@ in-session query.
     the next test reattaches to the session left behind.
   - conhost is what WS2019 opens. Its caret stops repainting once idle: the sound tests open
     it and wait for a settled desktop, and they pass there.
-  - Ignoring small updates would not fix it. A keystroke's acknowledgement is a small repaint
-    on the same frame counter (`painted_since`).
   - Measured after the change, 2026-10-22: each of the 18 rerun tests signed out
     (`LogoffByUser`), and nothing cascaded.
+  - Ignoring small updates does not lose a keystroke's acknowledgement on WS2019 (#732, the
+    caret entry under Interop matrix): on 2026-12-17 every acknowledgement still arrived, Notepad
+    typing 2121 → 2483 frames, the slow-path Apps key 1466 → 1498, the Start click in both
+    output-control tests. Whether Windows Terminal's cursor on Win11 is narrow enough to be
+    dropped was not measured.
 - **Win11 24H2's console drops Unicode keyboard events, from any client** (#529, 2026-10-22).
   So the harness types every console line as scancodes (#533, below).
   - Into one console, scancodes typed `scan ok ` and landed; the Unicode text typed right after
@@ -481,10 +484,15 @@ in-session query.
 - **A blinking text caret keeps `vm::await_desktop` from settling** (#719, 2026-12-16). On a
   fresh WS2019 logon the server sent a 1x19 ClearCodec glyph hit about every 0.5 s, 79 of the
   first 132 payloads, so the 45 s settle wait failed at 223 frames and the teardown's 90 s one
-  at 1295; the blind sign-out still logged off. What held the caret was not found. The #719
-  capture counts only updates wider than 2 px toward settling; the shared harness counts all.
-  The same run sent Win+D, which reached Notepad as a typed "d", as the Windows-key entry above
-  predicts (#461).
+  at 1295; the blind sign-out still logged off. What held the caret was not found. Since #732
+  `await_desktop` and `painted_since` read a `vm::Frames`, whose only way to count is
+  `Frames::count`, and it leaves out an update at most 2 px wide. The #719 run sent Win+D, which
+  reached Notepad as a typed "d", as the Windows-key entry above predicts (#461).
+  - On 2026-12-17 four sessions did not reproduce the continuous blink, and the #719 reset
+    capture settled with the filter turned off as well (256 s, 3091 payloads). With it on, the
+    capture dropped 73 updates: a few 1x21 updates the size of a caret, most of them 1 px
+    wide window-border slivers 64 to 448 px tall. "At most 2 px wide" is an approximation of a
+    caret, not a definition.
 
 ## Cross-cutting invariants
 
