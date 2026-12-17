@@ -76,9 +76,11 @@ glossary, which is vocabulary rather than a decision.
   a `DesktopScaleFactor` outside 100–500 is `ResizeError::InvalidScaleFactor`. That is
   IronRDP's shape (`ironrdp-displaycontrol`); FreeRDP sends its settings verbatim. Product
   note <1>: only Windows 8.1 processes `DeviceScaleFactor`, so elsewhere it is a validity
-  gate for the desktop factor and nothing more. Physical size stays 0 (ignored), and the
-  connect-time DPI tail of the Client Core Data is not encoded at all (#27), so a session
-  starts at 100 percent whatever the host's display is.
+  gate for the desktop factor and nothing more. Physical size stays 0 (ignored). The scale a
+  session starts at is the other path: the Client Core Data's DPI tail, `ClientCoreData::dpi`
+  (#738, [MCS / GCC channel setup](mcs-gcc-channel-setup.md)). A resize does not carry it over:
+  `ResizeRequest::new` is at 100 percent, so a host connected at another scale keeps it across a
+  resize only with `with_scale`.
 - **The drdynvc version answered is 2, and a compressed data PDU is a transport error on any
   channel** (#287). `[MS-RDPEDYC]` 1.7: version 3 adds *only* `DYNVC_DATA_FIRST_COMPRESSED` /
   `DYNVC_DATA_COMPRESSED`, which a receiver "MUST decompress" (3.1.5.2.6), and 2.2.3.3/2.2.3.4
@@ -527,7 +529,7 @@ glossary, which is vocabulary rather than a decision.
   `DvcClientMessage`, `CapsRequest`, `encode_capabilities_request`, `encode_create_request`
 - `justrdp-pdu/src/displaycontrol.rs` — `DisplayControlPdu`, `Caps`, `Monitor`,
   `DisplayControlClientPdu`, `encode_caps`, `encode_monitor_layout`, `Orientation`, `DeviceScaleFactor`, `MIN_DESKTOP_SCALE_FACTOR`,
-  `MAX_DESKTOP_SCALE_FACTOR`
+  `MAX_DESKTOP_SCALE_FACTOR`, `reads_desktop_scale_factor` (#738)
 - `justrdp/src/session.rs` — `ResizeRequest`, `request_resize`, `ResizeError`
 - `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `DvcError`, `Endpoint`,
   `CoreOwnedDynamicChannel`, `DynamicChannelError`
@@ -565,7 +567,8 @@ glossary, which is vocabulary rather than a decision.
 **A resize at 150 percent is honoured (#356, 2026-10-01).** PowerShell in the session, per-monitor
 DPI aware, read `GetDpiForMonitor` at the origin: 96 before, 144 after a Monitor Layout to
 1280x1024 with `DesktopScaleFactor` 150; the same run at 100 percent read 96 after
-(`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`).
+(`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`). The session that reads it is
+`vm::dpi_readings`, which #738's connect-time test shares.
 
 **Measured against the WS2019 test VM (#385, 2026-10-06):**
 

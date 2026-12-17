@@ -2195,6 +2195,7 @@ mod tests {
             connection_type: gcc::CONNECTION_TYPE_LAN,
             // Overwritten by the machine with the negotiated protocol.
             server_selected_protocol: SecurityProtocol::from_bits(0),
+            dpi: None,
         };
         ConnectConfig {
             requested: SecurityProtocol::SSL
@@ -14346,6 +14347,234 @@ mod tests {
         /// screen #182 had trained everyone to expect.
         const SIGN_OUT: &str = "shutdown /l /f";
 
+        /// PowerShell input that defines `d`, which copies `dpi=<x>` for the monitor at the
+        /// origin: its effective DPI, read per-monitor aware.
+        pub(super) const DPI_PROBE: &str = "Add-Type -Namespace W -Name U -MemberDefinition '\
+            [DllImport(\"user32.dll\")] public static extern \
+            IntPtr SetThreadDpiAwarenessContext(IntPtr c);\
+            [DllImport(\"user32.dll\")] public static extern \
+            IntPtr MonitorFromPoint(long p, uint f);\
+            [DllImport(\"shcore.dll\")] public static extern \
+            int GetDpiForMonitor(IntPtr m, int t, out uint x, out uint y);';\
+            function d{[W.U]::SetThreadDpiAwarenessContext([IntPtr]-4)|out-null;\
+            $x=0;$y=0;[W.U]::GetDpiForMonitor([W.U]::MonitorFromPoint(0,1),0,[ref]$x,[ref]$y)|out-null;\
+            Set-Clipboard \"dpi=$x\"}";
+
+        /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
+        /// and read the effective DPI over the clipboard (the connect must join `cliprdr`).
+        /// With `resize`, wait for Display Control, send it, wait for the full frame at its
+        /// size and read again. Returns the readings in order.
+        pub(super) async fn dpi_readings(
+            outcome: ConnectOutcome,
+            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+            resize: Option<justrdp::ResizeRequest>,
+        ) -> Vec<String> {
+            use justrdp::cliprdr::{Clipboard, ClipboardOutput};
+            use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
+            use std::sync::Mutex;
+
+            let channel = outcome
+                .mcs
+                .static_channels
+                .iter()
+                .find(|c| c.name == "cliprdr")
+                .expect("the VM grants cliprdr")
+                .id;
+            let session_config = session_config_from(&outcome, capabilities);
+            let desktop = session_config.desktop_size;
+            let target = resize
+                .as_ref()
+                .map(|request| (request.width, request.height));
+            if let Some(target) = target {
+                assert_ne!(desktop, target, "the resize must change the size");
+            }
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let cancel = CancellationToken::new();
+            let frames = Arc::new(AtomicUsize::new(0));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let handshake_done = Arc::new(AtomicBool::new(false));
+            let display_ready = Arc::new(AtomicBool::new(false));
+            let resized = Arc::new(AtomicBool::new(false));
+            let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+
+            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
+            {
+                let commands_tx = commands_tx.clone();
+                tokio::spawn(async move {
+                    while let Some(events) = input_rx.recv().await {
+                        if commands_tx
+                            .send(SessionCommand::Input(events))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+
+            let driver = {
+                let (frames, cancel, handshake_done, display_ready, resized) = (
+                    frames.clone(),
+                    cancel.clone(),
+                    handshake_done.clone(),
+                    display_ready.clone(),
+                    resized.clone(),
+                );
+                let commands_tx = commands_tx.clone();
+                tokio::spawn(async move {
+                    let result = async {
+                        await_desktop(&frames, DESKTOP_DEADLINE).await?;
+                        let start = tokio::time::Instant::now();
+                        while !handshake_done.load(Ordering::SeqCst)
+                            || (resize.is_some() && !display_ready.load(Ordering::SeqCst))
+                        {
+                            if start.elapsed() > Duration::from_secs(30) {
+                                return Err(
+                                    "the clipboard or Display Control never came up".to_string()
+                                );
+                            }
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
+                        let enter = {
+                            let key = justrdp::input::scancode_from_windows_vk(0x0D).unwrap();
+                            vec![key.press(), key.release()]
+                        };
+                        let type_line = |line: &str| {
+                            let (input_tx, enter, line) =
+                                (input_tx.clone(), enter.clone(), line.to_string());
+                            async move {
+                                type_ascii(&input_tx, &console_line(&line)).await?;
+                                input_tx
+                                    .send(enter)
+                                    .await
+                                    .map_err(|_| "the session closed".to_string())
+                            }
+                        };
+                        async fn next_dpi(
+                            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+                        ) -> Result<String, String> {
+                            loop {
+                                let text =
+                                    tokio::time::timeout(Duration::from_secs(60), texts.recv())
+                                        .await
+                                        .map_err(|_| {
+                                            "no DPI reached the host within 60 s".to_string()
+                                        })?
+                                        .ok_or_else(|| "the session closed".to_string())?
+                                        .ok_or_else(|| {
+                                            "the server failed the request".to_string()
+                                        })?;
+                                if let Some(dpi) = text.strip_prefix("dpi=") {
+                                    return Ok(dpi.trim().to_string());
+                                }
+                            }
+                        }
+
+                        start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
+                        await_desktop(&frames, MENU_DEADLINE).await?;
+                        type_line(DPI_PROBE).await?;
+                        await_desktop(&frames, MENU_DEADLINE).await?;
+                        type_line("d").await?;
+                        let mut readings = vec![next_dpi(&mut texts).await?];
+
+                        if let Some(request) = resize {
+                            commands_tx
+                                .send(SessionCommand::Resize(request))
+                                .await
+                                .map_err(|_| "the session closed".to_string())?;
+                            let start = tokio::time::Instant::now();
+                            while !resized.load(Ordering::SeqCst) {
+                                if start.elapsed() > Duration::from_secs(30) {
+                                    return Err(
+                                        "no full frame at the new size within 30 s".to_string()
+                                    );
+                                }
+                                tokio::time::sleep(Duration::from_millis(100)).await;
+                            }
+                            await_desktop(&frames, DESKTOP_DEADLINE).await?;
+                            type_line("d").await?;
+                            readings.push(next_dpi(&mut texts).await?);
+                        }
+                        await_desktop(&frames, MENU_DEADLINE).await?;
+                        Ok(readings)
+                    }
+                    .await;
+                    cancel.cancel();
+                    result
+                })
+            };
+
+            let frames_in_sink = frames.clone();
+            let resized_in_sink = resized.clone();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(240),
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
+                        if target.is_some_and(|(width, height)| {
+                            (frame.x, frame.y, frame.width, frame.height) == (0, 0, width, height)
+                        }) {
+                            resized_in_sink.store(true, Ordering::SeqCst);
+                        }
+                    },
+                    |_| {},
+                    |event| match event {
+                        SessionEvent::DisplayControlReady => {
+                            display_ready.store(true, Ordering::SeqCst);
+                        }
+                        SessionEvent::ChannelData { channel: on, data } => {
+                            assert_eq!(on, channel, "only cliprdr is a host channel");
+                            let mut clipboard = clipboard.lock().unwrap();
+                            let outputs = clipboard
+                                .process(&data)
+                                .expect("the VM's clipboard message decodes");
+                            let send = |data: Vec<u8>| {
+                                commands_tx
+                                    .try_send(SessionCommand::ChannelData { channel, data })
+                                    .expect("the command queue has room")
+                            };
+                            for output in outputs {
+                                match output {
+                                    ClipboardOutput::Send(data) => send(data),
+                                    ClipboardOutput::FormatListResponse { .. } => {
+                                        handshake_done.store(true, Ordering::SeqCst);
+                                    }
+                                    ClipboardOutput::RemoteFormatList(formats) => {
+                                        if formats.iter().any(|f| f.id == CF_UNICODETEXT)
+                                            && let Ok(request) = clipboard.request(CF_UNICODETEXT)
+                                        {
+                                            send(request);
+                                        }
+                                    }
+                                    ClipboardOutput::FormatData { data, .. } => {
+                                        let _ =
+                                            texts_tx.send(data.map(|d| decode_unicode_text(&d)));
+                                    }
+                                    other => panic!("nothing else was asked for: {other:?}"),
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    &mut commands,
+                    &cancel,
+                ),
+            )
+            .await;
+            let driven = driver.await.expect("the driver task");
+            ended
+                .expect("the session ended within 240 s")
+                .expect("the session ran without a protocol failure");
+            driven.expect("the desktop was driven")
+        }
+
         /// Run `body` against the test VM under the suite lock, then **always** return the
         /// Windows session to a known-clean state — including when the body panicked, which is
         /// the case that matters: a failing test that leaves a window open is exactly how one
@@ -19488,29 +19717,13 @@ mod tests {
     }
 
     /// Real-VM acceptance for #356: a resize at 150 percent is honoured. PowerShell reads the
-    /// primary monitor's effective DPI, per-monitor aware, and copies it; the host reads it over
-    /// the clipboard before and after a Monitor Layout carrying `DesktopScaleFactor` 150.
+    /// primary monitor's effective DPI before and after a Monitor Layout carrying
+    /// `DesktopScaleFactor` 150 ([`vm::dpi_readings`]).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr;
         use justrdp::{DeviceScaleFactor, ResizeRequest};
-        use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-
-        /// Defines `d`, which copies `dpi=<x>` for the monitor at the origin.
-        const DEFINE: &str = "Add-Type -Namespace W -Name U -MemberDefinition '\
-            [DllImport(\"user32.dll\")] public static extern \
-            IntPtr SetThreadDpiAwarenessContext(IntPtr c);\
-            [DllImport(\"user32.dll\")] public static extern \
-            IntPtr MonitorFromPoint(long p, uint f);\
-            [DllImport(\"shcore.dll\")] public static extern \
-            int GetDpiForMonitor(IntPtr m, int t, out uint x, out uint y);';\
-            function d{[W.U]::SetThreadDpiAwarenessContext([IntPtr]-4)|out-null;\
-            $x=0;$y=0;[W.U]::GetDpiForMonitor([W.U]::MonitorFromPoint(0,1),0,[ref]$x,[ref]$y)|out-null;\
-            Set-Clipboard \"dpi=$x\"}";
-        const TARGET: (u16, u16) = (1280, 1024);
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
@@ -19518,207 +19731,51 @@ mod tests {
                 cliprdr::channel_def(),
                 gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
             ];
-            let session_capabilities = config.capabilities.clone();
+            let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
-            let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            assert_ne!(desktop, TARGET, "the resize must change the size");
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
+            let request =
+                ResizeRequest::new(1280, 1024).with_scale(150, DeviceScaleFactor::Percent100);
+            let dpi = vm::dpi_readings(outcome, capabilities, Some(request)).await;
+            eprintln!("#356: effective DPI {dpi:?} before and after the 150% resize");
+            assert_eq!(dpi, ["96", "144"], "150 percent is 144 DPI");
+        })
+        .await
+    }
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(AtomicUsize::new(0));
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
-            let handshake_done = Arc::new(AtomicBool::new(false));
-            let display_ready = Arc::new(AtomicBool::new(false));
-            let resized = Arc::new(AtomicBool::new(false));
-            let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+    /// Real-VM acceptance for #738: a connect whose Client Core Data carries a 150 percent
+    /// desktop scale starts the session at 150 percent. The connect joins no `drdynvc`, so no
+    /// Display Control resize can be sent; the effective DPI is read by [`vm::dpi_readings`].
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_connect_at_150_percent_starts_the_server_at_150_percent_on_the_real_vm() {
+        use justrdp::cliprdr;
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-
-            let driver = {
-                let (frames, cancel, handshake_done, display_ready, resized) = (
-                    frames.clone(),
-                    cancel.clone(),
-                    handshake_done.clone(),
-                    display_ready.clone(),
-                    resized.clone(),
-                );
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    let result = async {
-                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
-                        let start = tokio::time::Instant::now();
-                        while !handshake_done.load(Ordering::SeqCst)
-                            || !display_ready.load(Ordering::SeqCst)
-                        {
-                            if start.elapsed() > Duration::from_secs(30) {
-                                return Err(
-                                    "the clipboard or Display Control never came up".to_string()
-                                );
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        let enter = {
-                            let key = justrdp::input::scancode_from_windows_vk(0x0D).unwrap();
-                            vec![key.press(), key.release()]
-                        };
-                        let type_line = |line: &str| {
-                            let (input_tx, enter, line) =
-                                (input_tx.clone(), enter.clone(), line.to_string());
-                            async move {
-                                vm::type_ascii(&input_tx, &vm::console_line(&line)).await?;
-                                input_tx
-                                    .send(enter)
-                                    .await
-                                    .map_err(|_| "the session closed".to_string())
-                            }
-                        };
-                        async fn next_dpi(
-                            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
-                        ) -> Result<String, String> {
-                            loop {
-                                let text =
-                                    tokio::time::timeout(Duration::from_secs(60), texts.recv())
-                                        .await
-                                        .map_err(|_| {
-                                            "no DPI reached the host within 60 s".to_string()
-                                        })?
-                                        .ok_or_else(|| "the session closed".to_string())?
-                                        .ok_or_else(|| {
-                                            "the server failed the request".to_string()
-                                        })?;
-                                if let Some(dpi) = text.strip_prefix("dpi=") {
-                                    return Ok(dpi.trim().to_string());
-                                }
-                            }
-                        }
-
-                        vm::start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
-                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        type_line(DEFINE).await?;
-                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        type_line("d").await?;
-                        let before = next_dpi(&mut texts).await?;
-
-                        let request = ResizeRequest::new(TARGET.0, TARGET.1)
-                            .with_scale(150, DeviceScaleFactor::Percent100);
-                        commands_tx
-                            .send(SessionCommand::Resize(request))
-                            .await
-                            .map_err(|_| "the session closed".to_string())?;
-                        let start = tokio::time::Instant::now();
-                        while !resized.load(Ordering::SeqCst) {
-                            if start.elapsed() > Duration::from_secs(30) {
-                                return Err("no full frame at the new size within 30 s".to_string());
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
-                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
-                        type_line("d").await?;
-                        let after = next_dpi(&mut texts).await?;
-                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        Ok((before, after))
-                    }
-                    .await;
-                    cancel.cancel();
-                    result
-                })
-            };
-
-            let frames_in_sink = frames.clone();
-            let resized_in_sink = resized.clone();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(240),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.fetch_add(1, Ordering::SeqCst);
-                        if (frame.x, frame.y, frame.width, frame.height)
-                            == (0, 0, TARGET.0, TARGET.1)
-                        {
-                            resized_in_sink.store(true, Ordering::SeqCst);
-                        }
-                    },
-                    |_| {},
-                    |event| match event {
-                        SessionEvent::DisplayControlReady => {
-                            display_ready.store(true, Ordering::SeqCst);
-                        }
-                        SessionEvent::ChannelData { channel: on, data } => {
-                            assert_eq!(on, channel, "only cliprdr is a host channel");
-                            let mut clipboard = clipboard.lock().unwrap();
-                            let outputs = clipboard
-                                .process(&data)
-                                .expect("the VM's clipboard message decodes");
-                            let send = |data: Vec<u8>| {
-                                commands_tx
-                                    .try_send(SessionCommand::ChannelData { channel, data })
-                                    .expect("the command queue has room")
-                            };
-                            for output in outputs {
-                                match output {
-                                    ClipboardOutput::Send(data) => send(data),
-                                    ClipboardOutput::FormatListResponse { .. } => {
-                                        handshake_done.store(true, Ordering::SeqCst);
-                                    }
-                                    ClipboardOutput::RemoteFormatList(formats) => {
-                                        if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                            && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                        {
-                                            send(request);
-                                        }
-                                    }
-                                    ClipboardOutput::FormatData { data, .. } => {
-                                        let _ =
-                                            texts_tx.send(data.map(|d| decode_unicode_text(&d)));
-                                    }
-                                    other => panic!("nothing else was asked for: {other:?}"),
-                                }
-                            }
-                        }
-                        _ => {}
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
-            let driven = driver.await.expect("the driver task");
-            ended
-                .expect("the session ended within 240 s")
-                .expect("the session ran without a protocol failure");
-            let (before, after) = driven.expect("the desktop was driven");
-            eprintln!("#356: effective DPI {before} before, {after} after the 150% resize");
-            assert_eq!(
-                (before.as_str(), after.as_str()),
-                ("96", "144"),
-                "150 percent is 144 DPI"
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![cliprdr::channel_def()];
+            config.core.dpi = Some(gcc::DesktopDpi {
+                orientation: Some(gcc::DesktopOrientation {
+                    degrees: 0,
+                    scale: Some(gcc::DesktopScale {
+                        desktop_scale_factor: 150,
+                        device_scale_factor: 100,
+                    }),
+                }),
+                ..gcc::DesktopDpi::default()
+            });
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            assert!(
+                outcome
+                    .mcs
+                    .static_channels
+                    .iter()
+                    .all(|c| c.name != "drdynvc"),
+                "no Display Control channel can exist"
             );
+            let dpi = vm::dpi_readings(outcome, capabilities, None).await;
+            eprintln!("#738: effective DPI {dpi:?} after a connect at 150%");
+            assert_eq!(dpi, ["144"], "150 percent is 144 DPI");
         })
         .await
     }

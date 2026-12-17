@@ -45,6 +45,27 @@ places the sequence in a state machine.
   hand-rolled in `justrdp-pdu` with no external ASN.1 dependency.
 - The `sm-user` / `sm-test` stage strings mark the Attach-User and channel-join
   round-trips within the state machine.
+- **The connect-time scale is the Client Core Data's DPI tail** (#738). `ClientCoreData::dpi`, a
+  `DesktopDpi` or `None`, holds `desktopPhysicalWidth`, `desktopPhysicalHeight`,
+  `desktopOrientation`, `desktopScaleFactor` and `deviceScaleFactor` (`[MS-RDPBCGR]`
+  2.2.1.3.2) after `serverSelectedProtocol`. Each requires the ones before it, so `DesktopDpi`
+  nests them (`DesktopOrientation`, `DesktopScale`) and holds exactly the three stops 2.2.1.3.2
+  allows: after the height, after the orientation, after the device scale. `None` writes the
+  212-byte body of the 4.1.3 example, which
+  `a_core_without_the_dpi_tail_encodes_the_4_1_3_core_block_byte_for_byte` pins.
+  `desktopOrientation` is 16 bits here and 32 in the Display Control monitor layout. Every value
+  is a raw integer that reaches the wire, and the decoder, verbatim, as Display Control's
+  `Monitor` holds its fields: the receiver ignores a value outside what it reads rather than
+  failing the connect, and a relay host forwards what the client sent. Which values the server
+  reads is the connect configuration's to check ([capability exchange](capability-exchange-activation.md)).
+  Physical size is in millimetres: the server ignores both dimensions when either is outside
+  10–10000, so 0 says "unknown". The other scale path is a resize after connect, through Display
+  Control, which does not carry this one over ([virtual channels](virtual-channels.md)). FreeRDP
+  3.33.1 writes all five fields on every connect (`gcc_write_client_core_data`; defaults
+  1000x1000 mm, landscape, 100/100 in `freerdp_settings_new`) and reads them one at a time,
+  stopping without an error wherever the block ends (`gcc_read_client_core_data`). `ironrdp-pdu`
+  0.11 reads the chains 2.2.1.3.2 allows, keeps each value as sent, and refuses a width without a
+  height or a desktop scale without a device scale, as `ClientCoreData::decode` does.
 - **A Disconnect Provider Ultimatum ends the connect in every stage whose frames carry MCS**
   (#607): the Connect-Response wait, Attach User, channel join, licensing, capability exchange
   and finalization. `on_frame` tests `DisconnectProviderUltimatum::matches` on the MCS payload
@@ -123,7 +144,8 @@ places the sequence in a state machine.
 
 ## Code
 
-- `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `ClientEarlyCapabilityFlags`
+- `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `DesktopDpi`, `DesktopOrientation`, `DesktopScale` (#738),
+  `ClientEarlyCapabilityFlags`
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
   `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
   `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
@@ -157,6 +179,17 @@ the requests went out: user channel, I/O channel (`1003`), then each static chan
 `rdp_mcs` (`step="connect-response"`, `step="attach-user"`) and one `rdp_channel_join` per
 confirm, and asserted in order by `connect_reaches_session_active_against_real_vm`. The machine
 accepts confirms in any order; this server never exercised that. One WS2019 box.
+
+**A connect at 150 percent starts the session at 150 percent** (#738, 2026-12-17). WS2019 at
+192.168.136.136, a fresh logon, `core.dpi` with `desktopScaleFactor` 150 and `deviceScaleFactor`
+100, physical size 0, and no `drdynvc` joined, so no Display Control resize could be sent:
+PowerShell, per-monitor DPI aware, read `GetDpiForMonitor` at the origin as 144 in five runs
+(`a_connect_at_150_percent_starts_the_server_at_150_percent_on_the_real_vm`); the same run with
+`dpi` set to `None` read 96. Three other runs, the first after the session was signed out at the
+console, failed before the reading because the server answered the clipboard data request with a
+failure; the screen dump of a passing run shows the 150 percent desktop. A session the connect
+reattaches to is not a fresh logon, and whether it takes the Core Data scale is not measured. One
+WS2019 box.
 
 **What the R3 acceptance checks still catch on `ironrdp-pdu` 0.11** (#587). `justrdp/src/connect.rs`
 decodes three of the machine's frames with `ironrdp_pdu::decode` (ADR-0011's R3 role). Reading the
@@ -217,11 +250,13 @@ recorded.
 
 ## Known holes / open
 
-- Multi-monitor and DPI (epic #27) add GCC monitor data that is not built.
+- Multi-monitor (epic #27) adds GCC monitor data (`TS_UD_CS_MONITOR`, `TS_UD_CS_MONITOR_EX`) that
+  is not built; the single desktop's DPI tail is (#738).
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
   decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
   while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has
-  been seen, and `mstsc.exe` has not been captured here.
+  been seen, and `mstsc.exe` has not been captured here. The DPI tail after it is read at every
+  stop 2.2.1.3.2 allows (#738).
 - Which connect stages a real server sends the Disconnect Provider Ultimatum in is not measured.
   It was seen once: xrdp 0.9.24 sent `0300000902f0802180` (reason 3) in `capability-exchange`
   after the channel join, under Standard RDP Security (#603, 2026-11-09). The other five stages

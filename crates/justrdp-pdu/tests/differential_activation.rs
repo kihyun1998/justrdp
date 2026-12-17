@@ -34,6 +34,7 @@ fn sample_core() -> gcc::ClientCoreData {
         dig_product_id: String::new(),
         connection_type: gcc::CONNECTION_TYPE_LAN,
         server_selected_protocol: justrdp_pdu::nego::SecurityProtocol::from_bits(0),
+        dpi: None,
     }
 }
 

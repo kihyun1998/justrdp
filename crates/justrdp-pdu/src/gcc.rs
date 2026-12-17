@@ -208,8 +208,7 @@ const CHANNEL_NAME_FIELD: &str = "CHANNEL_DEF.name";
 
 /// Client Core Data (TS_UD_CS_CORE, 0xC001). All policy-bearing fields are caller-supplied; the
 /// encoder always emits the optional chain through `serverSelectedProtocol` (the fields modern
-/// servers expect), and never beyond. The DPI tail (physical size / orientation / scale) is the
-/// multi-monitor epic's scope.
+/// servers expect), and the DPI tail after it when [`ClientCoreData::dpi`] is set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientCoreData {
     /// `rdpVersion` (e.g. [`RDP_VERSION_10_12`]).
@@ -259,6 +258,88 @@ pub struct ClientCoreData {
     /// The connect state machine fills this with the negotiated value; it is protocol fact, not
     /// caller policy.
     pub server_selected_protocol: SecurityProtocol,
+    /// The DPI tail after `serverSelectedProtocol` (`[MS-RDPBCGR]` 2.2.1.3.2): the desktop's
+    /// physical size, orientation and scale factors the session starts at. `None` ends the body
+    /// at `serverSelectedProtocol`, and the server starts the session at 100 percent.
+    ///
+    /// A later `justrdp::ResizeRequest::new` is at 100 percent, so a host connected at another
+    /// scale keeps it across a resize only by building the request `with_scale`.
+    pub dpi: Option<DesktopDpi>,
+}
+
+/// The Client Core Data fields after `serverSelectedProtocol` (`[MS-RDPBCGR]` 2.2.1.3.2), from
+/// `desktopPhysicalWidth` on. Each field requires the ones before it, and the nesting holds the
+/// three places the chain may end: after `desktopPhysicalHeight`, after `desktopOrientation`, or
+/// after `deviceScaleFactor`. Every value reaches the wire verbatim; which ones the server reads
+/// is the caller's policy, held by `justrdp`'s connect layer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DesktopDpi {
+    /// `desktopPhysicalWidth`, in millimetres. The server ignores both physical dimensions when
+    /// either is outside 10–10000, so 0 says "unknown".
+    pub physical_width: u32,
+    /// `desktopPhysicalHeight`, in millimetres.
+    pub physical_height: u32,
+    /// `desktopOrientation` and the fields after it; `None` ends the chain here.
+    pub orientation: Option<DesktopOrientation>,
+}
+
+/// `desktopOrientation` and the scale factors after it (`[MS-RDPBCGR]` 2.2.1.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopOrientation {
+    /// `desktopOrientation`, in degrees: a 16-bit field here (the Display Control monitor
+    /// layout's is 32-bit). The server reads 0, 90, 180 and 270.
+    pub degrees: u16,
+    /// `desktopScaleFactor` and `deviceScaleFactor`; `None` ends the chain here.
+    pub scale: Option<DesktopScale>,
+}
+
+/// `desktopScaleFactor` and `deviceScaleFactor` (`[MS-RDPBCGR]` 2.2.1.3.2), in percent. The
+/// server reads both only when the desktop factor is within 100–500 and the device factor is 100,
+/// 140 or 180.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DesktopScale {
+    /// `desktopScaleFactor`.
+    pub desktop_scale_factor: u32,
+    /// `deviceScaleFactor`.
+    pub device_scale_factor: u32,
+}
+
+impl DesktopDpi {
+    fn write_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.physical_width.to_le_bytes());
+        out.extend_from_slice(&self.physical_height.to_le_bytes());
+        if let Some(orientation) = &self.orientation {
+            out.extend_from_slice(&orientation.degrees.to_le_bytes());
+            if let Some(scale) = &orientation.scale {
+                out.extend_from_slice(&scale.desktop_scale_factor.to_le_bytes());
+                out.extend_from_slice(&scale.device_scale_factor.to_le_bytes());
+            }
+        }
+    }
+
+    fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        let physical_width = cur.read_u32_le()?;
+        let physical_height = cur.read_u32_le()?;
+        let orientation = if cur.remaining() == 0 {
+            None
+        } else {
+            let degrees = cur.read_u16_le()?;
+            let scale = if cur.remaining() == 0 {
+                None
+            } else {
+                Some(DesktopScale {
+                    desktop_scale_factor: cur.read_u32_le()?,
+                    device_scale_factor: cur.read_u32_le()?,
+                })
+            };
+            Some(DesktopOrientation { degrees, scale })
+        };
+        Ok(Self {
+            physical_width,
+            physical_height,
+            orientation,
+        })
+    }
 }
 
 /// The most UTF-16 code units the Client Core Data `imeFileName` and `clientDigProductId`
@@ -315,6 +396,7 @@ impl Default for ClientCoreData {
             dig_product_id: String::new(),
             connection_type: CONNECTION_TYPE_LAN,
             server_selected_protocol: SecurityProtocol::from_bits(0),
+            dpi: None,
         }
     }
 }
@@ -370,13 +452,19 @@ impl ClientCoreData {
         out.push(self.connection_type);
         out.push(0); // pad1octet
         out.extend_from_slice(&self.server_selected_protocol.bits().to_le_bytes());
+        if let Some(dpi) = &self.dpi {
+            dpi.write_into(out);
+        }
         Ok(())
     }
 
-    /// Decode a block body through `serverSelectedProtocol`, the shape
-    /// [`ClientCoreData::encode_into`] produces. A body that stops at an earlier optional field
-    /// (2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional) is an error, and the
-    /// fields after `serverSelectedProtocol` are not read. The 4.1.3 example's body ends there.
+    /// Decode a block body through `serverSelectedProtocol`, and the DPI tail as far as the body
+    /// carries it: after `desktopPhysicalHeight`, `desktopOrientation` or `deviceScaleFactor`,
+    /// the three places 2.2.1.3.2 lets it end. A body that stops at an earlier optional field
+    /// (2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional), or inside a field or
+    /// a pair 2.2.1.3.2 makes go together, is an error. Every tail value is kept as sent. Bytes
+    /// after `deviceScaleFactor` are not read. The 4.1.3 example's body ends at
+    /// `serverSelectedProtocol`.
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(body, "client core data");
         let version = cur.read_u32_le()?;
@@ -401,6 +489,11 @@ impl ClientCoreData {
         let connection_type = cur.read_u8()?;
         cur.read_u8()?; // pad1octet
         let server_selected_protocol = SecurityProtocol::from_bits(cur.read_u32_le()?);
+        let dpi = if cur.remaining() == 0 {
+            None
+        } else {
+            Some(DesktopDpi::decode(&mut cur)?)
+        };
 
         Ok(Self {
             version,
@@ -422,6 +515,7 @@ impl ClientCoreData {
             dig_product_id,
             connection_type,
             server_selected_protocol,
+            dpi,
         })
     }
 }
@@ -1127,7 +1221,12 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
             any::<u16>(),
             any::<u16>(),
         ),
-        ("[A-Za-z0-9 .-]{0,31}", any::<u8>(), any::<u32>()),
+        (
+            "[A-Za-z0-9 .-]{0,31}",
+            any::<u8>(),
+            any::<u32>(),
+            proptest::option::of(arb_desktop_dpi()),
+        ),
     )
         .prop_map(
             |(
@@ -1151,7 +1250,7 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
                     supported_color_depths,
                     early,
                 ),
-                (dig_product_id, connection_type, selected),
+                (dig_product_id, connection_type, selected, dpi),
             )| ClientCoreData {
                 version,
                 desktop_width,
@@ -1172,6 +1271,7 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
                 dig_product_id,
                 connection_type,
                 server_selected_protocol: SecurityProtocol::from_bits(selected),
+                dpi,
             },
         );
     let security =
@@ -1193,6 +1293,27 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
         security,
         network,
     })
+}
+
+#[cfg(test)]
+fn arb_desktop_dpi() -> impl proptest::strategy::Strategy<Value = DesktopDpi> {
+    use proptest::prelude::*;
+    let scale = proptest::option::of((any::<u32>(), any::<u32>()).prop_map(
+        |(desktop_scale_factor, device_scale_factor)| DesktopScale {
+            desktop_scale_factor,
+            device_scale_factor,
+        },
+    ));
+    let orientation = proptest::option::of(
+        (any::<u16>(), scale).prop_map(|(degrees, scale)| DesktopOrientation { degrees, scale }),
+    );
+    (any::<u32>(), any::<u32>(), orientation).prop_map(
+        |(physical_width, physical_height, orientation)| DesktopDpi {
+            physical_width,
+            physical_height,
+            orientation,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1309,7 +1430,140 @@ mod tests {
             dig_product_id: String::new(),
             connection_type: CONNECTION_TYPE_LAN,
             server_selected_protocol: SecurityProtocol::HYBRID,
+            dpi: None,
         }
+    }
+
+    fn dpi() -> DesktopDpi {
+        DesktopDpi {
+            physical_width: 527,
+            physical_height: 296,
+            orientation: Some(DesktopOrientation {
+                degrees: 270,
+                scale: Some(DesktopScale {
+                    desktop_scale_factor: 150,
+                    device_scale_factor: 140,
+                }),
+            }),
+        }
+    }
+
+    #[test]
+    fn the_dpi_tail_follows_server_selected_protocol_and_round_trips() {
+        let mut without = Vec::new();
+        core_data().encode_into(&mut without).unwrap();
+        let core = ClientCoreData {
+            dpi: Some(dpi()),
+            ..core_data()
+        };
+        let mut body = Vec::new();
+        core.encode_into(&mut body).unwrap();
+        assert_eq!(body.len(), 212 + 18);
+        assert_eq!(
+            body[..212],
+            without[..],
+            "the chain before the tail is unchanged"
+        );
+        // 2.2.1.3.2: desktopPhysicalWidth and desktopPhysicalHeight (u32 each),
+        // desktopOrientation (u16), desktopScaleFactor and deviceScaleFactor (u32 each).
+        assert_eq!(
+            body[212..],
+            [
+                0x0F, 0x02, 0x00, 0x00, 0x28, 0x01, 0x00, 0x00, 0x0E, 0x01, 0x96, 0x00, 0x00, 0x00,
+                0x8C, 0x00, 0x00, 0x00,
+            ]
+        );
+        assert_eq!(ClientCoreData::decode(&body), Ok(core));
+    }
+
+    #[test]
+    fn the_dpi_tail_ends_where_2_2_1_3_2_lets_it_and_nowhere_else() {
+        let full = ClientCoreData {
+            dpi: Some(dpi()),
+            ..core_data()
+        };
+        let mut body = Vec::new();
+        full.encode_into(&mut body).unwrap();
+        let after_height = ClientCoreData {
+            dpi: Some(DesktopDpi {
+                orientation: None,
+                ..dpi()
+            }),
+            ..core_data()
+        };
+        let after_orientation = ClientCoreData {
+            dpi: Some(DesktopDpi {
+                orientation: Some(DesktopOrientation {
+                    degrees: 270,
+                    scale: None,
+                }),
+                ..dpi()
+            }),
+            ..core_data()
+        };
+        for (tail, core) in [
+            (0, core_data()),
+            (8, after_height),
+            (10, after_orientation),
+            (18, full.clone()),
+        ] {
+            assert_eq!(
+                ClientCoreData::decode(&body[..212 + tail]),
+                Ok(core.clone()),
+                "{tail}"
+            );
+            let mut encoded = Vec::new();
+            core.encode_into(&mut encoded).unwrap();
+            assert_eq!(
+                encoded,
+                body[..212 + tail],
+                "{tail} bytes of the tail are written"
+            );
+        }
+        for tail in (1..18).filter(|t| ![8, 10].contains(t)) {
+            assert!(
+                matches!(
+                    ClientCoreData::decode(&body[..212 + tail]),
+                    Err(DecodeError::NotEnoughBytes { .. })
+                ),
+                "{tail} bytes of the tail"
+            );
+        }
+        body.push(0xEE);
+        assert_eq!(
+            ClientCoreData::decode(&body),
+            Ok(full),
+            "a byte after deviceScaleFactor is not read"
+        );
+    }
+
+    #[test]
+    fn a_dpi_tail_value_the_server_ignores_is_kept_as_sent() {
+        let mut body = Vec::new();
+        ClientCoreData {
+            dpi: Some(dpi()),
+            ..core_data()
+        }
+        .encode_into(&mut body)
+        .unwrap();
+        body[212..230].copy_from_slice(&[
+            0x00, 0x00, 0x00, 0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0x2D, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x7D, 0x00, 0x00, 0x00,
+        ]);
+        assert_eq!(
+            ClientCoreData::decode(&body).unwrap().dpi,
+            Some(DesktopDpi {
+                physical_width: 0,
+                physical_height: u32::MAX,
+                orientation: Some(DesktopOrientation {
+                    degrees: 45,
+                    scale: Some(DesktopScale {
+                        desktop_scale_factor: 0,
+                        device_scale_factor: 125,
+                    }),
+                }),
+            })
+        );
     }
 
     fn client_blocks() -> ClientGccBlocks {
