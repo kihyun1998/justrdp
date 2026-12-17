@@ -1494,6 +1494,7 @@ mod tests {
             dig_product_id: String::new(),
             connection_type: 0,
             server_selected_protocol: crate::nego::SecurityProtocol::from_bits(0),
+            dpi: None,
         }
     }
 

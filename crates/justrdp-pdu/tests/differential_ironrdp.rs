@@ -137,6 +137,7 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
             dig_product_id: String::new(),
             connection_type: gcc::CONNECTION_TYPE_LAN,
             server_selected_protocol: SecurityProtocol::HYBRID_EX,
+            dpi: None,
         },
         security: gcc::ClientSecurityData::default(),
         network: gcc::ClientNetworkData {
@@ -188,6 +189,41 @@ fn our_connect_initial_decodes_identically_in_ironrdp() {
     assert_eq!(parsed.calling_domain_selector, vec![0x01]);
     assert!(parsed.upward_flag);
     assert_eq!(parsed.target_parameters.max_mcs_pdu_size, 65535);
+}
+
+#[test]
+fn our_connect_initial_with_the_dpi_tail_decodes_identically_in_ironrdp() {
+    let mut blocks = our_gcc_blocks();
+    blocks.core.dpi = Some(gcc::DesktopDpi {
+        physical_width: 0x0102_0304,
+        physical_height: 0x0506_0708,
+        orientation: Some(gcc::DesktopOrientation {
+            degrees: 0x0E0F,
+            scale: Some(gcc::DesktopScale {
+                desktop_scale_factor: 0x0A0B_0C0D,
+                device_scale_factor: 0x1112_1314,
+            }),
+        }),
+    });
+    let body = mcs::encode_connect_initial(&blocks).unwrap();
+
+    let parsed: iron_mcs::ConnectInitial =
+        ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
+    let optional = &parsed
+        .conference_create_request
+        .gcc_blocks()
+        .core
+        .optional_data;
+    assert_eq!(optional.desktop_physical_width, Some(0x0102_0304));
+    assert_eq!(optional.desktop_physical_height, Some(0x0506_0708));
+    assert_eq!(optional.desktop_orientation, Some(0x0E0F));
+    assert_eq!(optional.desktop_scale_factor, Some(0x0A0B_0C0D));
+    assert_eq!(optional.device_scale_factor, Some(0x1112_1314));
+    assert_eq!(
+        optional.server_selected_protocol.unwrap().bits(),
+        SecurityProtocol::HYBRID_EX.bits(),
+        "the chain before the tail is unchanged"
+    );
 }
 
 /// Build a realistic server Connect-Response with ironrdp's encoder.

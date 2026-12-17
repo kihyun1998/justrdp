@@ -123,6 +123,15 @@ Deactivation–Reactivation, which is how a resize actually happens.
   NUL (`gcc::ChannelDef::name_holds_nul`, `ConnectConfigError::Nul { field: "channels" }`):
   `ClientNetworkData::encode_into` refuses it, so the Connect-Initial's `expect` holds because
   `check` refuses it first.
+- **A DPI tail value the server would ignore is refused at configuration** (#738). `check`
+  (`check_dpi`) returns `ConnectConfigError::Dpi { field, value }` for a `core.dpi` whose
+  orientation is not 0, 90, 180 or 270, whose desktop scale is outside 100–500 percent, or whose
+  device scale is not 100, 140 or 180: 2.2.1.3.2 has the server ignore such a value, and an
+  invalid scale factor makes it ignore both. The PDU holds the tail as raw integers
+  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)), so this is where the Display Control
+  enums (`Orientation::from_degrees`, `DeviceScaleFactor::from_percent`) and
+  `displaycontrol::reads_desktop_scale_factor`, which `request_resize` uses too, apply. Physical
+  size is not checked: 0 is how a host says it does not know it.
 - **A Client Info string, a Client Core Data string, the channel list, a Bitmap Codecs list or a
   Confirm Active longer than the wire carries is refused the same way** (#671, #674; the
   maintainer's calls on 2026-12-02: refuse at
@@ -240,7 +249,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
   `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671),
   `check_confirm_active` (#673), `check_persistent_bitmaps`, `check_bitmap_cache_rev2_entries`
-  (#706)
+  (#706), `check_dpi`, `ConnectConfigError::Dpi` (#738)
 - `justrdp-security/src/standard.rs` — `SLOW_PATH_HEADER_LEN` (#671)
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure::Config`
 - `justrdp-pdu/src/share.rs` — `ShareControlHeader`, `ShareDataHeader`,

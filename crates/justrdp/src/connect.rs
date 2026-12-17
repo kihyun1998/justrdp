@@ -1852,6 +1852,7 @@ pub(crate) mod tests {
                 connection_type: CONNECTION_TYPE_LAN,
                 // Placeholder; the machine overwrites it with the negotiated protocol.
                 server_selected_protocol: SecurityProtocol::from_bits(0),
+                dpi: None,
             },
             security: justrdp_pdu::gcc::ClientSecurityData::default(),
             channels: vec![
@@ -1915,6 +1916,7 @@ pub(crate) mod tests {
             dig_product_id: String::new(),
             connection_type: CONNECTION_TYPE_LAN,
             server_selected_protocol: SecurityProtocol::from_bits(0),
+            dpi: None,
         }
     }
 
@@ -2847,6 +2849,60 @@ pub(crate) mod tests {
                     .unwrap()
                     .bits(),
                 SecurityProtocol::HYBRID.bits()
+            );
+        }
+    }
+
+    #[test]
+    fn the_dpi_tail_reaches_the_connect_initial_only_when_set() {
+        use justrdp_pdu::gcc::{DesktopDpi, DesktopOrientation, DesktopScale};
+        let dpi = DesktopDpi {
+            physical_width: 600,
+            physical_height: 340,
+            orientation: Some(DesktopOrientation {
+                degrees: 90,
+                scale: Some(DesktopScale {
+                    desktop_scale_factor: 150,
+                    device_scale_factor: 180,
+                }),
+            }),
+        };
+        let size_only = DesktopDpi {
+            orientation: None,
+            ..dpi
+        };
+        for (set, expected) in [
+            (None, (None, None, None, None, None)),
+            (Some(size_only), (Some(600), Some(340), None, None, None)),
+            (
+                Some(dpi),
+                (Some(600), Some(340), Some(90), Some(150), Some(180)),
+            ),
+        ] {
+            let mut cfg = config();
+            cfg.core.dpi = set;
+            let mut sm = awaiting_nla_with(cfg, SecurityProtocol::HYBRID);
+            let actions = sm.process(Event::NlaComplete);
+            let Action::WriteBytes(frame) = &actions[0] else {
+                panic!("expected the Connect-Initial write");
+            };
+            let body = decode_mcs_frame(frame).unwrap();
+            let parsed: iron_mcs::ConnectInitial = ironrdp_pdu::decode(body).unwrap();
+            let optional = &parsed
+                .conference_create_request
+                .gcc_blocks()
+                .core
+                .optional_data;
+            assert_eq!(
+                (
+                    optional.desktop_physical_width,
+                    optional.desktop_physical_height,
+                    optional.desktop_orientation,
+                    optional.desktop_scale_factor,
+                    optional.device_scale_factor,
+                ),
+                expected,
+                "{set:?}"
             );
         }
     }

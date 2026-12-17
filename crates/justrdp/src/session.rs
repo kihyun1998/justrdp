@@ -2407,9 +2407,7 @@ impl SessionStateMachine {
                 reason: "requested area exceeds the server's Display Control caps",
             });
         }
-        let scale =
-            displaycontrol::MIN_DESKTOP_SCALE_FACTOR..=displaycontrol::MAX_DESKTOP_SCALE_FACTOR;
-        if !scale.contains(&request.desktop_scale_factor) {
+        if !displaycontrol::reads_desktop_scale_factor(request.desktop_scale_factor) {
             return Err(ResizeError::InvalidScaleFactor {
                 desktop_scale_factor: request.desktop_scale_factor,
             });
@@ -3755,6 +3753,7 @@ mod tests {
             dig_product_id: String::new(),
             connection_type: justrdp_pdu::gcc::CONNECTION_TYPE_LAN,
             server_selected_protocol: justrdp_pdu::nego::SecurityProtocol::from_bits(0),
+            dpi: None,
         }
     }
 

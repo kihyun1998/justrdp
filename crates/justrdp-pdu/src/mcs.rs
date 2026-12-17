@@ -1514,6 +1514,7 @@ mod tests {
                     dig_product_id: "69712-783-0357974-42714".to_string(),
                     connection_type: 0,
                     server_selected_protocol: SecurityProtocol::from_bits(0),
+                    dpi: None,
                 },
                 security: ClientSecurityData {
                     encryption_methods: 0x1b,
@@ -1531,6 +1532,20 @@ mod tests {
                 mcs::decode_connect_initial(mcs_payload(&CONNECT_INITIAL_4_1_3)),
                 Ok(expected)
             );
+        }
+
+        #[test]
+        fn a_core_without_the_dpi_tail_encodes_the_4_1_3_core_block_byte_for_byte() {
+            let blocks = mcs::decode_connect_initial(mcs_payload(&CONNECT_INITIAL_4_1_3)).unwrap();
+            assert_eq!(blocks.core.dpi, None);
+            let mut body = Vec::new();
+            blocks.core.encode_into(&mut body).unwrap();
+            let header = [0x01, 0xc0, 0xd8, 0x00];
+            let at = CONNECT_INITIAL_4_1_3
+                .windows(4)
+                .position(|w| w == header)
+                .expect("4.1.3 carries a 216-byte Core block");
+            assert_eq!(body, CONNECT_INITIAL_4_1_3[at + 4..at + 216]);
         }
 
         #[test]
