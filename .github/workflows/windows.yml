@@ -1,0 +1,60 @@
+# The Windows build gate for `justrdp-tokio` (job `tokio`): its `cfg(windows)` code, which no
+# other gate compiles (#579).
+#
+# `justrdp-tokio` is the only crate with platform `cfg`s: `keyboard_toggle_flags` (user32) and
+# the OS CredSSP path (`os_credssp.rs`, secur32 through `windows-sys`, ADR-0023), with their
+# `cfg(windows)` tests. `test.yml` runs on ubuntu, where that code is compiled out;
+# `overflow-32bit.yml` runs on Windows but leaves `justrdp-tokio` out (its header says why); and
+# `coverage.yml` excludes it. Before this job, a change that broke the Windows branch passed every
+# gate and was caught only on the maintainer's Windows host.
+#
+# Clippy, not tests: the crate's own tests that reach the Windows code need the real VM and are
+# `#[ignore]`d in CI regardless, so what CI can hold is that the code and its tests compile and
+# lint clean. `--all-targets` is what brings the `cfg(windows)` tests in; without it only the
+# library is checked. `--all-features` matches `test.yml`'s clippy step.
+#
+# Path-filtered to what can change how `justrdp-tokio` compiles: every crate (it depends on the
+# rest of the workspace), the lockfile and manifest, and the toolchain pin.
+name: windows
+
+on:
+  pull_request:
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/windows.yml"
+  push:
+    branches: [master]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/windows.yml"
+  workflow_dispatch:
+
+# Least privilege (just-shield R7): the job only reads the repo.
+permissions:
+  contents: read
+
+jobs:
+  tokio:
+    runs-on: windows-latest
+    # Bounded for the same reason as `test.yml`'s jobs, whose block carries the incident
+    # measurement (#262): an unbounded job burns six runner-hours before GitHub kills it.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # No toolchain named: argless `install` reads rust-toolchain.toml (ADR-0013).
+      - name: Install the pinned toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # v2
+        with:
+          key: windows-tokio
+
+      - name: Clippy justrdp-tokio on Windows
+        run: cargo clippy --locked -p justrdp-tokio --all-targets --all-features -- -D warnings
