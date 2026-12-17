@@ -26,14 +26,15 @@ like any other.
 
 ## Design model
 
-- **Four gating workflows and one report.** `test.yml` — three jobs: `test`
+- **Five gating workflows and one report.** `test.yml` — three jobs: `test`
   (fmt → clippy `-D warnings` → each crate's library alone → `fuzz/` check → `fuzz/` fmt →
   `fuzz/` clippy → `cargo test --workspace` → rustdoc `-D warnings`) and `map`
   (`.github/scripts/check_map.py`, toolchain-free so a docs-only PR answers without
   waiting for cargo) and `fuzz-roster` (`.github/scripts/check_fuzz_roster.py`, toolchain-free
   too); `fuzz.yml` (weekly libFuzzer); `supply-chain.yml`
-  (`just-shield`); `overflow-32bit.yml` (the 32-bit target, below). `coverage.yml`
-  reports with no threshold and does not fail a build.
+  (`just-shield`); `overflow-32bit.yml` (the 32-bit target, below); `windows.yml` (clippy on
+  `justrdp-tokio` on a Windows runner, the only gate that compiles its `cfg(windows)` code and
+  tests, #579). `coverage.yml` reports with no threshold and does not fail a build.
 - **One gate exists because the others structurally cannot fail.** On x86-64 a wrapping
   `width * height * bytes_per_pixel` is merely a large number, so the dimension-overflow
   guards ([the invariant](../invariant/decoder-dimension-overflow-32bit.md)) are green
@@ -69,8 +70,8 @@ like any other.
   and is indistinguishable from a slow queue. Measured on 2026-08-31 (#262), when a hanging
   `justrdp-codecs` property ran to the kill: **10 cancelled jobs, ~56.4 runner-hours in one
   day** — `test` 6 jobs (140/360/360/360/360/361 min) and `coverage` 4 jobs at 360 each. Every
-  job in all five workflows now carries a bound (test 20, map 10, fuzz-roster 10, coverage 30,
-  overflow-32bit 30, just-shield 10, fuzz `targets` 10, fuzz `fuzz` 30), each sized against its
+  job in all six workflows now carries a bound (test 20, map 10, fuzz-roster 10, coverage 30,
+  overflow-32bit 30, windows `tokio` 30, just-shield 10, fuzz `targets` 10, fuzz `fuzz` 30), each sized against its
   own measured healthy maximum except `fuzz-roster`, which takes `map`'s for a job of the same
   shape, and **`test.yml`'s block is the one that carries the incident numbers** —
   the others point at it rather than copying them, for the same reason the fuzz matrix is
@@ -193,7 +194,7 @@ like any other.
 ## Code
 
 - `.github/workflows/` — `test.yml` (jobs `test` + `map` + `fuzz-roster`), `fuzz.yml`,
-  `supply-chain.yml`, `overflow-32bit.yml`, `coverage.yml`
+  `supply-chain.yml`, `overflow-32bit.yml`, `windows.yml`, `coverage.yml`
 - `.github/scripts/check_map.py` — the map gate (`selftest`, `scope_text`,
   `check_code`, `check_links`, `check_reciprocity`); its scope is declared in its own
   docstring rather than inferred
