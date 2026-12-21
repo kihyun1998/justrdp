@@ -76,7 +76,8 @@ acknowledge frames. It is server→client only, and it is reachable only if
   10.1 only at sixteen bytes and every other version 2.2.3 lists only at four, refusing the Caps
   Advertise otherwise, because `encode_caps_confirm` echoes the shape it was handed: read by
   length, a four-byte 10.1 came back as a 10.1 Caps Confirm with `capsDataLength` 4, which 2.2.3.4
-  forbids. A capset whose version 2.2.3 does not list (`is_specified_capversion`, so the pre-errata
+  forbids. A 10.1 built as `CapSet::Flags` is refused by both encoders (#718), as
+  [wire framing](wire-framing.md) lists. A capset whose version 2.2.3 does not list (`is_specified_capversion`, so the pre-errata
   `CAPVERSION_106_ERR` too) is skipped and its declared length consumed, as 3.2.5.19 reads: the
   server closes the channel only when none of the capsets is specified in 2.2.3, and otherwise
   confirms the highest it supports. The maintainer chose skipping on 2026-12-15.

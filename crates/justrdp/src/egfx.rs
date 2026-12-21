@@ -1367,8 +1367,10 @@ impl GraphicsProcessor {
     fn caps_advertise(&self) -> Vec<u8> {
         let count = self.capsets.len();
         tracing::debug!(target: "rdp_egfx_caps", count, "EGFX caps advertised");
-        egfx::encode_caps_advertise(&self.capsets)
-            .expect("EgfxConfig::capsets advertises each honoured version at most once")
+        egfx::encode_caps_advertise(&self.capsets).expect(
+            "EgfxConfig::capsets advertises each honoured version at most once, and none of \
+                 them is 10.1, which the encoder refuses written as Flags",
+        )
     }
 
     /// A processor that advertises `config`.

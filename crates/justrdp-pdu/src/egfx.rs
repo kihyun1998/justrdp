@@ -598,7 +598,9 @@ fn pdu_length(body_len: usize) -> Result<u32, EncodeError> {
 /// [`CAPVERSION_101`], whose 2.2.3.4 payload is *sixteen `reserved` bytes that MUST be set to
 /// zero*. A `(version, flags)` pair cannot express that difference, so a caller could hand
 /// 101 a non-zero flag and emit a MUST violation with nothing to stop it. Making the payload
-/// the variant removes the case instead of checking for it.
+/// the variant removes the case for [`CapSet::Version101`]. `Flags` can still be built with
+/// version [`CAPVERSION_101`], so [`encode_caps_advertise`] and [`encode_caps_confirm`] refuse
+/// that value with [`EncodeError::InvalidField`] rather than write a four-byte 10.1 capset.
 ///
 /// [`decode_client_all`] reads a capset by its version the same way: 10.1 must carry sixteen
 /// bytes and every other version 2.2.3 lists four, or the Caps Advertise is refused, and a capset
@@ -626,11 +628,25 @@ impl CapSet {
         }
     }
 
-    /// The `capsDataLength` the spec fixes for this capset.
+    /// The `capsDataLength` this capset's shape carries: 4 for a `flags` word, 0x10 for 10.1's
+    /// reserved bytes.
     pub fn caps_data_length(self) -> u32 {
         match self {
             Self::Flags { .. } => 4,
             Self::Version101 => 0x10,
+        }
+    }
+
+    fn check_encodable(self) -> Result<(), EncodeError> {
+        match self {
+            Self::Flags {
+                version: CAPVERSION_101,
+                ..
+            } => Err(EncodeError::InvalidField {
+                field: "RDPGFX_CAPSET.version",
+                reason: "version 10.1 carries sixteen reserved bytes, not a flags word (2.2.3.4)",
+            }),
+            _ => Ok(()),
         }
     }
 
@@ -699,9 +715,13 @@ pub fn is_specified_capversion(version: u32) -> bool {
 /// Encode the client's Caps Advertise (MS-RDPEGFX 2.2.2.18), in preference order.
 ///
 /// Refused with [`EncodeError::TooLong`] when `capsets` holds more than the 65535 its
-/// `capsSetCount` carries.
+/// `capsSetCount` carries, and with [`EncodeError::InvalidField`] when one of them is
+/// [`CapSet::Flags`] with version [`CAPVERSION_101`].
 pub fn encode_caps_advertise(capsets: &[CapSet]) -> Result<Vec<u8>, EncodeError> {
     let count = u16_length("RDPGFX_CAPS_ADVERTISE_PDU.capsSetCount", capsets.len())?;
+    capsets
+        .iter()
+        .try_for_each(|capset| capset.check_encodable())?;
     let body_len = 2 + capsets
         .iter()
         .map(|c| 8 + c.caps_data_length() as usize)
@@ -724,10 +744,14 @@ pub fn encode_frame_acknowledge(frame_id: u32, total_frames_decoded: u32) -> Vec
 }
 
 /// Encode the server's Caps Confirm (server→client, 2.2.2.19): the one capability set it chose.
-pub fn encode_caps_confirm(capset: CapSet) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::InvalidField`] when `capset` is [`CapSet::Flags`] with version
+/// [`CAPVERSION_101`].
+pub fn encode_caps_confirm(capset: CapSet) -> Result<Vec<u8>, EncodeError> {
+    capset.check_encodable()?;
     let mut out = header(CMDID_CAPS_CONFIRM, 8 + 8 + capset.caps_data_length());
     capset.write(&mut out);
-    out
+    Ok(out)
 }
 
 /// One `TS_MONITOR_DEF` (`[MS-RDPBCGR]` 2.2.1.3.6.1) of a Reset Graphics PDU: inclusive edges in
@@ -1296,6 +1320,25 @@ mod tests {
     }
 
     #[test]
+    fn caps_advertise_refuses_101_written_as_flags() {
+        let refused = Err(EncodeError::InvalidField {
+            field: "RDPGFX_CAPSET.version",
+            reason: "version 10.1 carries sixteen reserved bytes, not a flags word (2.2.3.4)",
+        });
+        let as_flags = CapSet::Flags {
+            version: CAPVERSION_101,
+            flags: 0,
+        };
+        let eight = CapSet::Flags {
+            version: CAPVERSION_8,
+            flags: 0,
+        };
+        assert_eq!(encode_caps_advertise(&[as_flags]), refused);
+        assert_eq!(encode_caps_advertise(&[eight, as_flags]), refused);
+        assert!(encode_caps_advertise(&[eight, CapSet::Version101]).is_ok());
+    }
+
+    #[test]
     fn caps_advertise_refuses_more_than_65535_capsets() {
         let capsets = |n| {
             vec![
@@ -1380,8 +1423,7 @@ mod tests {
                     Just(CAPVERSION_8),
                     Just(CAPVERSION_10),
                     Just(CAPVERSION_104),
-                    Just(CAPVERSION_101),
-                    any::<u32>()
+                    any::<u32>().prop_filter("10.1 is Version101", |&v| v != CAPVERSION_101),
                 ],
                 any::<u32>(),
             )
@@ -1511,6 +1553,23 @@ mod tests {
         }
 
         #[test]
+        fn a_101_written_as_flags_is_refused_wherever_it_sits(
+            sent in proptest::collection::vec(arb_client_capset(), 0..=8),
+            at in any::<proptest::sample::Index>(),
+            flags in any::<u32>(),
+        ) {
+            let mut wire: Vec<CapSet> = sent.iter().map(|&(capset, _)| capset).collect();
+            wire.insert(at.index(wire.len() + 1), CapSet::Flags { version: CAPVERSION_101, flags });
+            prop_assert_eq!(
+                encode_caps_advertise(&wire),
+                Err(EncodeError::InvalidField {
+                    field: "RDPGFX_CAPSET.version",
+                    reason: "version 10.1 carries sixteen reserved bytes, not a flags word (2.2.3.4)",
+                })
+            );
+        }
+
+        #[test]
         fn what_a_server_sends_round_trips(
             capset in arb_capset(),
             size in any::<[u32; 2]>(),
@@ -1525,7 +1584,7 @@ mod tests {
         ) {
             let [surface_id, width, height] = surface;
             let [timestamp, frame_id] = frame;
-            let mut blob = encode_caps_confirm(capset);
+            let mut blob = encode_caps_confirm(capset).unwrap();
             blob.extend_from_slice(&encode_reset_graphics(size[0], size[1], &[]).unwrap());
             blob.extend_from_slice(&encode_create_surface(surface_id, width, height, pixel_format));
             blob.extend_from_slice(&encode_map_surface_to_output(surface_id, origin[0], origin[1]));
@@ -1573,16 +1632,31 @@ mod tests {
         let confirm = encode_caps_confirm(CapSet::Flags {
             version: CAPVERSION_104,
             flags: CAPS_FLAG_AVC_DISABLED,
-        });
+        })
+        .unwrap();
         let mut expected = pdu(CMDID_CAPS_CONFIRM, &CAPVERSION_104.to_le_bytes());
         expected.extend_from_slice(&4u32.to_le_bytes());
         expected.extend_from_slice(&CAPS_FLAG_AVC_DISABLED.to_le_bytes());
         expected[4..8].copy_from_slice(&20u32.to_le_bytes());
         assert_eq!(confirm, expected);
-        let confirm_101 = encode_caps_confirm(CapSet::Version101);
+        let confirm_101 = encode_caps_confirm(CapSet::Version101).unwrap();
         assert_eq!(confirm_101.len(), 8 + 8 + 0x10);
         assert_eq!(&confirm_101[4..8], &32u32.to_le_bytes());
         assert!(confirm_101[16..].iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn caps_confirm_refuses_101_written_as_flags() {
+        assert_eq!(
+            encode_caps_confirm(CapSet::Flags {
+                version: CAPVERSION_101,
+                flags: 0,
+            }),
+            Err(EncodeError::InvalidField {
+                field: "RDPGFX_CAPSET.version",
+                reason: "version 10.1 carries sixteen reserved bytes, not a flags word (2.2.3.4)",
+            })
+        );
     }
 
     #[test]

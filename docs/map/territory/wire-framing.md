@@ -129,6 +129,12 @@ hand-rolled here, but it decides the dependency, not the encoders.
   a monitor, so it runs out long before `NumMonitors` does, and one more monitor would be written
   as a `Length` of 0. The core sends one monitor and expects success. The test drives the count
   through the length computation, not 107 million monitors.
+  `egfx::encode_caps_advertise` and `egfx::encode_caps_confirm` refuse a `CapSet::Flags` of
+  version 10.1 with `EncodeError::InvalidField` naming `RDPGFX_CAPSET.version` (#718):
+  `[MS-RDPEGFX]` 2.2.3.4 fixes 10.1's `capsDataLength` at 0x10, `decode_client_all` refuses a
+  four-byte 10.1 (#714), and `CapSet::Version101` is how 10.1 is written. The Caps Advertise
+  refuses before it writes anything. The core reaches neither: its `EgfxConfig` advertises no
+  10.1 and refuses one as `NotAdvertisable`.
   The static channel and clipboard encoders refuse the same way, each an `EncodeError::TooLong`
   (#717): `svc::encode_chunks` and `encode_chunks_show_protocol` a message past `u32::MAX`
   bytes, which the 32-bit `length` every chunk's `CHANNEL_PDU_HEADER` repeats cannot announce.

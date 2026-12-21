@@ -926,7 +926,8 @@ mod server_dynamic_channels {
             ),
             (egfx::CapSet::Version101, IronCapabilitySet::V10_1),
         ] {
-            let GfxPdu::CapabilitiesConfirm(confirm) = iron_gfx(&egfx::encode_caps_confirm(ours))
+            let GfxPdu::CapabilitiesConfirm(confirm) =
+                iron_gfx(&egfx::encode_caps_confirm(ours).unwrap())
             else {
                 panic!("expected Caps Confirm");
             };
