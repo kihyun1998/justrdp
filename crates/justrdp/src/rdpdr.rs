@@ -1272,6 +1272,9 @@ impl DeviceRedirection {
             Err(status) => return refuse(request, status),
         };
         let pattern = path.pop().unwrap_or_else(|| "*".to_string());
+        if path.iter().any(|c| names_device(c)) {
+            return refuse(request, STATUS_ACCESS_DENIED);
+        }
         let file_id = request.file_id;
         self.ask(
             request,
@@ -1434,9 +1437,8 @@ fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
 /// A server path's components below the drive's root, or the NTSTATUS refusing it. A path
 /// that is not UTF-16, holds a NUL, or has a component that is `.` or `..` or holds `/` or `:`
 /// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`. For a path the host will
-/// open or create (`reserved`: a Create's, a rename's target), a component naming a device
-/// 3.2.5.2.3 lists, case ignored, after dropping everything from its first `.` and then its
-/// trailing spaces, is `STATUS_ACCESS_DENIED`.
+/// open or create (`reserved`: a Create's, a rename's target), a component that
+/// [`names_device`] is `STATUS_ACCESS_DENIED`.
 fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
     let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
     let components: Vec<String> = path
@@ -1448,17 +1450,20 @@ fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
     if components.iter().any(escapes) {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    let device = |c: &String| {
-        let stem = c
-            .split_once('.')
-            .map_or(c.as_str(), |(stem, _)| stem)
-            .trim_end_matches(' ');
-        RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
-    };
-    if reserved && components.iter().any(device) {
+    if reserved && components.iter().any(|c| names_device(c)) {
         return Err(STATUS_ACCESS_DENIED);
     }
     Ok(components)
+}
+
+/// Whether a path component names a device in [`RESERVED_NAMES`], case ignored, after
+/// dropping everything from its first `.` and then its trailing spaces.
+fn names_device(component: &str) -> bool {
+    let stem = component
+        .split_once('.')
+        .map_or(component, |(stem, _)| stem)
+        .trim_end_matches(' ');
+    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
 }
 
 /// Whether `name` matches `pattern` as a Windows file system does (`[MS-FSA]` 2.1.4.4),
@@ -2921,6 +2926,27 @@ mod tests {
                 &[0; 5]
             ))
         );
+    }
+
+    /// A Query Directory whose directory has a component naming a reserved device is
+    /// `STATUS_ACCESS_DENIED`, without the host; a pattern that names one is still matched.
+    #[test]
+    fn a_listing_below_a_reserved_device_name_is_denied() {
+        let mut h = ready();
+        let root = open_directory(&mut h, 1, "\\b");
+        let class = pdu::FILE_BOTH_DIRECTORY_INFORMATION;
+        for (id, path) in [(2, "\\b\\COM1\\*"), (3, "\\nul.txt\\x\\*")] {
+            assert_eq!(
+                sent(&h.process(&query_directory(id, root, class, Some(path)))),
+                vec![pdu::encode_io_completion(1, id, STATUS_ACCESS_DENIED, &[0; 5]).as_slice()],
+                "{path:?}"
+            );
+        }
+        assert!(h.pending.is_empty());
+        assert!(matches!(
+            asked(&h.process(&query_directory(4, root, class, Some("\\b\\aux.*")))),
+            DriveRequest::ListDirectory { .. }
+        ));
     }
 
     /// A Query Directory on a file, with an unimplemented class, or a change notification is

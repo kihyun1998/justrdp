@@ -50,7 +50,9 @@ during a session (#340).
   equals a name in the list, case ignored. The list is 3.2.5.2.3's names plus `COM¹`-`COM³` and
   `LPT¹`-`LPT³`, which *Naming Files* says Windows reserves "in every directory" (added at
   #762's close, the maintainer's call); `CONIN$` and `CONOUT$` are not on that page and are not
-  in the list. Query Directory's path and every other OS name rule stay as they were.
+  in the list. A Query Directory's directory is refused the same way, since the host opens it
+  to list it; its pattern is not, so `aux.*` still matches (also at #762's close, the
+  maintainer's call). Every other OS name rule stays as it was.
   **Not covered by that call:** a host whose file system is not Windows, where `aux.c` is an
   ordinary file the core now refuses; whether the refusal should be the host's choice is open
   in #763.
@@ -181,7 +183,9 @@ during a session (#340).
   FreeRDP sends. Matching ignores case and follows `[MS-FSA]` 2.1.4.4: `*`, `?`, and the DOS
   wildcards `<`, `>` and `"`, in one pass over the name per pattern character: the pattern
   is server-sized, and filling from every reachable position made a 400,000-character one
-  take 10.5 s against 0.33 s. A Query Directory on a file is `STATUS_NOT_A_DIRECTORY`; a
+  take 10.5 s against 0.33 s. A directory with a component naming a reserved device is
+  `STATUS_ACCESS_DENIED`, the pattern left out (#762). A Query Directory on a file is
+  `STATUS_NOT_A_DIRECTORY`; a
   change notification is `STATUS_NOT_SUPPORTED`, as FreeRDP answers it.
 - **A Read hands the host an offset and the most bytes to read**, and the host answers with
   the bytes: fewer at the file's end, or an NTSTATUS such as `STATUS_END_OF_FILE` at or past
