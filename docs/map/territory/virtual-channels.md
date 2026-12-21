@@ -595,13 +595,13 @@ list was answered with the right text in 4 of 4 such readings. The reading used 
 answer as its verdict and cancel the session at once, which is also why the failures without the
 retry measurement showed one `[13, …]` list only: the second arrived after the cancel.
 
-`vm::TextRequests` takes FreeRDP's rule (3.32.1, `bf217a5`, `client/X11/xf_cliprdr.c`, read
+`vm::ClipboardReader` takes FreeRDP's rule (3.32.1, `bf217a5`, `client/X11/xf_cliprdr.c`, read
 locally): `xf_cliprdr_server_format_list` clears the pending and queued selection responses on
 every server Format List (*"Clear the active SelectionRequest, as it is now invalid"*), and a
 `CB_RESPONSE_FAIL` answers the pending paste with nothing and is not retried. So an answer to a
 request made on a Format List that a newer one has replaced is not a reading. Asking the newer list
 again is the harness's own: FreeRDP requests data only when a local application pastes (lines 1773
-and 2605), and a reading has no paste to wait for. `vm::next_dpi` lets a failure on the latest list end the reading only when the
+and 2605), and a reading has no paste to wait for. `vm::next_reading` lets a failure on the latest list end the reading only when the
 reading's own deadline (`vm::DPI_DEADLINE`, 60 s) passes with nothing newer answered, and says so
 in its message; no fixed wait was added. `vm::drain_stale` drops what an earlier `d` left queued
 before the next `d`: both announcements were answered in about half the passing connect runs, and
@@ -655,6 +655,95 @@ FreeRDP session forced to sign out: the connect test passed 8 of 8 and the resiz
 instead (18 such failures), and 8 had a request superseded before its answer. The resize failure
 came before the reading: *"the Start button drew nothing after 6 clicks — the shell never came
 up"* ([Verification harness](verification-harness.md), Interop matrix).
+
+**Every clipboard VM reader takes the answer on the latest announcement (#757, 2026-12-21).** The
+other readers of what the server put on its clipboard ended on its first failed answer, or relied
+on the order of what arrived. They now share `vm::ClipboardReader` (the session side: which
+answer is a reading, one request on the wire at a time), the DPI reading's included:
+`text_crosses_the_clipboard_both_ways`, `a_clipboard_without_file_transfer_is_offered_no_files`,
+`files_copied_on_the_host_paste_on_the_server`,
+`announcing_while_holding_a_server_lock_keeps_the_server_working`,
+`the_server_lists_reads_and_writes_a_host_drive`,
+`a_drive_added_and_removed_mid_session_comes_and_goes` and
+`images_cross_the_clipboard_both_ways` (`CF_DIB`; a dropped answer counts as that request's
+answer). A request the helper refuses (`RequestError::Pending`) is not outstanding, so the core's
+rule is the one-at-a-time rule. Each but
+`announcing_while_holding_a_server_lock_keeps_the_server_working` waits through
+`vm::next_reading` (a failure on the latest list ends the wait only at the deadline); that one
+waits for its verdict in its own `Seen` loop, which passes over a failed reading and ends on its
+150 s timeout.
+
+- A copy is not always two lists: Notepad's Ctrl+C was one `[13, 16, 1, 7]` list (runs 1, 7,
+  15), Print Screen two `[8, 17]` lists (run 20), `Set-Clipboard` two `[13, 16, 1, 7]` lists.
+- Before the change `a_clipboard_without_file_transfer_is_offered_no_files` failed 3 of 3 after a
+  forced sign-out: runs 8 and 9 on the server's failed answer to the first list's request
+  (*"the server failed the request"*); run 2's output was cut off before its panic line, so its
+  cause is not known. The four `clipboard.request` arms passed
+  only because the failure came before the second list, which freed the helper to ask again; in
+  run 6 the second list came first and its request was refused as `Pending`, the order in which a
+  failure would have left the verdict unasked (derived, not seen).
+- **Keeping one request on the wire was the maintainer's call (2026-12-21)**, between this and the
+  core's `Clipboard::cancel_request` (#756), which asks the newer list at once and lets the core
+  skip the cancelled answer. Shown: the runs below. Up to three requests in flight were each
+  answered with the right final text (runs 10, 12, 13), but the server failed no first request in
+  those four runs, so the pipelined wire is not measured in the state the server is fussy in; one
+  request at a time is.
+- **FreeRDP's shape after a new list is the pipelined one.** In 3.32.1 (`client/X11/xf_cliprdr.c`)
+  it sends a Format Data Request only while `pending_responses` is empty (lines 1730 to 1773), but
+  clears `pending_responses` and `queued_responses` on every server Format List (2140 to 2142),
+  so a paste after a new list asks at once while the server still owes the old answer, and answers
+  pair by order (2330 on). IronRDP queues (above, *This side asking*). The maintainer was shown
+  this, after a first question that had called FreeRDP's shape one at a time, and kept one request
+  on the wire: the harness keeps it because that is the shape measured after a forced sign-out.
+
+Measured on the WS2019 VM (`JUSTRDP_TEST_SERVER=ws2019`), each run one
+`cargo test -p justrdp-tokio --lib -- --ignored --nocapture <test>` right after a fresh FreeRDP
+3.33.1 session (`+clipboard`) was forced to sign out (exit 12, `LOGOFF_BY_USER`); runs 1 to 13
+with measurement-only prints of each Format List, request and answer, removed before the commit.
+Before the change, 03:03 to 03:32 UTC (10 to 13 with the `cancel_request` probe in the four
+`clipboard.request` arms; run 2's output was cut off before its panic line):
+
+| # | UTC start | test | arm | result | `[13, …]` lists | answers ok/fail | skipped as Pending | cancelled (B) |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 03:03:44 | text_crosses_the_clipboard_both_ways | as committed | pass | 2 | 2/0 | 0 | 0 |
+| 2 | 03:05:47 | a_clipboard_without_file_transfer_is_offered_no_files | as committed | FAIL | 0 | 0/0 | 0 | 0 |
+| 3 | 03:08:13 | files_copied_on_the_host_paste_on_the_server | as committed | pass | 2 | 1/1 | 0 | 0 |
+| 4 | 03:10:49 | announcing_while_holding_a_server_lock_keeps_the_server_working | as committed | pass | 2 | 1/1 | 0 | 0 |
+| 5 | 03:13:40 | the_server_lists_reads_and_writes_a_host_drive | as committed | pass | 2 | 1/1 | 0 | 0 |
+| 6 | 03:15:51 | a_drive_added_and_removed_mid_session_comes_and_goes | as committed | pass | 4 | 2/0 | 2 | 0 |
+| 7 | 03:17:49 | text_crosses_the_clipboard_both_ways | as committed | pass | 2 | 2/0 | 0 | 0 |
+| 8 | 03:19:56 | a_clipboard_without_file_transfer_is_offered_no_files | as committed | FAIL | 1 | 0/1 | 0 | 0 |
+| 9 | 03:21:53 | a_clipboard_without_file_transfer_is_offered_no_files | as committed | FAIL | 1 | 0/1 | 0 | 0 |
+| 10 | 03:24:35 | a_drive_added_and_removed_mid_session_comes_and_goes | B probe | pass | 4 | 2/0 | 0 | 2 |
+| 11 | 03:26:26 | the_server_lists_reads_and_writes_a_host_drive | B probe | pass | 2 | 1/0 | 0 | 0 |
+| 12 | 03:28:30 | a_drive_added_and_removed_mid_session_comes_and_goes | B probe | pass | 5 | 3/0 | 0 | 2 |
+| 13 | 03:30:40 | files_copied_on_the_host_paste_on_the_server | B probe | pass | 3 | 1/0 | 0 | 2 |
+
+After the change, 03:52 to 04:26 UTC, from the harness's own debug records. Runs 18, 19 and 21
+reattached to a FreeRDP session whose sign-out typing was lost (the Start menu opened, the text
+never arrived), so they are not runs after a forced sign-out; each was repeated (25, 26, 27).
+
+| # | UTC start | test | prior state | result | failed on the then-latest list, newer read | superseded before its answer |
+|---|---|---|---|---|---|---|
+| 14 | 03:52:09 | a_clipboard_without_file_transfer_is_offered_no_files | fresh FreeRDP, `shutdown /l /f` | pass | 2 | 0 |
+| 15 | 03:54:08 | text_crosses_the_clipboard_both_ways | fresh FreeRDP, `shutdown /l /f` | pass | 0 | 0 |
+| 16 | 03:56:02 | files_copied_on_the_host_paste_on_the_server | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 0 |
+| 17 | 03:58:32 | announcing_while_holding_a_server_lock_keeps_the_server_working | fresh FreeRDP, `shutdown /l /f` | pass | 0 | 1 |
+| 18 | 04:03:07 | the_server_lists_reads_and_writes_a_host_drive | FreeRDP stray reattached (sign-out typing lost) | pass | 0 | 0 |
+| 19 | 04:07:01 | a_drive_added_and_removed_mid_session_comes_and_goes | FreeRDP stray reattached (sign-out typing lost) | pass | 2 | 0 |
+| 20 | 04:08:47 | images_cross_the_clipboard_both_ways | fresh FreeRDP, `shutdown /l /f` | pass | 0 | 0 |
+| 21 | 04:12:24 | a_connect_at_150_percent_starts_the_server_at_150_percent | FreeRDP stray reattached (sign-out typing lost) | pass | 0 | 1 |
+| 22 | 04:14:36 | a_resize_at_150_percent_changes_the_server_dpi | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 1 |
+| 23 | 04:16:39 | a_clipboard_without_file_transfer_is_offered_no_files | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 0 |
+| 24 | 04:18:38 | a_clipboard_without_file_transfer_is_offered_no_files | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 1 |
+| 25 | 04:21:10 | the_server_lists_reads_and_writes_a_host_drive | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 0 |
+| 26 | 04:23:12 | a_drive_added_and_removed_mid_session_comes_and_goes | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 1 |
+| 27 | 04:25:02 | a_connect_at_150_percent_starts_the_server_at_150_percent | fresh FreeRDP, `shutdown /l /f` | pass | 1 | 0 |
+
+- After a forced sign-out: 11 of 11 passed, every reader included. A request on the then-latest
+  list failed and a newer list's answer was read in 8 of the 11 (9 such failures), and a request
+  was superseded before its answer in 4.
+- Whether mstsc keeps one request on the wire was not read.
 
 **Measured against the WS2019 test VM (#385, 2026-10-06):**
 

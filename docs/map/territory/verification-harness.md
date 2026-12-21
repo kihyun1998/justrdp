@@ -506,7 +506,7 @@ in-session query.
   after a session that was not a justrdp teardown's was forced to sign out (`shutdown /l /f`), the
   WS2019 VM failed the request made on the first of a `Set-Clipboard`'s two announcements in 6 of
   10 measured runs. In the three of them that re-requested (runs 17, 19 and 20), it answered the
-  request on the second in 4 of 4 readings. `vm::TextRequests` now reads only the answer
+  request on the second in 4 of 4 readings. `vm::ClipboardReader` now reads only the answer
   on the latest announcement; the measured runs and FreeRDP's rule are in
   [Virtual channels](virtual-channels.md), Reference behaviour. After the change the connect test
   passed 8 of 8 and the resize test 9 of 10 under the same trigger.
@@ -515,6 +515,20 @@ in-session query.
     in every run of the 18. Seen once in them; run 4 on 2026-12-20 and run 23 on 2026-12-17 also
     failed early right after a FreeRDP session, their output lost, so whether they were the same is
     not known.
+- **Every clipboard VM reader shares that rule since #757** (2026-12-21): the text, file,
+  drive and image tests read through `vm::ClipboardReader`, and all but
+  `announcing_while_holding_a_server_lock_keeps_the_server_working` (its own `Seen` loop) wait
+  through `vm::next_reading`. Before it, `a_clipboard_without_file_transfer_is_offered_no_files`
+  failed 3 of 3 runs right after a forced sign-out, two of them on the server's failed answer and
+  one with its output lost; after it, 11 of 11 runs of the nine readers passed under the same
+  trigger ([Virtual channels](virtual-channels.md), Reference behaviour).
+  - The trigger is reproduced from WSL: `xfreerdp3 /v:<vm> /u:<user> /p:… /cert:ignore +clipboard
+    /size:1024x768` in the background, 30 s, then `xdotool` clicks the Start button at (18, 755)
+    in the window, types `shutdown /l /f` and presses Return; FreeRDP exits 12 within about 11 s.
+    In 4 of 29 tries FreeRDP had not exited after 120 s; in the one whose screen dumps were read
+    (before run 18) the Start menu was open and its search box empty, so the typing never reached
+    the window, and the next test reattached to that session. Check the exit code before counting
+    a run as one after a forced sign-out, and try the click and the typing again when it is not 12.
 
 ## Cross-cutting invariants
 

@@ -7337,18 +7337,6 @@ mod tests {
                                     .map_err(|_| "the session closed".to_string())
                             }
                         };
-                        async fn next_text(
-                            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
-                        ) -> Result<String, String> {
-                            tokio::time::timeout(Duration::from_secs(20), texts.recv())
-                                .await
-                                .map_err(|_| "no text reached the host within 20 s".to_string())?
-                                .ok_or_else(|| "the session closed".to_string())?
-                                .ok_or_else(|| {
-                                    "the server failed the Format Data Request".to_string()
-                                })
-                        }
-
                         // Server to host: type, select all, copy.
                         for unit in TYPED_ON_SERVER.encode_utf16() {
                             send(vec![
@@ -7366,8 +7354,11 @@ mod tests {
                         }
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
                         send(chord(0x41)).await?;
+                        vm::drain_stale(&mut texts);
                         send(chord(0x43)).await?;
-                        let copied = next_text(&mut texts).await?;
+                        let copied =
+                            vm::next_reading(&mut texts, Duration::from_secs(20), "text", Some)
+                                .await?;
 
                         // Host to server: offer text, paste it over the selection, copy it back.
                         let list = clipboard
@@ -7404,8 +7395,11 @@ mod tests {
                         send(chord(0x56)).await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
                         send(chord(0x41)).await?;
+                        vm::drain_stale(&mut texts);
                         send(chord(0x43)).await?;
-                        let round_trip = next_text(&mut texts).await?;
+                        let round_trip =
+                            vm::next_reading(&mut texts, Duration::from_secs(20), "text", Some)
+                                .await?;
                         Ok((copied, round_trip))
                     }
                     .await;
@@ -7415,6 +7409,7 @@ mod tests {
             };
 
             let frames_in_sink = frames.clone();
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -7450,16 +7445,16 @@ mod tests {
                                 }
                                 ClipboardOutput::RemoteFormatList(formats) => {
                                     eprintln!("server formats: {formats:?}");
-                                    if formats.iter().any(|f| f.id == CF_UNICODETEXT) {
-                                        send(
-                                            clipboard
-                                                .request(CF_UNICODETEXT)
-                                                .expect("the server listed CF_UNICODETEXT"),
-                                        );
-                                    }
+                                    let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                    reader.listed(&mut clipboard, wanted, send);
                                 }
                                 ClipboardOutput::FormatData { data, .. } => {
-                                    let _ = texts_tx.send(data.map(|d| decode_unicode_text(&d)));
+                                    let text = data.map(|d| decode_unicode_text(&d));
+                                    if let Some(reading) =
+                                        reader.answered(&mut clipboard, text, send)
+                                    {
+                                        let _ = texts_tx.send(reading);
+                                    }
                                 }
                                 ClipboardOutput::DataRequested { format_id } => {
                                     assert_eq!(format_id, CF_UNICODETEXT);
@@ -7734,7 +7729,7 @@ mod tests {
             let handshake_done = Arc::new(AtomicBool::new(false));
             // Each image the host receives, with the framebuffer as it stood on arrival.
             let (images_tx, mut images) =
-                tokio::sync::mpsc::unbounded_channel::<(Option<Vec<u8>>, Vec<u8>)>();
+                tokio::sync::mpsc::unbounded_channel::<Option<(Vec<u8>, Vec<u8>)>>();
             let (host_list_tx, mut host_list_answered) =
                 tokio::sync::mpsc::unbounded_channel::<bool>();
             let (dib, gradient) = gradient_dib(GRADIENT);
@@ -7796,26 +7791,6 @@ mod tests {
                                     .map_err(|_| "the session closed".to_string())
                             }
                         };
-                        async fn next_image(
-                            images: &mut tokio::sync::mpsc::UnboundedReceiver<(
-                                Option<Vec<u8>>,
-                                Vec<u8>,
-                            )>,
-                        ) -> Result<(Vec<u8>, Vec<u8>), String> {
-                            let (data, frame) =
-                                tokio::time::timeout(Duration::from_secs(30), images.recv())
-                                    .await
-                                    .map_err(|_| {
-                                        "no image reached the host within 30 s".to_string()
-                                    })?
-                                    .ok_or_else(|| "the session closed".to_string())?;
-                            Ok((
-                                data.ok_or_else(|| {
-                                    "the server failed the Format Data Request".to_string()
-                                })?,
-                                frame,
-                            ))
-                        }
 
                         let set_cap = |cap: usize| {
                             let commands_tx = commands_tx.clone();
@@ -7845,8 +7820,11 @@ mod tests {
                         // Server to host: with the default cap back, Print Screen copies the
                         // desktop.
                         set_cap(64 << 20).await?;
+                        vm::drain_stale(&mut images);
                         send(vec![print_screen.press(), print_screen.release()]).await?;
-                        let screenshot = next_image(&mut images).await?;
+                        let screenshot =
+                            vm::next_reading(&mut images, Duration::from_secs(30), "image", Some)
+                                .await?;
 
                         // Host to server: offer the gradient, paste it into Paint, copy it back.
                         let list = clipboard.lock().unwrap().announce(vec![Format {
@@ -7887,8 +7865,11 @@ mod tests {
                             }
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
+                        vm::drain_stale(&mut images);
                         send(chord(0x43)).await?;
-                        let (round_trip, _) = next_image(&mut images).await?;
+                        let (round_trip, _) =
+                            vm::next_reading(&mut images, Duration::from_secs(30), "image", Some)
+                                .await?;
                         let esc = key(0x1B);
                         send(vec![esc.press(), esc.release()]).await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
@@ -7901,6 +7882,7 @@ mod tests {
             };
 
             let (frames_in_sink, latest_in_sink) = (frames.clone(), latest_frame.clone());
+            let mut reader = vm::ClipboardReader::new(CF_DIB);
             let ended = tokio::time::timeout(
                 Duration::from_secs(300),
                 run_session_with_commands(
@@ -7920,9 +7902,17 @@ mod tests {
                         } = event
                         {
                             assert_eq!(on, channel, "only cliprdr was requested");
+                            let mut clipboard = clipboard.lock().unwrap();
                             // The dropped message was the answer to our request.
-                            assert_eq!(clipboard.lock().unwrap().response_dropped(), Some(CF_DIB));
-                            let _ = dropped_tx.send(total_length);
+                            assert_eq!(clipboard.response_dropped(), Some(CF_DIB));
+                            let ask = |data: Vec<u8>| {
+                                commands_tx
+                                    .try_send(SessionCommand::ChannelData { channel, data })
+                                    .expect("the command queue has room")
+                            };
+                            if reader.answered(&mut clipboard, None::<()>, ask).is_some() {
+                                let _ = dropped_tx.send(total_length);
+                            }
                             return;
                         }
                         let SessionEvent::ChannelData { channel: on, data } = event else {
@@ -7953,18 +7943,15 @@ mod tests {
                                 }
                                 ClipboardOutput::RemoteFormatList(formats) => {
                                     eprintln!("server formats: {formats:?}");
-                                    if formats.iter().any(|f| f.id == CF_DIB) {
-                                        send(
-                                            clipboard
-                                                .request(CF_DIB)
-                                                .expect("the server listed CF_DIB"),
-                                        );
-                                    }
+                                    let wanted = formats.iter().any(|f| f.id == CF_DIB);
+                                    reader.listed(&mut clipboard, wanted, send);
                                 }
                                 ClipboardOutput::FormatData { data, .. } => {
                                     delivered_padding.store(padding, Ordering::SeqCst);
-                                    let frame = latest_frame.lock().unwrap().clone();
-                                    let _ = images_tx.send((data, frame));
+                                    if let Some(reading) = reader.answered(&mut clipboard, data, send) {
+                                        let frame = latest_frame.lock().unwrap().clone();
+                                        let _ = images_tx.send(reading.map(|data| (data, frame)));
+                                    }
                                 }
                                 ClipboardOutput::DataRequested { format_id } => {
                                     assert_eq!(format_id, CF_DIB);
@@ -8070,7 +8057,6 @@ mod tests {
         #[derive(Debug)]
         enum Seen {
             Formats(Vec<Format>),
-            Text(Option<String>),
             HostListAnswered(bool),
         }
 
@@ -8098,6 +8084,7 @@ mod tests {
             let clipboard = Arc::new(Mutex::new(Clipboard::without_file_transfer()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
+            let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
 
             let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
             {
@@ -8161,19 +8148,6 @@ mod tests {
                                 .map_err(|_| format!("no {what} within 60 s"))?
                                 .ok_or_else(|| "the session closed".to_string())
                         }
-                        async fn next_text(
-                            seen: &mut tokio::sync::mpsc::UnboundedReceiver<Seen>,
-                        ) -> Result<String, String> {
-                            loop {
-                                match next(seen, "text").await? {
-                                    Seen::Text(Some(text)) => return Ok(text),
-                                    Seen::Text(None) => {
-                                        return Err("the server failed the request".into());
-                                    }
-                                    _ => continue,
-                                }
-                            }
-                        }
 
                         vm::start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
@@ -8194,8 +8168,11 @@ mod tests {
                         }
 
                         // Server to host.
+                        vm::drain_stale(&mut texts);
                         type_line(&format!("Set-Clipboard -Value '{FROM_SERVER}'")).await?;
-                        let from_server = next_text(&mut seen).await?;
+                        let from_server =
+                            vm::next_reading(&mut texts, Duration::from_secs(60), "text", Some)
+                                .await?;
 
                         // Host to server, and back.
                         let list = clipboard
@@ -8222,8 +8199,11 @@ mod tests {
                                 _ => continue,
                             }
                         }
+                        vm::drain_stale(&mut texts);
                         type_line(COPY_BACK).await?;
-                        let back = next_text(&mut seen).await?;
+                        let back =
+                            vm::next_reading(&mut texts, Duration::from_secs(60), "text", Some)
+                                .await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
                         Ok((file_formats, from_server, back))
                     }
@@ -8234,6 +8214,7 @@ mod tests {
             };
 
             let frames_in_sink = frames.clone();
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -8267,19 +8248,20 @@ mod tests {
                                 }
                                 ClipboardOutput::RemoteFormatList(formats) => {
                                     eprintln!("server formats: {formats:?}");
-                                    if formats.iter().any(|f| f.id == CF_UNICODETEXT)
+                                    let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT)
                                         && !formats
                                             .iter()
-                                            .any(|f| f.name == FILE_GROUP_DESCRIPTOR_W)
-                                        && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                    {
-                                        send(request);
-                                    }
+                                            .any(|f| f.name == FILE_GROUP_DESCRIPTOR_W);
+                                    reader.listed(&mut clipboard, wanted, send);
                                     let _ = seen_tx.send(Seen::Formats(formats));
                                 }
                                 ClipboardOutput::FormatData { data, .. } => {
                                     let text = data.map(|d| decode_unicode_text(&d));
-                                    let _ = seen_tx.send(Seen::Text(text));
+                                    if let Some(reading) =
+                                        reader.answered(&mut clipboard, text, send)
+                                    {
+                                        let _ = texts_tx.send(reading);
+                                    }
                                 }
                                 ClipboardOutput::DataRequested { format_id } => {
                                     assert_eq!(format_id, CF_UNICODETEXT);
@@ -8736,7 +8718,8 @@ mod tests {
             let switched = Arc::new(AtomicBool::new(false));
             let asked = Arc::new(Mutex::new(Vec::<Asked>::new()));
             let released = Arc::new(Mutex::new(Vec::<u32>::new()));
-            let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (verdict_tx, mut verdict) =
+                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let (released_tx, mut released_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
 
             let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
@@ -8801,10 +8784,13 @@ mod tests {
                             .await
                             .map_err(|_| "the session closed".to_string())?;
 
-                        let text = tokio::time::timeout(Duration::from_secs(150), verdict.recv())
-                            .await
-                            .map_err(|_| "no verdict from the server within 150 s".to_string())?
-                            .ok_or_else(|| "the session closed".to_string())?;
+                        let text = vm::next_reading(
+                            &mut verdict,
+                            Duration::from_secs(150),
+                            "verdict from the server",
+                            |text: String| text.starts_with("pasted").then_some(text),
+                        )
+                        .await?;
 
                         // The verdict and the unlock that ends the paste arrive in either order.
                         let first = first_list_id
@@ -8840,6 +8826,7 @@ mod tests {
             let frames_in_sink = frames.clone();
             let (asked_in, released_in, switched_in) =
                 (asked.clone(), released.clone(), switched.clone());
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let ended = tokio::time::timeout(
                 Duration::from_secs(300),
                 run_session_with_commands(
@@ -8876,18 +8863,16 @@ mod tests {
                                     handshake_done.store(true, Ordering::SeqCst);
                                 }
                                 ClipboardOutput::RemoteFormatList(formats) => {
-                                    // The server announces a copy twice; one request is enough.
-                                    if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                        && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                    {
-                                        send(request);
-                                    }
+                                    let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                    reader.listed(&mut clipboard, wanted, send);
                                 }
                                 ClipboardOutput::FormatData { data, .. } => {
-                                    let text = decode_unicode_text(&data.unwrap_or_default());
+                                    let text = data.map(|d| decode_unicode_text(&d));
                                     eprintln!("server text: {text:?}");
-                                    if text.starts_with("pasted") {
-                                        let _ = verdict_tx.send(text);
+                                    if let Some(reading) =
+                                        reader.answered(&mut clipboard, text, send)
+                                    {
+                                        let _ = verdict_tx.send(reading);
                                     }
                                 }
                                 ClipboardOutput::FileContentsRequested {
@@ -9305,6 +9290,7 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let (served_in, server_locks_in) = (served.clone(), server_locks.clone());
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let ended = tokio::time::timeout(
                 Duration::from_secs(360),
                 run_session_with_commands(
@@ -9352,18 +9338,17 @@ mod tests {
                                         .iter()
                                         .find(|f| f.name == FILE_GROUP_DESCRIPTOR_W)
                                         .map(|f| f.id);
-                                    // The server announces a copy twice; one request is enough.
-                                    if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                        && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                    {
-                                        send(request);
-                                    }
+                                    let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                    reader.listed(&mut clipboard, wanted, send);
                                     let _ = seen_tx.send(Seen::ServerCopied { file_list });
                                 }
                                 ClipboardOutput::FormatData { data, .. } => {
-                                    let text = decode_unicode_text(&data.unwrap_or_default());
+                                    let text = data.map(|d| decode_unicode_text(&d));
                                     eprintln!("server text: {text:?}");
-                                    if text.starts_with("pasted") {
+                                    if let Some(Some(text)) =
+                                        reader.answered(&mut clipboard, text, send)
+                                        && text.starts_with("pasted")
+                                    {
                                         let _ = seen_tx.send(Seen::Verdict(text));
                                     }
                                 }
@@ -9721,7 +9706,8 @@ mod tests {
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let ready = Arc::new(AtomicUsize::new(0));
-            let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (verdict_tx, mut verdict) =
+                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let requests = Arc::new(Mutex::new(Vec::<String>::new()));
             let terminated = Arc::new(AtomicBool::new(false));
 
@@ -9767,10 +9753,13 @@ mod tests {
                             .send(enter)
                             .await
                             .map_err(|_| "the session closed".to_string())?;
-                        tokio::time::timeout(Duration::from_secs(120), verdict.recv())
-                            .await
-                            .map_err(|_| "no listing from the server within 120 s".to_string())?
-                            .ok_or_else(|| "the session closed".to_string())
+                        vm::next_reading(
+                            &mut verdict,
+                            Duration::from_secs(120),
+                            "listing from the server",
+                            |text: String| text.starts_with("listed").then_some(text),
+                        )
+                        .await
                     }
                     .await;
                     cancel.cancel();
@@ -9782,6 +9771,7 @@ mod tests {
             let (requests_in, terminated_in, ready_in) =
                 (requests.clone(), terminated.clone(), ready.clone());
             let mut clipboard = Clipboard::new();
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let mut redirection = DeviceRedirection::new(
                 "justrdp-test",
                 vec![
@@ -9855,16 +9845,17 @@ mod tests {
                                         ready_in.fetch_add(1, Ordering::SeqCst);
                                     }
                                     ClipboardOutput::RemoteFormatList(formats) => {
-                                        if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                            && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                        {
-                                            send(clip_channel, request);
-                                        }
+                                        let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                        let ask = |request| send(clip_channel, request);
+                                        reader.listed(&mut clipboard, wanted, ask);
                                     }
                                     ClipboardOutput::FormatData { data, .. } => {
-                                        let text = decode_unicode_text(&data.unwrap_or_default());
-                                        if text.starts_with("listed") {
-                                            let _ = verdict_tx.send(text);
+                                        let text = data.map(|d| decode_unicode_text(&d));
+                                        let ask = |request| send(clip_channel, request);
+                                        if let Some(reading) =
+                                            reader.answered(&mut clipboard, text, ask)
+                                        {
+                                            let _ = verdict_tx.send(reading);
                                         }
                                     }
                                     other => eprintln!("clipboard: {other:?}"),
@@ -10069,7 +10060,8 @@ mod tests {
             // Requests for the drive after its removal: only ones already in flight when the
             // server read the Remove, since the server forgets a removed device.
             let after_removal = Arc::new(AtomicUsize::new(0));
-            let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<String>();
+            let (verdict_tx, mut verdict) =
+                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let terminated = Arc::new(AtomicBool::new(false));
             let redirection = Arc::new(Mutex::new(
                 DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
@@ -10155,11 +10147,14 @@ mod tests {
                             .map_err(|_| "the session closed".to_string())?;
                         let mut seen = Vec::new();
                         loop {
-                            let text =
-                                tokio::time::timeout(Duration::from_secs(120), verdict.recv())
-                                    .await
-                                    .map_err(|_| format!("no verdict within 120 s, saw {seen:?}"))?
-                                    .ok_or_else(|| "the session closed".to_string())?;
+                            let text = vm::next_reading(
+                                &mut verdict,
+                                Duration::from_secs(120),
+                                "verdict",
+                                |text: String| text.starts_with("late").then_some(text),
+                            )
+                            .await
+                            .map_err(|error| format!("{error}, saw {seen:?}"))?;
                             let done = text.starts_with("late gone");
                             seen.push(text);
                             if done {
@@ -10187,6 +10182,7 @@ mod tests {
             );
             let (redirection_in, host_in) = (redirection.clone(), host.clone());
             let mut clipboard = Clipboard::new();
+            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let volume = VolumeInformation {
                 label: "late".to_string(),
                 ..VolumeInformation::default()
@@ -10224,15 +10220,23 @@ mod tests {
                                     }
                                     ClipboardOutput::RemoteFormatList(formats) => {
                                         eprintln!("clipboard: Format List {formats:?}");
-                                        if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                            && let Ok(request) = clipboard.request(CF_UNICODETEXT)
-                                        {
-                                            send(clip_channel, request);
-                                        }
+                                        let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                        let ask = |request| send(clip_channel, request);
+                                        reader.listed(&mut clipboard, wanted, ask);
                                     }
                                     ClipboardOutput::FormatData { data, .. } => {
-                                        let text = decode_unicode_text(&data.unwrap_or_default());
+                                        let text = data.map(|d| decode_unicode_text(&d));
                                         eprintln!("clipboard: text {text:?}");
+                                        let ask = |request| send(clip_channel, request);
+                                        let Some(reading) =
+                                            reader.answered(&mut clipboard, text, ask)
+                                        else {
+                                            continue;
+                                        };
+                                        let _ = verdict_tx.send(reading.clone());
+                                        let Some(text) = reading else {
+                                            continue;
+                                        };
                                         if text.starts_with("late seen")
                                             && removed_in.lock().unwrap().is_none()
                                         {
@@ -10243,9 +10247,6 @@ mod tests {
                                             eprintln!("removed the drive: {outputs:?}");
                                             *removed_in.lock().unwrap() = Some(outputs.clone());
                                             drive_outputs.extend(outputs);
-                                        }
-                                        if text.starts_with("late") {
-                                            let _ = verdict_tx.send(text);
                                         }
                                     }
                                     other => eprintln!("clipboard: {other:?}"),
@@ -14391,70 +14392,96 @@ mod tests {
         /// How long one DPI reading waits for its text.
         pub(super) const DPI_DEADLINE: Duration = Duration::from_secs(60);
 
-        /// The host's `CF_UNICODETEXT` requests in [`dpi_readings`], and which answer is a
-        /// reading (#741). Each server Format List supersedes the ones before it.
-        #[derive(Debug, Default)]
-        pub(super) struct TextRequests {
+        /// The host's requests for one format on the server's clipboard, and which answer is a
+        /// reading (#741, #757). Each server Format List supersedes the ones before it: an answer
+        /// to a request made on an older list is not a reading, and the latest list is asked
+        /// instead. One request is on the wire at a time.
+        #[derive(Debug)]
+        pub(super) struct ClipboardReader {
+            /// The format read.
+            format_id: u32,
             /// Format Lists seen so far; the latest is this one.
             latest: u64,
-            /// Whether the latest Format List holds `CF_UNICODETEXT`.
-            latest_has_text: bool,
+            /// Whether the latest Format List is to be read.
+            latest_wanted: bool,
             /// The Format List the outstanding request was made on.
             outstanding: Option<u64>,
         }
 
-        /// What the answer to the outstanding request is.
-        #[derive(Debug, PartialEq, Eq)]
-        pub(super) enum Answered {
-            /// It answers the latest Format List: its text, or `None` for a failed request.
-            Reading(Option<String>),
-            /// A newer Format List superseded the request; `ask_again` when that list holds
-            /// text.
-            Superseded {
-                /// Whether to request the text of the latest Format List now.
-                ask_again: bool,
-            },
-        }
+        impl ClipboardReader {
+            /// A reader of `format_id`.
+            pub(super) fn new(format_id: u32) -> Self {
+                Self {
+                    format_id,
+                    latest: 0,
+                    latest_wanted: false,
+                    outstanding: None,
+                }
+            }
 
-        impl TextRequests {
-            /// A Format List arrived, holding `CF_UNICODETEXT` or not. True when the host
-            /// requests the text now.
-            pub(super) fn announced(&mut self, has_text: bool) -> bool {
+            /// A server Format List arrived; `wanted` when it is to be read. Its request goes out
+            /// through `send` unless one is outstanding.
+            pub(super) fn listed(
+                &mut self,
+                clipboard: &mut justrdp::cliprdr::Clipboard,
+                wanted: bool,
+                send: impl FnOnce(Vec<u8>),
+            ) {
                 self.latest += 1;
-                self.latest_has_text = has_text;
-                self.ask_if_free()
+                self.latest_wanted = wanted;
+                self.ask(clipboard, send);
             }
 
-            /// The answer to the outstanding request arrived.
-            pub(super) fn answered(&mut self, text: Option<String>) -> Answered {
+            /// The answer to the outstanding request arrived, `None` for a failed one. It is the
+            /// reading when the request was made on the latest Format List; otherwise `None` is
+            /// returned and the latest list is asked through `send` when it is to be read.
+            pub(super) fn answered<T>(
+                &mut self,
+                clipboard: &mut justrdp::cliprdr::Clipboard,
+                answer: Option<T>,
+                send: impl FnOnce(Vec<u8>),
+            ) -> Option<Option<T>> {
                 if self.outstanding.take() == Some(self.latest) {
-                    return Answered::Reading(text);
+                    return Some(answer);
                 }
-                Answered::Superseded {
-                    ask_again: self.ask_if_free(),
-                }
+                tracing::debug!("vm harness: a newer Format List superseded the request");
+                self.ask(clipboard, send);
+                None
             }
 
-            fn ask_if_free(&mut self) -> bool {
-                if !self.latest_has_text || self.outstanding.is_some() {
-                    return false;
+            fn ask(
+                &mut self,
+                clipboard: &mut justrdp::cliprdr::Clipboard,
+                send: impl FnOnce(Vec<u8>),
+            ) {
+                if !self.latest_wanted {
+                    return;
                 }
-                self.outstanding = Some(self.latest);
-                true
+                match clipboard.request(self.format_id) {
+                    Ok(request) => {
+                        self.outstanding = Some(self.latest);
+                        send(request);
+                    }
+                    Err(error) => {
+                        tracing::debug!(?error, "vm harness: the clipboard refused the request");
+                    }
+                }
             }
         }
 
-        /// The next DPI a `d` copied, from the readings [`TextRequests`] let through. A failed
-        /// request on the latest Format List ends the reading only if `deadline` passes with no
-        /// newer list answered.
-        pub(super) async fn next_dpi(
-            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+        /// The next reading `pick` takes from the readings a [`ClipboardReader`] let through,
+        /// `what` naming it in a timeout. A failed request on the latest Format List ends the
+        /// wait only if `deadline` passes with no newer list answered.
+        pub(super) async fn next_reading<T, R>(
+            readings: &mut tokio::sync::mpsc::UnboundedReceiver<Option<T>>,
             deadline: Duration,
-        ) -> Result<String, String> {
+            what: &str,
+            mut pick: impl FnMut(T) -> Option<R>,
+        ) -> Result<R, String> {
             let until = tokio::time::Instant::now() + deadline;
             let mut failed = false;
             loop {
-                let text = match tokio::time::timeout_at(until, texts.recv()).await {
+                match tokio::time::timeout_at(until, readings.recv()).await {
                     Err(_) if failed => {
                         return Err(format!(
                             "the server failed the request on its latest Format List, and \
@@ -14464,33 +14491,36 @@ mod tests {
                     }
                     Err(_) => {
                         return Err(format!(
-                            "no DPI reached the host within {} s",
+                            "no {what} reached the host within {} s",
                             deadline.as_secs()
                         ));
                     }
                     Ok(None) => return Err("the session closed".to_string()),
                     Ok(Some(None)) => {
                         tracing::debug!(
-                            "vm harness: the server failed the text request; a newer Format List \
-                             may still be answered"
+                            "vm harness: the server failed the request; a newer Format List may \
+                             still be answered"
                         );
                         failed = true;
-                        continue;
                     }
-                    Ok(Some(Some(text))) => text,
-                };
-                if let Some(dpi) = text.strip_prefix("dpi=") {
-                    return Ok(dpi.trim().to_string());
+                    Ok(Some(Some(reading))) => {
+                        if let Some(picked) = pick(reading) {
+                            return Ok(picked);
+                        }
+                    }
                 }
             }
         }
 
-        /// Drop the readings an earlier `d` left queued: one `Set-Clipboard` can be answered
-        /// on both of its announcements.
-        pub(super) fn drain_stale(
-            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
-        ) {
-            while texts.try_recv().is_ok() {}
+        /// The DPI in a `dpi=` reading.
+        pub(super) fn dpi_of(text: String) -> Option<String> {
+            text.strip_prefix("dpi=").map(|dpi| dpi.trim().to_string())
+        }
+
+        /// Drop the readings an earlier copy left queued: one copy can be answered on both of its
+        /// announcements.
+        pub(super) fn drain_stale<T>(readings: &mut tokio::sync::mpsc::UnboundedReceiver<T>) {
+            while readings.try_recv().is_ok() {}
         }
 
         /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
@@ -14594,7 +14624,8 @@ mod tests {
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         drain_stale(&mut texts);
                         type_line("d").await?;
-                        let mut readings = vec![next_dpi(&mut texts, DPI_DEADLINE).await?];
+                        let mut readings =
+                            vec![next_reading(&mut texts, DPI_DEADLINE, "DPI", dpi_of).await?];
 
                         if let Some(request) = resize {
                             commands_tx
@@ -14613,7 +14644,8 @@ mod tests {
                             await_desktop(&frames, DESKTOP_DEADLINE).await?;
                             drain_stale(&mut texts);
                             type_line("d").await?;
-                            readings.push(next_dpi(&mut texts, DPI_DEADLINE).await?);
+                            readings
+                                .push(next_reading(&mut texts, DPI_DEADLINE, "DPI", dpi_of).await?);
                         }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         Ok(readings)
@@ -14626,7 +14658,7 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let resized_in_sink = resized.clone();
-            let mut requests = TextRequests::default();
+            let mut reader = ClipboardReader::new(CF_UNICODETEXT);
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -14663,34 +14695,15 @@ mod tests {
                                         handshake_done.store(true, Ordering::SeqCst);
                                     }
                                     ClipboardOutput::RemoteFormatList(formats) => {
-                                        if requests
-                                            .announced(formats.iter().any(|f| f.id == CF_UNICODETEXT))
-                                        {
-                                            send(
-                                                clipboard
-                                                    .request(CF_UNICODETEXT)
-                                                    .expect("no text request is outstanding"),
-                                            );
-                                        }
+                                        let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                                        reader.listed(&mut clipboard, wanted, send);
                                     }
                                     ClipboardOutput::FormatData { data, .. } => {
-                                        match requests.answered(data.map(|d| decode_unicode_text(&d))) {
-                                            Answered::Reading(text) => {
-                                                let _ = texts_tx.send(text);
-                                            }
-                                            Answered::Superseded { ask_again } => {
-                                                tracing::debug!(
-                                                    ask_again,
-                                                    "vm harness: a newer Format List superseded the text request"
-                                                );
-                                                if ask_again {
-                                                    send(
-                                                        clipboard
-                                                            .request(CF_UNICODETEXT)
-                                                            .expect("no text request is outstanding"),
-                                                    );
-                                                }
-                                            }
+                                        let text = data.map(|d| decode_unicode_text(&d));
+                                        if let Some(reading) =
+                                            reader.answered(&mut clipboard, text, send)
+                                        {
+                                            let _ = texts_tx.send(reading);
                                         }
                                     }
                                     other => panic!("nothing else was asked for: {other:?}"),
@@ -15190,74 +15203,240 @@ mod tests {
             assert!(console_line("hello 한글 😀").is_ascii());
         }
 
+        /// What a sink does with what the clipboard makes of one server message: requests go to
+        /// `sent`, readings to `readings`.
+        fn serve(
+            clipboard: &mut justrdp::cliprdr::Clipboard,
+            reader: &mut ClipboardReader,
+            message: &[u8],
+            sent: &mut Vec<Vec<u8>>,
+            readings: &mut Vec<Option<String>>,
+        ) {
+            use justrdp::cliprdr::ClipboardOutput;
+            use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
+            for output in clipboard.process(message).expect("the message decodes") {
+                match output {
+                    ClipboardOutput::RemoteFormatList(formats) => {
+                        let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                        reader.listed(clipboard, wanted, |request| sent.push(request));
+                    }
+                    ClipboardOutput::FormatData { data, .. } => {
+                        let answer = data.map(|d| decode_unicode_text(&d));
+                        if let Some(reading) =
+                            reader.answered(clipboard, answer, |request| sent.push(request))
+                        {
+                            readings.push(reading);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        fn text_list() -> Vec<u8> {
+            use justrdp_pdu::cliprdr::{CF_UNICODETEXT, Format, encode_format_list};
+            encode_format_list(
+                &[Format {
+                    id: CF_UNICODETEXT,
+                    name: String::new(),
+                }],
+                false,
+            )
+            .unwrap()
+        }
+
+        fn text_answer(text: Option<&str>) -> Vec<u8> {
+            use justrdp_pdu::cliprdr::{encode_format_data_response, encode_unicode_text};
+            let data = text.map(encode_unicode_text);
+            encode_format_data_response(data.as_deref()).unwrap()
+        }
+
+        fn text_request() -> Vec<u8> {
+            justrdp_pdu::cliprdr::encode_format_data_request(justrdp_pdu::cliprdr::CF_UNICODETEXT)
+        }
+
         /// The measured #741 order: the server fails the request on the first of two
         /// announcements of one `Set-Clipboard`, then announces again; the request on the
-        /// newer announcement is answered, and that answer is the reading.
+        /// newer announcement is answered, and the wait takes that answer.
         #[tokio::test(start_paused = true)]
         async fn a_failure_a_newer_announcement_follows_is_not_the_reading() {
-            let mut requests = TextRequests::default();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
+            let (mut sent, mut readings) = (Vec::new(), Vec::new());
+            let empty = justrdp_pdu::cliprdr::encode_format_list(&[], false).unwrap();
+            for message in [empty, text_list(), text_answer(None), text_list()] {
+                serve(
+                    &mut clipboard,
+                    &mut reader,
+                    &message,
+                    &mut sent,
+                    &mut readings,
+                );
+            }
+            assert_eq!(
+                sent,
+                vec![text_request(), text_request()],
+                "each list with text is asked"
+            );
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_answer(Some("dpi=144")),
+                &mut sent,
+                &mut readings,
+            );
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-            let answer = |requests: &mut TextRequests, text: Option<&str>| match requests
-                .answered(text.map(str::to_string))
-            {
-                Answered::Reading(text) => tx.send(text).unwrap(),
-                superseded => panic!("each request answers the latest list here: {superseded:?}"),
-            };
-            assert!(!requests.announced(false), "an empty list is not asked");
-            assert!(requests.announced(true));
-            answer(&mut requests, None);
-            assert!(requests.announced(true), "the newer list is asked");
-            answer(&mut requests, Some("dpi=144"));
-            assert_eq!(next_dpi(&mut rx, DPI_DEADLINE).await, Ok("144".to_string()));
+            for reading in readings {
+                tx.send(reading).unwrap();
+            }
+            assert_eq!(
+                next_reading(&mut rx, DPI_DEADLINE, "DPI", dpi_of).await,
+                Ok("144".to_string())
+            );
         }
 
-        /// A request still outstanding when a newer Format List arrives is superseded: its
-        /// answer is not a reading, and the newer list is asked.
+        /// A request still outstanding when a newer Format List arrives is superseded: one
+        /// request is on the wire at a time, its answer is not a reading, and the newer list is
+        /// asked once it is in.
         #[test]
         fn a_request_a_newer_list_supersedes_is_asked_again_on_that_list() {
-            let mut requests = TextRequests::default();
-            assert!(requests.announced(true));
-            assert!(!requests.announced(true), "one request at a time");
-            assert_eq!(
-                requests.answered(Some("dpi=96".to_string())),
-                Answered::Superseded { ask_again: true }
+            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
+            let (mut sent, mut readings) = (Vec::new(), Vec::new());
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_list(),
+                &mut sent,
+                &mut readings,
             );
-            assert_eq!(
-                requests.answered(Some("dpi=144".to_string())),
-                Answered::Reading(Some("dpi=144".to_string()))
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_list(),
+                &mut sent,
+                &mut readings,
+            );
+            assert_eq!(sent, vec![text_request()], "one request at a time");
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_answer(Some("dpi=96")),
+                &mut sent,
+                &mut readings,
             );
             assert!(
-                requests.announced(true),
-                "nothing is outstanding after the reading"
+                readings.is_empty(),
+                "the superseded answer is not a reading"
             );
+            assert_eq!(
+                sent,
+                vec![text_request(), text_request()],
+                "the newer list is asked"
+            );
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_answer(Some("dpi=144")),
+                &mut sent,
+                &mut readings,
+            );
+            assert_eq!(readings, vec![Some("dpi=144".to_string())]);
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_list(),
+                &mut sent,
+                &mut readings,
+            );
+            assert_eq!(sent.len(), 3, "nothing is outstanding after the reading");
         }
 
-        /// A superseded request is not asked again when the newer list holds no text, and a
-        /// failed one is not a reading either.
+        /// A superseded request is not asked again when the newer list is not to be read, and
+        /// its failed answer is not a reading either.
         #[test]
         fn a_request_a_list_without_text_supersedes_is_dropped() {
-            let mut requests = TextRequests::default();
-            assert!(requests.announced(true));
-            assert!(!requests.announced(false));
+            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
+            let (mut sent, mut readings) = (Vec::new(), Vec::new());
+            let empty = justrdp_pdu::cliprdr::encode_format_list(&[], false).unwrap();
+            for message in [text_list(), empty, text_answer(None)] {
+                serve(
+                    &mut clipboard,
+                    &mut reader,
+                    &message,
+                    &mut sent,
+                    &mut readings,
+                );
+            }
             assert_eq!(
-                requests.answered(None),
-                Answered::Superseded { ask_again: false }
+                sent,
+                vec![text_request()],
+                "the list without text is not asked"
             );
             assert!(
-                requests.announced(true),
-                "nothing is outstanding after the drop"
+                readings.is_empty(),
+                "the superseded failure is not a reading"
             );
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_list(),
+                &mut sent,
+                &mut readings,
+            );
+            assert_eq!(sent.len(), 2, "nothing is outstanding after the drop");
         }
 
-        /// A failure on the latest announcement ends the reading, by name, once the deadline
+        /// A list that holds the format but is not to be read is not asked.
+        #[test]
+        fn a_list_not_to_be_read_is_not_asked() {
+            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
+            let mut sent = Vec::new();
+            clipboard.process(&text_list()).unwrap();
+            reader.listed(&mut clipboard, false, |request| sent.push(request));
+            assert!(sent.is_empty(), "the unwanted list is not asked");
+            clipboard.process(&text_list()).unwrap();
+            reader.listed(&mut clipboard, true, |request| sent.push(request));
+            assert_eq!(sent, vec![text_request()], "the next wanted list is asked");
+        }
+
+        /// A request the clipboard refuses, because another of the host's requests waits, is
+        /// not outstanding: nothing is sent, and the next list is asked.
+        #[test]
+        fn a_request_the_clipboard_refuses_is_not_outstanding() {
+            use justrdp::cliprdr::ClipboardOutput;
+            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
+            let (mut sent, mut readings) = (Vec::new(), Vec::new());
+            clipboard.process(&text_list()).unwrap();
+            clipboard
+                .request(justrdp_pdu::cliprdr::CF_UNICODETEXT)
+                .expect("the test's own request goes out");
+            reader.listed(&mut clipboard, true, |request| sent.push(request));
+            assert!(sent.is_empty(), "the clipboard refused the request");
+            let outputs = clipboard.process(&text_answer(Some("other"))).unwrap();
+            assert!(matches!(outputs[..], [ClipboardOutput::FormatData { .. }]));
+            serve(
+                &mut clipboard,
+                &mut reader,
+                &text_list(),
+                &mut sent,
+                &mut readings,
+            );
+            assert_eq!(sent, vec![text_request()], "the next list is asked");
+        }
+
+        /// A failure on the latest announcement ends the wait, by name, once the deadline
         /// passes with nothing newer answered.
         #[tokio::test(start_paused = true)]
-        async fn next_dpi_names_a_failure_nothing_newer_follows() {
+        async fn next_reading_names_a_failure_nothing_newer_follows() {
             let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             tx.send(None).unwrap();
             let started = tokio::time::Instant::now();
             assert_eq!(
-                next_dpi(&mut rx, DPI_DEADLINE).await,
+                next_reading(&mut rx, DPI_DEADLINE, "DPI", Some).await,
                 Err(
                     "the server failed the request on its latest Format List, and answered \
                      nothing newer within 60 s"
@@ -15268,6 +15447,32 @@ mod tests {
             drop(tx);
         }
 
+        /// With no reading at all, the deadline ends the wait under the reading's name.
+        #[tokio::test(start_paused = true)]
+        async fn next_reading_names_what_never_came() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+            assert_eq!(
+                next_reading(&mut rx, Duration::from_secs(20), "text", Some).await,
+                Err("no text reached the host within 20 s".to_string())
+            );
+            drop(tx);
+        }
+
+        /// A reading `pick` does not take is passed over, and the wait goes on to the next.
+        #[tokio::test(start_paused = true)]
+        async fn next_reading_passes_over_what_pick_does_not_take() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Some("late seen 0 a.txt".to_string())).unwrap();
+            tx.send(Some("late gone True".to_string())).unwrap();
+            assert_eq!(
+                next_reading(&mut rx, DPI_DEADLINE, "verdict", |t: String| t
+                    .starts_with("late gone")
+                    .then_some(t))
+                .await,
+                Ok("late gone True".to_string())
+            );
+        }
+
         /// A reading an earlier `d` left queued (both of its announcements answered) is dropped
         /// before the next `d`, so the next reading is the new one.
         #[tokio::test(start_paused = true)]
@@ -15276,7 +15481,10 @@ mod tests {
             tx.send(Some("dpi=96".to_string())).unwrap();
             drain_stale(&mut rx);
             tx.send(Some("dpi=144".to_string())).unwrap();
-            assert_eq!(next_dpi(&mut rx, DPI_DEADLINE).await, Ok("144".to_string()));
+            assert_eq!(
+                next_reading(&mut rx, DPI_DEADLINE, "DPI", dpi_of).await,
+                Ok("144".to_string())
+            );
         }
 
         /// A shifted character is typed inside a Shift press and release; an unshifted one
