@@ -47,8 +47,13 @@ during a session (#340).
   server must not make a redirecting client open one of its devices, a serial port for one.
   A path the host will open or create, a Create's and a rename's target, is refused when any
   component, after dropping everything from its first `.` and then its trailing spaces,
-  equals a name in the list, case ignored. Query Directory's path, the list itself (no
-  `CONIN$`, `CONOUT$` or superscript digits) and every other OS name rule stay as they were.
+  equals a name in the list, case ignored. The list is 3.2.5.2.3's names plus `COM¹`-`COM³` and
+  `LPT¹`-`LPT³`, which *Naming Files* says Windows reserves "in every directory" (added at
+  #762's close, the maintainer's call); `CONIN$` and `CONOUT$` are not on that page and are not
+  in the list. Query Directory's path and every other OS name rule stay as they were.
+  **Not covered by that call:** a host whose file system is not Windows, where `aux.c` is an
+  ordinary file the core now refuses; whether the refusal should be the host's choice is open
+  in #763.
 - **Leaving the server's Read `Length` uncapped in the core was the maintainer's call
   (2026-09-29, #338)**, shown the measured sizes (at most 131,072), IronRDP's 1 MiB refusal
   and FreeRDP's trim to the file's end. How much to read at once is the host's.

@@ -102,11 +102,13 @@ pub const MAX_PENDING_REQUESTS: usize = 100;
 /// `STATUS_TOO_MANY_OPENED_FILES`.
 pub const MAX_OPEN_FILES: usize = 1024;
 
-/// The device names 3.2.5.2.3 lists; a Create's path or a rename's target with a component
+/// The device names 3.2.5.2.3 lists, and the superscript-digit `COM` and `LPT` names Windows
+/// also reserves in every directory; a Create's path or a rename's target with a component
 /// naming one is refused with `STATUS_ACCESS_DENIED`.
-const RESERVED_NAMES: [&str; 23] = [
+const RESERVED_NAMES: [&str; 29] = [
     "CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
+    "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 /// What processing one device redirection message produced.
@@ -2777,6 +2779,8 @@ mod tests {
             (7, "\\folder\\nul.tar.gz"),
             (8, "\\CON "),
             (9, "\\aux\\a.txt"),
+            (12, "\\folder\\COM¹"),
+            (13, "\\lpt³.txt"),
         ] {
             assert_eq!(
                 sent(&h.process(&create(id, pdu::FILE_OPEN, 0, path))),
