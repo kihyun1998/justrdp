@@ -2112,7 +2112,7 @@ mod tests {
     use tracing_test::traced_test;
     use trust::client_config;
 
-    use justrdp::ClientInfoConfig;
+    use justrdp::{ClientInfoConfig, DeviceNames};
     use justrdp_pdu::nego::SecurityProtocol;
     use justrdp_pdu::{client_info, gcc};
 
@@ -6459,6 +6459,7 @@ mod tests {
                 vec![Drive {
                     device_id: 1,
                     name: "justrdp".to_string(),
+                    device_names: DeviceNames::Refuse,
                 }],
                 0x5EED_A0D1,
             )
@@ -7231,7 +7232,7 @@ mod tests {
                 })
             };
             let frames_in_sink = frames.clone();
-            let mut clipboard = Clipboard::new();
+            let mut clipboard = Clipboard::new(DeviceNames::Pass);
             let mut responses = Vec::new();
             let ended = tokio::time::timeout(
                 Duration::from_secs(90),
@@ -7330,7 +7331,7 @@ mod tests {
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let (host_list_tx, mut host_list_answered) =
@@ -7780,7 +7781,7 @@ mod tests {
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let latest_frame = Arc::new(Mutex::new(Vec::<u8>::new()));
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             // Each image the host receives, with the framebuffer as it stood on arrival.
             let (images_tx, mut images) =
@@ -8413,7 +8414,7 @@ mod tests {
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
 
@@ -8767,7 +8768,7 @@ mod tests {
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let first_list_id = Arc::new(Mutex::new(None::<u32>));
             let switched = Arc::new(AtomicBool::new(false));
@@ -9126,7 +9127,7 @@ mod tests {
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let host_list_id = Arc::new(Mutex::new(None::<u32>));
             let served = Arc::new(Mutex::new(Vec::<(Option<u32>, Option<u32>)>::new()));
@@ -9582,6 +9583,7 @@ mod tests {
                 vec![Drive {
                     device_id: 1,
                     name: "justrdp".to_string(),
+                    device_names: DeviceNames::Refuse,
                 }],
                 0x5EED_1D00,
             )
@@ -9825,7 +9827,7 @@ mod tests {
             let frames_in_sink = frames.clone();
             let (requests_in, terminated_in, ready_in) =
                 (requests.clone(), terminated.clone(), ready.clone());
-            let mut clipboard = Clipboard::new();
+            let mut clipboard = Clipboard::new(DeviceNames::Pass);
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let mut redirection = DeviceRedirection::new(
                 "justrdp-test",
@@ -9833,10 +9835,12 @@ mod tests {
                     Drive {
                         device_id: 1,
                         name: "justrdp".to_string(),
+                        device_names: DeviceNames::Refuse,
                     },
                     Drive {
                         device_id: 2,
                         name: "ro".to_string(),
+                        device_names: DeviceNames::Refuse,
                     },
                 ],
                 0x5EED_1D00,
@@ -10176,6 +10180,7 @@ mod tests {
                             .add_drive(Drive {
                                 device_id: LATE,
                                 name: "late".to_string(),
+                                device_names: DeviceNames::Refuse,
                             })
                             .map_err(|e| format!("add_drive: {e:?}"))?;
                         for output in outputs {
@@ -10236,7 +10241,7 @@ mod tests {
                 after_removal.clone(),
             );
             let (redirection_in, host_in) = (redirection.clone(), host.clone());
-            let mut clipboard = Clipboard::new();
+            let mut clipboard = Clipboard::new(DeviceNames::Pass);
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
             let volume = VolumeInformation {
                 label: "late".to_string(),
@@ -14673,7 +14678,7 @@ mod tests {
             let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
-            let clipboard = Arc::new(Mutex::new(Clipboard::new()));
+            let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let display_ready = Arc::new(AtomicBool::new(false));
             let resized = Arc::new(AtomicBool::new(false));
@@ -15375,7 +15380,7 @@ mod tests {
         /// newer announcement is answered, and the wait takes that answer.
         #[tokio::test(start_paused = true)]
         async fn a_failure_a_newer_announcement_follows_is_not_the_reading() {
-            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new(DeviceNames::Pass);
             let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
             let (mut sent, mut readings) = (Vec::new(), Vec::new());
             let empty = justrdp_pdu::cliprdr::encode_format_list(&[], false).unwrap();
@@ -15415,7 +15420,7 @@ mod tests {
         /// asked once it is in.
         #[test]
         fn a_request_a_newer_list_supersedes_is_asked_again_on_that_list() {
-            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new(DeviceNames::Pass);
             let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
             let (mut sent, mut readings) = (Vec::new(), Vec::new());
             serve(
@@ -15471,7 +15476,7 @@ mod tests {
         /// its failed answer is not a reading either.
         #[test]
         fn a_request_a_list_without_text_supersedes_is_dropped() {
-            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new(DeviceNames::Pass);
             let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
             let (mut sent, mut readings) = (Vec::new(), Vec::new());
             let empty = justrdp_pdu::cliprdr::encode_format_list(&[], false).unwrap();
@@ -15506,7 +15511,7 @@ mod tests {
         /// A list that holds the format but is not to be read is not asked.
         #[test]
         fn a_list_not_to_be_read_is_not_asked() {
-            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new(DeviceNames::Pass);
             let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
             let mut sent = Vec::new();
             clipboard.process(&text_list()).unwrap();
@@ -15522,7 +15527,7 @@ mod tests {
         #[test]
         fn a_request_the_clipboard_refuses_is_not_outstanding() {
             use justrdp::cliprdr::ClipboardOutput;
-            let mut clipboard = justrdp::cliprdr::Clipboard::new();
+            let mut clipboard = justrdp::cliprdr::Clipboard::new(DeviceNames::Pass);
             let mut reader = ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT);
             let (mut sent, mut readings) = (Vec::new(), Vec::new());
             clipboard.process(&text_list()).unwrap();

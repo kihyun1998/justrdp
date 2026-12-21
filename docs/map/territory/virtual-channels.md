@@ -316,11 +316,11 @@ glossary, which is vocabulary rather than a decision.
   follows (`cliprdr_process_monitor_ready`), so short names are used.
 - **Whether file transfer is offered is the host's** (#355, [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md)
   Decision 2). `Clipboard::without_file_transfer()` advertises `ADVERTISED_FLAGS` less
-  `FILE_TRANSFER_FLAGS`, which leaves long names alone; `Clipboard::new()` is unchanged. The
-  choice outlives a new Monitor Ready. With it off, every file operation behaves as against a
-  server without streaming. **All four file flags go together, a derivation**: 2.2.2.1.1.1 ties
-  each to file streams (`CB_CAN_LOCK_CLIPDATA` locks *"File Stream data"*), IronRDP lets the
-  backend choose exactly those four, and FreeRDP advertises `STREAM|NO_FILE_PATHS|HUGE` as one
+  `FILE_TRANSFER_FLAGS`, which leaves long names alone; `Clipboard::new` offers file
+  transfer. The choice outlives a new Monitor Ready. With it off, every file operation behaves
+  as against a server without streaming. **All four file flags go together, a derivation**:
+  2.2.2.1.1.1 ties each to file streams (`CB_CAN_LOCK_CLIPDATA` locks *"File Stream data"*),
+  IronRDP lets the backend choose exactly those four, and FreeRDP advertises `STREAM|NO_FILE_PATHS|HUGE` as one
   unit, only when its file context is available (`cliprdr_file_context_current_flags`; it
   never advertises locking). The cost of being wrong is only a flag the server reads as "no
   file streams" either way. **Measured against the VM** (2026-10-01): a file copied by
@@ -445,7 +445,21 @@ glossary, which is vocabulary rather than a decision.
   list, though a `goto` bug can still report success), IronRDP's (the core normalises the name
   and renames a rejected one `unnamed_file`), and passing names raw with a checker for the host.
   **Not covered by that call:** Windows device names (`CON`, `NUL`), trailing dots and spaces,
-  and look-alike separators. Those stay the host's, as they do in IronRDP.
+  and look-alike separators, which it left the host's, as IronRDP does. The #763 call below
+  later superseded the device names.
+  **Whether a device name fails the list is the host's required choice, the maintainer's call
+  (2026-12-21, #763)**, decided with the drive's
+  ([device-redirection](device-redirection.md)): a descriptor name comes from the server and
+  names a file the host will create, as a drive Create's path does. `Clipboard::new` takes a
+  `DeviceNames` with no default. With `Refuse`, a list holding a name with a component,
+  between `\` or `/` separators, that names a reserved device as the drive matches it fails
+  whole as `FileListFailed`, its lock released; with `Pass` it arrives. The failure's `error`
+  is `InvalidField` on `CLIPRDR_FILEDESCRIPTOR.fileName`, as the name rule's is, so
+  `FileListFailed` keeps its shape (a derivation). `without_file_transfer()` takes none and
+  refuses such a list: `request_file_list` does not check that file transfer is off, so a
+  server announcing `FileGroupDescriptorW` anyway would still be answered, though the
+  measured VM sends no file list to a clipboard without file transfer. Trailing dots and
+  spaces and look-alike separators stay the host's.
 - **Files the host copied are served from lists the helper holds, and each server lock pins
   one** (#325). **The helper holding the host's file list was the maintainer's call
   (2026-09-28)**, confirmed with the reading. The alternative shown was a thinner helper that

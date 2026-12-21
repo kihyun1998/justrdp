@@ -37,7 +37,9 @@ during a session (#340).
   STATUS_ACCESS_DENIED"). The grill had given device names to the host without that text.
   The call covers a Create whose whole path is one of those names; the same name deeper in a
   path, and every other OS name rule, stay the host's. The #762 call below later superseded
-  the first half: a reserved name in any component is now refused in the core.
+  the first half: a reserved name in any component is now refused in the core. The #763 call
+  below made that wider rule each drive's choice; this call's whole-path refusal stays on
+  every drive.
 - **Refusing a reserved device name in any component was the maintainer's call (2026-12-21,
   #762)**, made after they were shown that 3.2.5.2.3 refuses a Path "equal to" a name (the
   whole path only), that FreeRDP checks no reserved name, and that Microsoft's *Naming Files,
@@ -54,8 +56,34 @@ during a session (#340).
   to list it; its pattern is not, so `aux.*` still matches (also at #762's close, the
   maintainer's call). Every other OS name rule stays as it was.
   **Not covered by that call:** a host whose file system is not Windows, where `aux.c` is an
-  ordinary file the core now refuses; whether the refusal should be the host's choice is open
-  in #763.
+  ordinary file. The #763 call below later superseded the refusal on every drive: the rule
+  above is now what a drive with `DeviceNames::Refuse` gets.
+- **Whether a reserved device name is refused is each drive's required choice, the
+  maintainer's call (2026-12-21, #763)**, made after an adversarial read of five options: a
+  flag with no default, a flag with a default, a public predicate the host calls, the spec's
+  MUST in the core with the rest by predicate, and the status quo. `Drive::device_names` is
+  `DeviceNames::Refuse` or `DeviceNames::Pass` with no default, so a `Drive` literal without
+  it does not compile; a drive added later with `add_drive` carries its own. `Refuse` is the
+  #762 rule above, unchanged, for a Create's path, a rename's target and a first Query
+  Directory's directory; `Pass` skips it for that drive and the request reaches the host.
+  **A Create whose whole path equals a name 3.2.5.2.3 lists, case ignored, is
+  `STATUS_ACCESS_DENIED` on every drive, `Pass` included**, as the #337 call had it before
+  #762 (no extension or trailing-space stripping, and not `COM¹`-`LPT³`): keeping that MUST
+  in the core was the maintainer's call at this change's check-it question (2026-12-21),
+  shown that `Pass` had turned it off and that #763's options never offered the whole-path
+  MUST kept beside the required field. The MUST is protocol, not policy. `Pass` skips only
+  the component and extension rule beyond it. The required field was decided on three
+  findings: the unit is the drive's backend, not the host's OS (the
+  in-repo test host answers from an in-memory tree on Windows, and nothing the core holds
+  tells which); forgetting must not fail open (a default of passing, or a predicate the host
+  must remember to call, opens a device with no error, and
+  [ADR-0020](../../adr/0020-standard-rdp-security-when-the-host-opts-in.md) keeps a
+  security-weakening choice off unless the host opts in); and 3.2.5.2.3 covers a Create only
+  (3.2.5.2.19 and 3.2.5.2.21 defer to 3.1.5.1), so the spec's MUST alone leaves a rename
+  target open. The clipboard takes the same `DeviceNames`
+  ([virtual-channels](virtual-channels.md)). **Not covered by that call:** whether a Windows
+  server ever sends such a path for `\\tsclient\…\aux.c` (not measured); it bears on what
+  `Refuse` costs a non-Windows drive, not on the risk, since a hostile server sends any path.
 - **Leaving the server's Read `Length` uncapped in the core was the maintainer's call
   (2026-09-29, #338)**, shown the measured sizes (at most 131,072), IronRDP's 1 MiB refusal
   and FreeRDP's trim to the file's end. How much to read at once is the host's.
@@ -172,9 +200,11 @@ during a session (#340).
   on `\` and drops empty components, so `""` and `\` are the root. A path that is not UTF-16,
   or has a component that is `.` or `..` or holds a NUL, `/` or `:`, is
   `STATUS_OBJECT_NAME_INVALID`: `/` would be a separator to a POSIX host and `:` names a
-  drive letter or a stream. A Create whose path has a component naming a reserved device is
-  `STATUS_ACCESS_DENIED` (3.2.5.2.3; how a component is matched is in the #762 decision
-  above). IronRDP's nix backend checks none of this.
+  drive letter or a stream. A Create whose whole path is a name 3.2.5.2.3 lists is
+  `STATUS_ACCESS_DENIED` on every drive; on a drive with `DeviceNames::Refuse`, so is one
+  whose path has a component naming a reserved device (how a component is matched is in the
+  #762 decision above, and the per-drive choice in #763's). IronRDP's nix backend checks none
+  of this.
 - **A directory is listed in the core.** A first Query Directory splits its path into the
   directory and a pattern (`*` when the path is only the directory) and asks the host for
   every entry; the helper keeps the entries the pattern matches and answers with the first,
@@ -183,10 +213,10 @@ during a session (#340).
   FreeRDP sends. Matching ignores case and follows `[MS-FSA]` 2.1.4.4: `*`, `?`, and the DOS
   wildcards `<`, `>` and `"`, in one pass over the name per pattern character: the pattern
   is server-sized, and filling from every reachable position made a 400,000-character one
-  take 10.5 s against 0.33 s. A directory with a component naming a reserved device is
-  `STATUS_ACCESS_DENIED`, the pattern left out (#762). A Query Directory on a file is
-  `STATUS_NOT_A_DIRECTORY`; a
-  change notification is `STATUS_NOT_SUPPORTED`, as FreeRDP answers it.
+  take 10.5 s against 0.33 s. On a `Refuse` drive, a directory with a component naming a
+  reserved device is `STATUS_ACCESS_DENIED`, the pattern left out (#762, #763). A Query
+  Directory on a file is `STATUS_NOT_A_DIRECTORY`; a change notification is
+  `STATUS_NOT_SUPPORTED`, as FreeRDP answers it.
 - **A Read hands the host an offset and the most bytes to read**, and the host answers with
   the bytes: fewer at the file's end, or an NTSTATUS such as `STATUS_END_OF_FILE` at or past
   it, which `[MS-FSA]` 2.1.5.3 gives. **An answer longer than the read asked for is refused**
@@ -223,7 +253,8 @@ during a session (#340).
 - **A rename target is checked like a Create's path**: split below the drive's root, `.`,
   `..`, a NUL, `/` or `:` refused `STATUS_OBJECT_NAME_INVALID`, and so is the root itself; a
   nonzero `RootDirectory` is `STATUS_INVALID_PARAMETER` (2.2.3.3.9.1 says it MUST be zero).
-  A reserved device name in any component is `STATUS_ACCESS_DENIED`, as for a Create (#762).
+  On a `Refuse` drive, a reserved device name in any component is `STATUS_ACCESS_DENIED`, as
+  for a Create (#762, #763).
 - **A delete happens when the file closes**, as it does in NT. The helper marks the file when
   the host accepts a `Delete` (unmarks it on `delete: false`) or when its Create carried
   `FILE_DELETE_ON_CLOSE`, which `DriveRequest::Open` passes as `delete_on_close` so a
@@ -281,6 +312,7 @@ during a session (#340).
   `encode_file_information`, `encode_volume_information`, `encode_directory_entry`,
   `length_prefixed`, `failure_body`, `is_known_major`, `IO_CODE1_ALWAYS_SET`,
   `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`
+- `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
   `Drive`,

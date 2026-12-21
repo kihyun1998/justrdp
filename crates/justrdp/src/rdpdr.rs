@@ -10,6 +10,8 @@
 //! footnote 1), so a host that wants drives requests both. Nothing has to answer `rdpsnd`.
 
 use justrdp_pdu::DecodeError;
+
+use crate::device_names::{DeviceNames, is_device_path};
 use justrdp_pdu::gcc::{CHANNEL_OPTION_INITIALIZED, ChannelDef};
 use std::collections::VecDeque;
 
@@ -50,6 +52,11 @@ pub struct Drive {
     pub device_id: u32,
     /// The drive's name on the server, as in `\\tsclient\<name>`.
     pub name: String,
+    /// Whether this drive refuses a path naming a reserved device beyond what 3.2.5.2.3
+    /// requires: with [`DeviceNames::Refuse`], a Create's path, a rename's target, or the
+    /// directory of a first Query Directory with such a component is `STATUS_ACCESS_DENIED`.
+    /// A Create whose whole path is a name 3.2.5.2.3 lists is refused on every drive.
+    pub device_names: DeviceNames,
 }
 
 /// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused.
@@ -78,6 +85,7 @@ pub enum RemoveError {
 #[derive(Debug, Clone)]
 struct HeldDrive {
     announce: DeviceAnnounce,
+    device_names: DeviceNames,
     state: DriveState,
 }
 
@@ -101,15 +109,6 @@ pub const MAX_PENDING_REQUESTS: usize = 100;
 /// The most files kept open at once; a Create past it is answered with
 /// `STATUS_TOO_MANY_OPENED_FILES`.
 pub const MAX_OPEN_FILES: usize = 1024;
-
-/// The device names 3.2.5.2.3 lists, and the superscript-digit `COM` and `LPT` names Windows
-/// also reserves in every directory; a Create's path or a rename's target with a component
-/// naming one is refused with `STATUS_ACCESS_DENIED`.
-const RESERVED_NAMES: [&str; 29] = [
-    "CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
-    "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7",
-    "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
-];
 
 /// What processing one device redirection message produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -482,6 +481,7 @@ impl DeviceRedirection {
         {
             return Err(DriveError::DuplicateId(drive.device_id));
         }
+        let device_names = drive.device_names;
         let announce = drive_announce(drive)?;
         self.removed.retain(|&id| id != announce.device_id);
         let announce_now = self.logged_on && !self.terminated;
@@ -494,6 +494,7 @@ impl DeviceRedirection {
         };
         self.drives.push(HeldDrive {
             announce,
+            device_names,
             state: if announce_now {
                 DriveState::Waiting { removed: false }
             } else {
@@ -911,17 +912,21 @@ impl DeviceRedirection {
         }
     }
 
-    /// Whether the server may send requests for `device_id`: it was announced and not removed.
-    fn is_announced(&self, device_id: u32) -> bool {
-        self.drives.iter().any(|d| {
-            d.announce.device_id == device_id
-                && matches!(
-                    d.state,
-                    DriveState::Waiting { removed: false }
-                        | DriveState::Accepted
-                        | DriveState::Refused
-                )
-        })
+    /// The [`DeviceNames`] of the drive `device_id` when the server may send requests for it:
+    /// it was announced and not removed.
+    fn announced(&self, device_id: u32) -> Option<DeviceNames> {
+        self.drives
+            .iter()
+            .find(|d| {
+                d.announce.device_id == device_id
+                    && matches!(
+                        d.state,
+                        DriveState::Waiting { removed: false }
+                            | DriveState::Accepted
+                            | DriveState::Refused
+                    )
+            })
+            .map(|d| d.device_names)
     }
 
     /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
@@ -939,14 +944,14 @@ impl DeviceRedirection {
                 &body,
             ))];
         }
-        if !self.is_announced(request.device_id) {
+        let Some(device_names) = self.announced(request.device_id) else {
             tracing::warn!(
                 target: "rdp_rdpdr",
                 device_id = request.device_id,
                 "Device I/O Request for no device ignored"
             );
             return Vec::new();
-        }
+        };
         let reject = |status| refuse(&request, status);
         let body = match &request.body {
             Ok(body) => body.clone(),
@@ -956,7 +961,9 @@ impl DeviceRedirection {
             }
         };
         match (request.major, body) {
-            (pdu::IRP_MJ_CREATE, IoBody::Create(create)) => self.create(&request, create),
+            (pdu::IRP_MJ_CREATE, IoBody::Create(create)) => {
+                self.create(&request, create, device_names)
+            }
             (pdu::IRP_MJ_CLOSE, _) => self.close(&request),
             (pdu::IRP_MJ_READ, IoBody::Read { length, offset }) => {
                 self.read(&request, length, offset)
@@ -965,7 +972,7 @@ impl DeviceRedirection {
                 self.write(&request, offset, data)
             }
             (pdu::IRP_MJ_SET_INFORMATION, IoBody::SetInformation { length, info }) => {
-                self.set_information(&request, length, info)
+                self.set_information(&request, length, info, device_names)
             }
             (pdu::IRP_MJ_QUERY_VOLUME_INFORMATION, IoBody::QueryVolumeInformation { class }) => {
                 if pdu::encode_volume_information(class, &VolumeInformation::default()).is_none() {
@@ -998,7 +1005,7 @@ impl DeviceRedirection {
                     initial,
                     path,
                 },
-            ) => self.query_directory(&request, class, initial, &path),
+            ) => self.query_directory(&request, class, initial, &path, device_names),
             (major, _) if pdu::is_known_major(major) => reject(STATUS_NOT_SUPPORTED),
             _ => reject(STATUS_UNSUCCESSFUL),
         }
@@ -1010,11 +1017,15 @@ impl DeviceRedirection {
         &mut self,
         request: &IoRequest,
         create: CreateRequest,
+        device_names: DeviceNames,
     ) -> Vec<DeviceRedirectionOutput> {
-        let path = match drive_path(&create.path, true) {
+        let path = match drive_path(&create.path) {
             Ok(path) => path,
             Err(status) => return refuse(request, status),
         };
+        if is_device_path(&path) || device_names.refuses_any(path.iter().map(String::as_str)) {
+            return refuse(request, STATUS_ACCESS_DENIED);
+        }
         let Some(disposition) = Disposition::from_wire(create.create_disposition) else {
             return refuse(request, STATUS_INVALID_PARAMETER);
         };
@@ -1177,6 +1188,7 @@ impl DeviceRedirection {
         request: &IoRequest,
         length: u32,
         info: SetInformation,
+        device_names: DeviceNames,
     ) -> Vec<DeviceRedirectionOutput> {
         let reject = |status: u32| {
             vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
@@ -1215,11 +1227,14 @@ impl DeviceRedirection {
                 if root_directory != 0 {
                     return reject(STATUS_INVALID_PARAMETER);
                 }
-                let path = match drive_path(&path, true) {
+                let path = match drive_path(&path) {
                     Ok(path) if !path.is_empty() => path,
                     Ok(_) => return reject(STATUS_OBJECT_NAME_INVALID),
                     Err(status) => return reject(status),
                 };
+                if device_names.refuses_any(path.iter().map(String::as_str)) {
+                    return reject(STATUS_ACCESS_DENIED);
+                }
                 DriveRequest::Rename {
                     file_id,
                     path,
@@ -1239,6 +1254,7 @@ impl DeviceRedirection {
         class: u32,
         initial: bool,
         path: &[u16],
+        device_names: DeviceNames,
     ) -> Vec<DeviceRedirectionOutput> {
         let Some(file) = self.file_mut(request.device_id, request.file_id) else {
             return refuse(request, STATUS_UNSUCCESSFUL);
@@ -1267,12 +1283,12 @@ impl DeviceRedirection {
             ))];
         }
         file.listing.clear();
-        let mut path = match drive_path(path, false) {
+        let mut path = match drive_path(path) {
             Ok(path) => path,
             Err(status) => return refuse(request, status),
         };
         let pattern = path.pop().unwrap_or_else(|| "*".to_string());
-        if path.iter().any(|c| names_device(c)) {
+        if device_names.refuses_any(path.iter().map(String::as_str)) {
             return refuse(request, STATUS_ACCESS_DENIED);
         }
         let file_id = request.file_id;
@@ -1436,10 +1452,8 @@ fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
 
 /// A server path's components below the drive's root, or the NTSTATUS refusing it. A path
 /// that is not UTF-16, holds a NUL, or has a component that is `.` or `..` or holds `/` or `:`
-/// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`. For a path the host will
-/// open or create (`reserved`: a Create's, a rename's target), a component that
-/// [`names_device`] is `STATUS_ACCESS_DENIED`.
-fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
+/// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`.
+fn drive_path(units: &[u16]) -> Result<Vec<String>, u32> {
     let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
     let components: Vec<String> = path
         .split('\\')
@@ -1450,20 +1464,7 @@ fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
     if components.iter().any(escapes) {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    if reserved && components.iter().any(|c| names_device(c)) {
-        return Err(STATUS_ACCESS_DENIED);
-    }
     Ok(components)
-}
-
-/// Whether a path component names a device in [`RESERVED_NAMES`], case ignored, after
-/// dropping everything from its first `.` and then its trailing spaces.
-fn names_device(component: &str) -> bool {
-    let stem = component
-        .split_once('.')
-        .map_or(component, |(stem, _)| stem)
-        .trim_end_matches(' ');
-    RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
 }
 
 /// Whether `name` matches `pattern` as a Windows file system does (`[MS-FSA]` 2.1.4.4),
@@ -1650,6 +1651,7 @@ mod tests {
         Drive {
             device_id,
             name: name.to_string(),
+            device_names: DeviceNames::Refuse,
         }
     }
 
@@ -1659,7 +1661,10 @@ mod tests {
 
     /// Through User Logged On, the sequence the VM runs.
     fn ready() -> DeviceRedirection {
-        let mut h = helper();
+        logged_on(helper())
+    }
+
+    fn logged_on(mut h: DeviceRedirection) -> DeviceRedirection {
         h.process(&server_announce(0x0d, 7));
         h.process(&SERVER_CAPABILITIES);
         h.process(&client_id_confirm(7));
@@ -2926,6 +2931,77 @@ mod tests {
                 &[0; 5]
             ))
         );
+    }
+
+    #[test]
+    fn a_drive_passing_device_names_hands_them_to_the_host() {
+        let passing = Drive {
+            device_names: DeviceNames::Pass,
+            ..drive(1, "justrdp")
+        };
+        let mut h = logged_on(DeviceRedirection::new("host", vec![passing], 0xABCD).unwrap());
+        for (id, path, expected) in [
+            (1, "\\aux.c", vec!["aux.c"]),
+            (2, "\\folder\\COM1", vec!["folder", "COM1"]),
+        ] {
+            match asked(&h.process(&create(id, pdu::FILE_OPEN, 0, path))) {
+                DriveRequest::Open { path: asked, .. } => assert_eq!(asked, &expected, "{path:?}"),
+                other => panic!("expected an Open, got {other:?}"),
+            }
+        }
+        for (id, path) in [(7, "\\COM1"), (8, "NUL"), (9, "\\con"), (10, "\\Clock$")] {
+            assert_eq!(
+                sent(&h.process(&create(id, pdu::FILE_OPEN, 0, path))),
+                vec![pdu::encode_io_completion(1, id, STATUS_ACCESS_DENIED, &[0; 5]).as_slice()],
+                "{path:?}"
+            );
+        }
+        for (id, path) in [(11, "\\COM1.txt"), (12, "\\COM¹")] {
+            match asked(&h.process(&create(id, pdu::FILE_OPEN, 0, path))) {
+                DriveRequest::Open { path: asked, .. } => {
+                    assert_eq!(asked, &[&path[1..]], "{path:?}")
+                }
+                other => panic!("expected an Open, got {other:?}"),
+            }
+        }
+        let file = open_file(&mut h, 3, "\\a.txt");
+        let buffer = rename_buffer(0, "\\CON");
+        match asked(&h.process(&set_info(4, file, pdu::FILE_RENAME_INFORMATION, &buffer))) {
+            DriveRequest::Rename { path, .. } => assert_eq!(path, &["CON"]),
+            other => panic!("expected a Rename, got {other:?}"),
+        }
+        let root = open_directory(&mut h, 5, "\\b");
+        let class = pdu::FILE_BOTH_DIRECTORY_INFORMATION;
+        match asked(&h.process(&query_directory(6, root, class, Some("\\COM1\\*")))) {
+            DriveRequest::ListDirectory { path, .. } => assert_eq!(path, &["COM1"]),
+            other => panic!("expected a ListDirectory, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn whether_device_names_are_refused_is_each_drives_choice() {
+        let mut h = ready();
+        h.add_drive(Drive {
+            device_names: DeviceNames::Pass,
+            ..drive(2, "posix")
+        })
+        .unwrap();
+        assert_eq!(
+            sent(&h.process(&create(1, pdu::FILE_OPEN, 0, "\\aux.c"))),
+            vec![pdu::encode_io_completion(1, 1, STATUS_ACCESS_DENIED, &[0; 5]).as_slice()]
+        );
+        let mut on_second = create(2, pdu::FILE_OPEN, 0, "\\aux.c");
+        on_second[4..8].copy_from_slice(&2u32.to_le_bytes());
+        match &h.process(&on_second)[..] {
+            [
+                DeviceRedirectionOutput::DriveRequest {
+                    device_id: 2,
+                    request: DriveRequest::Open { path, .. },
+                    ..
+                },
+            ] => assert_eq!(path, &["aux.c"]),
+            other => panic!("expected an Open on drive 2, got {other:?}"),
+        }
     }
 
     /// A Query Directory whose directory has a component naming a reserved device is

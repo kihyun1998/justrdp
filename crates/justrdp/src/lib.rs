@@ -22,6 +22,7 @@ pub mod bulk;
 pub mod cliprdr;
 pub mod connect;
 pub mod cursor;
+mod device_names;
 pub mod disconnect;
 mod dvc;
 mod egfx;
@@ -41,6 +42,7 @@ pub use connect::{
     Event, EventKind, LicenseConfig, LicenseEntropy, McsConnectResult, StaticChannel,
 };
 pub use cursor::{CursorEvent, CursorImage};
+pub use device_names::DeviceNames;
 pub use disconnect::{DisconnectClass, DisconnectReason, ServerDisconnectCause};
 pub use egfx::{
     EgfxCacheMode, EgfxConfig, EgfxConfigError, EgfxFrameAcknowledgement, FrameAcknowledgeError,

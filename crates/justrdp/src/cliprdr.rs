@@ -18,6 +18,8 @@ use justrdp_pdu::cliprdr::{
 use justrdp_pdu::gcc::{CHANNEL_OPTION_INITIALIZED, CHANNEL_OPTION_SHOW_PROTOCOL, ChannelDef};
 use justrdp_pdu::{DecodeError, EncodeError};
 
+use crate::DeviceNames;
+
 /// The options the clipboard channel is requested with. `CHANNEL_OPTION_SHOW_PROTOCOL` makes
 /// every chunk sent on it carry `CHANNEL_FLAG_SHOW_PROTOCOL`.
 pub const CHANNEL_OPTIONS: u32 = CHANNEL_OPTION_INITIALIZED | CHANNEL_OPTION_SHOW_PROTOCOL;
@@ -89,8 +91,9 @@ pub enum ClipboardOutput {
         files: Vec<FileDescriptor>,
     },
     /// The server's file list failed, and its lock has been released. `error` is `None` when the
-    /// server answered with a failure, and says why otherwise: the list did not decode, or it
-    /// named a path outside the paste target.
+    /// server answered with a failure, and says why otherwise: the list did not decode, it named
+    /// a path outside the paste target, or, with [`DeviceNames::Refuse`], a name had a component
+    /// naming a reserved device.
     FileListFailed {
         /// Why the list was refused, when this side refused it.
         error: Option<DecodeError>,
@@ -275,10 +278,11 @@ struct AnnouncedList {
 }
 
 /// The client side of one clipboard channel.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct Clipboard {
     /// The host chose not to offer file transfer.
     without_file_transfer: bool,
+    device_names: DeviceNames,
     server_flags: u32,
     general_flags: u32,
     ready: bool,
@@ -313,18 +317,45 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
-    /// A clipboard waiting for the server's Monitor Ready, offering file transfer.
-    pub fn new() -> Self {
-        Self::default()
+    /// A clipboard waiting for the server's Monitor Ready, offering file transfer. With
+    /// [`DeviceNames::Refuse`], a server file list holding a name with a component that names
+    /// a reserved device fails whole, as [`ClipboardOutput::FileListFailed`].
+    pub fn new(device_names: DeviceNames) -> Self {
+        Self::waiting(false, device_names)
     }
 
     /// A clipboard waiting for the server's Monitor Ready that does not offer file transfer:
     /// none of [`FILE_TRANSFER_FLAGS`] is advertised, so the file operations report
     /// `NotNegotiated` as they do against a server without streaming.
     pub fn without_file_transfer() -> Self {
+        Self::waiting(true, DeviceNames::Refuse)
+    }
+
+    fn waiting(without_file_transfer: bool, device_names: DeviceNames) -> Self {
         Self {
-            without_file_transfer: true,
-            ..Self::default()
+            without_file_transfer,
+            device_names,
+            server_flags: 0,
+            general_flags: 0,
+            ready: false,
+            local_formats: Vec::new(),
+            local_list_refused: false,
+            remote_format_ids: Vec::new(),
+            requested: None,
+            cancelled: 0,
+            requested_file_list: None,
+            owed: VecDeque::new(),
+            file_list_format: None,
+            held_locks: Vec::new(),
+            last_clip_data_id: 0,
+            file_requests: Vec::new(),
+            last_stream_id: 0,
+            announced: Vec::new(),
+            current_files: None,
+            local_file_list_format: None,
+            last_list_id: 0,
+            serving: Vec::new(),
+            server_locks: Vec::new(),
         }
     }
 
@@ -727,6 +758,19 @@ impl Clipboard {
             return vec![ClipboardOutput::FormatData { format_id, data }];
         };
         match data.as_deref().map(pdu::decode_file_list) {
+            Some(Ok(files))
+                if files
+                    .iter()
+                    .any(|f| self.device_names.refuses_any(f.name.split(['\\', '/']))) =>
+            {
+                self.file_list_failed(
+                    clip_data_id,
+                    Some(DecodeError::InvalidField {
+                        field: "CLIPRDR_FILEDESCRIPTOR.fileName",
+                        reason: "a component of the name is a reserved device name",
+                    }),
+                )
+            }
             Some(Ok(files)) => vec![ClipboardOutput::FileList {
                 clip_data_id,
                 files,
@@ -875,13 +919,12 @@ impl Clipboard {
                 let mut local_formats = core::mem::take(&mut self.local_formats);
                 local_formats.retain(|f| Some(f.id) != self.local_file_list_format);
                 *self = Self {
-                    without_file_transfer: self.without_file_transfer,
                     server_flags: self.server_flags,
                     local_formats,
                     last_clip_data_id: self.last_clip_data_id,
                     last_stream_id: self.last_stream_id,
                     last_list_id: self.last_list_id,
-                    ..Self::default()
+                    ..Self::waiting(self.without_file_transfer, self.device_names)
                 };
                 let advertised = if self.without_file_transfer {
                     ADVERTISED_FLAGS & !FILE_TRANSFER_FLAGS
@@ -1094,7 +1137,7 @@ mod tests {
     /// the one flag both sides have, then the initial Format List with long names.
     #[test]
     fn monitor_ready_is_answered_with_capabilities_and_a_format_list() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         assert!(clipboard.process(&VM_SERVER_CAPS).unwrap().is_empty());
         let outputs = clipboard.process(&VM_MONITOR_READY).unwrap();
         assert_eq!(
@@ -1110,7 +1153,7 @@ mod tests {
     /// A server without long format names is not offered the flag.
     #[test]
     fn a_server_without_long_names_is_not_offered_them() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&caps_with(0)).unwrap();
         let outputs = clipboard.process(&VM_MONITOR_READY).unwrap();
         assert_eq!(
@@ -1127,7 +1170,7 @@ mod tests {
     /// (MS-RDPECLIP 2.2.2.1.1.1; FreeRDP `cliprdr_process_monitor_ready`).
     #[test]
     fn monitor_ready_without_server_capabilities_negotiates_nothing() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         let outputs = clipboard.process(&VM_MONITOR_READY).unwrap();
         assert_eq!(sent(&outputs)[0], caps_with(0));
         assert_eq!(clipboard.general_flags(), 0);
@@ -1136,7 +1179,7 @@ mod tests {
     /// The server offers more than this helper implements; only the implemented flag is sent.
     #[test]
     fn only_implemented_flags_are_advertised() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&caps_with(0xFFFF_FFFF)).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         assert_eq!(clipboard.general_flags(), ADVERTISED_FLAGS);
@@ -1144,7 +1187,7 @@ mod tests {
 
     #[test]
     fn a_server_format_list_is_answered_and_surfaced() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&VM_SERVER_CAPS).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         let html = Format {
@@ -1167,7 +1210,7 @@ mod tests {
     /// A server Format List is read in the layout the two sides negotiated.
     #[test]
     fn a_server_format_list_is_read_with_the_negotiated_names() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&caps_with(0)).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         let outputs = clipboard
@@ -1181,7 +1224,7 @@ mod tests {
 
     #[test]
     fn a_format_list_response_is_surfaced() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         let ok = [0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00];
         let fail = [0x03, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert_eq!(
@@ -1196,13 +1239,17 @@ mod tests {
 
     #[test]
     fn an_unhandled_message_produces_nothing() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         let temp_directory = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
         assert!(clipboard.process(&temp_directory).unwrap().is_empty());
     }
 
     fn ready() -> Clipboard {
-        let mut clipboard = Clipboard::new();
+        ready_with(DeviceNames::Pass)
+    }
+
+    fn ready_with(device_names: DeviceNames) -> Clipboard {
+        let mut clipboard = Clipboard::new(device_names);
         clipboard.process(&VM_SERVER_CAPS).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         clipboard
@@ -1225,7 +1272,7 @@ mod tests {
     /// Formats announced before Monitor Ready become the initial Format List.
     #[test]
     fn formats_announced_early_are_the_initial_list() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         assert_eq!(
             clipboard.announce(vec![unicode_text()]).unwrap().message,
             None
@@ -1296,7 +1343,7 @@ mod tests {
             Err(RequestError::NotAnnounced { format_id: 1 })
         );
         assert_eq!(
-            Clipboard::new().request(CF_UNICODETEXT),
+            Clipboard::new(DeviceNames::Pass).request(CF_UNICODETEXT),
             Err(RequestError::NotAnnounced {
                 format_id: CF_UNICODETEXT
             })
@@ -1756,7 +1803,7 @@ mod tests {
     /// failure, and the host is told why.
     #[test]
     fn an_undecodable_server_format_list_is_answered_with_a_failure() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&VM_SERVER_CAPS).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         // A long name with no terminator.
@@ -1775,7 +1822,7 @@ mod tests {
     /// A Format List whose header disagrees with the message is refused the same way.
     #[test]
     fn a_format_list_with_a_bad_length_is_answered_with_a_failure() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         let outputs = clipboard
             .process(&[0x02, 0x00, 0x00, 0x00, 0x09, 0x00, 0x00, 0x00])
             .unwrap();
@@ -1788,10 +1835,14 @@ mod tests {
     /// Any other undecodable message, or one too short to name its type, is an error.
     #[test]
     fn a_malformed_message_is_an_error() {
-        assert!(Clipboard::new().process(&[0x02]).is_err());
+        assert!(Clipboard::new(DeviceNames::Pass).process(&[0x02]).is_err());
         let bad_response = [0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
-        assert!(Clipboard::new().process(&bad_response).is_err());
-        let mut clipboard = Clipboard::new();
+        assert!(
+            Clipboard::new(DeviceNames::Pass)
+                .process(&bad_response)
+                .is_err()
+        );
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         assert!(clipboard.process(&VM_MONITOR_READY[..6]).is_err());
     }
 
@@ -1859,7 +1910,7 @@ mod tests {
         server_copied(&mut clipboard, &[unicode_text()]);
         assert_eq!(clipboard.request_file_list(), Err(RequestError::NoFileList));
 
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&caps_with(0x2e)).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
         server_copied(&mut clipboard, &[file_list_format()]);
@@ -1936,6 +1987,47 @@ mod tests {
             );
             assert!(clipboard.held_locks.is_empty(), "answer {n}");
             assert!(clipboard.request_file_list().is_ok(), "answer {n}");
+        }
+    }
+
+    #[test]
+    fn a_file_list_naming_a_reserved_device_follows_the_hosts_choice() {
+        for name in ["dir\\aux.c", "dir/NUL"] {
+            let files = vec![a_file("a.txt", 3), a_file(name, 1)];
+            let answer =
+                pdu::encode_format_data_response(Some(&pdu::encode_file_list(&files).unwrap()))
+                    .unwrap();
+
+            let mut refusing = ready_with(DeviceNames::Refuse);
+            server_copied(&mut refusing, &[file_list_format()]);
+            refusing.request_file_list().unwrap();
+            let outputs = refusing.process(&answer).unwrap();
+            assert_eq!(outputs.len(), 2, "{name:?}");
+            assert_eq!(
+                outputs[0],
+                ClipboardOutput::Send(pdu::encode_unlock_clip_data(1)),
+                "{name:?}"
+            );
+            assert!(
+                matches!(
+                    outputs[1],
+                    ClipboardOutput::FileListFailed { error: Some(_) }
+                ),
+                "{name:?}"
+            );
+            assert!(refusing.held_locks.is_empty(), "{name:?}");
+
+            let mut passing = ready_with(DeviceNames::Pass);
+            server_copied(&mut passing, &[file_list_format()]);
+            passing.request_file_list().unwrap();
+            assert_eq!(
+                passing.process(&answer).unwrap(),
+                vec![ClipboardOutput::FileList {
+                    clip_data_id: Some(1),
+                    files
+                }],
+                "{name:?}"
+            );
         }
     }
 
@@ -2035,7 +2127,7 @@ mod tests {
     /// `[MS-RDPECLIP]` 2.2.5.3 bounds the offset, not the end, without huge-file support.
     #[test]
     fn file_contents_need_the_negotiated_features() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard
             .process(&caps_with(CB_USE_LONG_FORMAT_NAMES))
             .unwrap();
@@ -2045,7 +2137,7 @@ mod tests {
             Err(FileRequestError::NotNegotiated)
         );
 
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard
             .process(&caps_with(
                 CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED,
@@ -2329,7 +2421,7 @@ mod tests {
     /// as a SHOULD, so one that arrives is still served.
     #[test]
     fn a_far_offset_is_served_without_huge_file_support() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard
             .process(&caps_with(
                 CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED,
@@ -2350,7 +2442,7 @@ mod tests {
     /// 2.2.2.1.1.1: without huge-file support only files up to 4,294,967,295 bytes are exchanged.
     #[test]
     fn a_file_over_4_gib_needs_huge_file_support() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard
             .process(&caps_with(
                 CB_USE_LONG_FORMAT_NAMES | CB_STREAM_FILECLIP_ENABLED,
@@ -2450,7 +2542,7 @@ mod tests {
 
     #[test]
     fn files_need_streaming_and_contained_names() {
-        let mut clipboard = Clipboard::new();
+        let mut clipboard = Clipboard::new(DeviceNames::Pass);
         assert_eq!(
             clipboard.announce_files(host_files(), Vec::new()),
             Err(FileAnnounceError::NotNegotiated)
@@ -2493,7 +2585,7 @@ mod tests {
             },
         ];
 
-        let mut waiting = Clipboard::new();
+        let mut waiting = Clipboard::new(DeviceNames::Pass);
         waiting.announce(vec![unicode_text()]).unwrap();
         assert_eq!(
             waiting.announce(bad.clone()),
@@ -2793,7 +2885,7 @@ mod tests {
             CB_USE_LONG_FORMAT_NAMES
         );
 
-        let mut on = Clipboard::new();
+        let mut on = Clipboard::new(DeviceNames::Pass);
         on.process(&VM_SERVER_CAPS).unwrap();
         assert_eq!(
             sent(&on.process(&VM_MONITOR_READY).unwrap())[0],
@@ -2808,7 +2900,7 @@ mod tests {
         let mut off = Clipboard::without_file_transfer();
         off.process(&caps_with(0xFFFF_FFFF)).unwrap();
         off.process(&VM_MONITOR_READY).unwrap();
-        let mut unoffered = Clipboard::new();
+        let mut unoffered = Clipboard::new(DeviceNames::Pass);
         unoffered
             .process(&caps_with(CB_USE_LONG_FORMAT_NAMES))
             .unwrap();
