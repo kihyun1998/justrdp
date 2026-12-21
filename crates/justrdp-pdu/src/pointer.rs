@@ -89,7 +89,13 @@ impl ColorPointerAttribute {
 /// # Errors
 ///
 /// [`EncodeError::InvalidField`] for a width or height over [`MAX_POINTER_DIMENSION`], which the
-/// decoder refuses; [`EncodeError::TooLong`] for a mask over 65535 bytes.
+/// decoder refuses; [`EncodeError::TooLong`] for a mask over 65535 bytes; and
+/// [`EncodeError::InvalidField`] naming `TS_COLORPOINTERATTRIBUTE.lengthXorMask` for an XOR mask
+/// that is not `height` scan lines of `width × xor_bpp` bits, or
+/// `TS_COLORPOINTERATTRIBUTE.lengthAndMask` for an AND mask that is neither empty nor `height`
+/// scan lines of `width` bits, each scan line padded to 2 bytes (`[MS-RDPBCGR]` 2.2.9.1.1.4.4).
+/// The client's shape decoder refuses those masks. At zero width or height it takes any masks and
+/// decodes no pixels, while this encoder takes only empty ones there.
 pub fn encode_pointer_attribute(
     xor_bpp: u16,
     color: &ColorPointerAttribute,
@@ -105,6 +111,23 @@ pub fn encode_pointer_attribute(
         "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
         color.xor_mask.len(),
     )?;
+    let padded_scan_lines = |bits_per_pixel: u16| {
+        (usize::from(color.width) * usize::from(bits_per_pixel)).div_ceil(16)
+            * 2
+            * usize::from(color.height)
+    };
+    if color.xor_mask.len() != padded_scan_lines(xor_bpp) {
+        return Err(EncodeError::InvalidField {
+            field: "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
+            reason: "the XOR mask is not height scan lines of width × xorBpp bits padded to 2 bytes",
+        });
+    }
+    if !color.and_mask.is_empty() && color.and_mask.len() != padded_scan_lines(1) {
+        return Err(EncodeError::InvalidField {
+            field: "TS_COLORPOINTERATTRIBUTE.lengthAndMask",
+            reason: "the AND mask is not empty nor height scan lines of width bits padded to 2 bytes",
+        });
+    }
     let mut out = Vec::with_capacity(16 + color.xor_mask.len() + color.and_mask.len());
     for v in [
         xor_bpp,
@@ -362,25 +385,47 @@ mod tests {
         ]
     }
 
-    fn arb_color_pointer_attribute() -> impl Strategy<Value = ColorPointerAttribute> {
+    fn shape(width: u16, height: u16, xor_len: usize, and_len: usize) -> ColorPointerAttribute {
+        ColorPointerAttribute {
+            cache_index: 0,
+            hot_spot: (0, 0),
+            width,
+            height,
+            xor_mask: vec![0; xor_len],
+            and_mask: vec![0; and_len],
+        }
+    }
+
+    fn padded_mask_length(width: u16, height: u16, bits_per_pixel: u16) -> usize {
+        (usize::from(width) * usize::from(bits_per_pixel)).div_ceil(16) * 2 * usize::from(height)
+    }
+
+    fn arb_new_pointer() -> impl Strategy<Value = (u16, ColorPointerAttribute)> {
         (
+            0u16..=32,
             any::<u16>(),
             (any::<u16>(), any::<u16>()),
             0u16..=MAX_POINTER_DIMENSION,
             0u16..=MAX_POINTER_DIMENSION,
-            proptest::collection::vec(any::<u8>(), 0..=64),
-            proptest::collection::vec(any::<u8>(), 0..=64),
+            any::<bool>(),
+            any::<u8>(),
         )
             .prop_map(
-                |(cache_index, hot_spot, width, height, xor_mask, and_mask)| {
-                    ColorPointerAttribute {
+                |(xor_bpp, cache_index, hot_spot, width, height, with_and_mask, fill)| {
+                    let and_mask = if with_and_mask {
+                        vec![!fill; padded_mask_length(width, height, 1)]
+                    } else {
+                        Vec::new()
+                    };
+                    let color = ColorPointerAttribute {
                         cache_index,
                         hot_spot,
                         width,
                         height,
-                        xor_mask,
+                        xor_mask: vec![fill; padded_mask_length(width, height, xor_bpp)],
                         and_mask,
-                    }
+                    };
+                    (xor_bpp, color)
                 },
             )
     }
@@ -389,7 +434,7 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(2048))]
 
         #[test]
-        fn new_pointer_round_trips(xor_bpp in any::<u16>(), color in arb_color_pointer_attribute()) {
+        fn new_pointer_round_trips((xor_bpp, color) in arb_new_pointer()) {
             let body = encode_pointer_attribute(xor_bpp, &color).unwrap();
             let mut cur = ReadCursor::new(&body, "proptest new pointer round trip");
             prop_assert_eq!(
@@ -398,6 +443,31 @@ mod tests {
                 PointerUpdate::New { xor_bpp, color }
             );
             prop_assert_eq!(cur.remaining(), 0);
+        }
+
+        #[test]
+        fn new_pointer_refuses_masks_that_do_not_match_the_shape(
+            xor_bpp in 0u16..=32,
+            width in 0u16..=8,
+            height in 0u16..=8,
+            xor_len in 0usize..=96,
+            and_len in 0usize..=24,
+        ) {
+            let xor_fits = xor_len == padded_mask_length(width, height, xor_bpp);
+            let and_fits = and_len == 0 || and_len == padded_mask_length(width, height, 1);
+            let color = shape(width, height, xor_len, and_len);
+            let field = match (xor_fits, and_fits) {
+                (true, true) => None,
+                (false, _) => Some("TS_COLORPOINTERATTRIBUTE.lengthXorMask"),
+                (true, false) => Some("TS_COLORPOINTERATTRIBUTE.lengthAndMask"),
+            };
+            match (encode_pointer_attribute(xor_bpp, &color), field) {
+                (Ok(_), None) => {}
+                (Err(EncodeError::InvalidField { field: got, .. }), Some(want)) => {
+                    prop_assert_eq!(got, want);
+                }
+                (other, want) => prop_assert!(false, "{other:?}, want a refusal of {want:?}"),
+            }
         }
 
         // The private shape parser, driven with no dispatch prefix at all — the same reason #203
@@ -643,28 +713,60 @@ mod tests {
 
     #[test]
     fn the_pointer_attribute_refuses_what_the_decoder_refuses() {
-        let shape = |width, height, xor_mask: usize| ColorPointerAttribute {
-            cache_index: 0,
-            hot_spot: (0, 0),
-            width,
-            height,
-            xor_mask: vec![0; xor_mask],
-            and_mask: Vec::new(),
-        };
         for (width, height) in [(97, 1), (1, 97)] {
             assert!(matches!(
-                encode_pointer_attribute(32, &shape(width, height, 0)),
+                encode_pointer_attribute(32, &shape(width, height, 0, 0)),
                 Err(EncodeError::InvalidField { .. })
             ));
         }
-        assert!(encode_pointer_attribute(32, &shape(96, 96, 0)).is_ok());
+        assert!(encode_pointer_attribute(32, &shape(96, 96, 96 * 4 * 96, 0)).is_ok());
         assert!(matches!(
-            encode_pointer_attribute(32, &shape(96, 96, 65536)),
+            encode_pointer_attribute(32, &shape(96, 96, 65536, 0)),
             Err(EncodeError::TooLong {
                 field: "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn the_pointer_attribute_refuses_masks_that_do_not_match_the_shape() {
+        // 3×2 at 24 bpp: 9 bytes a scan line, padded to 10; the AND mask's 3 bits, padded to 2.
+        for (xor_mask, and_mask, want) in [
+            (10, 4, "TS_COLORPOINTERATTRIBUTE.lengthXorMask"),
+            (18, 4, "TS_COLORPOINTERATTRIBUTE.lengthXorMask"),
+            (22, 4, "TS_COLORPOINTERATTRIBUTE.lengthXorMask"),
+            (20, 2, "TS_COLORPOINTERATTRIBUTE.lengthAndMask"),
+            (20, 6, "TS_COLORPOINTERATTRIBUTE.lengthAndMask"),
+        ] {
+            assert!(
+                matches!(
+                    encode_pointer_attribute(24, &shape(3, 2, xor_mask, and_mask)),
+                    Err(EncodeError::InvalidField { field, .. }) if field == want
+                ),
+                "xor {xor_mask}, and {and_mask}"
+            );
+        }
+        assert!(encode_pointer_attribute(24, &shape(3, 2, 20, 4)).is_ok());
+        assert!(encode_pointer_attribute(24, &shape(3, 2, 20, 0)).is_ok());
+        assert_eq!(
+            encode_pointer_attribute(24, &shape(0, 0, 0, 0))
+                .unwrap()
+                .len(),
+            16
+        );
+        for (width, height) in [(0, 4), (4, 0)] {
+            assert!(
+                matches!(
+                    encode_pointer_attribute(24, &shape(width, height, 2, 0)),
+                    Err(EncodeError::InvalidField {
+                        field: "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
+                        ..
+                    })
+                ),
+                "{width}x{height}"
+            );
+        }
     }
 
     #[test]

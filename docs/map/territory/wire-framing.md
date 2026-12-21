@@ -95,6 +95,17 @@ hand-rolled here, but it decides the dependency, not the encoders.
   past 65535 and more capability sets than the `MAX_CAPABILITY_SETS` its decoder reads, through
   the writer `encode_confirm_active` shares, each an `EncodeError::TooLong`. The values they refuse that fit their fields are in
   [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
+  The New Pointer encoder a host's test server writes refuses what the client's shape decoder
+  refuses (#701): `pointer::encode_pointer_attribute` refuses, with `EncodeError::InvalidField`
+  naming `TS_COLORPOINTERATTRIBUTE.lengthXorMask` or `.lengthAndMask`, an XOR mask that is not
+  `height` scan lines of `width × xorBpp` bits and an AND mask that is neither empty nor
+  `height` scan lines of `width` bits, each scan line padded to 2 bytes (`[MS-RDPBCGR]`
+  2.2.9.1.1.4.4), as `justrdp_codecs::pointer::decode_pointer` does. At zero width or height
+  the two differ: `decode_pointer` returns no pixels before it reads the masks, so it takes any,
+  and the encoder takes only empty ones, since a scan line count of 0 makes 0 bytes. FreeRDP's
+  reader agrees with the encoder: `s_update_read_pointer_color` (`libfreerdp/core/update.c`,
+  master `6503d05`) compares a non-empty mask with scan line size × height and fails the update
+  when they differ. An `xorBpp` the codec cannot decode is not refused.
   The dynamic channels' server-direction encoders refuse the same way (#689):
   `egfx::encode_reset_graphics` more than the 16 monitors `[MS-RDPEGFX]` 2.2.2.14 allows,
   `egfx::encode_wire_to_surface_1` and `egfx::encode_wire_to_surface_2` (#712) a PDU past its

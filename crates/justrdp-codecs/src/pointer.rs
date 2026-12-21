@@ -253,6 +253,50 @@ mod tests {
     }
 
     #[test]
+    fn an_encoded_new_pointer_decodes_at_every_xor_bpp() {
+        use justrdp_pdu::cursor::ReadCursor;
+        use justrdp_pdu::fastpath::FP_UPDATE_NEW_POINTER;
+        use justrdp_pdu::pointer::{
+            ColorPointerAttribute, PointerUpdate, encode_pointer_attribute,
+        };
+
+        // 3×2, each scan line padded to 2 bytes: 3, 24, 48, 72 and 96 bits make 2, 4, 6, 10 and
+        // 12 bytes; the AND mask's 3 bits make 2.
+        for (xor_bpp, xor_scan_line) in [(1u16, 2usize), (8, 4), (16, 6), (24, 10), (32, 12)] {
+            for and_mask in [Vec::new(), vec![0x40, 0, 0x80, 0]] {
+                let color = ColorPointerAttribute {
+                    cache_index: 1,
+                    hot_spot: (2, 1),
+                    width: 3,
+                    height: 2,
+                    xor_mask: (0..2 * xor_scan_line as u8).collect(),
+                    and_mask,
+                };
+                let body = encode_pointer_attribute(xor_bpp, &color).unwrap();
+                let mut cur = ReadCursor::new(&body, "test");
+                let PointerUpdate::New {
+                    xor_bpp: got_bpp,
+                    color: got,
+                } = PointerUpdate::decode_fastpath(FP_UPDATE_NEW_POINTER, &mut cur).unwrap()
+                else {
+                    panic!("expected a new pointer");
+                };
+                assert_eq!((got_bpp, &got), (xor_bpp, &color));
+                let rgba = decode_pointer(
+                    got.width,
+                    got.height,
+                    got_bpp,
+                    &got.xor_mask,
+                    &got.and_mask,
+                    &Palette::default(),
+                )
+                .unwrap();
+                assert_eq!(rgba.len(), 3 * 2 * 4, "xorBpp {xor_bpp}");
+            }
+        }
+    }
+
+    #[test]
     fn monochrome_cursor_decodes_all_four_mask_combinations() {
         // 2×2 @1bpp, masks bottom-up (spec: scan lines run bottom-up at *every* bpp), each
         // row padded to 2 bytes. Output (top-down):
