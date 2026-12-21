@@ -34,7 +34,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   accept-any.
   A pin mismatch reports a SHA-256 fingerprint, which is why `aws-lc-rs` is a direct
   dependency of the adapter.
-- **aws-lc-rs with `prefer-post-quantum` is the rustls provider** (ADR-0022, #677). The
+- **aws-lc-rs is the rustls provider** (ADR-0022, #677). The
   handshake offers `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1` in that order (rustls
   0.23.49, ADR-0022's 2026-12-21 amendment); `ring`, the provider before, had the three classical
   groups only. The order is guarded by `the_default_handshake_offers_the_hybrid_group_first`, and
@@ -42,7 +42,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   offering it, `secp384r1` against a classical one and against a TLS 1.2 one, since the hybrid
   groups are TLS 1.3 only. Up to rustls 0.23.46 the classical order was `X25519`, `secp256r1`,
   `secp384r1`, and `prefer-post-quantum` put the hybrid group first; from 0.23.48 the order is
-  the same with or without it, and rustls calls the feature obsolete. `verified_config` builds every config on the provider it is given, so no
+  the same with or without it, rustls calls the feature obsolete, and the workspace no longer turns it on. `verified_config` builds every config on the provider it is given, so no
   process-default provider needs installing, and keeps rustls's default protocol versions, TLS 1.2
   and 1.3 (CredSSP/NLA over TLS 1.3 was verified against the real VM in slice-3). The adapter's
   direct `aws-lc-rs` dependency takes the features rustls's `aws_lc_rs` turns on (`aws-lc-sys`,

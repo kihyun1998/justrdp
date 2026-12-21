@@ -126,6 +126,6 @@ order, and a loopback server offering only classical groups, or speaking TLS 1.2
   0.23.46's order. They were shown the four tests that went red, the two orders read from rustls's
   source, and that `cargo update -p rustls --precise 0.23.46` is refused under `sspi` 0.24.0.
 - **What no longer holds:** "Without `prefer-post-quantum` the hybrid group is offered last"
-  describes rustls before 0.23.48. The workspace still turns the feature on; it has no effect.
+  describes rustls before 0.23.48. Having no effect, the feature was dropped from the workspace's rustls features the same day.
 - **Not covered:** which group a real server negotiates under the new order; the measurements
   above are loopback ones.

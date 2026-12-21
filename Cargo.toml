@@ -23,7 +23,7 @@ tokio = { version = "1", default-features = false }
 # subscriber, so it does not compromise sans-IO purity or portability.
 tracing = { version = "0.1", default-features = false }
 # TLS (slice-2, ADR-0002): rustls is a leaf, security-critical, non-RDP dependency used verbatim.
-rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
 # Server-certificate trust (issue #36, ADR-0005): chain/SAN validation against the **OS trust
 # store** — real RDP servers are overwhelmingly signed by enterprise CAs that live there, not in
