@@ -184,7 +184,7 @@ that trusts its server too much) rather than as memory safety.
   and `progressive` needed its seed for the second reason, not the first.
 
   What the undirected figure *does* govern is the **proptest** half, which samples the same way:
-  11.98% is why `gcc` carries nine per-entry-point properties instead of one on the root. The two
+  11.98% is why `gcc` carries a property per entry point instead of one on the root. The two
   automations ADR-0008 pairs are not interchangeable, and this is the first measurement of how
   they differ rather than an argument that they do.
 - **#268 — a totality claim scoped to one step, written as a claim about the function, and the

@@ -563,7 +563,10 @@ mod tests {
             assert_eq!(tpdu, expected);
             assert_eq!(
                 NegResponse::decode(x224::decode_connection_confirm(&tpdu).unwrap()),
-                Ok(NegResponse::Selected(SecurityProtocol::from_bits(0)))
+                Ok(NegResponse::Selected {
+                    protocol: SecurityProtocol::from_bits(0),
+                    flags: 0,
+                })
             );
         }
     }

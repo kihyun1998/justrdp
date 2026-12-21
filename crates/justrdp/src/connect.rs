@@ -10,7 +10,7 @@ use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::gcc::{ClientGccBlocks, ClientNetworkData, ServerEarlyCapabilityFlags};
-use justrdp_pdu::nego::{NegFailureCode, NegRequest, NegResponse, SecurityProtocol};
+use justrdp_pdu::nego::{self, NegFailureCode, NegRequest, NegResponse, SecurityProtocol};
 use justrdp_pdu::{EncodeError, finalization, gcc, license, mcs, share, tpkt, x224};
 use justrdp_security::license_crypto;
 use justrdp_security::standard::{
@@ -18,11 +18,132 @@ use justrdp_security::standard::{
     encrypt_client_random,
 };
 
+/// The Client Core Data a host gives the connect (`[MS-RDPBCGR]` 2.2.1.3.2): every field of
+/// [`gcc::ClientCoreData`] but those the connect fills in. `desktopWidth`, `desktopHeight` and the
+/// DPI tail come from [`ConnectConfig::monitor_layout`] (ADR-0016's 2026-12-21 amendment), and
+/// `serverSelectedProtocol` echoes the protocol the server selected. Every field here reaches the
+/// wire verbatim, as the [`gcc::ClientCoreData`] field of the same name says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientCoreConfig {
+    /// `rdpVersion` (e.g. [`gcc::RDP_VERSION_10_12`]).
+    pub version: u32,
+    /// Active input locale identifier (e.g. 0x0409 en-US, 0x0412 ko-KR).
+    pub keyboard_layout: u32,
+    /// Client build number (informational).
+    pub client_build: u32,
+    /// Client machine name, at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
+    /// since the New License Request sends it whole; it holds no U+0000.
+    pub client_name: String,
+    /// Keyboard type (e.g. [`gcc::KEYBOARD_TYPE_IBM_ENHANCED`]).
+    pub keyboard_type: u32,
+    /// Keyboard subtype (OEM-dependent).
+    pub keyboard_subtype: u32,
+    /// Number of function keys.
+    pub keyboard_functional_keys_count: u32,
+    /// IME file name (usually empty), at most [`gcc::MAX_CORE_STRING_UNITS`] UTF-16 code units,
+    /// holding no U+0000.
+    pub ime_file_name: String,
+    /// `postBeta2ColorDepth`, within what [`crate::advertise`] honours.
+    pub post_beta2_color_depth: u16,
+    /// `clientProductId` (informational, typically 1).
+    pub client_product_id: u16,
+    /// `serialNumber` (informational, typically 0).
+    pub serial_number: u32,
+    /// `highColorDepth`, within what [`crate::advertise`] honours.
+    pub high_color_depth: u16,
+    /// `supportedColorDepths` bits (`SUPPORTED_COLOR_DEPTH_*`), within what [`crate::advertise`]
+    /// honours.
+    pub supported_color_depths: u16,
+    /// `earlyCapabilityFlags`, the caller's verbatim (ADR-0016), within
+    /// [`crate::advertise::HONOURED_EARLY_CAPABILITY_FLAGS`].
+    pub early_capability_flags: gcc::ClientEarlyCapabilityFlags,
+    /// `clientDigProductId` (informational, usually empty), at most
+    /// [`gcc::MAX_CORE_STRING_UNITS`] UTF-16 code units, holding no U+0000.
+    pub dig_product_id: String,
+    /// `connectionType` (read only with
+    /// [`gcc::ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE`]).
+    pub connection_type: u8,
+}
+
+impl Default for ClientCoreConfig {
+    /// The fields of [`gcc::ClientCoreData::default`], which says what they advertise.
+    fn default() -> Self {
+        let gcc::ClientCoreData {
+            version,
+            keyboard_layout,
+            client_build,
+            client_name,
+            keyboard_type,
+            keyboard_subtype,
+            keyboard_functional_keys_count,
+            ime_file_name,
+            post_beta2_color_depth,
+            client_product_id,
+            serial_number,
+            high_color_depth,
+            supported_color_depths,
+            early_capability_flags,
+            dig_product_id,
+            connection_type,
+            ..
+        } = gcc::ClientCoreData::default();
+        Self {
+            version,
+            keyboard_layout,
+            client_build,
+            client_name,
+            keyboard_type,
+            keyboard_subtype,
+            keyboard_functional_keys_count,
+            ime_file_name,
+            post_beta2_color_depth,
+            client_product_id,
+            serial_number,
+            high_color_depth,
+            supported_color_depths,
+            early_capability_flags,
+            dig_product_id,
+            connection_type,
+        }
+    }
+}
+
+impl ClientCoreConfig {
+    fn core_data(
+        &self,
+        layout: &crate::monitor::ConnectLayout,
+        selected: SecurityProtocol,
+    ) -> gcc::ClientCoreData {
+        gcc::ClientCoreData {
+            version: self.version,
+            desktop_width: layout.desktop_size.0,
+            desktop_height: layout.desktop_size.1,
+            keyboard_layout: self.keyboard_layout,
+            client_build: self.client_build,
+            client_name: self.client_name.clone(),
+            keyboard_type: self.keyboard_type,
+            keyboard_subtype: self.keyboard_subtype,
+            keyboard_functional_keys_count: self.keyboard_functional_keys_count,
+            ime_file_name: self.ime_file_name.clone(),
+            post_beta2_color_depth: self.post_beta2_color_depth,
+            client_product_id: self.client_product_id,
+            serial_number: self.serial_number,
+            high_color_depth: self.high_color_depth,
+            supported_color_depths: self.supported_color_depths,
+            early_capability_flags: self.early_capability_flags,
+            dig_product_id: self.dig_product_id.clone(),
+            connection_type: self.connection_type,
+            server_selected_protocol: selected,
+            dpi: layout.dpi,
+        }
+    }
+}
+
 /// Everything the connect sequence needs from the caller, fixed at construction. The GCC fields
 /// — most critically `core.early_capability_flags`, the EGFX gate (ADR-0017) — reach the wire
-/// **verbatim**: the machine fills in only `core.server_selected_protocol` (the negotiated
-/// protocol, a wire fact, not policy). What the core cannot honour is refused, not sent: see
-/// [`crate::advertise`].
+/// **verbatim**; the Client Core Data's desktop size and DPI tail come from
+/// [`Self::monitor_layout`] and its `serverSelectedProtocol` from the negotiation. What the core
+/// cannot honour is refused, not sent: see [`crate::advertise`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectConfig {
     /// Protocols to advertise in the X.224 security negotiation.
@@ -31,12 +152,18 @@ pub struct ConnectConfig {
     /// (`[MS-RDPBCGR]` 2.2.1.1.2), which a server or broker records for diagnostics. `None`
     /// sends none. The values 2.2.1.1.2 rules out are refused by [`crate::advertise`].
     pub correlation_id: Option<[u8; 16]>,
-    /// The Client Core Data exactly as it should appear in GCC. Nothing in this struct is
-    /// defaulted, derived, or overridden by the machine (except `server_selected_protocol`).
-    /// `client_name` is at most [`crate::advertise::MAX_CLIENT_NAME_UNITS`] UTF-16 code units,
-    /// since the New License Request sends it whole, and `ime_file_name` and `dig_product_id` at
-    /// most [`gcc::MAX_CORE_STRING_UNITS`]; none of the three holds U+0000.
-    pub core: gcc::ClientCoreData,
+    /// The Client Core Data fields the host chooses, sent as given.
+    pub core: ClientCoreConfig,
+    /// The host's Monitor Layout. It gives the Client Core Data its desktop size, the Virtual
+    /// Desktop that encloses every monitor, and its DPI tail, the primary monitor's physical
+    /// size, orientation and scale, left out when those are unknown, not rotated and 100 percent.
+    /// With more than one monitor the connect also sends the Client Monitor Data and Client
+    /// Monitor Extended Data (`[MS-RDPBCGR]` 2.2.1.3.6, 2.2.1.3.10), and fails with
+    /// [`ConnectError::ExtendedClientDataUnsupported`] when the server's `RDP_NEG_RSP` does not
+    /// take them; whether to connect again with one monitor is the host's. A layout whose primary
+    /// is not at the origin is moved so it is; one the server would refuse is refused by
+    /// [`crate::advertise`] ([`crate::MonitorLayoutError`]).
+    pub monitor_layout: crate::MonitorLayout,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
     /// [`Self::standard_security`].
     pub security: gcc::ClientSecurityData,
@@ -413,6 +540,10 @@ pub enum ConnectError {
     /// A licensing message failed its MAC check — the decrypted content does not match the
     /// server's integrity data (MS-RDPELE 5.1.5).
     LicenseMacMismatch,
+    /// The Monitor Layout has more than one monitor and the server's `RDP_NEG_RSP` did not set
+    /// `EXTENDED_CLIENT_DATA_SUPPORTED`, without which `[MS-RDPBCGR]` 2.2.1.3.6 forbids sending
+    /// the Client Monitor Data. Nothing past the Connection Request was sent.
+    ExtendedClientDataUnsupported,
     /// The adapter fed the machine an [`Event`] the current stage does not expect (the ordering
     /// contract on [`Event`]). Carries the stage label and the offending event kind. This is an
     /// adapter bug, not a server behavior — but it surfaces as a typed failure, never a panic.
@@ -589,6 +720,7 @@ pub struct ConnectStateMachine {
     announced_bitmaps: Vec<crate::PersistentBitmap>,
     /// A Persistent Key List PDU was sent; a later Demand Active sends none (2.2.1.17).
     key_list_sent: bool,
+    layout: crate::monitor::ConnectLayout,
 }
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
@@ -622,13 +754,19 @@ pub(crate) fn confirm_active_pdu(
 
 impl ConnectStateMachine {
     /// Create a machine that will drive the connect sequence with `config`. The GCC fields are
-    /// used verbatim when the MCS Connect-Initial is built — nothing is added or stripped.
+    /// used verbatim when the MCS Connect-Initial is built; the Client Core Data's desktop size
+    /// and DPI tail come from [`ConnectConfig::monitor_layout`] and its `serverSelectedProtocol`
+    /// from the negotiation ([`ClientCoreConfig`]).
     ///
     /// Refused, before anything is sent, when `config` advertises something the core cannot
     /// honour or holds a value longer than the wire carries ([`crate::advertise`], ADR-0016
     /// Decision 3).
     pub fn new(config: ConnectConfig) -> Result<Self, ConnectConfigError> {
         crate::advertise::check(&config)?;
+        let layout = config
+            .monitor_layout
+            .for_connect()
+            .map_err(ConnectConfigError::MonitorLayout)?;
         Ok(Self {
             config,
             stage: Stage::TcpConnect,
@@ -647,6 +785,7 @@ impl ConnectStateMachine {
             save_session_info: Vec::new(),
             announced_bitmaps: Vec::new(),
             key_list_sent: false,
+            layout,
         })
     }
 
@@ -767,26 +906,28 @@ impl ConnectStateMachine {
     }
 
     /// The security exchange finished (TLS alone, or TLS and NLA): enter the MCS/GCC half of
-    /// capability exchange. Builds the Connect-Initial from the caller's config — the only field
-    /// the machine touches is `serverSelectedProtocol`, which echoes the negotiated protocol (a
-    /// wire fact). Every `earlyCapabilityFlags` bit is the caller's, verbatim (ADR-0016).
+    /// capability exchange. Builds the Connect-Initial from the caller's config — the machine
+    /// touches `serverSelectedProtocol`, which echoes the negotiated protocol (a wire fact), and
+    /// the fields the Monitor Layout gives. Every `earlyCapabilityFlags` bit is the caller's,
+    /// verbatim (ADR-0016).
     fn start_mcs(&mut self, selected: SecurityProtocol) -> Vec<Action> {
         self.stage = Stage::GccExchange { selected };
-        let mut core = self.config.core.clone();
-        core.server_selected_protocol = selected;
+        let (monitor, monitor_extended) = self.layout.blocks.clone().unzip();
         let blocks = ClientGccBlocks {
-            core,
+            core: self.config.core.core_data(&self.layout, selected),
             cluster: self.config.cluster,
             security: self.config.security,
             network: ClientNetworkData {
                 channels: self.config.channels.clone(),
             },
+            monitor,
+            monitor_extended,
         };
         let frame = mcs::encode_connect_initial(&blocks)
             .and_then(|body| tpkt::encode(&x224::encode_data(&body)))
             .expect(
                 "advertise::check holds the static channels to 31 with no channel name read \
-                 shorter or left without its terminator, and the Client Core Data strings to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
+                 shorter or left without its terminator, the Client Core Data strings to their fields with no U+0000, and the Monitor Layout to 16 monitors, and the rest of the GCC blocks is fixed-size, \
                  within which the Conference Create Request fits 0x7FFF bytes",
             );
         vec![Action::WriteBytes(frame)]
@@ -845,11 +986,17 @@ impl ConnectStateMachine {
         }
         match self.stage {
             Stage::X224Negotiate => match decode_confirm(frame) {
+                Ok(NegResponse::Selected { flags, .. })
+                    if self.layout.blocks.is_some()
+                        && flags & nego::EXTENDED_CLIENT_DATA_SUPPORTED == 0 =>
+                {
+                    self.fail(ConnectError::ExtendedClientDataUnsupported)
+                }
                 // PROTOCOL_RDP is the empty set, so it is matched by value: only a host that
                 // asked for it reaches the arm, and every other host's refusal is below.
-                Ok(NegResponse::Selected(selected))
-                    if selected.bits() == 0 && self.config.standard_security.is_some() =>
-                {
+                Ok(NegResponse::Selected {
+                    protocol: selected, ..
+                }) if selected.bits() == 0 && self.config.standard_security.is_some() => {
                     tracing::debug!(
                         target: "rdp_x224",
                         step = "selected",
@@ -858,9 +1005,9 @@ impl ConnectStateMachine {
                     );
                     self.start_mcs(selected)
                 }
-                Ok(NegResponse::Selected(selected))
-                    if selected.bits() != 0 && self.config.requested.contains(selected) =>
-                {
+                Ok(NegResponse::Selected {
+                    protocol: selected, ..
+                }) if selected.bits() != 0 && self.config.requested.contains(selected) => {
                     // The server picked a TLS-based protocol we advertised: remember it and ask
                     // the adapter to upgrade the socket.
                     tracing::debug!(
@@ -872,9 +1019,9 @@ impl ConnectStateMachine {
                     self.stage = Stage::TlsHandshake { selected };
                     vec![Action::StartTls { selected }]
                 }
-                Ok(NegResponse::Selected(selected)) => {
-                    self.fail(ConnectError::UnsupportedProtocol(selected))
-                }
+                Ok(NegResponse::Selected {
+                    protocol: selected, ..
+                }) => self.fail(ConnectError::UnsupportedProtocol(selected)),
                 Ok(NegResponse::Failure(code)) => self.fail(ConnectError::NegotiationFailed(code)),
                 Err(e) => self.fail(ConnectError::Decode(e)),
             },
@@ -1283,10 +1430,7 @@ impl ConnectStateMachine {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 static_channels: std::mem::take(&mut self.static_channels),
-                desktop_size: (
-                    self.config.core.desktop_width,
-                    self.config.core.desktop_height,
-                ),
+                desktop_size: self.layout.desktop_size,
                 channel_join_skipped: self.skip_channel_join,
             },
         }]);
@@ -1556,10 +1700,7 @@ impl ConnectStateMachine {
                 self.negotiated_size = demand
                     .bitmap()
                     .map(|b| (b.desktop_width, b.desktop_height))
-                    .unwrap_or((
-                        self.config.core.desktop_width,
-                        self.config.core.desktop_height,
-                    ));
+                    .unwrap_or(self.layout.desktop_size);
                 self.server_capabilities = demand.capability_sets;
                 if let Some(security) = self.security.as_mut() {
                     let salted = |sets: &[CapabilitySet]| {
@@ -1842,10 +1983,8 @@ pub(crate) mod tests {
             requested: requested(),
             standard_security: None,
             correlation_id: None,
-            core: justrdp_pdu::gcc::ClientCoreData {
+            core: ClientCoreConfig {
                 version: RDP_VERSION_10_12,
-                desktop_width: 1280,
-                desktop_height: 800,
                 keyboard_layout: 0x0409,
                 client_build: 1,
                 client_name: "sm-test".to_string(),
@@ -1861,10 +2000,8 @@ pub(crate) mod tests {
                 early_capability_flags: flags,
                 dig_product_id: String::new(),
                 connection_type: CONNECTION_TYPE_LAN,
-                // Placeholder; the machine overwrites it with the negotiated protocol.
-                server_selected_protocol: SecurityProtocol::from_bits(0),
-                dpi: None,
             },
+            monitor_layout: crate::MonitorLayout::single(1280, 800),
             security: justrdp_pdu::gcc::ClientSecurityData::default(),
             cluster: None,
             channels: vec![
@@ -2006,10 +2143,16 @@ pub(crate) mod tests {
         justrdp_pdu::tpkt::encode(&cc).unwrap()
     }
 
-    /// A Connection Confirm carrying an `RDP_NEG_RSP` selecting `selected`.
+    /// A Connection Confirm carrying an `RDP_NEG_RSP` selecting `selected`, with the flags the
+    /// WS2019 test VM sends (0x1F, `EXTENDED_CLIENT_DATA_SUPPORTED` among them).
     fn connection_confirm(selected: SecurityProtocol) -> Vec<u8> {
+        connection_confirm_with_flags(selected, 0x1f)
+    }
+
+    /// A Connection Confirm carrying an `RDP_NEG_RSP` selecting `selected` with `flags`.
+    fn connection_confirm_with_flags(selected: SecurityProtocol, flags: u8) -> Vec<u8> {
         let [s0, s1, s2, s3] = selected.bits().to_le_bytes();
-        wrap_confirm([0x02, 0x00, 0x08, 0x00, s0, s1, s2, s3])
+        wrap_confirm([0x02, flags, 0x08, 0x00, s0, s1, s2, s3])
     }
 
     /// A Connection Confirm carrying an `RDP_NEG_FAILURE` with `code`.
@@ -2916,58 +3059,241 @@ pub(crate) mod tests {
         }
     }
 
+    /// The Connect-Initial the machine writes for `config` once the security exchange is done,
+    /// as justrdp's own decoder reads it.
+    fn connect_initial_of(config: ConnectConfig) -> (Vec<u8>, gcc::ClientGccBlocks) {
+        let mut sm = awaiting_nla_with(config, SecurityProtocol::HYBRID);
+        let actions = sm.process(Event::NlaComplete);
+        let Action::WriteBytes(frame) = &actions[0] else {
+            panic!("expected the Connect-Initial write, got {actions:?}");
+        };
+        let blocks = mcs::decode_connect_initial(decode_mcs_frame(frame).unwrap()).unwrap();
+        (frame.clone(), blocks)
+    }
+
+    /// #764: a layout of one monitor writes the Connect-Initial written before the Monitor
+    /// Layout existed: the Core block with that desktop size and no DPI tail, and no monitor
+    /// block. 397 bytes is `config()`'s frame as measured before (mcs-gcc-channel-setup.md).
     #[test]
-    fn the_dpi_tail_reaches_the_connect_initial_only_when_set() {
-        use justrdp_pdu::gcc::{DesktopDpi, DesktopOrientation, DesktopScale};
-        let dpi = DesktopDpi {
-            physical_width: 600,
-            physical_height: 340,
-            orientation: Some(DesktopOrientation {
-                degrees: 90,
-                scale: Some(DesktopScale {
-                    desktop_scale_factor: 150,
-                    device_scale_factor: 180,
-                }),
-            }),
+    fn a_one_monitor_layout_writes_the_connect_initial_it_wrote_before() {
+        let (frame, blocks) = connect_initial_of(config());
+        assert_eq!(frame.len(), 397);
+        let core = gcc::ClientCoreData {
+            early_capability_flags: config().core.early_capability_flags,
+            server_selected_protocol: SecurityProtocol::HYBRID,
+            ..core_for_caps()
         };
-        let size_only = DesktopDpi {
-            orientation: None,
-            ..dpi
+        let expected = gcc::ClientGccBlocks {
+            core,
+            cluster: None,
+            security: gcc::ClientSecurityData::default(),
+            network: ClientNetworkData {
+                channels: config().channels,
+            },
+            monitor: None,
+            monitor_extended: None,
         };
-        for (set, expected) in [
-            (None, (None, None, None, None, None)),
-            (Some(size_only), (Some(600), Some(340), None, None, None)),
+        assert_eq!(blocks, expected);
+        let body = mcs::encode_connect_initial(&expected).unwrap();
+        assert_eq!(frame, tpkt::encode(&x224::encode_data(&body)).unwrap());
+    }
+
+    /// #764 (#738 before it): a one-monitor layout's scale, orientation and physical size reach
+    /// the Core Data's DPI tail, whole, and a layout at 100 percent, not rotated and of unknown
+    /// size sends none. What the host writes in `core` for the three derived fields is not sent.
+    #[test]
+    fn a_one_monitor_layout_gives_the_core_data_its_size_and_dpi_tail() {
+        use crate::{Monitor, MonitorLayout, Orientation};
+        let monitor = Monitor::new(0, 0, 1600, 900).as_primary();
+        for (layout, expected) in [
+            (monitor, None),
             (
-                Some(dpi),
-                (Some(600), Some(340), Some(90), Some(150), Some(180)),
+                monitor.with_scale(150, crate::DeviceScaleFactor::Percent100),
+                Some((0, 0, 0, 150, 100)),
+            ),
+            (
+                monitor
+                    .with_physical_size(600, 340)
+                    .with_orientation(Orientation::Portrait)
+                    .with_scale(150, crate::DeviceScaleFactor::Percent180),
+                Some((600, 340, 90, 150, 180)),
+            ),
+            (
+                monitor.with_physical_size(600, 340),
+                Some((600, 340, 0, 100, 100)),
+            ),
+            (
+                monitor.with_orientation(Orientation::LandscapeFlipped),
+                Some((0, 0, 180, 100, 100)),
+            ),
+            (
+                monitor.with_scale(100, crate::DeviceScaleFactor::Percent140),
+                Some((0, 0, 0, 100, 140)),
             ),
         ] {
             let mut cfg = config();
-            cfg.core.dpi = set;
-            let mut sm = awaiting_nla_with(cfg, SecurityProtocol::HYBRID);
-            let actions = sm.process(Event::NlaComplete);
-            let Action::WriteBytes(frame) = &actions[0] else {
-                panic!("expected the Connect-Initial write");
-            };
-            let body = decode_mcs_frame(frame).unwrap();
-            let parsed: iron_mcs::ConnectInitial = ironrdp_pdu::decode(body).unwrap();
+            cfg.monitor_layout = MonitorLayout::new(vec![layout]);
+            let (frame, blocks) = connect_initial_of(cfg);
+            assert_eq!(
+                (blocks.core.desktop_width, blocks.core.desktop_height),
+                (1600, 900)
+            );
+            let tail = blocks.core.dpi.map(|dpi| {
+                let orientation = dpi.orientation.expect("the whole tail");
+                let scale = orientation.scale.expect("the whole tail");
+                (
+                    dpi.physical_width,
+                    dpi.physical_height,
+                    orientation.degrees,
+                    scale.desktop_scale_factor,
+                    scale.device_scale_factor,
+                )
+            });
+            assert_eq!(tail, expected, "{layout:?}");
+            assert_eq!((blocks.monitor, blocks.monitor_extended), (None, None));
+            let parsed: iron_mcs::ConnectInitial =
+                ironrdp_pdu::decode(decode_mcs_frame(&frame).unwrap()).unwrap();
             let optional = &parsed
                 .conference_create_request
                 .gcc_blocks()
                 .core
                 .optional_data;
             assert_eq!(
-                (
-                    optional.desktop_physical_width,
-                    optional.desktop_physical_height,
-                    optional.desktop_orientation,
-                    optional.desktop_scale_factor,
-                    optional.device_scale_factor,
-                ),
-                expected,
-                "{set:?}"
+                optional.desktop_scale_factor,
+                expected.map(|(_, _, _, desktop, _)| desktop)
             );
         }
+    }
+
+    /// #764: a layout of two monitors, its primary not at the host's origin, gives the Core Data
+    /// the Virtual Desktop that encloses both and the primary's DPI tail, and the Monitor and
+    /// Monitor Extended blocks with every monitor moved so the primary is at (0, 0), right and
+    /// bottom inclusive (`[MS-RDPBCGR]` 2.2.1.3.6.1), in the host's order.
+    #[test]
+    fn a_two_monitor_layout_writes_both_blocks_and_the_virtual_desktop() {
+        use crate::{DeviceScaleFactor, Monitor, MonitorLayout, Orientation};
+        let mut cfg = config();
+        cfg.monitor_layout = MonitorLayout::new(vec![
+            Monitor::new(0, 86, 1280, 1024).with_orientation(Orientation::Portrait),
+            Monitor::new(1920, 30, 1920, 1080)
+                .as_primary()
+                .with_physical_size(527, 296)
+                .with_scale(150, DeviceScaleFactor::Percent140),
+        ]);
+        let (frame, blocks) = connect_initial_of(cfg);
+        assert_eq!(
+            (blocks.core.desktop_width, blocks.core.desktop_height),
+            (3840, 1080),
+            "from the second monitor's left edge to the primary's right, gap included"
+        );
+        assert_eq!(
+            blocks.core.dpi,
+            Some(gcc::DesktopDpi {
+                physical_width: 527,
+                physical_height: 296,
+                orientation: Some(gcc::DesktopOrientation {
+                    degrees: 0,
+                    scale: Some(gcc::DesktopScale {
+                        desktop_scale_factor: 150,
+                        device_scale_factor: 140,
+                    }),
+                }),
+            })
+        );
+        assert_eq!(
+            blocks.monitor,
+            Some(gcc::ClientMonitorData {
+                monitors: vec![
+                    gcc::MonitorDef {
+                        left: -1920,
+                        top: 56,
+                        right: -641,
+                        bottom: 1079,
+                        flags: gcc::MonitorFlags::empty(),
+                    },
+                    gcc::MonitorDef {
+                        left: 0,
+                        top: 0,
+                        right: 1919,
+                        bottom: 1079,
+                        flags: gcc::MonitorFlags::PRIMARY,
+                    },
+                ],
+            })
+        );
+        assert_eq!(
+            blocks.monitor_extended,
+            Some(gcc::ClientMonitorExtendedData {
+                attributes: vec![
+                    gcc::MonitorAttributes {
+                        physical_width: 0,
+                        physical_height: 0,
+                        orientation: 90,
+                        desktop_scale_factor: 100,
+                        device_scale_factor: 100,
+                    },
+                    gcc::MonitorAttributes {
+                        physical_width: 527,
+                        physical_height: 296,
+                        orientation: 0,
+                        desktop_scale_factor: 150,
+                        device_scale_factor: 140,
+                    },
+                ],
+            })
+        );
+        let parsed: iron_mcs::ConnectInitial =
+            ironrdp_pdu::decode(decode_mcs_frame(&frame).unwrap()).unwrap();
+        let theirs = parsed.conference_create_request.gcc_blocks();
+        assert_eq!(theirs.monitor.as_ref().map(|m| m.monitors.len()), Some(2));
+        assert_eq!(
+            theirs
+                .monitor_extended
+                .as_ref()
+                .map(|m| m.extended_monitors_info.len()),
+            Some(2)
+        );
+        assert_eq!(theirs.core.desktop_width, 3840);
+    }
+
+    /// #764: `[MS-RDPBCGR]` 2.2.1.3.6 forbids the monitor blocks to a server whose `RDP_NEG_RSP`
+    /// lacks `EXTENDED_CLIENT_DATA_SUPPORTED`, so a layout of more than one monitor fails the
+    /// connect at the confirm, before the TLS upgrade; a layout of one goes on.
+    #[test]
+    fn a_several_monitor_layout_fails_at_a_confirm_without_extended_client_data() {
+        use crate::{Monitor, MonitorLayout};
+        let two = ConnectConfig {
+            monitor_layout: MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 800).as_primary(),
+                Monitor::new(1280, 0, 1280, 800),
+            ]),
+            ..config()
+        };
+        let mut sm = negotiating_with(two.clone());
+        let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID, 0x1e);
+        assert_eq!(
+            sm.process(Event::Received(&confirm)),
+            vec![Action::FailWith(
+                ConnectError::ExtendedClientDataUnsupported
+            )]
+        );
+        let mut sm = negotiating_with(two);
+        let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID, 0x01);
+        assert_eq!(
+            sm.process(Event::Received(&confirm)),
+            vec![Action::StartTls {
+                selected: SecurityProtocol::HYBRID
+            }]
+        );
+        let mut sm = negotiating_with(config());
+        let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID, 0x00);
+        assert_eq!(
+            sm.process(Event::Received(&confirm)),
+            vec![Action::StartTls {
+                selected: SecurityProtocol::HYBRID
+            }],
+            "one monitor needs no Extended Client Data Block"
+        );
     }
 
     // ---- ordering-contract (stage × event) tests ----

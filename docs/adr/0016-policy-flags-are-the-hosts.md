@@ -84,3 +84,26 @@ later never send the Play Sound PDU, and send beeps through audio redirection. #
 same on the test VM (0 Play Sound PDUs for four beep sources). Shown that, the maintainer kept
 `SOUND_FLAG_BEEPS` in the default and the Play Sound event, whose acceptance is proven by unit
 tests rather than by the VM. This is a judgement, like the rest of this record.
+
+## Amendment (2026-12-21, #764): the desktop size and DPI tail come from the Monitor Layout
+
+Decision 3 keeps the connect layer verbatim. From #764 three Client Core Data fields are not: the
+connect derives `desktopWidth` and `desktopHeight` from the host's Monitor Layout, as the Virtual
+Desktop that encloses every monitor, and the DPI tail from its primary monitor. They stay the
+host's policy, given once as the layout rather than twice, since a desktop size and a DPI tail
+written apart from the monitors could disagree with the Client Monitor Data sent beside them. The
+host's Client Core Data, `ConnectConfig::core`, is a `ClientCoreConfig` that has no such fields,
+nor `serverSelectedProtocol`, which echoes the negotiation; the connect builds the Client Core Data
+from it, so the Monitor Layout is the only source of the three.
+
+A layout with one meaning is corrected rather than refused: a primary monitor away from the origin
+moves every monitor so it is at (0, 0), as `[MS-RDPBCGR]` 2.2.1.3.6.1 measures them and FreeRDP
+writes them. A layout with no single meaning, or one the server would refuse, is refused before
+anything is sent, as Decision 3 refuses a flag it cannot honour.
+
+The maintainer decided this amendment, that the three fields leave the host's configuration
+rather than be overwritten in it, and that the monitor blocks go only to a server whose
+`RDP_NEG_RSP` sets `EXTENDED_CLIENT_DATA_SUPPORTED`, failing the connect rather than falling back
+to one spanned monitor. Which layouts count as correctable and which as refused was derived from
+the specification and FreeRDP, and is recorded in
+[MCS / GCC channel setup](../map/territory/mcs-gcc-channel-setup.md).

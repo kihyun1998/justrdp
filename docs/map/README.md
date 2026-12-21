@@ -181,6 +181,6 @@ ls docs/map/territory/ docs/map/invariant/                                     #
 connect sequence, the session loop, the logon notifications, the graphics path and its drawing
 orders, input, channels and redirection, audio, the wire layer, the adapter, RD Gateway,
 verification and the supply chain. Unbuilt protocol areas
-(H.264, multi-monitor…)
+(H.264, the multi-monitor resize…)
 have **no territory** — they live as `epic` issues in the tracker (the roster), and a
 territory appears when the first slice lands.

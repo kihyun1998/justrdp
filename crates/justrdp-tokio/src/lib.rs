@@ -2171,14 +2171,20 @@ mod tests {
         Ok(())
     }
 
+    /// The desktop size a test config's one-monitor layout asks for.
+    fn single_monitor_size(config: &ConnectConfig) -> (u16, u16) {
+        let [monitor] = config.monitor_layout.monitors[..] else {
+            panic!("a layout of one monitor");
+        };
+        (monitor.width as u16, monitor.height as u16)
+    }
+
     /// A full connect config for the tests: SSL|HYBRID|HYBRID_EX advertised, a modest GCC core,
     /// two static channels, and explicitly chosen early-capability flags (caller policy — set
     /// here, in the host layer, exactly as the anti-hardcode rule demands).
     fn test_config() -> ConnectConfig {
-        let core = gcc::ClientCoreData {
+        let core = justrdp::ClientCoreConfig {
             version: gcc::RDP_VERSION_10_12,
-            desktop_width: 1280,
-            desktop_height: 800,
             keyboard_layout: 0x0409,
             client_build: 1,
             client_name: "justrdp".to_string(),
@@ -2198,17 +2204,17 @@ mod tests {
                 | gcc::ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN,
             dig_product_id: String::new(),
             connection_type: gcc::CONNECTION_TYPE_LAN,
-            // Overwritten by the machine with the negotiated protocol.
-            server_selected_protocol: SecurityProtocol::from_bits(0),
-            dpi: None,
         };
         ConnectConfig {
             requested: SecurityProtocol::SSL
                 | SecurityProtocol::HYBRID
                 | SecurityProtocol::HYBRID_EX,
             correlation_id: None,
-            capabilities: justrdp_pdu::capability::default_client_capabilities(&core),
+            capabilities: justrdp_pdu::capability::default_client_capabilities(
+                &gcc::ClientCoreData::default(),
+            ),
             core,
+            monitor_layout: justrdp::MonitorLayout::single(1280, 800),
             security: gcc::ClientSecurityData::default(),
             cluster: None,
             channels: vec![
@@ -5272,7 +5278,7 @@ mod tests {
         with_vm_session(|vm| async move {
             let config = test_config();
             let requested = config.requested;
-            let requested_size = (config.core.desktop_width, config.core.desktop_height);
+            let requested_size = single_monitor_size(&config);
 
             let mut stages = Vec::new();
             // The VM presents a self-signed cert: trusting it is an explicit, test-site decision
@@ -14652,6 +14658,34 @@ mod tests {
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
             resize: Option<justrdp::ResizeRequest>,
         ) -> Vec<String> {
+            probe_readings(outcome, capabilities, resize, DPI_PROBE, "DPI", dpi_of).await
+        }
+
+        /// PowerShell input that defines `d`, which copies `screens=` and, per monitor the
+        /// server's session sees, `x,y,width,height,primary` separated by `;`, from
+        /// `System.Windows.Forms.Screen.AllScreens` (#764).
+        pub(super) const SCREENS_PROBE: &str = "Add-Type -AssemblyName System.Windows.Forms;\
+            function d{$s=[System.Windows.Forms.Screen]::AllScreens|ForEach-Object{\
+            '{0},{1},{2},{3},{4}' -f $_.Bounds.X,$_.Bounds.Y,$_.Bounds.Width,$_.Bounds.Height,\
+            [int]$_.Primary};Set-Clipboard ('screens='+($s -join ';'))}";
+
+        /// The monitors in a `screens=` reading, sorted, each `x,y,width,height,primary`.
+        pub(super) fn screens_of(text: String) -> Option<String> {
+            let mut screens: Vec<&str> = text.strip_prefix("screens=")?.trim().split(';').collect();
+            screens.sort_unstable();
+            Some(screens.join(";"))
+        }
+
+        /// [`dpi_readings`] with another probe: `probe` defines `d`, and `pick` takes a reading
+        /// out of the text `d` copies.
+        pub(super) async fn probe_readings(
+            outcome: ConnectOutcome,
+            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+            resize: Option<justrdp::ResizeRequest>,
+            probe: &'static str,
+            what: &'static str,
+            pick: fn(String) -> Option<String>,
+        ) -> Vec<String> {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
             use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
             use std::sync::Mutex;
@@ -14740,12 +14774,12 @@ mod tests {
                         };
                         start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
-                        type_line(DPI_PROBE).await?;
+                        type_line(probe).await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         drain_stale(&mut texts);
                         type_line("d").await?;
                         let mut readings =
-                            vec![next_reading(&mut texts, DPI_DEADLINE, "DPI", dpi_of).await?];
+                            vec![next_reading(&mut texts, DPI_DEADLINE, what, pick).await?];
 
                         if let Some(request) = resize {
                             commands_tx
@@ -14765,7 +14799,7 @@ mod tests {
                             drain_stale(&mut texts);
                             type_line("d").await?;
                             readings
-                                .push(next_reading(&mut texts, DPI_DEADLINE, "DPI", dpi_of).await?);
+                                .push(next_reading(&mut texts, DPI_DEADLINE, what, pick).await?);
                         }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         Ok(readings)
@@ -20364,16 +20398,11 @@ mod tests {
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
             config.channels = vec![cliprdr::channel_def()];
-            config.core.dpi = Some(gcc::DesktopDpi {
-                orientation: Some(gcc::DesktopOrientation {
-                    degrees: 0,
-                    scale: Some(gcc::DesktopScale {
-                        desktop_scale_factor: 150,
-                        device_scale_factor: 100,
-                    }),
-                }),
-                ..gcc::DesktopDpi::default()
-            });
+            config.monitor_layout = justrdp::MonitorLayout::new(vec![
+                justrdp::Monitor::new(0, 0, 1280, 800)
+                    .as_primary()
+                    .with_scale(150, justrdp::DeviceScaleFactor::Percent100),
+            ]);
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             assert!(
@@ -20387,6 +20416,45 @@ mod tests {
             let dpi = vm::dpi_readings(outcome, capabilities, None).await;
             eprintln!("#738: effective DPI {dpi:?} after a connect at 150%");
             assert_eq!(dpi, ["144"], "150 percent is 144 DPI");
+        })
+        .await
+    }
+
+    /// Real-VM acceptance for #764: a connect with a Monitor Layout of two monitors opens a
+    /// session whose server sees both, at the positions and sizes asked for. The host's layout
+    /// puts its primary at (100, 50), so the connect moves both monitors by (-100, -50): the
+    /// server reads the primary at (0, 0) and the second at (1280, 100). The monitors are read
+    /// on the server from `Screen.AllScreens` ([`vm::SCREENS_PROBE`]).
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_connect_with_two_monitors_opens_a_session_with_both_on_the_real_vm() {
+        use justrdp::cliprdr;
+
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![cliprdr::channel_def()];
+            config.monitor_layout = justrdp::MonitorLayout::new(vec![
+                justrdp::Monitor::new(100, 50, 1280, 800).as_primary(),
+                justrdp::Monitor::new(1380, 150, 1024, 600),
+            ]);
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            assert_eq!(
+                outcome.mcs.desktop_size,
+                (2304, 800),
+                "the Virtual Desktop encloses both"
+            );
+            let screens = vm::probe_readings(
+                outcome,
+                capabilities,
+                None,
+                vm::SCREENS_PROBE,
+                "screens",
+                vm::screens_of,
+            )
+            .await;
+            eprintln!("#764: the server sees {screens:?}");
+            assert_eq!(screens, ["0,0,1280,800,1;1280,100,1024,600,0"]);
         })
         .await
     }
@@ -20423,7 +20491,7 @@ mod tests {
                 .channels
                 .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             let session_capabilities = config.capabilities.clone();
-            let initial_size = (config.core.desktop_width, config.core.desktop_height);
+            let initial_size = single_monitor_size(&config);
             let target = if initial_size == (1024, 768) {
                 (1280, 1024)
             } else {
@@ -21203,7 +21271,7 @@ mod tests {
 
         let config = test_config();
         let session_capabilities = config.capabilities.clone();
-        let requested_size = (config.core.desktop_width, config.core.desktop_height);
+        let requested_size = single_monitor_size(&config);
         let outcome = vm.connect(config).await;
         let mut machine = SessionStateMachine::new(
             session_config_from(&outcome, session_capabilities),
@@ -21288,7 +21356,7 @@ mod tests {
 
             let config = test_config();
             let session_capabilities = config.capabilities.clone();
-            let requested_size = (config.core.desktop_width, config.core.desktop_height);
+            let requested_size = single_monitor_size(&config);
             let outcome = vm.connect(config).await;
             let mut machine = SessionStateMachine::new(
                 session_config_from(&outcome, session_capabilities),

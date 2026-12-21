@@ -9,7 +9,6 @@
 use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::{self, ClientInfoFlags};
-use justrdp_pdu::displaycontrol;
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
 use justrdp_pdu::per;
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
@@ -201,16 +200,9 @@ pub enum ConnectConfigError {
         /// `capabilitySetType`.
         set_type: u16,
     },
-    /// A `core.dpi` value the server ignores (`[MS-RDPBCGR]` 2.2.1.3.2): a `desktopOrientation`
-    /// other than 0, 90, 180 or 270, a `desktopScaleFactor` outside 100–500 or a
-    /// `deviceScaleFactor` other than 100, 140 or 180 (an invalid scale factor makes the server
-    /// ignore both).
-    Dpi {
-        /// The field name.
-        field: &'static str,
-        /// The refused value.
-        value: u32,
-    },
+    /// A [`ConnectConfig::monitor_layout`] the server would refuse, or one with no single
+    /// meaning.
+    MonitorLayout(crate::MonitorLayoutError),
     /// A `correlationId` whose first byte is 0x00 or 0xF4, or with a 0x0D byte
     /// (`[MS-RDPBCGR]` 2.2.1.1.2).
     CorrelationId([u8; 16]),
@@ -288,9 +280,7 @@ impl core::fmt::Display for ConnectConfigError {
                     "capability set {set_type:#06x} cannot be read, so it cannot be judged"
                 )
             }
-            Self::Dpi { field, value } => {
-                write!(f, "{field} {value} is a value the server ignores")
-            }
+            Self::MonitorLayout(why) => write!(f, "Monitor Layout: {why}"),
             Self::CorrelationId(id) => write!(
                 f,
                 "correlationId {id:02x?} starts with 0x00 or 0xF4 or holds a 0x0D byte"
@@ -409,9 +399,12 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// past the 0x7FFF bytes of a Send Data Request's user data; and a Client Info string,
 /// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
 /// U+0000, or a channel name with a byte other than NUL after a NUL, which the server would read
-/// as the string's end ([`ConnectConfigError::Nul`]); and a `core.dpi` orientation or scale
-/// factor the server would ignore ([`ConnectConfigError::Dpi`]); and Client Cluster Data `Flags`
-/// outside [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
+/// as the string's end ([`ConnectConfigError::Nul`]); and a Monitor Layout with no primary or
+/// more than one, more than [`gcc::MAX_MONITORS`] monitors, a monitor with no width or height, a
+/// desktop scale factor the server would ignore, or a Virtual Desktop past the Client Core Data's
+/// 65535 pixels a side, or for more than one monitor outside the 200–32,766 pixels a side
+/// `[MS-RDPBCGR]` 2.2.1.3.6 allows ([`ConnectConfigError::MonitorLayout`]); and Client Cluster
+/// Data `Flags` outside [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -445,7 +438,10 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         ));
     }
     check_color_depths(&config.core)?;
-    check_dpi(&config.core)?;
+    config
+        .monitor_layout
+        .check()
+        .map_err(ConnectConfigError::MonitorLayout)?;
     for channel in &config.channels {
         if channel.name_holds_nul() {
             return Err(ConnectConfigError::Nul { field: "channels" });
@@ -666,28 +662,7 @@ pub(crate) fn check_confirm_active(
 }
 
 /// Refuse a Client Core Data colour-depth field outside its allow-list.
-fn check_dpi(core: &gcc::ClientCoreData) -> Result<(), ConnectConfigError> {
-    let Some(orientation) = core.dpi.and_then(|dpi| dpi.orientation) else {
-        return Ok(());
-    };
-    let refuse = |field, value| Err(ConnectConfigError::Dpi { field, value });
-    let degrees = u32::from(orientation.degrees);
-    if displaycontrol::Orientation::from_degrees(degrees).is_none() {
-        return refuse("core.dpi.desktopOrientation", degrees);
-    }
-    let Some(scale) = orientation.scale else {
-        return Ok(());
-    };
-    if !displaycontrol::reads_desktop_scale_factor(scale.desktop_scale_factor) {
-        return refuse("core.dpi.desktopScaleFactor", scale.desktop_scale_factor);
-    }
-    if displaycontrol::DeviceScaleFactor::from_percent(scale.device_scale_factor).is_none() {
-        return refuse("core.dpi.deviceScaleFactor", scale.device_scale_factor);
-    }
-    Ok(())
-}
-
-fn check_color_depths(core: &gcc::ClientCoreData) -> Result<(), ConnectConfigError> {
+fn check_color_depths(core: &crate::ClientCoreConfig) -> Result<(), ConnectConfigError> {
     let refuse = |field, value| Err(ConnectConfigError::ColorDepth { field, value });
     if !HONOURED_HIGH_COLOR_DEPTHS.contains(&core.high_color_depth) {
         return refuse("highColorDepth", core.high_color_depth);
@@ -1236,8 +1211,9 @@ mod tests {
     fn the_defaults_pass() {
         let mut config = config();
         assert_eq!(check(&config), Ok(()));
-        config.core = gcc::ClientCoreData::default();
-        config.capabilities = capability::default_client_capabilities(&config.core);
+        config.core = crate::ClientCoreConfig::default();
+        config.capabilities =
+            capability::default_client_capabilities(&gcc::ClientCoreData::default());
         config.client_info.flags = ClientInfoFlags::MOUSE
             | ClientInfoFlags::AUTOLOGON
             | ClientInfoFlags::LOGON_NOTIFY
@@ -1257,65 +1233,159 @@ mod tests {
         );
     }
 
+    /// A Monitor Layout the server would refuse, or with no single meaning, is refused before
+    /// anything is sent (#764): the limits are `[MS-RDPBCGR]` 2.2.1.3.6's and the Client Core
+    /// Data's, each tried at its edge.
     #[test]
-    fn a_dpi_value_the_server_would_ignore_is_refused() {
-        let with = |degrees: u16, scale: Option<(u32, u32)>| {
-            let mut config = config();
-            config.core.dpi = Some(gcc::DesktopDpi {
-                orientation: Some(gcc::DesktopOrientation {
-                    degrees,
-                    scale: scale.map(|(desktop_scale_factor, device_scale_factor)| {
-                        gcc::DesktopScale {
-                            desktop_scale_factor,
-                            device_scale_factor,
-                        }
-                    }),
-                }),
-                ..gcc::DesktopDpi::default()
-            });
-            check(&config)
+    fn a_monitor_layout_the_server_would_refuse_is_refused() {
+        use crate::{Monitor, MonitorLayout, MonitorLayoutError as E};
+        let with = |monitors: Vec<Monitor>| {
+            check(&ConnectConfig {
+                monitor_layout: MonitorLayout::new(monitors),
+                ..config()
+            })
         };
-        let refused = |field, value| Err(ConnectConfigError::Dpi { field, value });
-        let mut config = config();
-        assert_eq!(config.core.dpi, None);
-        assert_eq!(check(&config), Ok(()));
-        config.core.dpi = Some(gcc::DesktopDpi {
-            physical_width: u32::MAX,
-            ..gcc::DesktopDpi::default()
-        });
-        assert_eq!(check(&config), Ok(()), "physical size is not checked");
-        for degrees in [0, 90, 180, 270] {
-            assert_eq!(with(degrees, None), Ok(()), "{degrees}");
-        }
-        for degrees in [1, 45, 360] {
-            assert_eq!(
-                with(degrees, None),
-                refused("core.dpi.desktopOrientation", u32::from(degrees))
-            );
-        }
-        for (desktop, ok) in [
-            (0, false),
-            (99, false),
-            (100, true),
-            (500, true),
-            (501, false),
-        ] {
-            let expected = if ok {
+        let refused = |why| Err(ConnectConfigError::MonitorLayout(why));
+        let primary = Monitor::new(0, 0, 1280, 800).as_primary();
+        let beside = Monitor::new(1280, 0, 1024, 768);
+
+        assert_eq!(with(vec![primary, beside]), Ok(()));
+        assert_eq!(with(vec![]), refused(E::NoPrimary));
+        assert_eq!(
+            with(vec![Monitor::new(0, 0, 1280, 800)]),
+            refused(E::NoPrimary)
+        );
+        assert_eq!(
+            with(vec![primary, beside.as_primary()]),
+            refused(E::SeveralPrimaries)
+        );
+
+        let row = |count: usize| {
+            (0..count)
+                .map(|i| {
+                    let monitor = Monitor::new(i as i32 * 200, 0, 200, 200);
+                    if i == 0 {
+                        monitor.as_primary()
+                    } else {
+                        monitor
+                    }
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(with(row(16)), Ok(()));
+        assert_eq!(with(row(17)), refused(E::TooManyMonitors { count: 17 }));
+
+        assert_eq!(
+            with(vec![primary, Monitor::new(1280, 0, 0, 768)]),
+            refused(E::EmptyMonitor { index: 1 })
+        );
+        assert_eq!(
+            with(vec![Monitor::new(0, 0, 1280, 0).as_primary()]),
+            refused(E::EmptyMonitor { index: 0 })
+        );
+
+        for (factor, accepted) in [(99, false), (100, true), (500, true), (501, false)] {
+            let scaled = beside.with_scale(factor, crate::DeviceScaleFactor::Percent140);
+            let expected = if accepted {
                 Ok(())
             } else {
-                refused("core.dpi.desktopScaleFactor", desktop)
+                refused(E::DesktopScaleFactor {
+                    index: 1,
+                    value: factor,
+                })
             };
-            assert_eq!(with(0, Some((desktop, 100))), expected, "desktop {desktop}");
+            assert_eq!(with(vec![primary, scaled]), expected, "{factor}");
         }
-        for device in [100, 140, 180] {
-            assert_eq!(with(0, Some((150, device))), Ok(()), "device {device}");
-        }
-        for device in [0, 125, 200] {
-            assert_eq!(
-                with(0, Some((150, device))),
-                refused("core.dpi.deviceScaleFactor", device)
-            );
-        }
+
+        let pair = |width: u32, height: u32| {
+            vec![
+                Monitor::new(0, 0, width / 2, height).as_primary(),
+                Monitor::new((width / 2) as i32, 0, width - width / 2, height),
+            ]
+        };
+        assert_eq!(with(pair(32_766, 32_766)), Ok(()));
+        assert_eq!(
+            with(pair(32_767, 1000)),
+            refused(E::VirtualDesktopTooLarge {
+                width: 32_767,
+                height: 1000,
+                maximum: 32_766,
+            })
+        );
+        assert_eq!(
+            with(pair(1000, 32_767)),
+            refused(E::VirtualDesktopTooLarge {
+                width: 1000,
+                height: 32_767,
+                maximum: 32_766,
+            })
+        );
+        assert_eq!(with(pair(200, 200)), Ok(()));
+        assert_eq!(
+            with(pair(199, 1000)),
+            refused(E::VirtualDesktopTooSmall {
+                width: 199,
+                height: 1000,
+            })
+        );
+        assert_eq!(
+            with(pair(1000, 199)),
+            refused(E::VirtualDesktopTooSmall {
+                width: 1000,
+                height: 199,
+            })
+        );
+        assert_eq!(
+            with(vec![primary, Monitor::new(-31_486, 0, 1000, 800)]),
+            Ok(())
+        );
+        assert_eq!(
+            with(vec![primary, Monitor::new(-31_487, 0, 1000, 800)]),
+            refused(E::VirtualDesktopTooLarge {
+                width: 32_767,
+                height: 800,
+                maximum: 32_766,
+            })
+        );
+
+        let single = |width, height| with(vec![Monitor::new(0, 0, width, height).as_primary()]);
+        assert_eq!(single(65_535, 65_535), Ok(()));
+        assert_eq!(single(100, 100), Ok(()));
+        assert_eq!(
+            single(65_536, 100),
+            refused(E::VirtualDesktopTooLarge {
+                width: 65_536,
+                height: 100,
+                maximum: 65_535,
+            })
+        );
+        assert_eq!(
+            single(100, 65_536),
+            refused(E::VirtualDesktopTooLarge {
+                width: 100,
+                height: 65_536,
+                maximum: 65_535,
+            })
+        );
+    }
+
+    /// The machine refuses the layout itself, so no action and no byte.
+    #[test]
+    fn the_machine_refuses_a_layout_with_two_primaries() {
+        use crate::{Monitor, MonitorLayout, MonitorLayoutError};
+        let config = ConnectConfig {
+            monitor_layout: MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 800).as_primary(),
+                Monitor::new(1280, 0, 1280, 800).as_primary(),
+            ]),
+            ..config()
+        };
+        assert_eq!(
+            crate::ConnectStateMachine::new(config).err(),
+            Some(ConnectConfigError::MonitorLayout(
+                MonitorLayoutError::SeveralPrimaries
+            ))
+        );
     }
 
     #[test]

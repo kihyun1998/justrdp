@@ -221,9 +221,10 @@ const CHANNEL_NAME_FIELD: &str = "CHANNEL_DEF.name";
 pub struct ClientCoreData {
     /// `rdpVersion` (e.g. [`RDP_VERSION_10_12`]).
     pub version: u32,
-    /// Requested desktop width in pixels.
+    /// Requested desktop width in pixels. justrdp's connect derives it from the host's Monitor
+    /// Layout: the width of the Virtual Desktop that encloses every monitor.
     pub desktop_width: u16,
-    /// Requested desktop height in pixels.
+    /// Requested desktop height in pixels, derived as [`ClientCoreData::desktop_width`] is.
     pub desktop_height: u16,
     /// Active input locale identifier (e.g. 0x0409 en-US, 0x0412 ko-KR).
     pub keyboard_layout: u32,
@@ -268,7 +269,9 @@ pub struct ClientCoreData {
     pub server_selected_protocol: SecurityProtocol,
     /// The DPI tail after `serverSelectedProtocol` (`[MS-RDPBCGR]` 2.2.1.3.2): the desktop's
     /// physical size, orientation and scale factors the session starts at. `None` ends the body
-    /// at `serverSelectedProtocol`, and the server starts the session at 100 percent.
+    /// at `serverSelectedProtocol`, and the server starts the session at 100 percent. justrdp's
+    /// connect derives it from the Monitor Layout's primary monitor, `None` when that monitor is
+    /// of unknown size, not rotated and at 100 percent.
     ///
     /// A later `justrdp::ResizeRequest::new` is at 100 percent, so a host connected at another
     /// scale keeps it across a resize only by building the request `with_scale`.
@@ -684,11 +687,224 @@ impl ClientClusterData {
     }
 }
 
+/// The most monitors the Client Monitor Data carries (`[MS-RDPBCGR]` 2.2.1.3.6).
+pub const MAX_MONITORS: usize = 16;
+
+/// The size of one `TS_MONITOR_DEF` and of one `TS_MONITOR_ATTRIBUTES`.
+const MONITOR_ENTRY_LEN: usize = 20;
+
+/// `flags` of a `TS_MONITOR_DEF` (`[MS-RDPBCGR]` 2.2.1.3.6.1). Every bit is kept as the caller
+/// or the client set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct MonitorFlags(u32);
+
+impl MonitorFlags {
+    /// `TS_MONITOR_PRIMARY`: this is the primary monitor, whose top-left corner is (0, 0).
+    pub const PRIMARY: Self = Self(0x0000_0001);
+
+    /// No flag set.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
+    /// The raw bitmask.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Build from a raw bitmask, every bit kept.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// True if every bit in `other` is set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+/// One monitor of the Client Monitor Data (`TS_MONITOR_DEF`, `[MS-RDPBCGR]` 2.2.1.3.6.1): its
+/// rectangle relative to the primary monitor's top-left corner, the right and bottom edges
+/// inclusive. Every value reaches the wire, and the decoder, verbatim.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorDef {
+    /// `left`.
+    pub left: i32,
+    /// `top`.
+    pub top: i32,
+    /// `right`, inclusive.
+    pub right: i32,
+    /// `bottom`, inclusive.
+    pub bottom: i32,
+    /// `flags`.
+    pub flags: MonitorFlags,
+}
+
+/// Client Monitor Data (TS_UD_CS_MONITOR, 0xC005, `[MS-RDPBCGR]` 2.2.1.3.6): the client's monitor
+/// layout. An Extended Client Data Block, which 2.2.1.3.6 forbids sending to a server whose
+/// `RDP_NEG_RSP` lacks [`crate::nego::EXTENDED_CLIENT_DATA_SUPPORTED`]. The reserved `flags`
+/// field is written 0 and not kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientMonitorData {
+    /// `monitorDefArray`, at most [`MAX_MONITORS`].
+    pub monitors: Vec<MonitorDef>,
+}
+
+impl ClientMonitorData {
+    /// Append the block body to `out`. Refused with [`EncodeError::TooLong`] past
+    /// [`MAX_MONITORS`] monitors, which the receiver refuses; `out` is left as it was then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let count = monitor_count("TS_UD_CS_MONITOR.monitorCount", self.monitors.len())?;
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for monitor in &self.monitors {
+            for value in [monitor.left, monitor.top, monitor.right, monitor.bottom] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+            out.extend_from_slice(&monitor.flags.bits().to_le_bytes());
+        }
+        Ok(())
+    }
+
+    /// Decode a block body. A `monitorCount` past [`MAX_MONITORS`] is an error, as it is in
+    /// FreeRDP 3.32.1 (`gcc_read_client_monitor_data`) and `ironrdp-pdu` 0.11; bytes after the
+    /// last monitor are not read.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "client monitor data");
+        cur.read_u32_le()?; // flags (reserved)
+        let count = read_monitor_count(&mut cur, "TS_UD_CS_MONITOR.monitorCount")?;
+        let monitors = (0..count)
+            .map(|_| {
+                Ok(MonitorDef {
+                    left: cur.read_u32_le()? as i32,
+                    top: cur.read_u32_le()? as i32,
+                    right: cur.read_u32_le()? as i32,
+                    bottom: cur.read_u32_le()? as i32,
+                    flags: MonitorFlags::from_bits(cur.read_u32_le()?),
+                })
+            })
+            .collect::<Result<_, DecodeError>>()?;
+        Ok(Self { monitors })
+    }
+}
+
+/// One monitor's attributes in the Client Monitor Extended Data (`TS_MONITOR_ATTRIBUTES`,
+/// `[MS-RDPBCGR]` 2.2.1.3.10.1). Every value reaches the wire, and the decoder, verbatim; the
+/// server ignores a physical size outside 10–10000 mm, an orientation other than 0, 90, 180 or
+/// 270, and both scale factors unless the desktop factor is within 100–500 and the device factor
+/// is 100, 140 or 180.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorAttributes {
+    /// `physicalWidth`, in millimetres.
+    pub physical_width: u32,
+    /// `physicalHeight`, in millimetres.
+    pub physical_height: u32,
+    /// `orientation`, in degrees.
+    pub orientation: u32,
+    /// `desktopScaleFactor`, in percent.
+    pub desktop_scale_factor: u32,
+    /// `deviceScaleFactor`, in percent.
+    pub device_scale_factor: u32,
+}
+
+/// Client Monitor Extended Data (TS_UD_CS_MONITOR_EX, 0xC008, `[MS-RDPBCGR]` 2.2.1.3.10): one
+/// [`MonitorAttributes`] per monitor of the Client Monitor Data, in its order. An Extended Client
+/// Data Block, like [`ClientMonitorData`]. The reserved `flags` field is written 0 and not kept.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ClientMonitorExtendedData {
+    /// `monitorAttributesArray`, at most [`MAX_MONITORS`].
+    pub attributes: Vec<MonitorAttributes>,
+}
+
+impl ClientMonitorExtendedData {
+    /// Append the block body to `out`. Refused with [`EncodeError::TooLong`] past
+    /// [`MAX_MONITORS`] entries; `out` is left as it was then.
+    pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        let count = monitor_count("TS_UD_CS_MONITOR_EX.monitorCount", self.attributes.len())?;
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&(MONITOR_ENTRY_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for a in &self.attributes {
+            for value in [
+                a.physical_width,
+                a.physical_height,
+                a.orientation,
+                a.desktop_scale_factor,
+                a.device_scale_factor,
+            ] {
+                out.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        Ok(())
+    }
+
+    /// Decode a block body. A `monitorAttributeSize` other than 20, which 2.2.1.3.10 requires,
+    /// and a `monitorCount` past [`MAX_MONITORS`] are errors, as in FreeRDP 3.32.1
+    /// (`gcc_read_client_monitor_extended_data`) and `ironrdp-pdu` 0.11; bytes after the last
+    /// entry are not read.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "client monitor extended data");
+        cur.read_u32_le()?; // flags (reserved)
+        if cur.read_u32_le()? != MONITOR_ENTRY_LEN as u32 {
+            return Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorAttributeSize",
+                reason: "not 20",
+            });
+        }
+        let count = read_monitor_count(&mut cur, "TS_UD_CS_MONITOR_EX.monitorCount")?;
+        let attributes = (0..count)
+            .map(|_| {
+                Ok(MonitorAttributes {
+                    physical_width: cur.read_u32_le()?,
+                    physical_height: cur.read_u32_le()?,
+                    orientation: cur.read_u32_le()?,
+                    desktop_scale_factor: cur.read_u32_le()?,
+                    device_scale_factor: cur.read_u32_le()?,
+                })
+            })
+            .collect::<Result<_, DecodeError>>()?;
+        Ok(Self { attributes })
+    }
+}
+
+fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
+    if len > MAX_MONITORS {
+        return Err(EncodeError::TooLong {
+            field,
+            len,
+            max: MAX_MONITORS,
+        });
+    }
+    Ok(len as u32)
+}
+
+fn read_monitor_count(cur: &mut ReadCursor<'_>, field: &'static str) -> Result<usize, DecodeError> {
+    let count = cur.read_u32_le()?;
+    if count as usize > MAX_MONITORS {
+        return Err(DecodeError::InvalidField {
+            field,
+            reason: "more than 16 monitors",
+        });
+    }
+    Ok(count as usize)
+}
+
+const MONITOR_COUNT_MISMATCH: &str = "not the Client Monitor Data's monitorCount";
+
+fn monitor_counts_agree(
+    monitor: Option<&ClientMonitorData>,
+    extended: Option<&ClientMonitorExtendedData>,
+) -> bool {
+    extended.is_none_or(|e| e.attributes.len() == monitor.map_or(0, |m| m.monitors.len()))
+}
+
 /// GCC user-data block types the client sends.
 const CS_CORE: u16 = 0xC001;
 const CS_SECURITY: u16 = 0xC002;
 const CS_NET: u16 = 0xC003;
 const CS_CLUSTER: u16 = 0xC004;
+const CS_MONITOR: u16 = 0xC005;
+const CS_MONITOR_EX: u16 = 0xC008;
 /// GCC user-data block types the server sends.
 const SC_CORE: u16 = 0x0C01;
 const SC_SECURITY: u16 = 0x0C02;
@@ -705,6 +921,11 @@ pub struct ClientGccBlocks {
     pub security: ClientSecurityData,
     /// Always sent (MS-RDPBCGR mandates Core/Security/Network), possibly with zero channels.
     pub network: ClientNetworkData,
+    /// Sent after the Network block when `Some`; `None` sends no Monitor block.
+    pub monitor: Option<ClientMonitorData>,
+    /// Sent after the Monitor block when `Some`, with as many entries as it has monitors;
+    /// `None` sends no Monitor Extended block.
+    pub monitor_extended: Option<ClientMonitorExtendedData>,
 }
 
 /// Write one user-data block: TS_UD_HEADER (type LE, length LE including the 4-byte header)
@@ -718,14 +939,19 @@ fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) -> Result<(), En
 }
 
 impl ClientGccBlocks {
-    /// Encode all blocks (Core, Cluster when set, Security, Network) back to back.
+    /// Encode all blocks (Core, Cluster when set, Security, Network, then Monitor and Monitor
+    /// Extended when set) back to back, the order FreeRDP 3.32.1 writes
+    /// (`gcc_write_client_data_blocks`).
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
     /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, when a
     /// Client Core Data string is past its fixed field, or when a channel name has no terminator,
     /// or with [`EncodeError::InvalidField`] when a Client Core Data string holds U+0000
     /// ([`ClientCoreData::encode_into`]) or a channel name holds a byte other than NUL after a
-    /// NUL ([`ClientNetworkData::encode_into`]).
+    /// NUL ([`ClientNetworkData::encode_into`]). Also refused with [`EncodeError::TooLong`] past
+    /// [`MAX_MONITORS`] monitors or attribute entries, and with [`EncodeError::InvalidField`]
+    /// when the Monitor Extended block's count is not the Monitor block's (none counts 0), which
+    /// 2.2.1.3.10 requires.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
@@ -742,17 +968,37 @@ impl ClientGccBlocks {
         body.clear();
         self.network.encode_into(&mut body)?;
         write_block(&mut out, CS_NET, &body)?;
+        if let Some(monitor) = &self.monitor {
+            body.clear();
+            monitor.encode_into(&mut body)?;
+            write_block(&mut out, CS_MONITOR, &body)?;
+        }
+        if let Some(extended) = &self.monitor_extended {
+            if !monitor_counts_agree(self.monitor.as_ref(), Some(extended)) {
+                return Err(EncodeError::InvalidField {
+                    field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                    reason: MONITOR_COUNT_MISMATCH,
+                });
+            }
+            body.clear();
+            extended.encode_into(&mut body)?;
+            write_block(&mut out, CS_MONITOR_EX, &body)?;
+        }
         Ok(out)
     }
 
     /// Decode a block sequence: the client's, as a relay host reads it through
-    /// [`decode_conference_create_request`] (ADR-0021). Blocks of other types are skipped.
+    /// [`decode_conference_create_request`] (ADR-0021). Blocks of other types are skipped. A
+    /// Monitor Extended block whose count is not the Monitor block's (none counts 0) is an error,
+    /// as in FreeRDP 3.32.1 (`gcc_read_client_monitor_extended_data`).
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(bytes, "client gcc blocks");
         let mut core = None;
         let mut cluster = None;
         let mut security = None;
         let mut network = None;
+        let mut monitor = None;
+        let mut monitor_extended = None;
         while cur.remaining() >= 4 {
             let (block_type, body) = read_block(&mut cur)?;
             match block_type {
@@ -760,8 +1006,16 @@ impl ClientGccBlocks {
                 CS_CLUSTER => cluster = Some(ClientClusterData::decode(body)?),
                 CS_SECURITY => security = Some(ClientSecurityData::decode(body)?),
                 CS_NET => network = Some(ClientNetworkData::decode(body)?),
+                CS_MONITOR => monitor = Some(ClientMonitorData::decode(body)?),
+                CS_MONITOR_EX => monitor_extended = Some(ClientMonitorExtendedData::decode(body)?),
                 _ => {} // unknown blocks are skipped (length-prefixed)
             }
+        }
+        if !monitor_counts_agree(monitor.as_ref(), monitor_extended.as_ref()) {
+            return Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                reason: MONITOR_COUNT_MISMATCH,
+            });
         }
         Ok(Self {
             core: core.ok_or(DecodeError::InvalidField {
@@ -774,6 +1028,8 @@ impl ClientGccBlocks {
                 reason: "Client Security Data block missing",
             })?,
             network: network.unwrap_or_default(),
+            monitor,
+            monitor_extended,
         })
     }
 }
@@ -1277,6 +1533,8 @@ pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
                 channels
             ],
         },
+        monitor: None,
+        monitor_extended: None,
     }
 }
 
@@ -1391,14 +1649,60 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
             redirected_session_id: id,
         }
     }));
-    (core, cluster, security, network).prop_map(|(core, cluster, security, network)| {
-        ClientGccBlocks {
+    let def = (
+        any::<i32>(),
+        any::<i32>(),
+        any::<i32>(),
+        any::<i32>(),
+        any::<u32>(),
+    )
+        .prop_map(|(left, top, right, bottom, flags)| MonitorDef {
+            left,
+            top,
+            right,
+            bottom,
+            flags: MonitorFlags::from_bits(flags),
+        });
+    let attributes = (
+        any::<u32>(),
+        any::<u32>(),
+        any::<u32>(),
+        any::<u32>(),
+        any::<u32>(),
+    )
+        .prop_map(
+            |(physical_width, physical_height, orientation, desktop, device)| MonitorAttributes {
+                physical_width,
+                physical_height,
+                orientation,
+                desktop_scale_factor: desktop,
+                device_scale_factor: device,
+            },
+        );
+    let monitors = proptest::option::of(
+        proptest::collection::vec((def, attributes), 0..=MAX_MONITORS)
+            .prop_flat_map(|entries| (Just(entries), any::<bool>())),
+    )
+    .prop_map(|chosen| match chosen {
+        None => (None, None),
+        Some((entries, extended)) => {
+            let (monitors, attributes): (Vec<_>, Vec<_>) = entries.into_iter().unzip();
+            (
+                Some(ClientMonitorData { monitors }),
+                extended.then_some(ClientMonitorExtendedData { attributes }),
+            )
+        }
+    });
+    (core, cluster, security, network, monitors).prop_map(
+        |(core, cluster, security, network, (monitor, monitor_extended))| ClientGccBlocks {
             core,
             cluster,
             security,
             network,
-        }
-    })
+            monitor,
+            monitor_extended,
+        },
+    )
 }
 
 #[cfg(test)]
@@ -1678,6 +1982,8 @@ mod tests {
             cluster: None,
             security: ClientSecurityData::default(),
             network: ClientNetworkData::default(),
+            monitor: None,
+            monitor_extended: None,
         }
     }
 
@@ -1823,6 +2129,8 @@ mod tests {
                     ChannelDef::new("drdynvc", CHANNEL_OPTION_INITIALIZED).unwrap(),
                 ],
             },
+            monitor: None,
+            monitor_extended: None,
         };
         let bytes = blocks.encode().unwrap();
         let decoded = ClientGccBlocks::decode(&bytes).unwrap();
@@ -1889,6 +2197,255 @@ mod tests {
             types.push(read_block(&mut cur).unwrap().0);
         }
         assert_eq!(types, [CS_CORE, CS_SECURITY, CS_NET]);
+    }
+
+    fn two_monitor_blocks() -> (ClientMonitorData, ClientMonitorExtendedData) {
+        let monitor = ClientMonitorData {
+            monitors: vec![
+                MonitorDef {
+                    left: 0,
+                    top: 0,
+                    right: 1919,
+                    bottom: 1079,
+                    flags: MonitorFlags::PRIMARY,
+                },
+                MonitorDef {
+                    left: 1920,
+                    top: 0,
+                    right: 3199,
+                    bottom: 1023,
+                    flags: MonitorFlags::empty(),
+                },
+            ],
+        };
+        let extended = ClientMonitorExtendedData {
+            attributes: vec![
+                MonitorAttributes {
+                    physical_width: 527,
+                    physical_height: 296,
+                    orientation: 0,
+                    desktop_scale_factor: 150,
+                    device_scale_factor: 140,
+                },
+                MonitorAttributes {
+                    physical_width: 0,
+                    physical_height: 0,
+                    orientation: 90,
+                    desktop_scale_factor: 100,
+                    device_scale_factor: 100,
+                },
+            ],
+        };
+        (monitor, extended)
+    }
+
+    /// The two blocks as `[MS-RDPBCGR]` 2.2.1.3.6 and 2.2.1.3.10 lay them out, computed by hand:
+    /// the Monitor block after the Network block, the Monitor Extended block after it.
+    #[test]
+    fn two_monitors_write_both_blocks_after_the_network_block() {
+        let (monitor, extended) = two_monitor_blocks();
+        let blocks = ClientGccBlocks {
+            monitor: Some(monitor),
+            monitor_extended: Some(extended),
+            ..client_blocks()
+        };
+        let bytes = blocks.encode().unwrap();
+        let without = client_blocks().encode().unwrap();
+        assert_eq!(
+            bytes[..without.len()],
+            without[..],
+            "the basic blocks are unchanged"
+        );
+        #[rustfmt::skip]
+        let expected: [u8; 108] = [
+            // TS_UD_CS_MONITOR: header (0xC005, 52), flags 0, monitorCount 2
+            0x05, 0xc0, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00,
+            // (0, 0)-(1919, 1079), TS_MONITOR_PRIMARY
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0x07, 0x00, 0x00,
+            0x37, 0x04, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            // (1920, 0)-(3199, 1023), no flags
+            0x80, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x7f, 0x0c, 0x00, 0x00,
+            0xff, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            // TS_UD_CS_MONITOR_EX: header (0xC008, 56), flags 0, monitorAttributeSize 20,
+            // monitorCount 2
+            0x08, 0xc0, 0x38, 0x00, 0x00, 0x00, 0x00, 0x00, 0x14, 0x00, 0x00, 0x00,
+            0x02, 0x00, 0x00, 0x00,
+            // 527 x 296 mm, 0 degrees, 150 / 140 percent
+            0x0f, 0x02, 0x00, 0x00, 0x28, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x96, 0x00, 0x00, 0x00, 0x8c, 0x00, 0x00, 0x00,
+            // 0 x 0 mm, 90 degrees, 100 / 100 percent
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x5a, 0x00, 0x00, 0x00,
+            0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(bytes[without.len()..], expected[..]);
+        assert_eq!(ClientGccBlocks::decode(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn without_monitor_entries_no_monitor_block_is_written() {
+        let bytes = client_blocks().encode().unwrap();
+        let decoded = ClientGccBlocks::decode(&bytes).unwrap();
+        assert_eq!(decoded.monitor, None);
+        assert_eq!(decoded.monitor_extended, None);
+    }
+
+    /// 2.2.1.3.6 allows at most 16 monitors; FreeRDP and IronRDP refuse a 17th on both sides.
+    #[test]
+    fn a_seventeenth_monitor_is_refused_on_both_sides() {
+        let (monitor, extended) = two_monitor_blocks();
+        let def = monitor.monitors[1];
+        let attributes = extended.attributes[1];
+        let sixteen = ClientGccBlocks {
+            monitor: Some(ClientMonitorData {
+                monitors: vec![def; MAX_MONITORS],
+            }),
+            monitor_extended: Some(ClientMonitorExtendedData {
+                attributes: vec![attributes; MAX_MONITORS],
+            }),
+            ..client_blocks()
+        };
+        let bytes = sixteen.encode().unwrap();
+        assert_eq!(ClientGccBlocks::decode(&bytes), Ok(sixteen.clone()));
+
+        let mut seventeen = sixteen.clone();
+        seventeen.monitor.as_mut().unwrap().monitors.push(def);
+        assert_eq!(
+            seventeen.encode(),
+            Err(EncodeError::TooLong {
+                field: "TS_UD_CS_MONITOR.monitorCount",
+                len: 17,
+                max: 16,
+            })
+        );
+        let mut out = vec![0xEE];
+        assert_eq!(
+            ClientMonitorExtendedData {
+                attributes: vec![attributes; MAX_MONITORS + 1],
+            }
+            .encode_into(&mut out),
+            Err(EncodeError::TooLong {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                len: 17,
+                max: 16,
+            })
+        );
+        assert_eq!(out, [0xEE], "nothing is written");
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&17u32.to_le_bytes());
+        body.extend(core::iter::repeat_n(0, 17 * 20));
+        assert!(matches!(
+            ClientMonitorData::decode(&body),
+            Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR.monitorCount",
+                ..
+            })
+        ));
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes());
+        body.extend_from_slice(&20u32.to_le_bytes());
+        body.extend_from_slice(&17u32.to_le_bytes());
+        body.extend(core::iter::repeat_n(0, 17 * 20));
+        assert!(matches!(
+            ClientMonitorExtendedData::decode(&body),
+            Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                ..
+            })
+        ));
+    }
+
+    /// 2.2.1.3.10: `monitorAttributeSize` MUST be 20 and `monitorCount` MUST equal the Monitor
+    /// block's. The encoder refuses the second, and the decoder both.
+    #[test]
+    fn a_monitor_extended_block_that_disagrees_is_refused() {
+        let (monitor, extended) = two_monitor_blocks();
+        let mut one_short = extended.clone();
+        one_short.attributes.pop();
+        let blocks = ClientGccBlocks {
+            monitor: Some(monitor.clone()),
+            monitor_extended: Some(one_short.clone()),
+            ..client_blocks()
+        };
+        assert_eq!(
+            blocks.encode(),
+            Err(EncodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                reason: "not the Client Monitor Data's monitorCount",
+            })
+        );
+        let alone = ClientGccBlocks {
+            monitor: None,
+            monitor_extended: Some(extended.clone()),
+            ..client_blocks()
+        };
+        assert!(matches!(
+            alone.encode(),
+            Err(EncodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                ..
+            })
+        ));
+
+        let mut ex_body = Vec::new();
+        one_short.encode_into(&mut ex_body).unwrap();
+        let mut bytes = ClientGccBlocks {
+            monitor: Some(monitor),
+            monitor_extended: None,
+            ..client_blocks()
+        }
+        .encode()
+        .unwrap();
+        write_block(&mut bytes, CS_MONITOR_EX, &ex_body).unwrap();
+        assert_eq!(
+            ClientGccBlocks::decode(&bytes),
+            Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorCount",
+                reason: "not the Client Monitor Data's monitorCount",
+            })
+        );
+
+        let mut body = Vec::new();
+        extended.encode_into(&mut body).unwrap();
+        body[4] = 24;
+        assert_eq!(
+            ClientMonitorExtendedData::decode(&body),
+            Err(DecodeError::InvalidField {
+                field: "TS_UD_CS_MONITOR_EX.monitorAttributeSize",
+                reason: "not 20",
+            })
+        );
+    }
+
+    /// Values outside what the server reads are kept as sent, as the Core Data's DPI tail keeps
+    /// them, so a relay host forwards what the client wrote.
+    #[test]
+    fn monitor_values_the_server_ignores_are_kept_as_sent() {
+        let data = ClientMonitorData {
+            monitors: vec![MonitorDef {
+                left: -5,
+                top: i32::MIN,
+                right: -10,
+                bottom: i32::MAX,
+                flags: MonitorFlags::from_bits(0xFFFF_FFFE),
+            }],
+        };
+        let mut body = Vec::new();
+        data.encode_into(&mut body).unwrap();
+        assert_eq!(ClientMonitorData::decode(&body), Ok(data));
+        let extended = ClientMonitorExtendedData {
+            attributes: vec![MonitorAttributes {
+                physical_width: 1,
+                physical_height: 99_999,
+                orientation: 45,
+                desktop_scale_factor: 1000,
+                device_scale_factor: 7,
+            }],
+        };
+        let mut body = Vec::new();
+        extended.encode_into(&mut body).unwrap();
+        assert_eq!(ClientMonitorExtendedData::decode(&body), Ok(extended));
     }
 
     #[test]
@@ -2363,6 +2920,20 @@ mod tests {
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = ClientClusterData::decode(&body);
+        }
+
+        #[test]
+        fn client_monitor_data_decode_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = ClientMonitorData::decode(&body);
+        }
+
+        #[test]
+        fn client_monitor_extended_data_decode_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = ClientMonitorExtendedData::decode(&body);
         }
 
         #[test]

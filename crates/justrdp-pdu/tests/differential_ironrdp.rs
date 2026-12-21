@@ -26,7 +26,7 @@ fn our_connection_request(protocols: SecurityProtocol) -> Vec<u8> {
 fn confirm_frame(selected: SecurityProtocol) -> Vec<u8> {
     let [s0, s1, s2, s3] = selected.bits().to_le_bytes();
     let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
-    cc.extend_from_slice(&[0x02, 0x00, 0x08, 0x00, s0, s1, s2, s3]);
+    cc.extend_from_slice(&[0x02, 0x1f, 0x08, 0x00, s0, s1, s2, s3]);
     justrdp_pdu::tpkt::encode(&cc).unwrap()
 }
 
@@ -99,12 +99,20 @@ fn connection_confirm_selected_protocol_matches_ironrdp() {
     let theirs: X224<IronConfirm> = ironrdp_decode(&frame).expect("ironrdp decodes the CC");
 
     match (ours, theirs.0) {
-        (NegResponse::Selected(ours_proto), IronConfirm::Response { protocol, .. }) => {
+        (
+            NegResponse::Selected {
+                protocol: ours_proto,
+                flags: ours_flags,
+            },
+            IronConfirm::Response { protocol, flags },
+        ) => {
             assert_eq!(
                 ours_proto.bits(),
                 protocol.bits(),
                 "selected protocol differs"
             );
+            assert_eq!(ours_flags, 0x1f);
+            assert_eq!(ours_flags, flags.bits(), "flags differ");
         }
         (ours, theirs) => panic!("decode shape mismatch: justrdp={ours:?}, ironrdp={theirs:?}"),
     }
@@ -147,6 +155,8 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
                 gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
             ],
         },
+        monitor: None,
+        monitor_extended: None,
     }
 }
 
@@ -287,6 +297,129 @@ fn ironrdp_cluster_block_decodes_identically_in_justrdp() {
     let mut body = Vec::new();
     ours.encode_into(&mut body);
     assert_eq!(body, theirs);
+}
+
+/// The Client Monitor Data and Client Monitor Extended Data (`[MS-RDPBCGR]` 2.2.1.3.6, 2.2.1.3.10)
+/// decode in ironrdp as the same monitors and attributes, in order, and ironrdp's encoder writes
+/// the bodies ours writes for the same fields.
+#[test]
+fn our_monitor_blocks_decode_identically_in_ironrdp() {
+    let blocks = gcc::ClientGccBlocks {
+        monitor: Some(gcc::ClientMonitorData {
+            monitors: vec![
+                gcc::MonitorDef {
+                    left: 0,
+                    top: 0,
+                    right: 1919,
+                    bottom: 1079,
+                    flags: gcc::MonitorFlags::PRIMARY,
+                },
+                gcc::MonitorDef {
+                    left: -1280,
+                    top: 56,
+                    right: -1,
+                    bottom: 1079,
+                    flags: gcc::MonitorFlags::empty(),
+                },
+            ],
+        }),
+        monitor_extended: Some(gcc::ClientMonitorExtendedData {
+            attributes: vec![
+                gcc::MonitorAttributes {
+                    physical_width: 527,
+                    physical_height: 296,
+                    orientation: 0,
+                    desktop_scale_factor: 150,
+                    device_scale_factor: 140,
+                },
+                gcc::MonitorAttributes {
+                    physical_width: 340,
+                    physical_height: 270,
+                    orientation: 270,
+                    desktop_scale_factor: 100,
+                    device_scale_factor: 100,
+                },
+            ],
+        }),
+        ..our_gcc_blocks()
+    };
+    let body = mcs::encode_connect_initial(&blocks).unwrap();
+    let parsed: iron_mcs::ConnectInitial =
+        ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
+    let theirs = parsed.conference_create_request.gcc_blocks();
+    let monitors = &theirs
+        .monitor
+        .as_ref()
+        .expect("ironrdp reads a Monitor block")
+        .monitors;
+    let expected = &blocks.monitor.as_ref().unwrap().monitors;
+    assert_eq!(monitors.len(), expected.len());
+    for (theirs, ours) in monitors.iter().zip(expected) {
+        assert_eq!(
+            (
+                theirs.left,
+                theirs.top,
+                theirs.right,
+                theirs.bottom,
+                theirs.flags.bits()
+            ),
+            (
+                ours.left,
+                ours.top,
+                ours.right,
+                ours.bottom,
+                ours.flags.bits()
+            )
+        );
+    }
+    let extended = &theirs
+        .monitor_extended
+        .as_ref()
+        .expect("ironrdp reads a Monitor Extended block")
+        .extended_monitors_info;
+    let expected = &blocks.monitor_extended.as_ref().unwrap().attributes;
+    assert_eq!(extended.len(), expected.len());
+    for (theirs, ours) in extended.iter().zip(expected) {
+        assert_eq!(
+            (
+                theirs.physical_width,
+                theirs.physical_height,
+                u32::from(theirs.orientation.as_u16()),
+                theirs.desktop_scale_factor,
+                theirs.device_scale_factor,
+            ),
+            (
+                ours.physical_width,
+                ours.physical_height,
+                ours.orientation,
+                ours.desktop_scale_factor,
+                ours.device_scale_factor,
+            )
+        );
+    }
+
+    let mut ours = Vec::new();
+    blocks
+        .monitor
+        .as_ref()
+        .unwrap()
+        .encode_into(&mut ours)
+        .unwrap();
+    assert_eq!(
+        ironrdp_encode_vec(theirs.monitor.as_ref().unwrap()).unwrap(),
+        ours
+    );
+    let mut ours = Vec::new();
+    blocks
+        .monitor_extended
+        .as_ref()
+        .unwrap()
+        .encode_into(&mut ours)
+        .unwrap();
+    assert_eq!(
+        ironrdp_encode_vec(theirs.monitor_extended.as_ref().unwrap()).unwrap(),
+        ours
+    );
 }
 
 /// Build a realistic server Connect-Response with ironrdp's encoder.

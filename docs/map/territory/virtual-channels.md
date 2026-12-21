@@ -77,8 +77,9 @@ glossary, which is vocabulary rather than a decision.
   IronRDP's shape (`ironrdp-displaycontrol`); FreeRDP sends its settings verbatim. Product
   note <1>: only Windows 8.1 processes `DeviceScaleFactor`, so elsewhere it is a validity
   gate for the desktop factor and nothing more. Physical size stays 0 (ignored). The scale a
-  session starts at is the other path: the Client Core Data's DPI tail, `ClientCoreData::dpi`
-  (#738, [MCS / GCC channel setup](mcs-gcc-channel-setup.md)). A resize does not carry it over:
+  session starts at is the other path: the Client Core Data's DPI tail, `ClientCoreData::dpi`,
+  which the connect derives from the Monitor Layout's primary monitor (#738, #764,
+  [MCS / GCC channel setup](mcs-gcc-channel-setup.md)). A resize does not carry it over:
   `ResizeRequest::new` is at 100 percent, so a host connected at another scale keeps it across a
   resize only with `with_scale`.
 - **The drdynvc version answered is 2, and a compressed data PDU is a transport error on any

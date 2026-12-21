@@ -1,5 +1,5 @@
 #![no_main]
-//! Fuzz the GCC conference / settings-block parsers (issue #203). Sibling of gcc's eleven
+//! Fuzz the GCC conference / settings-block parsers (issue #203). Sibling of gcc's thirteen
 //! `*_never_panics_on_arbitrary_input` proptests.
 //!
 //! ## Why one target with a selector rather than nine
@@ -17,10 +17,11 @@
 //! decode_conference_create_request        <- mcs::decode_connect_initial, i.e. a client, read
 //!   └ ClientGccBlocks::decode                by a relay host
 //!      ├ ClientCoreData::decode  ├ ClientClusterData::decode (#745)
-//!      ├ ClientSecurityData::decode  └ ClientNetworkData::decode
+//!      ├ ClientSecurityData::decode  ├ ClientNetworkData::decode
+//!      └ ClientMonitorData::decode, ClientMonitorExtendedData::decode (#764)
 //! ```
 //!
-//! So the lane cost of "one target per entry point" is eleven jobs to fuzz two roots, while a
+//! So the lane cost of "one target per entry point" is thirteen jobs to fuzz two roots, while a
 //! selector over the *roots* alone would leave the per-block field parsing behind a wall (below).
 //! Every entry point is an arm here instead: one lane job, and each parser still has a door that
 //! no magic guards.
@@ -92,6 +93,8 @@ enum Entry {
     ClientNetwork,
     ConferenceCreateRequest,
     ClientCluster,
+    ClientMonitor,
+    ClientMonitorExtended,
 }
 
 #[derive(Arbitrary, Debug)]
@@ -136,6 +139,12 @@ fuzz_target!(|input: Input<'_>| {
         }
         Entry::ClientCluster => {
             let _ = ClientClusterData::decode(d);
+        }
+        Entry::ClientMonitor => {
+            let _ = ClientMonitorData::decode(d);
+        }
+        Entry::ClientMonitorExtended => {
+            let _ = ClientMonitorExtendedData::decode(d);
         }
     }
 });

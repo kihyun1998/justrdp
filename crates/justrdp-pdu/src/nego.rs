@@ -200,6 +200,10 @@ fn read_correlation_info(cur: &mut ReadCursor<'_>) -> Result<[u8; 16], DecodeErr
 
 /// `TYPE_RDP_NEG_RSP` — the type byte of an `RDP_NEG_RSP`.
 const TYPE_RDP_NEG_RSP: u8 = 0x02;
+/// `RDP_NEG_RSP` flag `EXTENDED_CLIENT_DATA_SUPPORTED` (2.2.1.2.1): the server takes Extended
+/// Client Data Blocks, among them the Client Monitor Data and Client Monitor Extended Data
+/// ([`crate::gcc::ClientMonitorData`], [`crate::gcc::ClientMonitorExtendedData`]).
+pub const EXTENDED_CLIENT_DATA_SUPPORTED: u8 = 0x01;
 /// `TYPE_RDP_NEG_FAILURE` — the type byte of an `RDP_NEG_FAILURE`.
 const TYPE_RDP_NEG_FAILURE: u8 = 0x03;
 
@@ -225,22 +229,32 @@ impl NegFailureCode {
 /// (`RDP_NEG_RSP`) or it refused them all (`RDP_NEG_FAILURE`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NegResponse {
-    /// The single protocol the server chose.
-    Selected(SecurityProtocol),
+    /// The single protocol the server chose (`RDP_NEG_RSP`).
+    Selected {
+        /// `selectedProtocol`.
+        protocol: SecurityProtocol,
+        /// `flags`, every bit kept as sent (e.g. [`EXTENDED_CLIENT_DATA_SUPPORTED`]).
+        flags: u8,
+    },
     /// The server refused; carries the failure code.
     Failure(NegFailureCode),
 }
 
 impl NegResponse {
     /// Decode a negotiation response from the Connection Confirm variable part (the 8-byte
-    /// `RDP_NEG_RSP` / `RDP_NEG_FAILURE`). The `RDP_NEG_RSP` flags are not kept.
+    /// `RDP_NEG_RSP` / `RDP_NEG_FAILURE`). The `RDP_NEG_RSP` flags are kept; the length is not
+    /// read.
     pub fn decode(variable: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(variable, "rdp negotiation response");
         let ty = cur.read_u8()?;
-        cur.read_slice(3)?; // flags (1) + length (2) — fixed, unused
+        let flags = cur.read_u8()?;
+        cur.read_slice(2)?; // length — fixed, unused
         let value = cur.read_u32_le()?;
         match ty {
-            TYPE_RDP_NEG_RSP => Ok(NegResponse::Selected(SecurityProtocol::from_bits(value))),
+            TYPE_RDP_NEG_RSP => Ok(NegResponse::Selected {
+                protocol: SecurityProtocol::from_bits(value),
+                flags,
+            }),
             TYPE_RDP_NEG_FAILURE => Ok(NegResponse::Failure(NegFailureCode(value))),
             _ => Err(DecodeError::InvalidField {
                 field: "rdp_neg.type",
@@ -324,7 +338,7 @@ mod tests {
             let selected = SecurityProtocol::from_bits(selected);
             prop_assert_eq!(
                 NegResponse::decode(&encode_neg_rsp(selected, flags)),
-                Ok(NegResponse::Selected(selected))
+                Ok(NegResponse::Selected { protocol: selected, flags })
             );
             prop_assert_eq!(
                 NegResponse::decode(&encode_neg_failure(NegFailureCode(code))),
@@ -356,7 +370,32 @@ mod tests {
         // RDP_NEG_RSP selecting HYBRID (0x02).
         let variable = [0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00];
         let resp = NegResponse::decode(&variable).unwrap();
-        assert_eq!(resp, NegResponse::Selected(SecurityProtocol::HYBRID));
+        assert_eq!(
+            resp,
+            NegResponse::Selected {
+                protocol: SecurityProtocol::HYBRID,
+                flags: 0,
+            }
+        );
+    }
+
+    /// The `RDP_NEG_RSP` a WS2019 server sent to a request for TLS and CredSSP (192.168.136.136,
+    /// read off the socket on 2026-12-21): flags 0x1F, `EXTENDED_CLIENT_DATA_SUPPORTED` among them.
+    #[test]
+    fn decode_neg_response_keeps_the_flags() {
+        let variable = [0x02, 0x1f, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00];
+        let resp = NegResponse::decode(&variable).unwrap();
+        assert_eq!(
+            resp,
+            NegResponse::Selected {
+                protocol: SecurityProtocol::HYBRID,
+                flags: 0x1f,
+            }
+        );
+        let NegResponse::Selected { flags, .. } = resp else {
+            unreachable!()
+        };
+        assert_ne!(flags & EXTENDED_CLIENT_DATA_SUPPORTED, 0);
     }
 
     #[test]

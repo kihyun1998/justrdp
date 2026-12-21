@@ -33,7 +33,8 @@ Dropping IronRDP from the host needs those moves as well, and its tests use Iron
    property and a fuzz target, and a round-trip property where an encoder exists (ADR-0008). `ClientInfo::decode` got both too, since a relay host
    feeds it a client's bytes.
 4. **`NegResponse::decode` still drops the `RDP_NEG_RSP` flags**, and `encode_neg_rsp` takes them
-   as an argument. A field on `NegResponse` would have been decoded and read by nothing in this
+   as an argument. *(Superseded by #764, 2026-12-21: `NegResponse::Selected` keeps `flags`, which
+   the connect reads for `EXTENDED_CLIENT_DATA_SUPPORTED`.)* A field on `NegResponse` would have been decoded and read by nothing in this
    repository (`docs/map/invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md`).
 
 ## What the maintainer was shown

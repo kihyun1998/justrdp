@@ -138,7 +138,8 @@ Graphics Output Buffer, a different quantity. And **32766 bounds a virtual deskt
 to sixteen monitors**, while a single monitor's legal maximum is 8192 — which justrdp's own
 `request_resize` already enforces on the outbound side. justrdp does not consume `monitorCount`
 (`justrdp-pdu/src/egfx.rs` decodes width and height and skips the rest), so it cannot tell a
-one-monitor 32766-wide output from a four-monitor one. Multi-monitor is epic #27, unbuilt.
+one-monitor 32766-wide output from a four-monitor one. Multi-monitor is epic #27, unbuilt. *(Since
+#764, 2026-12-21, a connect with several monitors is built; `monitorCount` is still not decoded.)*
 
 ### What the references do, each re-opened at source
 

@@ -29,6 +29,7 @@ mod egfx;
 pub mod framebuffer;
 pub mod gateway;
 pub mod input;
+pub mod monitor;
 mod orders;
 pub mod rdpdr;
 pub mod rdpsnd;
@@ -38,8 +39,9 @@ pub mod tls;
 
 pub use advertise::ConnectConfigError;
 pub use connect::{
-    Action, ActivationResult, ClientInfoConfig, ConnectConfig, ConnectError, ConnectStateMachine,
-    Event, EventKind, LicenseConfig, LicenseEntropy, McsConnectResult, StaticChannel,
+    Action, ActivationResult, ClientCoreConfig, ClientInfoConfig, ConnectConfig, ConnectError,
+    ConnectStateMachine, Event, EventKind, LicenseConfig, LicenseEntropy, McsConnectResult,
+    StaticChannel,
 };
 pub use cursor::{CursorEvent, CursorImage};
 pub use device_names::DeviceNames;
@@ -50,6 +52,7 @@ pub use egfx::{
 pub use framebuffer::{FrameUpdate, Framebuffer};
 pub use input::Scancode;
 pub use justrdp_pdu::input::InputEvent;
+pub use monitor::{Monitor, MonitorLayout, MonitorLayoutError};
 pub use orders::PersistentBitmap;
 // `SessionOutput::KeyboardIndicators` carries this (issue #305), as for `SaveSessionInfo` below.
 pub use justrdp_pdu::input::KeyboardIndicators;

@@ -4,8 +4,8 @@
 
 The multiplexing layer underneath every later RDP message: the client packs its
 GCC Conference Create Request blocks (core, cluster when the host asks for the
-administrative session, security, network/channel list, and — on the way — monitor
-data) into an MCS Connect-Initial, the server answers
+administrative session, security, network/channel list, and the monitor and monitor
+extended data for a Monitor Layout of more than one monitor) into an MCS Connect-Initial, the server answers
 with a Connect-Response carrying the joined channel IDs, and the client then runs
 Erect Domain → Attach User → Channel Join for each channel. After this, everything
 travels as MCS Send Data on a channel ID.
@@ -24,7 +24,8 @@ here, long before any graphics capability is negotiated.
   policy flags, so they are exposed rather than curated, and the core refuses a bit it cannot
   honour. Which bits, and why, is the table in
   [capability exchange](capability-exchange-activation.md) (#357), which also covers channel
-  options and the colour-depth fields (#590).
+  options and the colour-depth fields (#590). Its 2026-12-21 amendment (#764) derives the Core
+  Data's desktop size and DPI tail from the host's Monitor Layout.
 
 - [ADR-0021](../../adr/0021-a-relay-host-reads-what-a-client-sends.md) — the Connect-Initial and
   Send Data Request decoded and the Send Data Indication encoded, in `justrdp-pdu` for a relay
@@ -57,8 +58,9 @@ places the sequence in a state machine.
   `desktopOrientation` is 16 bits here and 32 in the Display Control monitor layout. Every value
   is a raw integer that reaches the wire, and the decoder, verbatim, as Display Control's
   `Monitor` holds its fields: the receiver ignores a value outside what it reads rather than
-  failing the connect, and a relay host forwards what the client sent. Which values the server
-  reads is the connect configuration's to check ([capability exchange](capability-exchange-activation.md)).
+  failing the connect, and a relay host forwards what the client sent. Since #764 the host
+  gives the tail through its Monitor Layout (next bullet), which is where the values the server
+  ignores are refused.
   Physical size is in millimetres: the server ignores both dimensions when either is outside
   10–10000, so 0 says "unknown". The other scale path is a resize after connect, through Display
   Control, which does not carry this one over ([virtual channels](virtual-channels.md)). FreeRDP
@@ -67,6 +69,57 @@ places the sequence in a state machine.
   stopping without an error wherever the block ends (`gcc_read_client_core_data`). `ironrdp-pdu`
   0.11 reads the chains 2.2.1.3.2 allows, keeps each value as sent, and refuses a width without a
   height or a desktop scale without a device scale, as `ClientCoreData::decode` does.
+- **The Monitor Layout gives the Core Data its desktop size and DPI tail, and a layout of more
+  than one monitor the Client Monitor Data and Client Monitor Extended Data** (#764).
+  `ConnectConfig::monitor_layout` is a `MonitorLayout` (`justrdp/src/monitor.rs`), the only source
+  of `desktopWidth`, `desktopHeight` and the DPI tail: `ConnectConfig::core` is a
+  `ClientCoreConfig`, the Client Core Data without them and without `serverSelectedProtocol`, and
+  the connect builds `gcc::ClientCoreData` from it, the layout and the selected protocol
+  (ADR-0016's 2026-12-21 amendment). The desktop size
+  is the Virtual Desktop, the rectangle that encloses every monitor, gaps included. The DPI tail is
+  the primary monitor's, whole (all five fields, as FreeRDP 3.32.1 writes it), and `None` when that
+  monitor is of unknown size, not rotated and at 100/100, so `MonitorLayout::single(1280, 800)`
+  writes the Connect-Initial written before #764 byte for byte (`config()`'s frame, 397 bytes,
+  `a_one_monitor_layout_writes_the_connect_initial_it_wrote_before`).
+  - **One monitor sends no monitor block; more than one sends both**, after the Network block in
+    the order `[MS-RDPBCGR]` 2.2.1.3 lists them (Monitor, then Monitor Extended; the Message
+    Channel and Multitransport blocks between them are never sent). FreeRDP 3.32.1
+    (`gcc_write_client_data_blocks`) writes the same two in the same place. Monitors go in the
+    order the host gave them; `[MS-RDPBCGR]` 2.2.1.3.6 names no order.
+  - **A layout whose primary is not at the origin is moved so it is**: every monitor is shifted by
+    the primary's left and top, as FreeRDP 3.32.1 does (`gcc_write_client_monitor_data`'s
+    `baseX`/`baseY`), since 2.2.1.3.6.1 measures each monitor from the primary at (0, 0).
+    `right` and `bottom` are inclusive: `left + width - 1`.
+  - **A layout with no single meaning, or one the server would refuse, is refused** by
+    `advertise::check` (`ConnectConfigError::MonitorLayout`): no primary or more than one (2.2.1.3.6.1
+    has exactly one `TS_MONITOR_PRIMARY`), more than 16 monitors (2.2.1.3.6 `monitorCount`; FreeRDP
+    3.32.1 and `ironrdp-pdu` 0.11.1 refuse 17 on decode), a monitor with no width or height (which
+    no inclusive `TS_MONITOR_DEF` can express), a desktop scale factor outside 100–500 (2.2.1.3.10.1),
+    and a Virtual Desktop past 32,766 pixels a side or under 200 (2.2.1.3.6). One monitor is held to
+    65,535 a side instead, the `u16` the Core Data carries, and to no minimum: it sends no monitor
+    block, the bytes were sent before #764, and 3.3.5.3.3 has the server clamp a desktop size past
+    its maximum rather than refuse it. Overlapping monitors and gaps are not refused; how a server
+    reads them is not measured.
+  - **The two blocks are sent only to a server whose `RDP_NEG_RSP` sets
+    `EXTENDED_CLIENT_DATA_SUPPORTED` (0x01)**, which 2.2.1.3.6 makes a MUST NOT otherwise. A layout of
+    more than one monitor and a confirm without the flag fail the connect at the confirm, before the
+    TLS upgrade, with `ConnectError::ExtendedClientDataUnsupported`; the core does not fall back to
+    one spanned monitor, and whether to connect again with one is the host's (the maintainer's call,
+    2026-12-21). FreeRDP 3.32.1 instead drops the blocks with a warning unless `/multimon:force`.
+    A server that sends no `RDP_NEG_RSP` at all already fails as `ConnectError::Decode`. The flag
+    also raises the Conference Create Request's limit from 1024 bytes to 4096 (2.2.1.3, `mcsCi`):
+    16 monitors add 668 bytes of blocks (332 and 336), and with the Cluster block, the 31 static
+    channels and the DPI tail the blocks come to 1306 bytes, computed from the block sizes and not
+    measured.
+  - **The two decoders keep what the client sent**, as a relay host forwards it (ADR-0021):
+    `ClientMonitorData::decode` and `ClientMonitorExtendedData::decode` refuse only what the
+    structure cannot carry, more than 16 monitors, a `monitorAttributeSize` other than 20 and (in
+    `ClientGccBlocks::decode`) a Monitor Extended count that is not the Monitor block's, the three
+    FreeRDP 3.32.1 refuses (`gcc_read_client_monitor_data`,
+    `gcc_read_client_monitor_extended_data`). FreeRDP also refuses `left > right` and
+    `ironrdp-pdu` 0.11.1 an orientation outside 0, 90, 180 and 270; justrdp keeps both, as the
+    receiver ignores what it does not read. `ClientGccBlocks::encode` refuses the same count
+    mismatch, and both blocks' encoders more than 16 entries.
 - **A Disconnect Provider Ultimatum ends the connect in every stage whose frames carry MCS**
   (#607): the Connect-Response wait, Attach User, channel join, licensing, capability exchange
   and finalization. `on_frame` tests `DisconnectProviderUltimatum::matches` on the MCS payload
@@ -85,8 +138,8 @@ places the sequence in a state machine.
   and hands the user data to `gcc::decode_conference_create_request`, which checks the wrapper
   against the constants the encoder writes (the 4.1.3 example's) and refuses a request that selects
   an optional field besides `userData`, since it does not parse them. The client blocks then go
-  through `ClientGccBlocks::decode`, which reads the Cluster block (#745) and skips a block type it
-  does not know (Monitor, Message Channel, Multitransport); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
+  through `ClientGccBlocks::decode`, which reads the Cluster block (#745) and the Monitor and Monitor
+  Extended blocks (#764) and skips a block type it does not know (Message Channel, Multitransport); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
   decoders hold the peer's lengths exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
@@ -170,7 +223,11 @@ places the sequence in a state machine.
   `ClientCoreData::encode_into` (#704), `ChannelDef::new`, `ChannelDef::name_holds_nul`,
   `ClientNetworkData::encode_into` (#708), `ChannelDef::name_unterminated` (#710), `ServerCoreData::encode_into`,
   `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
-  `ConferenceCreateResponse::encode` (#687)
+  `ConferenceCreateResponse::encode` (#687), `ClientMonitorData`, `MonitorDef`, `MonitorFlags`,
+  `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764)
+- `justrdp-pdu/src/nego.rs` — `EXTENDED_CLIENT_DATA_SUPPORTED`, `NegResponse::Selected`'s `flags` (#764)
+- `justrdp/src/monitor.rs` — `Monitor`, `MonitorLayout`, `MonitorLayoutError`, and
+  `MonitorLayout::for_connect`, which derives the Core Data fields and the two blocks (#764)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
@@ -184,8 +241,10 @@ places the sequence in a state machine.
   Network Data encoder and the channel definition's constructor (#708: a channel name read
   shorter than written is refused; #710: so is one with no terminator,
   [wire-framing](wire-framing.md))
-- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `ConnectConfigError::ClusterFlags` (#745)
-- `justrdp/src/connect.rs` — `ConnectConfig::cluster` (#745), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
+- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `ConnectConfigError::ClusterFlags` (#745),
+  `ConnectConfigError::MonitorLayout` (#764)
+- `justrdp/src/connect.rs` — `ConnectConfig::cluster` (#745), `ConnectConfig::monitor_layout`, `ClientCoreConfig`,
+  `ConnectError::ExtendedClientDataUnsupported` (#764), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)
 - Stage strings: `sm-user`, `sm-test`, and the MCS half of `capability-exchange`
@@ -212,6 +271,26 @@ takes the answer on the latest ([Virtual channels](virtual-channels.md),
 Reference behaviour). The screen dump of a passing run shows the 150 percent desktop. A session the connect
 reattaches to is not a fresh logon, and whether it takes the Core Data scale is not measured. One
 WS2019 box.
+
+**WS2019 sets `EXTENDED_CLIENT_DATA_SUPPORTED` and takes a two-monitor layout** (#764,
+2026-12-21). 192.168.136.136 answered a Connection Request for `SSL | HYBRID` with
+`03 00 00 13 0e d0 00 00 12 34 00 02 1f 08 00 02 00 00 00`: an `RDP_NEG_RSP` with flags `0x1F`
+(`EXTENDED_CLIENT_DATA_SUPPORTED`, `DYNVC_GFX_PROTOCOL_SUPPORTED`, `NEGRSP_FLAG_RESERVED`,
+`RESTRICTED_ADMIN_MODE_SUPPORTED`, `REDIRECTED_AUTHENTICATION_MODE_SUPPORTED`) selecting `HYBRID`,
+read with a raw socket probe. The core's tests and `differential_ironrdp.rs` send these flags. In a
+session on the same box, its Display Control capabilities were `MaxNumMonitors` 16 and
+`MaxMonitorAreaFactorA`/`B` 8192 each (`rdp_displaycontrol_caps`, logged by
+`display_control_resize_against_real_vm`), the limits a resize of several monitors (#765) meets.
+A connect with the primary at the host's (100, 50), 1280x800, and a second monitor at (1380, 150),
+1024x600 (`a_connect_with_two_monitors_opens_a_session_with_both_on_the_real_vm`) gave a Virtual
+Desktop of 2304x800, and PowerShell's `System.Windows.Forms.Screen.AllScreens` in the session read
+`0,0,1280,800` primary and `1280,100,1024,600`: both monitors, moved so the primary is at the
+origin. The same run with the blocks turned off read one primary screen of `0,0,2304,800`. The
+Windows 11 evaluation VM at 192.168.136.163 (harness row `win11`) read the same two monitors,
+`0,0,1280,800` primary and `1280,100,1024,600`, in one run of the same test on 2026-12-21: it
+selected `HYBRID_EX` and took the blocks, so its `RDP_NEG_RSP` set
+`EXTENDED_CLIENT_DATA_SUPPORTED` (its other flags were not read). A fresh logon each time, signed
+out after; one WS2019 box and one Windows 11 box.
 
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
@@ -295,8 +374,11 @@ recorded.
 
 ## Known holes / open
 
-- Multi-monitor (epic #27) adds GCC monitor data (`TS_UD_CS_MONITOR`, `TS_UD_CS_MONITOR_EX`) that
-  is not built; the single desktop's DPI tail is (#738).
+- Multi-monitor (epic #27): connecting with several monitors is built (#764); a resize to another
+  layout of several monitors (#765) and the server's Monitor Layout PDU (#766) are not, and a
+  `FrameUpdate` is still measured on the Virtual Desktop, which the host splits per monitor. A
+  server without `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal is proven with
+  scripted confirm bytes only.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
   decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
   while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has

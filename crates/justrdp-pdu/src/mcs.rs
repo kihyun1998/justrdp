@@ -1159,6 +1159,8 @@ mod tests {
             network: crate::gcc::ClientNetworkData {
                 channels: vec![crate::gcc::ChannelDef::new("cliprdr", 0x8000_0000).unwrap()],
             },
+            monitor: None,
+            monitor_extended: None,
         }
     }
 
@@ -1533,6 +1535,8 @@ mod tests {
                         channel("rdpsnd", 0xc000_0000),
                     ],
                 },
+                monitor: None,
+                monitor_extended: None,
             };
             assert_eq!(
                 mcs::decode_connect_initial(mcs_payload(&CONNECT_INITIAL_4_1_3)),
