@@ -547,6 +547,9 @@ in-session query.
     (before run 18) the Start menu was open and its search box empty, so the typing never reached
     the window, and the next test reattached to that session. Check the exit code before counting
     a run as one after a forced sign-out, and try the click and the typing again when it is not 12.
+    In #745's probe (2026-12-21, a 1280×800 window) the typing missed three times in a row; clicking
+    Start (24, 780), the user icon (24, 544) and *Sign out* (38, 488) signed out within seconds, so
+    that menu route is the fallback when the typing keeps missing.
 
 ## Cross-cutting invariants
 
