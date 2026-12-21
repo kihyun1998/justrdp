@@ -14388,6 +14388,111 @@ mod tests {
             $x=0;$y=0;[W.U]::GetDpiForMonitor([W.U]::MonitorFromPoint(0,1),0,[ref]$x,[ref]$y)|out-null;\
             Set-Clipboard \"dpi=$x\"}";
 
+        /// How long one DPI reading waits for its text.
+        pub(super) const DPI_DEADLINE: Duration = Duration::from_secs(60);
+
+        /// The host's `CF_UNICODETEXT` requests in [`dpi_readings`], and which answer is a
+        /// reading (#741). Each server Format List supersedes the ones before it.
+        #[derive(Debug, Default)]
+        pub(super) struct TextRequests {
+            /// Format Lists seen so far; the latest is this one.
+            latest: u64,
+            /// Whether the latest Format List holds `CF_UNICODETEXT`.
+            latest_has_text: bool,
+            /// The Format List the outstanding request was made on.
+            outstanding: Option<u64>,
+        }
+
+        /// What the answer to the outstanding request is.
+        #[derive(Debug, PartialEq, Eq)]
+        pub(super) enum Answered {
+            /// It answers the latest Format List: its text, or `None` for a failed request.
+            Reading(Option<String>),
+            /// A newer Format List superseded the request; `ask_again` when that list holds
+            /// text.
+            Superseded {
+                /// Whether to request the text of the latest Format List now.
+                ask_again: bool,
+            },
+        }
+
+        impl TextRequests {
+            /// A Format List arrived, holding `CF_UNICODETEXT` or not. True when the host
+            /// requests the text now.
+            pub(super) fn announced(&mut self, has_text: bool) -> bool {
+                self.latest += 1;
+                self.latest_has_text = has_text;
+                self.ask_if_free()
+            }
+
+            /// The answer to the outstanding request arrived.
+            pub(super) fn answered(&mut self, text: Option<String>) -> Answered {
+                if self.outstanding.take() == Some(self.latest) {
+                    return Answered::Reading(text);
+                }
+                Answered::Superseded {
+                    ask_again: self.ask_if_free(),
+                }
+            }
+
+            fn ask_if_free(&mut self) -> bool {
+                if !self.latest_has_text || self.outstanding.is_some() {
+                    return false;
+                }
+                self.outstanding = Some(self.latest);
+                true
+            }
+        }
+
+        /// The next DPI a `d` copied, from the readings [`TextRequests`] let through. A failed
+        /// request on the latest Format List ends the reading only if `deadline` passes with no
+        /// newer list answered.
+        pub(super) async fn next_dpi(
+            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+            deadline: Duration,
+        ) -> Result<String, String> {
+            let until = tokio::time::Instant::now() + deadline;
+            let mut failed = false;
+            loop {
+                let text = match tokio::time::timeout_at(until, texts.recv()).await {
+                    Err(_) if failed => {
+                        return Err(format!(
+                            "the server failed the request on its latest Format List, and \
+                             answered nothing newer within {} s",
+                            deadline.as_secs()
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "no DPI reached the host within {} s",
+                            deadline.as_secs()
+                        ));
+                    }
+                    Ok(None) => return Err("the session closed".to_string()),
+                    Ok(Some(None)) => {
+                        tracing::debug!(
+                            "vm harness: the server failed the text request; a newer Format List \
+                             may still be answered"
+                        );
+                        failed = true;
+                        continue;
+                    }
+                    Ok(Some(Some(text))) => text,
+                };
+                if let Some(dpi) = text.strip_prefix("dpi=") {
+                    return Ok(dpi.trim().to_string());
+                }
+            }
+        }
+
+        /// Drop the readings an earlier `d` left queued: one `Set-Clipboard` can be answered
+        /// on both of its announcements.
+        pub(super) fn drain_stale(
+            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+        ) {
+            while texts.try_recv().is_ok() {}
+        }
+
         /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
         /// and read the effective DPI over the clipboard (the connect must join `cliprdr`).
         /// With `resize`, wait for Display Control, send it, wait for the full frame at its
@@ -14483,32 +14588,13 @@ mod tests {
                                     .map_err(|_| "the session closed".to_string())
                             }
                         };
-                        async fn next_dpi(
-                            texts: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
-                        ) -> Result<String, String> {
-                            loop {
-                                let text =
-                                    tokio::time::timeout(Duration::from_secs(60), texts.recv())
-                                        .await
-                                        .map_err(|_| {
-                                            "no DPI reached the host within 60 s".to_string()
-                                        })?
-                                        .ok_or_else(|| "the session closed".to_string())?
-                                        .ok_or_else(|| {
-                                            "the server failed the request".to_string()
-                                        })?;
-                                if let Some(dpi) = text.strip_prefix("dpi=") {
-                                    return Ok(dpi.trim().to_string());
-                                }
-                            }
-                        }
-
                         start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         type_line(DPI_PROBE).await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
+                        drain_stale(&mut texts);
                         type_line("d").await?;
-                        let mut readings = vec![next_dpi(&mut texts).await?];
+                        let mut readings = vec![next_dpi(&mut texts, DPI_DEADLINE).await?];
 
                         if let Some(request) = resize {
                             commands_tx
@@ -14525,8 +14611,9 @@ mod tests {
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
                             await_desktop(&frames, DESKTOP_DEADLINE).await?;
+                            drain_stale(&mut texts);
                             type_line("d").await?;
-                            readings.push(next_dpi(&mut texts).await?);
+                            readings.push(next_dpi(&mut texts, DPI_DEADLINE).await?);
                         }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         Ok(readings)
@@ -14539,6 +14626,7 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let resized_in_sink = resized.clone();
+            let mut requests = TextRequests::default();
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -14575,15 +14663,35 @@ mod tests {
                                         handshake_done.store(true, Ordering::SeqCst);
                                     }
                                     ClipboardOutput::RemoteFormatList(formats) => {
-                                        if formats.iter().any(|f| f.id == CF_UNICODETEXT)
-                                            && let Ok(request) = clipboard.request(CF_UNICODETEXT)
+                                        if requests
+                                            .announced(formats.iter().any(|f| f.id == CF_UNICODETEXT))
                                         {
-                                            send(request);
+                                            send(
+                                                clipboard
+                                                    .request(CF_UNICODETEXT)
+                                                    .expect("no text request is outstanding"),
+                                            );
                                         }
                                     }
                                     ClipboardOutput::FormatData { data, .. } => {
-                                        let _ =
-                                            texts_tx.send(data.map(|d| decode_unicode_text(&d)));
+                                        match requests.answered(data.map(|d| decode_unicode_text(&d))) {
+                                            Answered::Reading(text) => {
+                                                let _ = texts_tx.send(text);
+                                            }
+                                            Answered::Superseded { ask_again } => {
+                                                tracing::debug!(
+                                                    ask_again,
+                                                    "vm harness: a newer Format List superseded the text request"
+                                                );
+                                                if ask_again {
+                                                    send(
+                                                        clipboard
+                                                            .request(CF_UNICODETEXT)
+                                                            .expect("no text request is outstanding"),
+                                                    );
+                                                }
+                                            }
+                                        }
                                     }
                                     other => panic!("nothing else was asked for: {other:?}"),
                                 }
@@ -15080,6 +15188,95 @@ mod tests {
             assert_eq!(base64(b"di"), "ZGk=");
             assert_eq!(base64(b"d"), "ZA==");
             assert!(console_line("hello 한글 😀").is_ascii());
+        }
+
+        /// The measured #741 order: the server fails the request on the first of two
+        /// announcements of one `Set-Clipboard`, then announces again; the request on the
+        /// newer announcement is answered, and that answer is the reading.
+        #[tokio::test(start_paused = true)]
+        async fn a_failure_a_newer_announcement_follows_is_not_the_reading() {
+            let mut requests = TextRequests::default();
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            let answer = |requests: &mut TextRequests, text: Option<&str>| match requests
+                .answered(text.map(str::to_string))
+            {
+                Answered::Reading(text) => tx.send(text).unwrap(),
+                superseded => panic!("each request answers the latest list here: {superseded:?}"),
+            };
+            assert!(!requests.announced(false), "an empty list is not asked");
+            assert!(requests.announced(true));
+            answer(&mut requests, None);
+            assert!(requests.announced(true), "the newer list is asked");
+            answer(&mut requests, Some("dpi=144"));
+            assert_eq!(next_dpi(&mut rx, DPI_DEADLINE).await, Ok("144".to_string()));
+        }
+
+        /// A request still outstanding when a newer Format List arrives is superseded: its
+        /// answer is not a reading, and the newer list is asked.
+        #[test]
+        fn a_request_a_newer_list_supersedes_is_asked_again_on_that_list() {
+            let mut requests = TextRequests::default();
+            assert!(requests.announced(true));
+            assert!(!requests.announced(true), "one request at a time");
+            assert_eq!(
+                requests.answered(Some("dpi=96".to_string())),
+                Answered::Superseded { ask_again: true }
+            );
+            assert_eq!(
+                requests.answered(Some("dpi=144".to_string())),
+                Answered::Reading(Some("dpi=144".to_string()))
+            );
+            assert!(
+                requests.announced(true),
+                "nothing is outstanding after the reading"
+            );
+        }
+
+        /// A superseded request is not asked again when the newer list holds no text, and a
+        /// failed one is not a reading either.
+        #[test]
+        fn a_request_a_list_without_text_supersedes_is_dropped() {
+            let mut requests = TextRequests::default();
+            assert!(requests.announced(true));
+            assert!(!requests.announced(false));
+            assert_eq!(
+                requests.answered(None),
+                Answered::Superseded { ask_again: false }
+            );
+            assert!(
+                requests.announced(true),
+                "nothing is outstanding after the drop"
+            );
+        }
+
+        /// A failure on the latest announcement ends the reading, by name, once the deadline
+        /// passes with nothing newer answered.
+        #[tokio::test(start_paused = true)]
+        async fn next_dpi_names_a_failure_nothing_newer_follows() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+            tx.send(None).unwrap();
+            let started = tokio::time::Instant::now();
+            assert_eq!(
+                next_dpi(&mut rx, DPI_DEADLINE).await,
+                Err(
+                    "the server failed the request on its latest Format List, and answered \
+                     nothing newer within 60 s"
+                        .to_string()
+                )
+            );
+            assert_eq!(started.elapsed(), DPI_DEADLINE);
+            drop(tx);
+        }
+
+        /// A reading an earlier `d` left queued (both of its announcements answered) is dropped
+        /// before the next `d`, so the next reading is the new one.
+        #[tokio::test(start_paused = true)]
+        async fn a_stale_reading_is_dropped_before_the_next_d() {
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            tx.send(Some("dpi=96".to_string())).unwrap();
+            drain_stale(&mut rx);
+            tx.send(Some("dpi=144".to_string())).unwrap();
+            assert_eq!(next_dpi(&mut rx, DPI_DEADLINE).await, Ok("144".to_string()));
         }
 
         /// A shifted character is typed inside a Shift press and release; an unshifted one

@@ -187,7 +187,10 @@ PowerShell, per-monitor DPI aware, read `GetDpiForMonitor` at the origin as 144 
 (`a_connect_at_150_percent_starts_the_server_at_150_percent_on_the_real_vm`); the same run with
 `dpi` set to `None` read 96. Three other runs, the first after the session was signed out at the
 console, failed before the reading because the server answered the clipboard data request with a
-failure; the screen dump of a passing run shows the 150 percent desktop. A session the connect
+failure. Those runs were not instrumented; the likely cause is the one #741 measured on 2026-12-21,
+a failed request on the first of two announcements after a forced sign-out. Since #741 the reading
+takes the answer on the latest ([Virtual channels](virtual-channels.md),
+Reference behaviour). The screen dump of a passing run shows the 150 percent desktop. A session the connect
 reattaches to is not a fresh logon, and whether it takes the Core Data scale is not measured. One
 WS2019 box.
 

@@ -585,6 +585,77 @@ DPI aware, read `GetDpiForMonitor` at the origin: 96 before, 144 after a Monitor
 (`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`). The session that reads it is
 `vm::dpi_readings`, which #738's connect-time test shares.
 
+**The DPI reading takes the answer on the server's latest announcement (#741, 2026-12-21).** One
+`Set-Clipboard` is announced by an empty Format List and then two `[13, 16, 1, 7]` lists
+(`CF_UNICODETEXT`, `CF_LOCALE`, `CF_TEXT`, `CF_OEMTEXT`) within about 2 ms. After a session
+forced to sign out (`shutdown /l /f`) by something other than a justrdp teardown, the WS2019 VM
+sometimes fails the host's request made on the first of the two lists: the failure came within
+1 ms of the request and the second list in the same millisecond, and the request on the second
+list was answered with the right text in 4 of 4 such readings. The reading used to take any failed
+answer as its verdict and cancel the session at once, which is also why the failures without the
+retry measurement showed one `[13, …]` list only: the second arrived after the cancel.
+
+`vm::TextRequests` takes FreeRDP's rule (3.32.1, `bf217a5`, `client/X11/xf_cliprdr.c`, read
+locally): `xf_cliprdr_server_format_list` clears the pending and queued selection responses on
+every server Format List (*"Clear the active SelectionRequest, as it is now invalid"*), and a
+`CB_RESPONSE_FAIL` answers the pending paste with nothing and is not retried. So an answer to a
+request made on a Format List that a newer one has replaced is not a reading. Asking the newer list
+again is the harness's own: FreeRDP requests data only when a local application pastes (lines 1773
+and 2605), and a reading has no paste to wait for. `vm::next_dpi` lets a failure on the latest list end the reading only when the
+reading's own deadline (`vm::DPI_DEADLINE`, 60 s) passes with nothing newer answered, and says so
+in its message; no fixed wait was added. `vm::drain_stale` drops what an earlier `d` left queued
+before the next `d`: both announcements were answered in about half the passing connect runs, and
+the resize test's post-resize reading would then take the first `d`'s spare `dpi=96` (run 20
+failed so, its spare answer made by the retry measurement). How mstsc handles it was not read.
+
+Measured on the WS2019 VM, 2026-12-20 23:08 to 2026-12-21 00:04 UTC, before the change. Each run
+is one `cargo test -p justrdp-tokio --lib -- --ignored --nocapture <test>`. "Fresh FreeRDP" is
+xfreerdp3 3.33.1 in WSL logging on (30 s), opening the Start menu and being signed out as named,
+right before the run. Runs 16 to 22 carried a measurement-only retry: on a failed first reading,
+re-request after 2 s, then retype `d` up to 4 times.
+
+| # | UTC start | test | prior state | retry instr. | result | `[13, …]` lists seen, first reading | answers, first reading | first request failed |
+|---|---|---|---|---|---|---|---|---|
+| 1 | 23:08:27 | connect | FreeRDP reattach of the 2026-12-17 stray, `shutdown /l /f` | no | pass | 2 | ok | no |
+| 2 | 23:13:14 | connect | justrdp reattach of a stray (FreeRDP `+clipboard`, `echo m741` piped to `clip`, killed) | no | pass | 2 | ok, ok | no |
+| 3 | 23:19:20 | connect | justrdp reattach of a stray (as run 2) | no | pass | 2 | ok, ok | no |
+| 4 | 23:22:17 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | no | FAIL (output lost) | - | - | no |
+| 5 | 23:26:16 | connect | stray as run 2, reattached by FreeRDP, signed out from the Start menu | no | pass | 2 | ok, ok | no |
+| 6 | 23:28:47 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | no | FAIL | 1 | fail | yes |
+| 7 | 23:30:43 | connect | justrdp teardown of run 6 | no | pass | 2 | ok, ok | no |
+| 8 | 23:33:09 | connect | fresh FreeRDP `-clipboard`, `shutdown /l /f` | no | pass | 2 | ok | no |
+| 9 | 23:36:26 | connect | fresh FreeRDP `+clipboard`, Start-menu sign-out | no | pass | 2 | ok | no |
+| 10 | 23:38:32 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | no | FAIL | 1 | fail | yes |
+| 11 | 23:39:36 | connect | justrdp teardown of the run before | no | FAIL | 1 | fail | yes |
+| 12 | 23:41:35 | connect | fresh FreeRDP `-clipboard`, `shutdown /l /f` | no | FAIL | 1 | fail | yes |
+| 13 | 23:42:39 | connect | justrdp teardown of the run before | no | FAIL | 1 | fail | yes |
+| 14 | 23:45:32 | connect | fresh FreeRDP `+clipboard`, Start-menu sign-out | no | pass | 2 | ok | no |
+| 15 | 23:47:32 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | no | pass | 2 | ok | no |
+| 16 | 23:50:42 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | yes | pass | 2 | ok | no |
+| 17 | 23:52:47 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | yes | pass | 2 | fail, ok | yes |
+| 18 | 23:54:48 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | yes | pass | 2 | ok | no |
+| 19 | 23:56:49 | connect | fresh FreeRDP `+clipboard`, `shutdown /l /f` | yes | pass | 2 | fail, ok | yes |
+| 20 | 23:59:59 | resize | fresh FreeRDP `+clipboard`, `shutdown /l /f` | yes | FAIL (stale answer, from the re-request) | 2 | fail, ok | yes |
+| 21 | 00:01:14 | connect | justrdp teardown of the run before | yes | pass | 2 | ok | no |
+| 22 | 00:02:38 | connect | justrdp teardown of the run before | yes | pass | 2 | ok, ok | no |
+
+- First request failed in 6 of 10 measured runs right after a fresh FreeRDP session forced to sign
+  out, with `+clipboard` and `-clipboard` alike. Run 4 also failed there, its output lost, so
+  whether its first request failed is not known.
+  It failed in 0 of 3 after a Start-menu sign-out, 0 of 3 after a reattach, 2 of 5 after a justrdp
+  teardown (both right after a failure), and 0 of 33 consecutive justrdp runs on 2026-12-17. So
+  the state outlives a logon or two, and the FreeRDP clipboard is not the trigger.
+- Session-active to request was 39.9 to 49.9 s in failures and 40.0 to 44.8 s in passes: not a
+  logon too early.
+- Why the server fails the first request is not known.
+
+After the change (runs 23 to 40, 2026-12-21 00:14:21 to 00:53:10 UTC), each right after a fresh
+FreeRDP session forced to sign out: the connect test passed 8 of 8 and the resize test 9 of 10.
+15 of the 18 runs had a request on the then-latest list fail and a newer list's answer read
+instead (18 such failures), and 8 had a request superseded before its answer. The resize failure
+came before the reading: *"the Start button drew nothing after 6 clicks — the shell never came
+up"* ([Verification harness](verification-harness.md), Interop matrix).
+
 **Measured against the WS2019 test VM (#385, 2026-10-06):**
 
 - **The server opens `AUDIO_PLAYBACK_DVC` and sends nothing on `rdpsnd`.** With `rdpsnd`, `rdpdr`

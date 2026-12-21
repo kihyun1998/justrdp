@@ -483,6 +483,8 @@ in-session query.
     The mechanism inside Windows is not known; the clipboard user service `cbdhsvc` is
     running. So the trigger is the dirty teardown (#546, #547). Run this test before the image
     test on Win11, or after a clean sign-out.
+    Whether this one-list shape is the cut-off #741 measured on WS2019 is not known: this test
+    also ends on its first failed answer, before a second announcement can be read.
 - A tracing-test `PoisonError` after another test's panic failed both EGFX tests; run alone,
   they pass. The cascade is closed since #535; see Known holes, *tracing-test*.
 - **The host's memory is not the suite's.** The 2008 R2 run was reaped four times. A 5 s
@@ -500,6 +502,19 @@ in-session query.
     capture dropped 73 updates: a few 1x21 updates the size of a caret, most of them 1 px
     wide window-border slivers 64 to 448 px tall. "At most 2 px wide" is an approximation of a
     caret, not a definition.
+- **The DPI tests' clipboard reading failed after a forced sign-out** (#741, 2026-12-21). Right
+  after a session that was not a justrdp teardown's was forced to sign out (`shutdown /l /f`), the
+  WS2019 VM failed the request made on the first of a `Set-Clipboard`'s two announcements in 6 of
+  10 measured runs. In the three of them that re-requested (runs 17, 19 and 20), it answered the
+  request on the second in 4 of 4 readings. `vm::TextRequests` now reads only the answer
+  on the latest announcement; the measured runs and FreeRDP's rule are in
+  [Virtual channels](virtual-channels.md), Reference behaviour. After the change the connect test
+  passed 8 of 8 and the resize test 9 of 10 under the same trigger.
+  - The tenth resize run failed before the reading: the Start button drew nothing after 6 clicks
+    (*"the shell never came up"*), its connect 2 s after the FreeRDP session's sign-out ended, as
+    in every run of the 18. Seen once in them; run 4 on 2026-12-20 and run 23 on 2026-12-17 also
+    failed early right after a FreeRDP session, their output lost, so whether they were the same is
+    not known.
 
 ## Cross-cutting invariants
 
