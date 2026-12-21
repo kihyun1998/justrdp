@@ -63,7 +63,7 @@ and binding the exchange to the server's public key.
   - A host reads a refused login from `Nla { status }`, not from `reason` (#672). `status` is
     the NTSTATUS the server put in a `TSRequest`'s `errorCode`, as sent, and `None` for every
     other NLA failure. Only `nla_failure`, the conversion from `sspi::Error`, sets it, from that
-    error's `nstatus`. In `sspi` 0.23.1 the CredSSP client sets `nstatus` only in
+    error's `nstatus`. In `sspi` 0.23.1 and 0.24.0 the CredSSP client sets `nstatus` only in
     `TsRequest::check_error` (`src/credssp/ts_request/mod.rs`), for an `errorCode` other than
     success; its one other site is PKU2U, which the package list disables. `reason` keeps
     `sspi`'s text, `; status is …` included. The maintainer chose a raw `u32` at #672's triage on
@@ -162,17 +162,31 @@ and binding the exchange to the server's public key.
 - **Credentials are host-supplied and zeroed on drop** (#616). `Credentials::password` is a
   `zeroize::Zeroizing<String>` (ADR-0002's 2026-11-20 amendment). `Debug` is implemented by hand
   and `connect`'s tracing span skips the credentials, so justrdp itself writes no password to a
-  log. `sspi` 0.23.1 does: `write_password_credentials` (`src/credssp/ts_request/mod.rs`) carries
-  `#[instrument(ret, level = "debug")]`, so a host that enables DEBUG for `sspi` logs the DER
-  `TSPasswordCreds` with the password in plaintext UTF-16 (seen in the real-VM test output of
-  #680, 2026-12-07); `write_ts_credentials` does the same at TRACE. Upstream PR 792 of
-  `Devolutions/sspi-rs` ("make `DEBUG` logging safe in production", merged 2026-11-10) removes the
-  DEBUG leak and leaves TRACE unsafe; no release carries it yet (crates.io's newest is 0.23.1, read
-  2026-12-08). Until the bump, which ADR-0004's real-VM gate admits, DEBUG and TRACE for `sspi`
-  are not safe in a host's logs.
-  - Under NLA the adapter makes one copy: `to_sspi` clones the password into the
-    `sspi::Secret` of the auth identity, and `Secret` derives `ZeroizeOnDrop` (`sspi` 0.23.1,
-    `src/secret.rs`). `ClientInfo.password` is sent empty (`connect.rs`).
+  log. `sspi` writes it at TRACE (#759):
+  - `sspi` 0.24.0's `write_ts_credentials` (`src/credssp/ts_request/mod.rs`) carries
+    `#[instrument(level = "trace", ret)]` and returns the DER TSCredentials before encryption, so a
+    host that enables TRACE for `sspi::credssp::ts_request` logs the password in plaintext UTF-16LE.
+    Upstream means it: 0.24.0's CHANGELOG says "Do not enable `TRACE` in production: it may expose
+    unencrypted data." DEBUG is safe from 0.24.0 on: `write_password_credentials` returns a
+    `SecretBox`, printed `[REDACTED]`, and `encrypt_message` records only buffer kinds and
+    lengths.
+  - 0.23.1 also wrote it at DEBUG, through `write_password_credentials`' return (seen in the
+    real-VM test output of #680 and #741). Upstream PR 792 of `Devolutions/sspi-rs` removed that;
+    0.24.0 is the first release that carries it.
+  - The test harness captures every target at TRACE, so it captures
+    `sspi::credssp::ts_request` at DEBUG only ([Verification harness](verification-harness.md),
+    *tracing-test's capture*). `credssp_writes_no_password_to_the_captured_log` runs a whole
+    CredSSP exchange, delegation included, under that capture and finds the password in none of
+    its lines, as text or as UTF-8 or UTF-16LE bytes printed in decimal or hex. Measured
+    2026-12-21: red on 0.23.1 (the DEBUG and the TRACE line), red on 0.24.0 with the capture at
+    TRACE for every target (the TRACE line), green with the one target lowered.
+  - Under NLA the adapter makes one copy: `to_sspi` clones the password into the auth
+    identity's `SecretString`, `secrecy` 0.10's `SecretBox<str>` (`sspi` 0.24.0 replaced its own
+    `Secret` with it). `SecretBox`'s `Drop` zeroizes the boxed value (`secrecy` 0.10.3,
+    `src/lib.rs`). `From<String>` goes through `into_boxed_str`, which keeps the allocation
+    when capacity equals length; a cloned `String` has capacity equal to its length (measured
+    2026-12-21 with a throwaway probe on Rust 1.100.0), so no second buffer is left behind.
+    `ClientInfo.password` is sent empty (`connect.rs`).
   - Not reached: a copy the host made before handing the password over; a buffer the `String`
     left behind by reallocating, which `zeroize` 1.8.2 documents it cannot reach; what `sspi`
     and `rustls` copy inside themselves.
@@ -187,7 +201,7 @@ and binding the exchange to the server's public key.
   `complete_nla`, the sealed stream), `Handles`, `Identity`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
-- `Cargo.toml` — `sspi = "=0.23.1"`, the exact pin ADR-0004 requires (the
+- `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
   `[patch.crates-io]` bridge that used to sit here was removed 2026-08-10); `zeroize = "1.8.2"`, which
   the adapter's `Cargo.toml` takes for the password's type; `windows-sys = "0.61.2"`, the OS
   package's bindings, which the adapter takes on Windows only
@@ -226,11 +240,42 @@ defect), #689 (the maintainer's rework that fixed it).
   2026-12-02 (#672) `connect` with a wrong password against the same VM returned
   `Nla { status: Some(0xC000_006D) }`, so WS2019 encodes `errorCode` in a form `sspi`'s BER
   reader takes; `sspi` 0.23.1 reads an INTEGER of 1, 2, 3, 4 or 8 bytes only
-  (`src/ber/mod.rs`), and a server writing another length would reach the host as
+  (`src/ber/mod.rs`, unchanged in 0.24.0), and a server writing another length would reach the host as
   `status: None`. A server that ends the stream or sends a fatal TLS alert would be `Io`; no run has shown which servers
   do that. `sspi` reads `errorCode` only from a peer at version 3 or later.
 - **The version-bump gate ADR-0004 requires is satisfied for the current pin** (`sspi
-  = "=0.23.1"`, 2026-11-09, Dependabot #582). 0.23.1 leaves `src/ntlm` as it was and changes
+  = "=0.24.0"`, 2026-12-21, #759). What 0.24.0 changes on this path:
+  - The logging the credentials bullet above describes, and `secrecy` 0.10 in place of `sspi`'s
+    own `Secret` (the NTLM signing and session keys too).
+  - The NTLM client keeps the NTLMv2 proof and timestamp for the acceptor's new check of the
+    response (CHANGELOG: "Authenticate credentials on the NTLM acceptor"), and an `MsvAvFlags` value with bits `sspi` does not define is
+    kept instead of read as empty. `sspi`'s own `CredSspServer`, the loopback tests' peer, now
+    authenticates the client's response.
+  - It requires `rustls ^0.23.48`, so the bump moved rustls under the whole session to 0.23.49,
+    whose default group order changed ([ADR-0022](../../adr/0022-the-tls-crypto-provider-is-the-hosts-and-prefers-hybrid-post-quantum-key-exchange.md)'s
+    2026-12-21 amendment). The 0.23.1 reasoning that `sspi` runs only during CredSSP does not hold
+    for this bump.
+  - What ran on 2026-12-21: the main suite on WS2019 (.136), 79 of its 91 tests passed in 82 min.
+    The row probe passed on WS2008 R2 (HYBRID, 16 bpp, NSCodec) and on Win11 (HYBRID_EX, EGFX
+    `0x000a0400`); neither probe's output held the password in any of the forms
+    `credssp_writes_no_password_to_the_captured_log` checks. The suite's binary was built before
+    the harness lowered `sspi::credssp::ts_request`, and its output held the password 4 times, each
+    the TRACE `write_ts_credentials` return. `cargo test --workspace` passed.
+    Twelve results were not clean:
+    - Seven need a server the run did not name, and fail at once without it, alone as well: the
+      two Standard RDP Security tests (`JUSTRDP_STANDARD_SECURITY_SERVER`), the real RD Gateway
+      (`JUSTRDP_TEST_GATEWAY`) and the four xrdp tests (`JUSTRDP_XRDP_ADDR`).
+    - Three target Win11, which was off while they ran (`Timeout { stage: "tcp-connect" }`): the two
+      audio input tests and `connect_negotiates_the_hybrid_group_against_the_real_win11_vm`. Not
+      rerun.
+    - `announcing_while_holding_a_server_lock_keeps_the_server_working_on_the_real_vm` failed in the
+      suite ("the file list failed: None") and passed alone.
+    - `the_gdi_orders_vm_paints_a_maximised_window_in_polylines_as_without` on WS2008 R2 failed in
+      the suite and alone ("Server Manager opens", after four Start clicks that drew nothing), and
+      failed the same way on the tree without this change (`sspi` 0.23.1), so the bump did not
+      cause it.
+- **The pin before it** (`sspi
+  = "=0.23.1"`, 2026-11-09, Dependabot #582) passed the same gate. 0.23.1 leaves `src/ntlm` as it was and changes
   `src/negotiate`, `src/credssp` and username parsing. The client now exchanges `mechListMIC`
   whenever the server sent one; an NTLM logon other than Guest already did, so only a Guest
   account changes. `Username::new` and `Username::parse` now drop a `.\` in front of an
@@ -248,9 +293,11 @@ defect), #689 (the maintainer's rework that fixed it).
     only during CredSSP, before the session starts.
 - **`picky-krb` 0.13.1 understates two of its minimums.** It declares `picky-asn1-der ^0.5` and
   `picky-asn1-x509 ^0.15` but does not compile below 0.5.7 and 0.15.5, so a lockfile that keeps
-  older ones fails to build once `sspi` 0.23.1 brings it in. `Cargo.lock` holds those two
-  versions; no `[patch.crates-io]` is involved.
-- **The pin before it** (`=0.23.0`, 2026-10-12, Dependabot #413) passed
+  older ones fails to build once `sspi` 0.23.1 brings it in. `sspi` 0.24.0 requires `picky-krb`
+  0.13.3, which declares `picky-asn1-x509 ^0.16` and `picky-asn1-der ^0.5`; `Cargo.lock` holds
+  0.16.2 and 0.5.7. Whether 0.13.3 builds below 0.5.7 was not measured. No `[patch.crates-io]` is
+  involved.
+- **The pin before that** (`=0.23.0`, 2026-10-12, Dependabot #413) passed
   `connect_reaches_session_active_against_real_vm` — the whole X.224 → TLS → CredSSP →
   MCS/GCC → activation sequence against the live test VM —
   `first_frames_render_the_desktop_against_real_vm` and the loopback full-CredSSP test

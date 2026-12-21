@@ -34,7 +34,7 @@ use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsReque
 use sspi::generator::GeneratorState;
 use sspi::negotiate::NegotiateConfig;
 use sspi::ntlm::NtlmConfig;
-use sspi::{AuthIdentity, Credentials as SspiCredentials, Secret, Username};
+use sspi::{AuthIdentity, Credentials as SspiCredentials, Username};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
@@ -339,7 +339,7 @@ impl Credentials {
         .map_err(|e| nla_without_status(format!("invalid username: {e}")))?;
         Ok(SspiCredentials::AuthIdentity(AuthIdentity {
             username,
-            password: Secret::new(String::clone(&self.password)),
+            password: String::clone(&self.password).into(),
         }))
     }
 }
@@ -598,7 +598,7 @@ pub struct ConnectOptions {
     /// the connect with [`ConnectFailure::TlsHandshake`] in the `tls-handshake` stage.
     ///
     /// The default is rustls's aws-lc-rs provider, which offers `X25519MLKEM768` first, then
-    /// `X25519`, `secp256r1` and `secp384r1` (ADR-0022). A host that needs a FIPS module,
+    /// `secp384r1`, `X25519` and `secp256r1` (ADR-0022). A host that needs a FIPS module,
     /// other groups, or classical groups only for a server that mishandles a large ClientHello
     /// supplies its own. Through an RD Gateway this is the target's provider;
     /// [`GatewayOptions::crypto_provider`] is the gateway's.
@@ -2123,6 +2123,8 @@ mod tests {
     /// starts any test thread, so no callsite can be registered while it is half installed
     /// (#535). The core's unit tests hold the same installer. `JUSTRDP_NO_LOG_CAPTURE` skips it,
     /// for the end-to-end baseline (#556), which times the session with no subscriber listening.
+    /// `sspi`'s `sspi::credssp::ts_request` is captured at DEBUG only: at TRACE, `sspi` 0.24.0
+    /// records the plaintext TSCredentials, password included, by design (#759).
     #[ctor::ctor(unsafe)]
     fn install_log_capture() {
         if std::env::var_os("JUSTRDP_NO_LOG_CAPTURE").is_some() {
@@ -2131,7 +2133,10 @@ mod tests {
         tracing_test::internal::INITIALIZED.call_once(|| {
             let writer =
                 tracing_test::internal::MockWriter::new(tracing_test::internal::global_buf());
-            let subscriber = tracing_test::internal::get_subscriber(writer, "trace");
+            let subscriber = tracing_test::internal::get_subscriber(
+                writer,
+                "trace,sspi::credssp::ts_request=debug",
+            );
             if tracing::dispatcher::set_global_default(subscriber).is_ok() {
                 LOG_CAPTURE_INSTALLED_BEFORE_MAIN.store(true, std::sync::atomic::Ordering::SeqCst);
             }
@@ -2554,9 +2559,9 @@ mod tests {
                     offered,
                     [
                         NamedGroup::X25519MLKEM768,
+                        NamedGroup::secp384r1,
                         NamedGroup::X25519,
                         NamedGroup::secp256r1,
-                        NamedGroup::secp384r1,
                     ],
                     "{options}, {policy:?}"
                 );
@@ -3538,7 +3543,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_default_connect_negotiates_x25519_with_a_classical_server() {
+    async fn a_default_connect_negotiates_secp384r1_with_a_classical_server() {
         use rustls::crypto::aws_lc_rs::kx_group;
         let provider = rustls::crypto::CryptoProvider {
             kx_groups: vec![kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1],
@@ -3546,7 +3551,7 @@ mod tests {
         };
         let (group, stages) =
             negotiated_group_of_a_default_connect(provider, rustls::DEFAULT_VERSIONS).await;
-        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        assert_eq!(group, Some(rustls::NamedGroup::secp384r1));
         assert!(
             stages.contains(&"nla-credssp".to_string()),
             "expected the handshake to complete, got {stages:?}"
@@ -3560,7 +3565,7 @@ mod tests {
             &[&rustls::version::TLS12],
         )
         .await;
-        assert_eq!(group, Some(rustls::NamedGroup::X25519));
+        assert_eq!(group, Some(rustls::NamedGroup::secp384r1));
         assert!(
             stages.contains(&"nla-credssp".to_string()),
             "expected the handshake to complete, got {stages:?}"
@@ -3859,7 +3864,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_outcome_reports_the_group_the_targets_handshake_negotiated() {
-        use rustls::NamedGroup::{X25519, X25519MLKEM768};
+        use rustls::NamedGroup::{X25519MLKEM768, secp384r1};
         use rustls::crypto::aws_lc_rs::kx_group;
         let hybrid = rustls::crypto::aws_lc_rs::default_provider;
         let classical = || {
@@ -3872,8 +3877,8 @@ mod tests {
         let tls12: &[&'static rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
         let cases = [
             (hybrid(), rustls::DEFAULT_VERSIONS, X25519MLKEM768),
-            (classical(), rustls::DEFAULT_VERSIONS, X25519),
-            (hybrid(), tls12, X25519),
+            (classical(), rustls::DEFAULT_VERSIONS, secp384r1),
+            (hybrid(), tls12, secp384r1),
         ];
         for (provider, versions, expected) in cases {
             let (addr, group_rx) =
@@ -4178,7 +4183,7 @@ mod tests {
             // password still fails the NTLM MIC check, so this does not weaken the test.
             Ok(AuthIdentity {
                 username: username.clone(),
-                password: Secret::new(self.password.clone()),
+                password: self.password.clone().into(),
             })
         }
 
@@ -4188,7 +4193,7 @@ mod tests {
                 .map_err(io::Error::other)?;
             Ok(vec![AuthIdentity {
                 username,
-                password: Secret::new(self.password.clone()),
+                password: self.password.clone().into(),
             }])
         }
     }
@@ -4344,6 +4349,55 @@ mod tests {
         // ...and the server side really finished CredSSP with the delegated credentials.
         let delegated = finished_rx.await.expect("the mock server reached Finished");
         assert_eq!(delegated, "test");
+    }
+
+    fn secret_forms(secret: &str) -> Vec<String> {
+        let utf8 = secret.as_bytes().to_vec();
+        let utf16le: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut forms = vec![secret.to_string()];
+        for bytes in [utf8, utf16le] {
+            forms.push(
+                bytes
+                    .iter()
+                    .map(u8::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            forms.push(hex.to_uppercase());
+            forms.push(hex);
+        }
+        forms
+    }
+
+    #[tokio::test]
+    async fn credssp_writes_no_password_to_the_captured_log() {
+        let password = "Leak-probe-759!pw";
+        let (addr, finished_rx) = mock_credssp_server("leakprobe", password, Duration::ZERO).await;
+        let credentials = Credentials {
+            username: "leakprobe".to_string(),
+            password: password.to_string().into(),
+            domain: None,
+        };
+        let _ = connect_danger(addr, test_config(), credentials, |_| {}).await;
+        assert_eq!(finished_rx.await.as_deref(), Ok("leakprobe"));
+
+        let captured = {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        assert!(
+            captured.contains("encrypt_message"),
+            "the capture recorded no sspi CredSSP activity, so it proves nothing"
+        );
+        for form in secret_forms(password) {
+            let leaks: Vec<&str> = captured.lines().filter(|l| l.contains(&form)).collect();
+            assert!(
+                leaks.is_empty(),
+                "the captured log holds the password as {form:?}:\n{}",
+                leaks.join("\n")
+            );
+        }
     }
 
     #[tokio::test]

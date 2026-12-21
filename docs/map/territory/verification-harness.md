@@ -653,6 +653,12 @@ right (2026-11-09).
   - It reads tracing-test's `#[doc(hidden)]` `internal` items and copies the macro's init with
     the `no-env-filter` value `"trace"`. A tracing-test bump that changes them fails to
     compile, or reddens that test.
+  - In `justrdp-tokio` it captures one target lower, `"trace,sspi::credssp::ts_request=debug"`,
+    for the reason [NLA / CredSSP](nla-credssp.md)'s credentials bullet gives. Every other target
+    stays at TRACE; in a loopback CredSSP exchange that target's only records are
+    `write_ts_credentials` and `write_password_credentials` (measured 2026-12-21), so nothing else
+    the harness reads is lost. `credssp_writes_no_password_to_the_captured_log` reddens if the
+    filter stops covering it.
   - A new test binary that uses `#[traced_test]` needs its own installer.
 
 - **A VM test must not let go of the session before the desktop has painted and settled

@@ -107,3 +107,25 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
 On the Windows path of [ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) the TLS handshake is Schannel's, inside the OS `CREDSSP`
 package, and `ConnectOptions::crypto_provider` is not applied: groups, cipher suites and TLS
 versions are the OS's. The host chooses that path, and with it this trade.
+
+## Amendment (2026-12-21, #759): rustls 0.23.49 offers `secp384r1` before `X25519`
+
+**The judgement of Decision 1 is unchanged; a measurement under it is replaced.** `sspi` 0.24.0
+requires `rustls ^0.23.48` (its `Cargo.toml`), so #759's bump moved rustls from 0.23.46 to
+0.23.49. From 0.23.48 the aws-lc-rs provider's `DEFAULT_KX_GROUPS` no longer depends on
+`prefer-post-quantum`: it is `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1` (rustls
+0.23.49 `src/crypto/aws_lc_rs/mod.rs`), and rustls documents the feature as "now obsolete and has
+no effect" (`src/lib.rs`). Measured on 0.23.49 on 2026-12-21: the default handshake offers that
+order, and a loopback server offering only classical groups, or speaking TLS 1.2 only, negotiates
+`secp384r1` where 0.23.46 negotiated `X25519`.
+
+- **What holds:** aws-lc-rs is the default provider and the hybrid group is offered first. The
+  classical order after it was written as a measurement of rustls 0.23.46, not chosen, and
+  Decision 2 has the adapter use a provider's groups as given, never reordering them.
+- **What the maintainer chose** at #759's check-it: the new order, over setting `kx_groups` to
+  0.23.46's order. They were shown the four tests that went red, the two orders read from rustls's
+  source, and that `cargo update -p rustls --precise 0.23.46` is refused under `sspi` 0.24.0.
+- **What no longer holds:** "Without `prefer-post-quantum` the hybrid group is offered last"
+  describes rustls before 0.23.48. The workspace still turns the feature on; it has no effect.
+- **Not covered:** which group a real server negotiates under the new order; the measurements
+  above are loopback ones.

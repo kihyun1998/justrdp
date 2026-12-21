@@ -35,13 +35,14 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   A pin mismatch reports a SHA-256 fingerprint, which is why `aws-lc-rs` is a direct
   dependency of the adapter.
 - **aws-lc-rs with `prefer-post-quantum` is the rustls provider** (ADR-0022, #677). The
-  handshake offers `X25519MLKEM768`, `X25519`, `secp256r1`, `secp384r1` in that order (rustls
-  0.23.46); `ring`, the provider before, had the last three only. The order is guarded by
-  `the_default_handshake_offers_the_hybrid_group_first`, and the loopback tests read the group
-  the server side negotiated: `X25519MLKEM768` against a server offering it, `X25519` against a
-  classical one and against a TLS 1.2 one, since the hybrid groups are TLS 1.3 only. Without
-  `prefer-post-quantum` the hybrid group is offered last and the loopback server takes `X25519`
-  (measured). `verified_config` builds every config on the provider it is given, so no
+  handshake offers `X25519MLKEM768`, `secp384r1`, `X25519`, `secp256r1` in that order (rustls
+  0.23.49, ADR-0022's 2026-12-21 amendment); `ring`, the provider before, had the three classical
+  groups only. The order is guarded by `the_default_handshake_offers_the_hybrid_group_first`, and
+  the loopback tests read the group the server side negotiated: `X25519MLKEM768` against a server
+  offering it, `secp384r1` against a classical one and against a TLS 1.2 one, since the hybrid
+  groups are TLS 1.3 only. Up to rustls 0.23.46 the classical order was `X25519`, `secp256r1`,
+  `secp384r1`, and `prefer-post-quantum` put the hybrid group first; from 0.23.48 the order is
+  the same with or without it, and rustls calls the feature obsolete. `verified_config` builds every config on the provider it is given, so no
   process-default provider needs installing, and keeps rustls's default protocol versions, TLS 1.2
   and 1.3 (CredSSP/NLA over TLS 1.3 was verified against the real VM in slice-3). The adapter's
   direct `aws-lc-rs` dependency takes the features rustls's `aws_lc_rs` turns on (`aws-lc-sys`,
@@ -112,7 +113,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `ConnectOutcome::tls_key_exchange_group` the target's, which is `None` under Standard RDP
   Security. Against the WS2019 VM the target's is `secp384r1`, on TLS 1.2 with
   `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` under `HYBRID_EX` (measured 2026-12-07, #679): the
-  server picks by its own order, not the client's, which offers `X25519` before it.
+  server picked by its own order, not the client's, which then offered `X25519` before it (rustls
+  0.23.46; from 0.23.48 the client offers `secp384r1` first among the classical groups).
   One `PinStore` shared by the two holds one pin for a name both use
   ([RD Gateway](rd-gateway.md)).
 - **A real Windows server negotiates the hybrid group** (#680): the Windows 11 VM (192.168.136.163,
