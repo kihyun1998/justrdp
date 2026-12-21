@@ -363,7 +363,7 @@ acknowledge frames. It is server→client only, and it is reachable only if
   `max_cache_slot`, `cache_slot_out_of_range`, `MAX_CACHE_SLOTS`, `SMALL_CACHE_SLOTS`,
   `EgfxConfig`, `EgfxCacheMode`, `EgfxConfigError`, `HONOURED_VERSIONS`, `ladder`, `capset`,
   `EgfxFrameAcknowledgement`, `FrameAcknowledgeError`, `MAX_PENDING_FRAMES`, `PendingFrame`
-- `justrdp-pdu/src/egfx.rs` — `EgfxPdu`, `Rect16`, `Point16`, `decode_all`,
+- `justrdp-pdu/src/egfx.rs` — `EgfxPdu`, `Rect16`, `Point16`, `decode_all`, `CapSet`,
   `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`, and for a host's
   test server `EgfxClientPdu`, `decode_client_all`, `encode_caps_confirm`, `MonitorDef`,
   `encode_reset_graphics`, `encode_create_surface`, `encode_map_surface_to_output`,
