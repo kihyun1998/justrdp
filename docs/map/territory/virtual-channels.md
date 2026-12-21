@@ -346,9 +346,10 @@ glossary, which is vocabulary rather than a decision.
   by order. Both directions follow from that, and all of it is derivation:
   - **This side asking.** `request` remembers the one format it asked for and refuses a second
     request while that one waits (`RequestError::Pending`). IronRDP's `initiate_paste`
-    overwrites its `pending_format_data_request` instead, and clears it when a new server Format
-    List arrives. justrdp keeps the wait across a new list, because the server still owes the
-    answer. A response that does not decode ends the wait and is returned as the error, and
+    instead queues every request (`pending_format_data_requests`, failing a paste locally once
+    64 wait) and pairs each response with the oldest, across new Format Lists
+    (`ironrdp-cliprdr/src/lib.rs` at `a150b28`). justrdp keeps the wait across a new list too,
+    because the server still owes the answer. A response that does not decode ends the wait and is returned as the error, and
     `cancel_request` ends it for a host that stops waiting; how long to wait is the host's.
     The cancelled request's answer is still owed, so the helper counts the requests cancelled
     with no answer yet and skips that many Format Data Responses, decodable or not, before it
