@@ -102,7 +102,8 @@ pub const MAX_PENDING_REQUESTS: usize = 100;
 /// `STATUS_TOO_MANY_OPENED_FILES`.
 pub const MAX_OPEN_FILES: usize = 1024;
 
-/// The names 3.2.5.2.3 requires a Create to refuse with `STATUS_ACCESS_DENIED`.
+/// The device names 3.2.5.2.3 lists; a Create's path or a rename's target with a component
+/// naming one is refused with `STATUS_ACCESS_DENIED`.
 const RESERVED_NAMES: [&str; 23] = [
     "CON", "PRN", "AUX", "NUL", "CLOCK$", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
     "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
@@ -1212,7 +1213,7 @@ impl DeviceRedirection {
                 if root_directory != 0 {
                     return reject(STATUS_INVALID_PARAMETER);
                 }
-                let path = match drive_path(&path, false) {
+                let path = match drive_path(&path, true) {
                     Ok(path) if !path.is_empty() => path,
                     Ok(_) => return reject(STATUS_OBJECT_NAME_INVALID),
                     Err(status) => return reject(status),
@@ -1430,8 +1431,10 @@ fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
 
 /// A server path's components below the drive's root, or the NTSTATUS refusing it. A path
 /// that is not UTF-16, holds a NUL, or has a component that is `.` or `..` or holds `/` or `:`
-/// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`. For a Create
-/// (`reserved`), a path naming a device 3.2.5.2.3 lists is `STATUS_ACCESS_DENIED`.
+/// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`. For a path the host will
+/// open or create (`reserved`: a Create's, a rename's target), a component naming a device
+/// 3.2.5.2.3 lists, case ignored, after dropping everything from its first `.` and then its
+/// trailing spaces, is `STATUS_ACCESS_DENIED`.
 fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
     let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
     let components: Vec<String> = path
@@ -1443,10 +1446,14 @@ fn drive_path(units: &[u16], reserved: bool) -> Result<Vec<String>, u32> {
     if components.iter().any(escapes) {
         return Err(STATUS_OBJECT_NAME_INVALID);
     }
-    if reserved
-        && let [name] = components.as_slice()
-        && RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(name))
-    {
+    let device = |c: &String| {
+        let stem = c
+            .split_once('.')
+            .map_or(c.as_str(), |(stem, _)| stem)
+            .trim_end_matches(' ');
+        RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem))
+    };
+    if reserved && components.iter().any(device) {
         return Err(STATUS_ACCESS_DENIED);
     }
     Ok(components)
@@ -2292,6 +2299,27 @@ mod tests {
         }
     }
 
+    /// A rename target naming a reserved device in any component is `STATUS_ACCESS_DENIED`
+    /// without reaching the host, the response repeating `Length`.
+    #[test]
+    fn a_rename_to_a_reserved_device_name_is_refused() {
+        let mut h = ready();
+        let file = open_file(&mut h, 1, "\\a.txt");
+        for path in ["\\COM1", "\\folder\\nul.tar.gz", "\\lpt1 ", "\\aux\\b.txt"] {
+            let buffer = rename_buffer(0, path);
+            assert_eq!(
+                h.process(&set_info(4, file, pdu::FILE_RENAME_INFORMATION, &buffer)),
+                vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
+                    1,
+                    4,
+                    STATUS_ACCESS_DENIED,
+                    &(buffer.len() as u32).to_le_bytes()
+                ))],
+                "{path:?}"
+            );
+        }
+    }
+
     /// Set Information the helper answers itself still repeats `Length`: an unknown class, a
     /// file not open, a size past `MAXLONGLONG`, and a size on a directory.
     #[test]
@@ -2734,22 +2762,38 @@ mod tests {
         assert!(h.pending.is_empty());
     }
 
-    /// 3.2.5.2.3: a Create naming a reserved device is `STATUS_ACCESS_DENIED`; the same name
-    /// deeper in a path is the host's to judge.
+    /// A Create naming a reserved device (3.2.5.2.3) in any component, with an extension or
+    /// trailing spaces, is `STATUS_ACCESS_DENIED`; a name that only starts with one opens.
     #[test]
     fn a_reserved_device_name_is_denied() {
         let mut h = ready();
-        for (id, path) in [(1, "CON"), (2, "\\lpt9"), (3, "\\Clock$")] {
+        for (id, path) in [
+            (1, "CON"),
+            (2, "\\lpt9"),
+            (3, "\\Clock$"),
+            (4, "\\dir\\con"),
+            (5, "\\folder\\COM1"),
+            (6, "\\COM1.txt"),
+            (7, "\\folder\\nul.tar.gz"),
+            (8, "\\CON "),
+            (9, "\\aux\\a.txt"),
+        ] {
             assert_eq!(
                 sent(&h.process(&create(id, pdu::FILE_OPEN, 0, path))),
                 vec![pdu::encode_io_completion(1, id, STATUS_ACCESS_DENIED, &[0; 5]).as_slice()],
                 "{path:?}"
             );
         }
-        assert!(matches!(
-            asked(&h.process(&create(4, pdu::FILE_OPEN, 0, "\\dir\\con"))),
-            DriveRequest::Open { .. }
-        ));
+        assert!(h.pending.is_empty());
+        for (id, path) in [(10, "\\CONSOLE.txt"), (11, "\\com10")] {
+            assert!(
+                matches!(
+                    asked(&h.process(&create(id, pdu::FILE_OPEN, 0, path))),
+                    DriveRequest::Open { .. }
+                ),
+                "{path:?}"
+            );
+        }
     }
 
     #[test]
