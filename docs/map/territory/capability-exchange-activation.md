@@ -122,7 +122,10 @@ Deactivation–Reactivation, which is how a resize actually happens.
   core sending it empty. #708 adds a `channels` entry whose name has a byte other than NUL after a
   NUL (`gcc::ChannelDef::name_holds_nul`, `ConnectConfigError::Nul { field: "channels" }`):
   `ClientNetworkData::encode_into` refuses it, so the Connect-Initial's `expect` holds because
-  `check` refuses it first.
+  `check` refuses it first. #710 does the same for a `channels` name whose last byte is not NUL
+  (`gcc::ChannelDef::name_unterminated`): an 8-character name with no terminator, refused as
+  `ConnectConfigError::TooLong { field: "channels", length: 8, maximum: 7 }`, since it holds no
+  NUL for `Nul` to name.
 - **A DPI tail value the server would ignore is refused at configuration** (#738). `check`
   (`check_dpi`) returns `ConnectConfigError::Dpi { field, value }` for a `core.dpi` whose
   orientation is not 0, 90, 180 or 270, whose desktop scale is outside 100–500 percent, or whose

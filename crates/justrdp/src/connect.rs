@@ -775,7 +775,7 @@ impl ConnectStateMachine {
             .and_then(|body| tpkt::encode(&x224::encode_data(&body)))
             .expect(
                 "advertise::check holds the static channels to 31 with no channel name read \
-                 shorter, and the Client Core Data strings to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
+                 shorter or left without its terminator, and the Client Core Data strings to their fields with no U+0000, and the rest of the GCC blocks is fixed-size, \
                  within which the Conference Create Request fits 0x7FFF bytes",
             );
         vec![Action::WriteBytes(frame)]

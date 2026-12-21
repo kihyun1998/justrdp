@@ -390,9 +390,10 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// than its place on the wire carries: a Client Info string past its [`MAX_CLIENT_INFO_STRING_UNITS`]
 /// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], a
 /// `core.ime_file_name` or `core.dig_product_id` past [`gcc::MAX_CORE_STRING_UNITS`], a time zone
-/// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], more than [`gcc::MAX_STATIC_CHANNELS`]
-/// channels, a Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or
-/// capability sets whose Confirm Active, with the security header Standard RDP Security adds, is
+/// name past [`client_info::MAX_TIME_ZONE_NAME_UNITS`], a channel name with no terminator
+/// ([`gcc::ChannelDef::name_unterminated`]), more than [`gcc::MAX_STATIC_CHANNELS`] channels, a
+/// Bitmap Codecs set with more than [`capability::MAX_BITMAP_CODECS`] codecs, or capability sets
+/// whose Confirm Active, with the security header Standard RDP Security adds, is
 /// past the 0x7FFF bytes of a Send Data Request's user data; and a Client Info string,
 /// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
 /// U+0000, or a channel name with a byte other than NUL after a NUL, which the server would read
@@ -427,6 +428,14 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     for channel in &config.channels {
         if channel.name_holds_nul() {
             return Err(ConnectConfigError::Nul { field: "channels" });
+        }
+        if channel.name_unterminated() {
+            return Err(ConnectConfigError::TooLong {
+                field: "channels",
+                length: 8,
+                maximum: 7,
+                unit: "characters in a channel name",
+            });
         }
         let options = channel.options & !HONOURED_CHANNEL_OPTIONS;
         if options != 0 {
@@ -1093,6 +1102,29 @@ mod tests {
         );
         config.channels = vec![gcc::ChannelDef {
             name: *b"ab\0\0\0\0\0\0",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(check(&config), Ok(()));
+    }
+
+    #[test]
+    fn a_channel_name_with_no_terminator_is_refused() {
+        let mut config = config();
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"abcdefgh",
+            options: gcc::CHANNEL_OPTION_INITIALIZED,
+        }];
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::TooLong {
+                field: "channels",
+                length: 8,
+                maximum: 7,
+                unit: "characters in a channel name",
+            })
+        );
+        config.channels = vec![gcc::ChannelDef {
+            name: *b"abcdefg\0",
             options: gcc::CHANNEL_OPTION_INITIALIZED,
         }];
         assert_eq!(check(&config), Ok(()));

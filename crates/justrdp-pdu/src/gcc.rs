@@ -164,7 +164,8 @@ pub const CHANNEL_OPTION_REMOTE_CONTROL_PERSISTENT: u32 = 0x0010_0000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ChannelDef {
     /// The 8-byte on-wire name; the last byte is always the null terminator.
-    /// [`ClientNetworkData::encode_into`] refuses one with a byte other than NUL after a NUL.
+    /// [`ClientNetworkData::encode_into`] refuses one with a byte other than NUL after a NUL, and
+    /// one whose last byte is not NUL.
     pub name: [u8; 8],
     /// `CHANNEL_OPTION_*` bits.
     pub options: u32,
@@ -195,6 +196,12 @@ impl ChannelDef {
     pub fn name_holds_nul(&self) -> bool {
         let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
         self.name[end..].iter().any(|&b| b != 0)
+    }
+
+    /// Whether the name's last byte is not NUL, which leaves the name no terminator
+    /// (`[MS-RDPBCGR]` 2.2.1.3.4.1).
+    pub fn name_unterminated(&self) -> bool {
+        self.name[7] != 0
     }
 
     /// The channel name as a string (bytes before the first null).
@@ -561,14 +568,25 @@ pub struct ClientNetworkData {
 impl ClientNetworkData {
     /// Append the block body to `out`.
     ///
-    /// Refused with [`EncodeError::InvalidField`], `out` untouched, when a channel name holds a
-    /// byte other than NUL after a NUL ([`ChannelDef::name_holds_nul`]).
+    /// Refused, `out` untouched, at the first channel whose name is not the one the server reads:
+    /// with [`EncodeError::InvalidField`] when it holds a byte other than NUL after a NUL
+    /// ([`ChannelDef::name_holds_nul`]), and with [`EncodeError::TooLong`] when its last byte is
+    /// not NUL, an 8-character name ([`ChannelDef::name_unterminated`]).
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        if self.channels.iter().any(ChannelDef::name_holds_nul) {
-            return Err(EncodeError::InvalidField {
-                field: CHANNEL_NAME_FIELD,
-                reason: HOLDS_NUL,
-            });
+        for channel in &self.channels {
+            if channel.name_holds_nul() {
+                return Err(EncodeError::InvalidField {
+                    field: CHANNEL_NAME_FIELD,
+                    reason: HOLDS_NUL,
+                });
+            }
+            if channel.name_unterminated() {
+                return Err(EncodeError::TooLong {
+                    field: CHANNEL_NAME_FIELD,
+                    len: 8,
+                    max: 7,
+                });
+            }
         }
         out.extend_from_slice(&(self.channels.len() as u32).to_le_bytes());
         for channel in &self.channels {
@@ -634,10 +652,11 @@ impl ClientGccBlocks {
     /// Encode all blocks (Core, Security, Network) back to back.
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
-    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, or
-    /// when a Client Core Data string is past its fixed field, or with [`EncodeError::InvalidField`]
-    /// when one holds U+0000 ([`ClientCoreData::encode_into`]) or a channel name holds a byte other
-    /// than NUL after a NUL ([`ClientNetworkData::encode_into`]).
+    /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, when a
+    /// Client Core Data string is past its fixed field, or when a channel name has no terminator,
+    /// or with [`EncodeError::InvalidField`] when a Client Core Data string holds U+0000
+    /// ([`ClientCoreData::encode_into`]) or a channel name holds a byte other than NUL after a
+    /// NUL ([`ClientNetworkData::encode_into`]).
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
         let mut out = Vec::with_capacity(256);
         let mut body = Vec::with_capacity(216);
@@ -1921,6 +1940,28 @@ mod tests {
     }
 
     #[test]
+    fn client_network_data_refuses_a_name_with_no_terminator_and_writes_nothing() {
+        let good = ChannelDef::new("cliprdr", CHANNEL_OPTION_INITIALIZED).unwrap();
+        let bad = ChannelDef {
+            name: *b"abcdefgh",
+            options: CHANNEL_OPTION_INITIALIZED,
+        };
+        let mut out = vec![0xEE];
+        assert_eq!(
+            ClientNetworkData {
+                channels: vec![good, bad],
+            }
+            .encode_into(&mut out),
+            Err(EncodeError::TooLong {
+                field: "CHANNEL_DEF.name",
+                len: 8,
+                max: 7,
+            })
+        );
+        assert_eq!(out, [0xEE]);
+    }
+
+    #[test]
     fn client_network_data_refuses_a_name_with_a_byte_after_a_nul_and_writes_nothing() {
         let good = ChannelDef::new("cliprdr", CHANNEL_OPTION_INITIALIZED).unwrap();
         let bad = ChannelDef {
@@ -2175,7 +2216,7 @@ mod tests {
         }
 
         #[test]
-        fn client_network_data_refuses_exactly_a_name_the_server_reads_shorter(
+        fn client_network_data_refuses_exactly_a_name_the_server_reads_otherwise(
             channels in proptest::collection::vec(
                 (proptest::array::uniform8(prop_oneof![Just(0u8), any::<u8>()]), any::<u32>()),
                 0..=4,
@@ -2187,22 +2228,29 @@ mod tests {
                     .map(|(name, options)| ChannelDef { name, options })
                     .collect(),
             };
-            let read_shorter = data.channels.iter().any(|c| {
+            let refusal = data.channels.iter().find_map(|c| {
                 let mut read = [0u8; 8];
                 for (slot, &b) in read.iter_mut().zip(c.name.iter().take_while(|&&b| b != 0)) {
                     *slot = b;
                 }
-                read != c.name
-            });
-            let mut out = Vec::new();
-            if read_shorter {
-                prop_assert_eq!(
-                    data.encode_into(&mut out),
-                    Err(EncodeError::InvalidField {
+                if read != c.name {
+                    Some(EncodeError::InvalidField {
                         field: "CHANNEL_DEF.name",
                         reason: "holds U+0000, which the decoder reads as the string's end",
                     })
-                );
+                } else if !c.name.contains(&0) {
+                    Some(EncodeError::TooLong {
+                        field: "CHANNEL_DEF.name",
+                        len: 8,
+                        max: 7,
+                    })
+                } else {
+                    None
+                }
+            });
+            let mut out = Vec::new();
+            if let Some(refusal) = refusal {
+                prop_assert_eq!(data.encode_into(&mut out), Err(refusal));
                 prop_assert!(out.is_empty());
             } else {
                 prop_assert_eq!(data.encode_into(&mut out), Ok(()));

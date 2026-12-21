@@ -41,14 +41,16 @@ hand-rolled here, but it decides the dependency, not the encoders.
   not ASCII or holds U+0000; the signature was the maintainer's call at #708's question,
   2026-12-14). `ChannelDef::name` is a public byte array, so `ClientNetworkData::encode_into`
   also refuses, writing nothing, a name with a byte other than NUL after a NUL
-  (`ChannelDef::name_holds_nul`). The RD Gateway's `tsgu::UnicodeString::from_str_nul` and
+  (`ChannelDef::name_holds_nul`, `InvalidField`), and a name whose last byte is not NUL
+  (`ChannelDef::name_unterminated`, #710), which `[MS-RDPBCGR]` 2.2.1.3.4.1 requires
+  null-terminated: with no NUL before it, that is an 8-character name, so it is refused with the
+  `TooLong` `ChannelDef::new` gives the same name (`len: 8, max: 7`). The RD Gateway's `tsgu::UnicodeString::from_str_nul` and
   `PaaCookie::from_token` write through `put_utf16_nul` and return `Result` (#708). The maintainer
   set the rule's unit to every null-terminated string at #706's ask-it (2026-12-14); these are
   the writers #706, #707 and #708 hold to it. **One exception, the maintainer's call at #707's
   ask-it (2026-12-14)**: `cliprdr::encode_unicode_text` writes `CF_UNICODETEXT` data as given,
   U+0000 included, since it is text a user copied rather than a name, and Windows ends it at its
-  first null too, so refusing it would fail a paste that works locally. An 8-byte channel name
-  with no NUL at all is written as given; the reader takes all 8 bytes.
+  first null too, so refusing it would fail a paste that works locally.
 - **The encoders named here refuse what their length fields cannot carry; they never truncate.**
   `fastpath::encode_pdu` refuses an update past its 16-bit `size` and a PDU past the 15-bit
   header length (0x7FFF bytes); `share::encode_share_control` and `encode_share_data` refuse a

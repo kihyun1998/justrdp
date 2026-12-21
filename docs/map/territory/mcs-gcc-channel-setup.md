@@ -151,7 +151,7 @@ places the sequence in a state machine.
   `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
   `MAX_CORE_STRING_UNITS` (#674), `encode_conference_create_request` (#702),
   `ClientCoreData::encode_into` (#704), `ChannelDef::new`, `ChannelDef::name_holds_nul`,
-  `ClientNetworkData::encode_into` (#708), `ServerCoreData::encode_into`,
+  `ClientNetworkData::encode_into` (#708), `ChannelDef::name_unterminated` (#710), `ServerCoreData::encode_into`,
   `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
   `ConferenceCreateResponse::encode` (#687)
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
@@ -165,7 +165,8 @@ places the sequence in a state machine.
 - `justrdp-pdu/src/error.rs` — `EncodeError`, which the Send Data, Connect-Initial and X.224
   connection encoders return (#670, #702), the Client Core Data encoder (#704), and the Client
   Network Data encoder and the channel definition's constructor (#708: a channel name read
-  shorter than written is refused, [wire-framing](wire-framing.md))
+  shorter than written is refused; #710: so is one with no terminator,
+  [wire-framing](wire-framing.md))
 - `justrdp/src/connect.rs` — `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)
