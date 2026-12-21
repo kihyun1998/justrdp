@@ -1,7 +1,8 @@
 //! T.124 GCC Conference Create user data — the client/server settings blocks carried inside the
 //! MCS Connect-Initial / Connect-Response (MS-RDPBCGR 2.2.1.3 / 2.2.1.4).
 //!
-//! The client sends Core (0xC001), Security (0xC002), and Network (0xC003) blocks; the server
+//! The client sends Core (0xC001), Security (0xC002), and Network (0xC003) blocks, and Cluster
+//! (0xC004) after Core when the host asks for it; the server
 //! answers with its own Core (0x0C01), Network (0x0C03), and Security (0x0C02) blocks (plus
 //! optional Message Channel / Multitransport blocks). Block bodies are little-endian RDP
 //! structures; the T.124 wrapper around them is ALIGNED PER ([`crate::per`]).
@@ -618,10 +619,76 @@ impl ClientNetworkData {
     }
 }
 
+/// `Flags` of the Client Cluster Data (`[MS-RDPBCGR]` 2.2.1.3.5), redirection version included:
+/// bits 2–5 are `ServerSessionRedirectionVersionMask`. Every bit is kept as the caller or the
+/// client set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClusterFlags(u32);
+
+impl ClusterFlags {
+    /// The client can take a Server Redirection PDU (`REDIRECTION_SUPPORTED`).
+    pub const REDIRECTION_SUPPORTED: Self = Self(0x0000_0001);
+    /// `RedirectedSessionID` is valid: the client asks to be connected to that session
+    /// (`REDIRECTED_SESSIONID_FIELD_VALID`). mstsc's `/admin` sets it with session 0.
+    pub const REDIRECTED_SESSION_ID_FIELD_VALID: Self = Self(0x0000_0002);
+    /// The client is logged on with a smart card (`REDIRECTED_SMARTCARD`).
+    pub const REDIRECTED_SMARTCARD: Self = Self(0x0000_0040);
+
+    /// The raw bitmask.
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    /// Build from a raw bitmask, every bit kept.
+    pub const fn from_bits(bits: u32) -> Self {
+        Self(bits)
+    }
+
+    /// True if every bit in `other` is set in `self`.
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+}
+
+impl core::ops::BitOr for ClusterFlags {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        Self(self.0 | rhs.0)
+    }
+}
+
+/// Client Cluster Data (TS_UD_CS_CLUSTER, 0xC004, `[MS-RDPBCGR]` 2.2.1.3.5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ClientClusterData {
+    /// `Flags`.
+    pub flags: ClusterFlags,
+    /// `RedirectedSessionID`, read by the server only under
+    /// [`ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID`].
+    pub redirected_session_id: u32,
+}
+
+impl ClientClusterData {
+    /// Append the block body to `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.flags.bits().to_le_bytes());
+        out.extend_from_slice(&self.redirected_session_id.to_le_bytes());
+    }
+
+    /// Decode a block body.
+    pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(body, "client cluster data");
+        Ok(Self {
+            flags: ClusterFlags::from_bits(cur.read_u32_le()?),
+            redirected_session_id: cur.read_u32_le()?,
+        })
+    }
+}
+
 /// GCC user-data block types the client sends.
 const CS_CORE: u16 = 0xC001;
 const CS_SECURITY: u16 = 0xC002;
 const CS_NET: u16 = 0xC003;
+const CS_CLUSTER: u16 = 0xC004;
 /// GCC user-data block types the server sends.
 const SC_CORE: u16 = 0x0C01;
 const SC_SECURITY: u16 = 0x0C02;
@@ -633,6 +700,8 @@ const SC_MULTITRANSPORT: u16 = 0x0C08;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientGccBlocks {
     pub core: ClientCoreData,
+    /// Sent after the Core block when `Some`; `None` sends no Cluster block.
+    pub cluster: Option<ClientClusterData>,
     pub security: ClientSecurityData,
     /// Always sent (MS-RDPBCGR mandates Core/Security/Network), possibly with zero channels.
     pub network: ClientNetworkData,
@@ -649,7 +718,7 @@ fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) -> Result<(), En
 }
 
 impl ClientGccBlocks {
-    /// Encode all blocks (Core, Security, Network) back to back.
+    /// Encode all blocks (Core, Cluster when set, Security, Network) back to back.
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
     /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, when a
@@ -662,6 +731,11 @@ impl ClientGccBlocks {
         let mut body = Vec::with_capacity(216);
         self.core.encode_into(&mut body)?;
         write_block(&mut out, CS_CORE, &body)?;
+        if let Some(cluster) = self.cluster {
+            body.clear();
+            cluster.encode_into(&mut body);
+            write_block(&mut out, CS_CLUSTER, &body)?;
+        }
         body.clear();
         self.security.encode_into(&mut body);
         write_block(&mut out, CS_SECURITY, &body)?;
@@ -676,12 +750,14 @@ impl ClientGccBlocks {
     pub fn decode(bytes: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(bytes, "client gcc blocks");
         let mut core = None;
+        let mut cluster = None;
         let mut security = None;
         let mut network = None;
         while cur.remaining() >= 4 {
             let (block_type, body) = read_block(&mut cur)?;
             match block_type {
                 CS_CORE => core = Some(ClientCoreData::decode(body)?),
+                CS_CLUSTER => cluster = Some(ClientClusterData::decode(body)?),
                 CS_SECURITY => security = Some(ClientSecurityData::decode(body)?),
                 CS_NET => network = Some(ClientNetworkData::decode(body)?),
                 _ => {} // unknown blocks are skipped (length-prefixed)
@@ -692,6 +768,7 @@ impl ClientGccBlocks {
                 field: "gcc.core",
                 reason: "Client Core Data block missing",
             })?,
+            cluster,
             security: security.ok_or(DecodeError::InvalidField {
                 field: "gcc.security",
                 reason: "Client Security Data block missing",
@@ -1191,6 +1268,7 @@ impl ConferenceCreateResponse {
 pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
     ClientGccBlocks {
         core: ClientCoreData::default(),
+        cluster: None,
         security: ClientSecurityData::default(),
         network: ClientNetworkData {
             channels: vec![
@@ -1307,10 +1385,19 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
                     .collect(),
             }
         });
-    (core, security, network).prop_map(|(core, security, network)| ClientGccBlocks {
-        core,
-        security,
-        network,
+    let cluster = proptest::option::of((any::<u32>(), any::<u32>()).prop_map(|(flags, id)| {
+        ClientClusterData {
+            flags: ClusterFlags::from_bits(flags),
+            redirected_session_id: id,
+        }
+    }));
+    (core, cluster, security, network).prop_map(|(core, cluster, security, network)| {
+        ClientGccBlocks {
+            core,
+            cluster,
+            security,
+            network,
+        }
     })
 }
 
@@ -1588,6 +1675,7 @@ mod tests {
     fn client_blocks() -> ClientGccBlocks {
         ClientGccBlocks {
             core: core_data(),
+            cluster: None,
             security: ClientSecurityData::default(),
             network: ClientNetworkData::default(),
         }
@@ -1727,6 +1815,7 @@ mod tests {
     fn client_gcc_blocks_round_trip_with_channels() {
         let blocks = ClientGccBlocks {
             core: core_data(),
+            cluster: None,
             security: ClientSecurityData::default(),
             network: ClientNetworkData {
                 channels: vec![
@@ -1739,6 +1828,67 @@ mod tests {
         let decoded = ClientGccBlocks::decode(&bytes).unwrap();
         assert_eq!(decoded, blocks);
         assert_eq!(decoded.network.channels[0].name_str(), "cliprdr");
+    }
+
+    /// mstsc's `/admin` block, captured from `mstsc.exe` on 2026-12-21 through a TLS-only
+    /// listener (`docs/map/territory/mcs-gcc-channel-setup.md`): `REDIRECTION_SUPPORTED`, redirection
+    /// version 6 and `REDIRECTED_SESSIONID_FIELD_VALID`, with `RedirectedSessionID` 0. A plain
+    /// mstsc connect sent `0x15`, the same less the session id bit.
+    const MSTSC_ADMIN_CLUSTER_BLOCK: [u8; 12] = [
+        0x04, 0xc0, 0x0c, 0x00, 0x17, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    #[test]
+    fn mstsc_admin_cluster_block_asks_for_the_session_id_and_round_trips() {
+        let data = ClientClusterData::decode(&MSTSC_ADMIN_CLUSTER_BLOCK[4..]).unwrap();
+        assert_eq!(data.flags.bits(), 0x17);
+        assert!(
+            data.flags
+                .contains(ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID)
+        );
+        assert!(data.flags.contains(ClusterFlags::REDIRECTION_SUPPORTED));
+        assert!(!data.flags.contains(ClusterFlags::REDIRECTED_SMARTCARD));
+        assert_eq!(data.redirected_session_id, 0);
+        let mut body = Vec::new();
+        data.encode_into(&mut body);
+        assert_eq!(body, MSTSC_ADMIN_CLUSTER_BLOCK[4..]);
+    }
+
+    #[test]
+    fn a_cluster_block_follows_the_core_block_and_round_trips() {
+        let cluster = ClientClusterData {
+            flags: ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID,
+            redirected_session_id: 0,
+        };
+        let blocks = ClientGccBlocks {
+            cluster: Some(cluster),
+            ..client_blocks()
+        };
+        let bytes = blocks.encode().unwrap();
+        let core_len = usize::from(u16::from_le_bytes([bytes[2], bytes[3]]));
+        assert_eq!(
+            bytes[core_len..core_len + 12],
+            [
+                0x04, 0xc0, 0x0c, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+            ],
+            "Core, then Cluster, as mstsc and the 4.1.3 example order them"
+        );
+        assert_eq!(
+            &bytes[core_len + 12..core_len + 14],
+            &CS_SECURITY.to_le_bytes()
+        );
+        assert_eq!(ClientGccBlocks::decode(&bytes), Ok(blocks));
+    }
+
+    #[test]
+    fn without_a_cluster_entry_no_cluster_block_is_written() {
+        let bytes = client_blocks().encode().unwrap();
+        let mut cur = ReadCursor::new(&bytes, "t");
+        let mut types = Vec::new();
+        while cur.remaining() >= 4 {
+            types.push(read_block(&mut cur).unwrap().0);
+        }
+        assert_eq!(types, [CS_CORE, CS_SECURITY, CS_NET]);
     }
 
     #[test]
@@ -2206,6 +2356,13 @@ mod tests {
             body in proptest::collection::vec(any::<u8>(), 0..=512),
         ) {
             let _ = ClientCoreData::decode(&body);
+        }
+
+        #[test]
+        fn client_cluster_data_decode_never_panics_on_arbitrary_input(
+            body in proptest::collection::vec(any::<u8>(), 0..=512),
+        ) {
+            let _ = ClientClusterData::decode(&body);
         }
 
         #[test]

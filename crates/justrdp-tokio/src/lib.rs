@@ -2205,6 +2205,7 @@ mod tests {
             capabilities: justrdp_pdu::capability::default_client_capabilities(&core),
             core,
             security: gcc::ClientSecurityData::default(),
+            cluster: None,
             channels: vec![
                 gcc::ChannelDef::new("cliprdr", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
                 gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
@@ -10529,6 +10530,50 @@ mod tests {
         .await
     }
 
+    /// #745: a connect that asks for the administrative session, as mstsc's `/admin` does, is
+    /// accepted, activates and logs on. The VM has no RD Session Host role, so it gives the
+    /// connection a new session as it gives a plain one: the logon's session id is printed, and
+    /// what it is compared against is recorded in `docs/map/territory/mcs-gcc-channel-setup.md`.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn an_administrative_session_request_is_accepted_on_the_real_vm() {
+        use justrdp_pdu::session_info::SaveSessionInfo;
+
+        with_vm_session(|vm| async move {
+            let config = ConnectConfig {
+                cluster: Some(justrdp_pdu::gcc::ClientClusterData {
+                    flags: justrdp_pdu::gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID,
+                    redirected_session_id: 0,
+                }),
+                ..test_config()
+            };
+            let (frames, infos) = run_until_desktop(&vm, config).await;
+
+            let logons: Vec<_> = infos
+                .iter()
+                .filter_map(|i| match i {
+                    SaveSessionInfo::Logon(l) | SaveSessionInfo::LogonLong(l) => Some(l.clone()),
+                    _ => None,
+                })
+                .collect();
+            eprintln!(
+                "#745: administrative session request, {frames} frame update(s), logons {logons:?}"
+            );
+            assert!(frames > 0, "the session painted");
+            assert_eq!(
+                logons.len(),
+                1,
+                "one logon names the account, got {logons:?}"
+            );
+            assert_eq!(
+                logons[0].user,
+                std::env::var("JUSTRDP_TEST_USERNAME").expect("set JUSTRDP_TEST_USERNAME")
+            );
+            assert_ne!(logons[0].session_id, 0, "the server assigns a session");
+        })
+        .await
+    }
+
     /// Real-VM acceptance for issue #306: the cookie one session is issued is sent on the next
     /// connect, after a drop with no Shutdown or Disconnect Provider Ultimatum, and the server
     /// accepts it and puts the client back in the same session.
@@ -10542,7 +10587,6 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn auto_reconnect_cookie_is_accepted_on_reconnect_against_real_vm() {
         use justrdp_pdu::session_info::{SaveSessionInfo, ServerAutoReconnect};
-        use std::sync::{Arc, Mutex};
 
         /// Connect with `cookie`, let the desktop settle, and return the session ID and the
         /// cookie this logon was issued. The stream is dropped without a word to the server.
@@ -10552,49 +10596,7 @@ mod tests {
         ) -> (u32, Option<ServerAutoReconnect>) {
             let mut config = test_config();
             config.client_info.reconnect_cookie = cookie;
-            let capabilities = config.capabilities.clone();
-            let outcome = vm.connect(config).await;
-            let mut infos: Vec<SaveSessionInfo> = outcome.activation.save_session_info.clone();
-            let mut machine = SessionStateMachine::new(
-                session_config_from(&outcome, capabilities),
-                outcome.activation.leftover,
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-            let frames = Arc::new(vm::Frames::default());
-            let frames_in_sink = frames.clone();
-            let seen = Arc::new(Mutex::new(Vec::new()));
-            let seen_in_event = seen.clone();
-            let (_tx, mut commands) = tokio::sync::mpsc::channel(4);
-            let cancel = CancellationToken::new();
-            let canceller = cancel.clone();
-            tokio::spawn(async move {
-                let _ = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
-                canceller.cancel();
-            });
-            tokio::time::timeout(
-                Duration::from_secs(90),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    move |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    move |event| {
-                        if let SessionEvent::SaveSessionInfo(info) = event {
-                            seen_in_event.lock().unwrap().push(info);
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await
-            .expect("the session settles within its window")
-            .expect("the session runs until the desktop settles");
-            infos.extend(seen.lock().unwrap().iter().cloned());
-            drop(stream);
+            let (_, infos) = run_until_desktop(vm, config).await;
             let session_id = infos
                 .iter()
                 .find_map(|i| match i {
@@ -13021,6 +13023,59 @@ mod tests {
             egfx: Default::default(),
             persistent_bitmaps: outcome.activation.persistent_bitmaps.clone(),
         }
+    }
+
+    async fn run_until_desktop(
+        vm: &vm::Vm,
+        config: ConnectConfig,
+    ) -> (usize, Vec<justrdp_pdu::session_info::SaveSessionInfo>) {
+        use std::sync::{Arc, Mutex};
+
+        let capabilities = config.capabilities.clone();
+        let outcome = vm.connect(config).await;
+        let mut infos = outcome.activation.save_session_info.clone();
+        let mut machine = SessionStateMachine::new(
+            session_config_from(&outcome, capabilities),
+            outcome.activation.leftover,
+        )
+        .expect("the test desktop size is within MAX_DESKTOP_DIM");
+        let mut stream = outcome.stream;
+        let frames = Arc::new(vm::Frames::default());
+        let frames_in_sink = frames.clone();
+        let frames_in_canceller = frames.clone();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_in_event = seen.clone();
+        let (_tx, mut commands) = tokio::sync::mpsc::channel(4);
+        let cancel = CancellationToken::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            let _ = vm::await_desktop(&frames_in_canceller, vm::DESKTOP_DEADLINE).await;
+            canceller.cancel();
+        });
+        tokio::time::timeout(
+            Duration::from_secs(90),
+            run_session_with_commands(
+                &mut stream,
+                &mut machine,
+                move |frame, _| {
+                    frames_in_sink.count(frame);
+                },
+                |_| {},
+                move |event| {
+                    if let SessionEvent::SaveSessionInfo(info) = event {
+                        seen_in_event.lock().unwrap().push(info);
+                    }
+                },
+                &mut commands,
+                &cancel,
+            ),
+        )
+        .await
+        .expect("the session settles within its window")
+        .expect("the session runs until the desktop settles");
+        infos.extend(seen.lock().unwrap().iter().cloned());
+        drop(stream);
+        (frames.load(), infos)
     }
 
     /// Real-VM acceptance test for slice-6: connect to session-active, run the session loop,

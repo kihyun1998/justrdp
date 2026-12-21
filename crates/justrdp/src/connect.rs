@@ -44,6 +44,16 @@ pub struct ConnectConfig {
     /// from a cryptographically safe source. `requested` must then be empty. `None` is the default,
     /// and a server that selects this protection is then refused.
     pub standard_security: Option<ClientRandom>,
+    /// The Client Cluster Data (`[MS-RDPBCGR]` 2.2.1.3.5), sent verbatim right after the Core
+    /// block; `None` sends none. Its `flags` may hold only
+    /// [`gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID`]: the redirection bits ask for
+    /// Server Redirection, which the core does not handle, and are refused by
+    /// [`crate::advertise`]. A host asks for the administrative session, as mstsc's `/admin`
+    /// does, with that flag and `redirected_session_id` 0: the one field in which mstsc's
+    /// `/admin` Connect-Initial differs from its plain one (measured in
+    /// `docs/map/territory/mcs-gcc-channel-setup.md`, where a server without the RD Session Host
+    /// role is recorded giving a new session either way).
+    pub cluster: Option<gcc::ClientClusterData>,
     /// Static virtual channels to request in the Client Network Data, in order, at most
     /// [`gcc::MAX_STATIC_CHANNELS`]. The server answers with one channel ID per
     /// entry.
@@ -766,6 +776,7 @@ impl ConnectStateMachine {
         core.server_selected_protocol = selected;
         let blocks = ClientGccBlocks {
             core,
+            cluster: self.config.cluster,
             security: self.config.security,
             network: ClientNetworkData {
                 channels: self.config.channels.clone(),
@@ -1855,6 +1866,7 @@ pub(crate) mod tests {
                 dpi: None,
             },
             security: justrdp_pdu::gcc::ClientSecurityData::default(),
+            cluster: None,
             channels: vec![
                 ChannelDef::new("cliprdr", CHANNEL_OPTION_INITIALIZED).unwrap(),
                 ChannelDef::new("drdynvc", CHANNEL_OPTION_INITIALIZED).unwrap(),
@@ -2804,6 +2816,57 @@ pub(crate) mod tests {
     #[test]
     fn no_configured_cookie_sends_none() {
         assert_eq!(sent_reconnect_cookie(config()), None);
+    }
+
+    /// The host's Client Cluster Data reaches the Connect-Initial verbatim, read back the same by
+    /// ironrdp, and none is sent without one (ADR-0016 §3).
+    #[test]
+    fn the_hosts_cluster_block_reaches_the_connect_initial_verbatim() {
+        use justrdp_pdu::gcc::{ClientClusterData, ClusterFlags};
+        let asked = [
+            None,
+            Some(ClientClusterData {
+                flags: ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID,
+                redirected_session_id: 0,
+            }),
+            Some(ClientClusterData {
+                flags: ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID,
+                redirected_session_id: 0x0102_0304,
+            }),
+        ];
+        for cluster in asked {
+            let mut sm = awaiting_nla_with(
+                ConnectConfig {
+                    cluster,
+                    ..config()
+                },
+                SecurityProtocol::HYBRID,
+            );
+            let actions = sm.process(Event::NlaComplete);
+            let Action::WriteBytes(frame) = &actions[0] else {
+                panic!("expected the Connect-Initial write");
+            };
+            let body = decode_mcs_frame(frame).unwrap();
+            let ours = mcs::decode_connect_initial(body).unwrap();
+            assert_eq!(ours.cluster, cluster);
+            let parsed: iron_mcs::ConnectInitial = ironrdp_pdu::decode(body).unwrap();
+            let theirs = parsed
+                .conference_create_request
+                .gcc_blocks()
+                .cluster
+                .clone();
+            match cluster {
+                Some(sent) => {
+                    let theirs = theirs.expect("ironrdp reads the Cluster block");
+                    assert_eq!(
+                        theirs.flags,
+                        ironrdp_pdu::gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID
+                    );
+                    assert_eq!(theirs.redirected_session_id, sent.redirected_session_id);
+                }
+                None => assert!(theirs.is_none(), "ironrdp finds no Cluster block either"),
+            }
+        }
     }
 
     #[test]

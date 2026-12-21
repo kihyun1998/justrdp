@@ -77,6 +77,11 @@ pub const HONOURED_CLIENT_INFO_FLAGS: ClientInfoFlags = ClientInfoFlags::from_bi
         | ClientInfoFlags::VIDEO_DISABLE.bits(),
 );
 
+/// The Client Cluster Data `Flags` the core honours: the session id request alone. The
+/// redirection bits and version advertise Server Redirection, which the core does not handle.
+pub const HONOURED_CLUSTER_FLAGS: gcc::ClusterFlags =
+    gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID;
+
 /// The static channel `options` the core honours.
 pub const HONOURED_CHANNEL_OPTIONS: u32 = gcc::CHANNEL_OPTION_INITIALIZED
     | gcc::CHANNEL_OPTION_ENCRYPT_RDP
@@ -167,6 +172,8 @@ pub enum ConnectConfigError {
     EarlyCapabilityFlags(ClientEarlyCapabilityFlags),
     /// Client Info `flags` outside [`HONOURED_CLIENT_INFO_FLAGS`]: the refused bits.
     ClientInfoFlags(ClientInfoFlags),
+    /// Client Cluster Data `Flags` outside [`HONOURED_CLUSTER_FLAGS`]: the refused bits.
+    ClusterFlags(gcc::ClusterFlags),
     /// A GCC Client Core Data colour-depth field outside [`HONOURED_HIGH_COLOR_DEPTHS`],
     /// [`HONOURED_POST_BETA2_COLOR_DEPTHS`] or [`HONOURED_SUPPORTED_COLOR_DEPTHS`].
     ColorDepth {
@@ -257,6 +264,11 @@ impl core::fmt::Display for ConnectConfigError {
                     bits.bits()
                 )
             }
+            Self::ClusterFlags(bits) => write!(
+                f,
+                "Client Cluster Data flags {:#010x} cannot be honoured",
+                bits.bits()
+            ),
             Self::ColorDepth { field, value } => {
                 write!(f, "{field} {value:#06x} cannot be honoured")
             }
@@ -398,7 +410,8 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// `core.client_name`, `core.ime_file_name`, `core.dig_product_id` or time zone name holding
 /// U+0000, or a channel name with a byte other than NUL after a NUL, which the server would read
 /// as the string's end ([`ConnectConfigError::Nul`]); and a `core.dpi` orientation or scale
-/// factor the server would ignore ([`ConnectConfigError::Dpi`]).
+/// factor the server would ignore ([`ConnectConfigError::Dpi`]); and Client Cluster Data `Flags`
+/// outside [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -409,6 +422,14 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         return Err(ConnectConfigError::EarlyCapabilityFlags(
             ClientEarlyCapabilityFlags::from_bits(early),
         ));
+    }
+    if let Some(cluster) = config.cluster {
+        let refused = cluster.flags.bits() & !HONOURED_CLUSTER_FLAGS.bits();
+        if refused != 0 {
+            return Err(ConnectConfigError::ClusterFlags(
+                gcc::ClusterFlags::from_bits(refused),
+            ));
+        }
     }
     let type_mask = ClientInfoFlags::COMPRESSION_TYPE_MASK.bits();
     let info = config.client_info.flags.bits() & !HONOURED_CLIENT_INFO_FLAGS.bits() & !type_mask;
@@ -1319,6 +1340,44 @@ mod tests {
                 ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU
             )),
             "the error names the refused bits alone"
+        );
+    }
+
+    #[test]
+    fn every_cluster_flag_but_the_session_id_bit_is_refused() {
+        let mut config = config();
+        assert_eq!(config.cluster, None);
+        assert_eq!(check(&config), Ok(()));
+        let with = |flags: u32, redirected_session_id: u32| ConnectConfig {
+            cluster: Some(gcc::ClientClusterData {
+                flags: gcc::ClusterFlags::from_bits(flags),
+                redirected_session_id,
+            }),
+            ..self::config()
+        };
+        for bit in (0..32).map(|n| 1u32 << n) {
+            assert_eq!(
+                check(&with(bit, 0)).is_ok(),
+                bit == 0x0000_0002,
+                "Cluster flags {bit:#010x}"
+            );
+        }
+        assert_eq!(check(&with(0, 0)), Ok(()));
+        assert_eq!(
+            check(&with(0x0000_0002, 7)),
+            Ok(()),
+            "any session id is the host's"
+        );
+        config.cluster = Some(gcc::ClientClusterData {
+            flags: gcc::ClusterFlags::from_bits(0x0000_0017),
+            redirected_session_id: 0,
+        });
+        assert_eq!(
+            check(&config),
+            Err(ConnectConfigError::ClusterFlags(
+                gcc::ClusterFlags::from_bits(0x0000_0015)
+            )),
+            "mstsc's /admin flags: the error names the refused bits alone"
         );
     }
 

@@ -1154,6 +1154,7 @@ mod tests {
     fn client_blocks() -> ClientGccBlocks {
         ClientGccBlocks {
             core: crate::gcc::ClientCoreData::default(),
+            cluster: None,
             security: crate::gcc::ClientSecurityData::default(),
             network: crate::gcc::ClientNetworkData {
                 channels: vec![crate::gcc::ChannelDef::new("cliprdr", 0x8000_0000).unwrap()],
@@ -1409,7 +1410,7 @@ mod tests {
 
     mod spec_vectors {
         use crate::gcc::{ChannelDef, ClientCoreData, ClientEarlyCapabilityFlags, ClientGccBlocks};
-        use crate::gcc::{ClientNetworkData, ClientSecurityData};
+        use crate::gcc::{ClientClusterData, ClientNetworkData, ClientSecurityData, ClusterFlags};
         use crate::mcs::{self, SendDataIndication, SendDataRequest};
         use crate::nego::SecurityProtocol;
         use crate::{tpkt, x224};
@@ -1516,6 +1517,11 @@ mod tests {
                     server_selected_protocol: SecurityProtocol::from_bits(0),
                     dpi: None,
                 },
+                // 0x0D: REDIRECTION_SUPPORTED and redirection version 4; no session id asked.
+                cluster: Some(ClientClusterData {
+                    flags: ClusterFlags::from_bits(0x0000_000d),
+                    redirected_session_id: 0,
+                }),
                 security: ClientSecurityData {
                     encryption_methods: 0x1b,
                     ext_encryption_methods: 0,
@@ -1546,6 +1552,20 @@ mod tests {
                 .position(|w| w == header)
                 .expect("4.1.3 carries a 216-byte Core block");
             assert_eq!(body, CONNECT_INITIAL_4_1_3[at + 4..at + 216]);
+        }
+
+        #[test]
+        fn the_4_1_3_client_blocks_re_encode_byte_for_byte() {
+            let blocks = mcs::decode_connect_initial(mcs_payload(&CONNECT_INITIAL_4_1_3)).unwrap();
+            let at = CONNECT_INITIAL_4_1_3
+                .windows(4)
+                .position(|w| w == [0x01, 0xc0, 0xd8, 0x00])
+                .expect("4.1.3 carries a 216-byte Core block");
+            assert_eq!(
+                blocks.encode().unwrap(),
+                CONNECT_INITIAL_4_1_3[at..],
+                "Core, Cluster, Security and Network, in the example's order"
+            );
         }
 
         #[test]

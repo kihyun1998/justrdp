@@ -3,8 +3,9 @@
 ## What it is
 
 The multiplexing layer underneath every later RDP message: the client packs its
-GCC Conference Create Request blocks (core, security, network/channel list, and —
-on the way — cluster/monitor data) into an MCS Connect-Initial, the server answers
+GCC Conference Create Request blocks (core, cluster when the host asks for the
+administrative session, security, network/channel list, and — on the way — monitor
+data) into an MCS Connect-Initial, the server answers
 with a Connect-Response carrying the joined channel IDs, and the client then runs
 Erect Domain → Attach User → Channel Join for each channel. After this, everything
 travels as MCS Send Data on a channel ID.
@@ -84,8 +85,8 @@ places the sequence in a state machine.
   and hands the user data to `gcc::decode_conference_create_request`, which checks the wrapper
   against the constants the encoder writes (the 4.1.3 example's) and refuses a request that selects
   an optional field besides `userData`, since it does not parse them. The client blocks then go
-  through `ClientGccBlocks::decode`, which skips a block type it does not know (4.1.3 carries a
-  Cluster block); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
+  through `ClientGccBlocks::decode`, which reads the Cluster block (#745) and skips a block type it
+  does not know (Monitor, Message Channel, Multitransport); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
   decoders hold the peer's lengths exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
@@ -97,6 +98,21 @@ places the sequence in a state machine.
   Whether `mstsc.exe` accepts a length above 0x3FFF is unmeasured. The vectors are 4.1.3, 4.1.10 and 4.1.11
   (`mcs.rs`'s `tests::spec_vectors`). 4.1.3's `clientName` bytes spell `ELTONS-DEV2` while its
   annotation says `ELTONS-TEST2`; the test follows the bytes.
+- **The administrative session is one bit of the Client Cluster Data** (#745).
+  `ConnectConfig::cluster` is sent verbatim as a Cluster block (`[MS-RDPBCGR]` 2.2.1.3.5) right
+  after the Core block, as `core` and `security` are (ADR-0016 §3), and `None` sends no Cluster
+  block, so the Connect-Initial is the one sent before #745 byte for byte (compared on
+  `config()`'s frame, 397 bytes, 2026-12-21). A host asks for the administrative session with
+  `REDIRECTED_SESSIONID_FIELD_VALID` (0x02) and `RedirectedSessionID` 0; that bit is all that
+  mstsc's `/admin` changes (Reference behaviour). `advertise::check` refuses every other bit
+  (`HONOURED_CLUSTER_FLAGS`): `REDIRECTION_SUPPORTED` and the redirection version, which mstsc
+  sets on every connect, advertise the Server Redirection PDU, which is not built, and
+  `REDIRECTED_SMARTCARD` belongs to a redirected connection. A nonzero `RedirectedSessionID` passes
+  as the host wrote it; the spec allows it, and no server's answer to one is measured.  `ClientClusterData` keeps `Flags` whole as `ClusterFlags`, the version bits included, as
+  FreeRDP 3.33.1 reads it (`gcc_read_client_cluster_data`), so a relay host forwards what the
+  client sent. `ironrdp-pdu` 0.11.1 splits off the version and refuses one above 6 (`cluster_data.rs`);
+  justrdp reads any. Like the Security block, a body past its 8 bytes is not refused; FreeRDP
+  skips such a pad, which it notes an old Mac client sends.
 - **A host's test server writes the Connect-Response and the two confirms, and reads the Erect
   Domain, Attach User and Channel Join Requests** (#687, ADR-0021's 2026-12-09 amendment).
   `encode_connect_response` writes what `decode_connect_response` reads: the BER fields, then
@@ -145,6 +161,7 @@ places the sequence in a state machine.
 ## Code
 
 - `justrdp-pdu/src/gcc.rs` — `ClientCoreData`, `DesktopDpi`, `DesktopOrientation`, `DesktopScale` (#738),
+  `ClientClusterData`, `ClusterFlags` (#745),
   `ClientEarlyCapabilityFlags`
   (incl. `SUPPORT_DYN_VC_GFX_PROTOCOL`), `ClientNetworkData`, `ClientSecurityData`,
   `ChannelDef`, `ServerCoreData`, `ConferenceCreateResponse`,
@@ -167,7 +184,8 @@ places the sequence in a state machine.
   Network Data encoder and the channel definition's constructor (#708: a channel name read
   shorter than written is refused; #710: so is one with no terminator,
   [wire-framing](wire-framing.md))
-- `justrdp/src/connect.rs` — `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
+- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `ConnectConfigError::ClusterFlags` (#745)
+- `justrdp/src/connect.rs` — `ConnectConfig::cluster` (#745), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)
 - Stage strings: `sm-user`, `sm-test`, and the MCS half of `capability-exchange`
@@ -194,6 +212,29 @@ takes the answer on the latest ([Virtual channels](virtual-channels.md),
 Reference behaviour). The screen dump of a passing run shows the 150 percent desktop. A session the connect
 reattaches to is not a fresh logon, and whether it takes the Core Data scale is not measured. One
 WS2019 box.
+
+**mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
+the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
+(verification harness, Reference behaviour), sent Connect-Initials of 446 bytes each that differ in
+one byte: the Cluster block's `Flags`, `0x15` plainly and `0x17` with `/admin`
+(`REDIRECTION_SUPPORTED`, redirection version 6, and with `/admin` `REDIRECTED_SESSIONID_FIELD_VALID`),
+`RedirectedSessionID` 0 in both. Its Connection Requests were identical too. What mstsc sends after
+the Connect-Initial was not captured. FreeRDP 3.33.1's `/admin` sets the same bit with session 0
+(`client/common/cmdline.c` sets `ConsoleSession`, `gcc_write_client_cluster_data` turns it into
+the bit); that is read from its source, not its wire.
+
+**WS2019 without the RD Session Host role answers `/admin` as it answers a plain connect** (#745,
+2026-12-21). On 192.168.136.131, which has no RD Session Host role, the logon's `SessionId` in Save
+Session Info was 5 for a plain justrdp connect, 6 for a plain FreeRDP connect and 7 for FreeRDP with
+`/admin`, each a new session signed out before the next. Session 1 was never given, and no
+other field of the logon PDUs told the two apart. justrdp asking for it (`ConnectConfig::cluster`
+with 0x02 and session 0) was accepted and activated (`an_administrative_session_request_is_accepted_on_the_real_vm`, a new
+session each time, ids 6 and then 5, after the earlier ones were signed out). This matches Microsoft's "Changes to remote
+administration in Windows Server 2008" (techcommunity, read 2026-12-21): session 0 is reserved for
+services, so `/admin` connects to no physical console, and on a server without the Terminal Server
+role "the same connection behavior occurs with or without the /admin switch". On a server with the
+role `/admin` opens a remote administration session that needs no TS CAL (at most two, for
+members of Administrators); that is not measured here.
 
 **What the R3 acceptance checks still catch on `ironrdp-pdu` 0.11** (#587). `justrdp/src/connect.rs`
 decodes three of the machine's frames with `ironrdp_pdu::decode` (ADR-0011's R3 role). Reading the

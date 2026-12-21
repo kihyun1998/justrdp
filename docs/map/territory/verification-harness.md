@@ -213,6 +213,20 @@ that carries the session. FreeRDP logs `Network disconnect!`, reconnects through
 its reconnect Client Info carries its `ARC_CS_PRIVATE_PACKET` — the independent verifier #306
 was checked against.
 
+**What `mstsc.exe` sends, through a TLS-only listener** (#745, 2026-12-21). The Connect-Initial
+travels inside TLS, so a capture of mstsc against a real server shows nothing of it. A throwaway
+listener does: it reads the X.224 Connection Request, answers a Connection Confirm selecting
+`PROTOCOL_SSL` alone, so no CredSSP runs, completes TLS with a self-signed certificate, and saves
+the next TPKT, the Connect-Initial, whole. Python's `socket` and `ssl` are enough, with the
+certificate from `openssl req -x509` (`MSYS_NO_PATHCONV=1` in Git Bash, or `-subj` is rewritten
+into a path). The listener sat on 127.0.0.2:33899 (127.0.0.1 was not tried). A person must be at the screen: mstsc asks for credentials first (anything will do,
+since the listener stops before the Client Info PDU) and then shows a certificate warning. In both
+runs mstsc reset its first connection during the TLS handshake and connected again, so the
+listener has to accept twice. Neither run left an MRU entry under
+`HKCU\Software\Microsoft\Terminal Server Client` or changed `Default.rdp`. Plain and `/admin` runs,
+diffed byte for byte, gave the measurement in [MCS / GCC channel setup](mcs-gcc-channel-setup.md),
+Reference behaviour.
+
 ### End-to-end baseline against FreeRDP
 
 Measured once (#556, 2026-10-26), by hand, never a CI gate. **A change to any validity condition
@@ -321,6 +335,10 @@ in-session query.
   session-active and signs out there through the harness (2026-12-21). It exists so two runs can
   each hold a WS2019 VM: the per-VM lock is a static in one test process, so it never serialises
   two processes, and two processes on one VM take each other's session.
+- **.131 has no RD Session Host role, so it cannot tell an administrative session from a plain
+  one** (#745, 2026-12-21; the measurement is in [MCS / GCC channel
+  setup](mcs-gcc-channel-setup.md), Reference behaviour). Proving that `/admin` opens a remote
+  administration session needs a server with the role.
 
 - **The 26H2 row carries two builds** (2026-12-08, #680's ask-it). The NTLM CHALLENGE `Version`
   still reads 10.0.26100 (`0A 00 F4 65`), while the VM's registry reads CurrentBuild 26300, UBR

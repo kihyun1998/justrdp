@@ -36,6 +36,13 @@ _Avoid_: counting these among the Connect Stages
 **Session**:
 A live RDP session after activation, lasting until disconnect or a fatal error.
 
+**Administrative session**:
+What mstsc's `/admin` asks for, and a host asks for through `ConnectConfig::cluster`: the Client
+Cluster Data's `REDIRECTED_SESSIONID_FIELD_VALID` with session 0. A server with the RD Session Host
+role opens a remote administration session that needs no client access licence; one without it
+treats the connection as a plain one.
+_Avoid_: console session (Windows Server 2008 and later connect `/admin` to no physical console)
+
 **Deactivation**:
 The stretch of a Session from the server's Deactivate All until the capability exchange and
 activation it starts complete again, during which input and share-bound requests are not sent.

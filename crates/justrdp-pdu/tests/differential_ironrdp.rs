@@ -139,6 +139,7 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
             server_selected_protocol: SecurityProtocol::HYBRID_EX,
             dpi: None,
         },
+        cluster: None,
         security: gcc::ClientSecurityData::default(),
         network: gcc::ClientNetworkData {
             channels: vec![
@@ -224,6 +225,68 @@ fn our_connect_initial_with_the_dpi_tail_decodes_identically_in_ironrdp() {
         SecurityProtocol::HYBRID_EX.bits(),
         "the chain before the tail is unchanged"
     );
+}
+
+/// The Client Cluster Data mstsc `/admin` sends (flags `0x17`: `REDIRECTION_SUPPORTED`, version 6,
+/// `REDIRECTED_SESSIONID_FIELD_VALID`) decodes in ironrdp as the same flags, version and id.
+#[test]
+fn our_cluster_block_decodes_identically_in_ironrdp() {
+    let blocks = gcc::ClientGccBlocks {
+        cluster: Some(gcc::ClientClusterData {
+            flags: gcc::ClusterFlags::from_bits(0x17),
+            redirected_session_id: 0x0102_0304,
+        }),
+        ..our_gcc_blocks()
+    };
+    let body = mcs::encode_connect_initial(&blocks).unwrap();
+    let parsed: iron_mcs::ConnectInitial =
+        ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
+    let cluster = parsed
+        .conference_create_request
+        .gcc_blocks()
+        .cluster
+        .clone()
+        .expect("ironrdp reads a Cluster block");
+    assert_eq!(
+        cluster.flags,
+        iron_gcc::RedirectionFlags::REDIRECTION_SUPPORTED
+            | iron_gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID
+    );
+    assert_eq!(
+        cluster.redirection_version,
+        iron_gcc::RedirectionVersion::V6
+    );
+    assert_eq!(cluster.redirected_session_id, 0x0102_0304);
+    assert!(
+        parsed
+            .conference_create_request
+            .gcc_blocks()
+            .network
+            .is_some(),
+        "the blocks after the Cluster block still parse"
+    );
+}
+
+/// ironrdp's encoder writes a Cluster block body our decoder reads as the same fields.
+#[test]
+fn ironrdp_cluster_block_decodes_identically_in_justrdp() {
+    let theirs = ironrdp_encode_vec(&iron_gcc::ClientClusterData {
+        flags: iron_gcc::RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID,
+        redirection_version: iron_gcc::RedirectionVersion::V1,
+        redirected_session_id: 0,
+    })
+    .unwrap();
+    let ours = gcc::ClientClusterData::decode(&theirs).unwrap();
+    assert_eq!(
+        ours,
+        gcc::ClientClusterData {
+            flags: gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID,
+            redirected_session_id: 0,
+        }
+    );
+    let mut body = Vec::new();
+    ours.encode_into(&mut body);
+    assert_eq!(body, theirs);
 }
 
 /// Build a realistic server Connect-Response with ironrdp's encoder.

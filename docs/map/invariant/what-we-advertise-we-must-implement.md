@@ -131,6 +131,12 @@ rather than by capability:
   obligation lived in the **overview**, not in the section listing obligations, and ordering hid it:
   no server picks 10.1 while 10.2+ sit beside it. Now left out.
 
+- **#745** — the Client Cluster Data's `REDIRECTION_SUPPORTED` and redirection version, which
+  mstsc sets on every connect, advertise the Server Redirection PDU (`[MS-RDPBCGR]` 2.2.1.3.5),
+  which the core does not build. The host's Cluster block goes out verbatim, and
+  `advertise::check` refuses every `Flags` bit but `REDIRECTED_SESSIONID_FIELD_VALID`; see
+  [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md).
+
 - **#354** — the default Sound set's `SOUND_FLAG_BEEPS`, whose 2.2.7.1.11 obligation is the
   Play Sound PDU, which the session skipped. Now decoded and surfaced as
   `SessionOutput::PlaySound`. Unlike #271 the violation was latent against the test VM: product

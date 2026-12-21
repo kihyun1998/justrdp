@@ -37,7 +37,8 @@ sets each flag, not how the constant tables are laid out.
 ## Code
 
 - `justrdp-pdu/src/gcc.rs` — `ClientEarlyCapabilityFlags` (12 associated consts, incl.
-  `SUPPORT_DYN_VC_GFX_PROTOCOL = 0x0100`), channel-option flags
+  `SUPPORT_DYN_VC_GFX_PROTOCOL = 0x0100`), channel-option flags, `ClusterFlags` (the Client
+  Cluster Data's, #745)
 - `justrdp-pdu/src/egfx.rs` — 46 consts (PDU types, caps versions, codec IDs, field limits)
 - `justrdp-pdu/src/capability.rs` — 60 consts (capability set type codes and their flags)
 - `justrdp-pdu/src/share.rs` — 27 consts (share control/data PDU types)
