@@ -44,7 +44,7 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 | 변수 | 용도 |
 |---|---|
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`(선택) | VM 계정 |
-| `JUSTRDP_TEST_SERVER` | 주 테스트 묶음을 다른 VM으로 돌림 (`ws2019`, `ws2008r2`, `win11`) |
+| `JUSTRDP_TEST_SERVER` | 주 테스트 묶음을 다른 VM으로 돌림 (`ws2019`, `ws2019-131`, `ws2008r2`, `win11`) |
 | `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE` | RD Gateway 테스트 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |

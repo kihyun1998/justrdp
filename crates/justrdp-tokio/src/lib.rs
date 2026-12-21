@@ -13764,8 +13764,8 @@ mod tests {
 
             /// Run [`os_credssp_child`] in a child process of this test binary, which never
             /// has the password in its environment: under [`OsCredential::Password`] it reads
-            /// it from its stdin, under [`OsCredential::Saved`] it gets none. It writes its
-            /// memory dumps into `dumps`.
+            /// it from its stdin, under [`OsCredential::Saved`] it gets none. It connects to this
+            /// VM and writes its memory dumps into `dumps`.
             #[cfg(windows)]
             pub(super) fn run_os_credssp_child(
                 &self,
@@ -13785,6 +13785,7 @@ mod tests {
                 .args([child_test, "--exact", "--ignored", "--nocapture"])
                 .env(OS_CREDSSP_CHILD, mode)
                 .env(OS_CREDSSP_DUMPS, dumps)
+                .env(OS_CREDSSP_ADDR, self.addr().to_string())
                 .env_remove("JUSTRDP_TEST_PASSWORD")
                 .stdin(std::process::Stdio::piped())
                 .spawn()
@@ -13860,6 +13861,10 @@ mod tests {
         /// The env var naming the folder [`os_credssp_child`] writes its dumps into.
         #[cfg(windows)]
         pub(super) const OS_CREDSSP_DUMPS: &str = "JUSTRDP_OS_CREDSSP_DUMPS";
+        /// The env var naming the address of the VM [`os_credssp_child`] connects to: the one
+        /// the parent holds.
+        #[cfg(windows)]
+        pub(super) const OS_CREDSSP_ADDR: &str = "JUSTRDP_OS_CREDSSP_ADDR";
 
         /// A credential [`Vm::save_credential`] saved, deleted when this drops.
         #[cfg(windows)]
@@ -13885,9 +13890,13 @@ mod tests {
         /// The child half of the OS CredSSP memory tests, run by [`Vm::run_os_credssp_child`]:
         /// read the password from stdin (`password`) or use none (`saved`), dump this process
         /// to `pre.dmp` while it holds the password, connect on [`NlaPath::OsCredSsp`], require
-        /// the desktop, drop the session, and dump this process to `post.dmp`.
+        /// the desktop of the VM at `addr`, drop the session, and dump this process to `post.dmp`.
         #[cfg(windows)]
-        pub(super) async fn os_credssp_child(mode: &str, dumps: &std::path::Path) {
+        pub(super) async fn os_credssp_child(
+            mode: &str,
+            addr: SocketAddr,
+            dumps: &std::path::Path,
+        ) {
             use std::io::Read as _;
             let credential = OS_CREDSSP_CHILD_MODES
                 .iter()
@@ -13922,13 +13931,10 @@ mod tests {
                 dump_this_process(&dumps.join("pre.dmp"));
             }
 
-            let vm = Vm {
-                target: Target::Main,
-            };
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let options = os_credssp_options(credential, TrustPolicy::DangerAcceptAny);
-            let outcome = connect_with_options(vm.addr(), config, account, |_| {}, options)
+            let outcome = connect_with_options(addr, config, account, |_| {}, options)
                 .await
                 .expect("the OS CredSSP path reaches session-active");
             assert!(matches!(outcome.stream, SessionStream::OsCredSsp(_)));
@@ -21785,8 +21791,12 @@ mod tests {
             let Ok(mode) = std::env::var(vm::OS_CREDSSP_CHILD) else {
                 return;
             };
+            let addr = std::env::var(vm::OS_CREDSSP_ADDR)
+                .expect("the VM address")
+                .parse()
+                .expect("the parent passes a socket address");
             let dumps = std::env::var(vm::OS_CREDSSP_DUMPS).expect("the dump folder");
-            vm::os_credssp_child(&mode, std::path::Path::new(&dumps)).await;
+            vm::os_credssp_child(&mode, addr, std::path::Path::new(&dumps)).await;
         }
 
         /// A connect on the OS CredSSP path with the password reaches the desktop, and once the

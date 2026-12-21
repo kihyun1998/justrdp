@@ -317,9 +317,7 @@ FreeRDP session took 50.7 s against a median of 9.1. The host was ~40% busy with
 
 Which server a claim was measured on (#428). `JUSTRDP_TEST_SERVER` (`ws2019`, the default;
 `ws2019-131`; `ws2008r2`; `win11`) points the main suite at that VM; its address, lock and sign-out follow,
-so the run serialises with that VM's own tests. The two OS CredSSP memory tests are the exception:
-their child process connects to .136 whatever the variable names, outside the lock the parent
-took (#681). `interop_matrix_row_probe_against_real_vm`
+so the run serialises with that VM's own tests. `interop_matrix_row_probe_against_real_vm`
 (`--nocapture`) prints a row's protocol, desktop, colour depth, Bitmap Codecs and EGFX
 version. The build is read from the NTLM CHALLENGE `Version` (sspi's TRACE log), so it needs no
 in-session query.
@@ -342,13 +340,21 @@ in-session query.
   setup](mcs-gcc-channel-setup.md), Reference behaviour). Proving that `/admin` opens a remote
   administration session needs a server with the role.
 - **The main suite on .131: 71 of 72 at `8fbb531`** (#681, 2026-12-21, one `cargo test` run of
-  4,773 s). The two OS CredSSP memory tests were left out, as the exception above. The four
-  tests one full WS2019 run failed on 2026-12-07 (audio without `drdynvc`, announcing while
-  holding a server lock, both file copies) all passed, after #751 and #757. The one failure,
+  4,773 s). The two OS CredSSP memory tests were left out: their child process then connected to
+  .136 whatever the variable named. The four tests one full WS2019 run failed on 2026-12-07
+  (audio without `drdynvc`, announcing while holding a server lock, both file copies) all
+  passed, after #751 and #757. The one failure,
   `persistent_key_list_sessions_on_the_real_vm`, is .131's desktop, which differs between
   sessions: B and C differed in the *Activate Windows* watermark (2,974 px, B brighter in some
   runs and darker in others), and once in the wallpaper, black in B and the default in C
   (968,250 px). Run alone it failed 5 times in 6.
+- **The two OS CredSSP memory tests pass on .131** (2026-12-21, run on their own with
+  `ws2019-131`, 92.6 s). Their child now dials the address of the VM the parent holds. Before
+  that change, the saved-credential test failed on .131: the child dialled .136, which has no
+  saved credential, and the OS CredSSP TLS handshake failed with `0x8009035E`. After it, every
+  connect named .131 only. The password test's dumps found the password `(1, 0)` before the
+  connect and `(0, 0)` after it. The saved test found the password `(0, 0)` and the user name
+  `(10, 3)` (UTF-8, UTF-16LE). `cmdkey /list` named no `TERMSRV/192.168.136.*` entry afterwards.
 
 - **The 26H2 row carries two builds** (2026-12-08, #680's ask-it). The NTLM CHALLENGE `Version`
   still reads 10.0.26100 (`0A 00 F4 65`), while the VM's registry reads CurrentBuild 26300, UBR
