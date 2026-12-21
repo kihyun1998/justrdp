@@ -7921,7 +7921,7 @@ mod tests {
                         {
                             assert_eq!(on, channel, "only cliprdr was requested");
                             // The dropped message was the answer to our request.
-                            assert_eq!(clipboard.lock().unwrap().cancel_request(), Some(CF_DIB));
+                            assert_eq!(clipboard.lock().unwrap().response_dropped(), Some(CF_DIB));
                             let _ = dropped_tx.send(total_length);
                             return;
                         }

@@ -286,6 +286,8 @@ pub struct Clipboard {
     local_list_refused: bool,
     remote_format_ids: Vec<u32>,
     requested: Option<u32>,
+    /// Requests cancelled before their answer arrived, whose answers are still to be skipped.
+    cancelled: usize,
     /// `Some(lock)` while `requested` is a [`Clipboard::request_file_list`].
     requested_file_list: Option<Option<u32>>,
     owed: VecDeque<Owed>,
@@ -566,11 +568,46 @@ impl Clipboard {
     }
 
     /// Stop waiting for the answer to [`Clipboard::request`] or
-    /// [`Clipboard::request_file_list`], returning the format it asked for. A response that
-    /// arrives later is skipped; a file list's lock stays held until the host releases it.
+    /// [`Clipboard::request_file_list`], returning the format it asked for. The answer the
+    /// server still owes is skipped when it arrives, so the next request is paired with its own;
+    /// a file list's lock stays held until the host releases it. When the answer arrived and the
+    /// session dropped it, [`Clipboard::response_dropped`] ends the wait instead.
     pub fn cancel_request(&mut self) -> Option<u32> {
+        let format_id = self.end_wait();
+        if format_id.is_some() {
+            self.cancelled += 1;
+        }
+        format_id
+    }
+
+    /// Take a Format Data Response the session dropped
+    /// ([`SessionOutput::ChannelMessageDropped`](crate::SessionOutput::ChannelMessageDropped)).
+    /// Responses pair with requests by order, so the dropped one is the oldest still owed. Where
+    /// a request ended with [`Clipboard::cancel_request`] still has its answer owed, that answer
+    /// was the one dropped: the current wait goes on and `None` is returned. Otherwise the wait
+    /// for [`Clipboard::request`] or [`Clipboard::request_file_list`] ends and the format it
+    /// asked for is returned; a file list's lock stays held until the host releases it.
+    pub fn response_dropped(&mut self) -> Option<u32> {
+        if self.skip_cancelled_response() {
+            return None;
+        }
+        self.end_wait()
+    }
+
+    fn end_wait(&mut self) -> Option<u32> {
         self.requested_file_list = None;
         self.requested.take()
+    }
+
+    /// Whether the next Format Data Response is owed to a cancelled request, counting it as
+    /// arrived when it is.
+    fn skip_cancelled_response(&mut self) -> bool {
+        if self.cancelled == 0 {
+            return false;
+        }
+        self.cancelled -= 1;
+        tracing::debug!(target: "rdp_cliprdr", "Format Data Response owed to a cancelled request skipped");
+        true
     }
 
     /// Make `list_id` the host's current file list, returning the one it replaced when no
@@ -771,6 +808,7 @@ impl Clipboard {
                 ])
             }
             Some(pdu::CB_FORMAT_DATA_REQUEST) => Ok(self.refuse_request()),
+            Some(pdu::CB_FORMAT_DATA_RESPONSE) if self.skip_cancelled_response() => Err(error),
             Some(pdu::CB_FORMAT_DATA_RESPONSE) => {
                 self.requested = None;
                 match self.requested_file_list.take() {
@@ -898,6 +936,9 @@ impl Clipboard {
                 }
                 self.owed.push_back(Owed::Host);
                 Ok(vec![ClipboardOutput::DataRequested { format_id }])
+            }
+            ClipboardPdu::FormatDataResponse { .. } if self.skip_cancelled_response() => {
+                Ok(Vec::new())
             }
             ClipboardPdu::FormatDataResponse { data } => match self.requested.take() {
                 Some(format_id) => Ok(self.format_data(format_id, data)),
@@ -1175,6 +1216,10 @@ mod tests {
 
     fn data_request(format_id: u32) -> Vec<u8> {
         pdu::encode_format_data_request(format_id)
+    }
+
+    fn response(data: Option<&[u8]>) -> Vec<u8> {
+        pdu::encode_format_data_response(data).unwrap()
     }
 
     /// Formats announced before Monitor Ready become the initial Format List.
@@ -1456,6 +1501,205 @@ mod tests {
                 .is_empty()
         );
         assert!(clipboard.request(CF_UNICODETEXT).is_ok());
+    }
+
+    /// A Format Data Response names no request (2.2.5.2): the late answer to a cancelled
+    /// request is skipped, not paired with the next request (#756).
+    #[test]
+    fn a_cancelled_requests_late_answer_is_not_the_next_ones() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        clipboard.cancel_request();
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert!(
+            clipboard
+                .process(&response(Some(b"a file list")))
+                .unwrap()
+                .is_empty()
+        );
+        let text = pdu::encode_unicode_text("한글");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// A cancelled request's late failure does not fail the next request (#756).
+    #[test]
+    fn a_cancelled_requests_late_failure_is_not_the_next_ones() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        clipboard.cancel_request();
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert!(clipboard.process(&response(None)).unwrap().is_empty());
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// A cancelled request's late answer that does not decode is still that request's: the next
+    /// request keeps waiting for its own (#756).
+    #[test]
+    fn a_cancelled_requests_undecodable_answer_does_not_end_the_next_wait() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        clipboard.cancel_request();
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        let fail_with_data = [0x05, 0x00, 0x02, 0x00, 0x01, 0x00, 0x00, 0x00, 0x78];
+        assert!(clipboard.process(&fail_with_data).is_err());
+        assert_eq!(
+            clipboard.request(CF_UNICODETEXT),
+            Err(RequestError::Pending {
+                format_id: CF_UNICODETEXT
+            })
+        );
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// An answer the session dropped ends the wait without being skipped later, so the next
+    /// answer is the next request's (#756).
+    #[test]
+    fn after_a_dropped_answer_the_next_one_pairs() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        assert_eq!(clipboard.response_dropped(), Some(FILE_LIST_ID));
+        assert_eq!(clipboard.response_dropped(), None);
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// A dropped answer is the oldest one owed: a cancelled request's, when one is still owed,
+    /// so the next request's answer still pairs with it (#756).
+    #[test]
+    fn a_dropped_answer_owed_to_a_cancelled_request_is_its_own() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        clipboard.cancel_request();
+        assert_eq!(clipboard.response_dropped(), None);
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// A dropped answer owed to a cancelled request does not end the next request's wait (#756).
+    #[test]
+    fn a_dropped_cancelled_answer_does_not_end_the_next_wait() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        clipboard.cancel_request();
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert_eq!(clipboard.response_dropped(), None);
+        assert_eq!(
+            clipboard.request(CF_UNICODETEXT),
+            Err(RequestError::Pending {
+                format_id: CF_UNICODETEXT
+            })
+        );
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// Each cancelled request's answer is skipped, however many are owed (#756).
+    #[test]
+    fn two_cancelled_requests_have_both_answers_skipped() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text(), file_list_format()]);
+        clipboard.request(FILE_LIST_ID).unwrap();
+        assert_eq!(clipboard.cancel_request(), Some(FILE_LIST_ID));
+        clipboard.request(FILE_LIST_ID).unwrap();
+        assert_eq!(clipboard.cancel_request(), Some(FILE_LIST_ID));
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert!(clipboard.process(&response(None)).unwrap().is_empty());
+        assert!(
+            clipboard
+                .process(&response(Some(b"a file list")))
+                .unwrap()
+                .is_empty()
+        );
+        let text = pdu::encode_unicode_text("text");
+        assert_eq!(
+            clipboard.process(&response(Some(&text))).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: Some(text)
+            }]
+        );
+    }
+
+    /// Cancelling with nothing waiting leaves no answer to skip.
+    #[test]
+    fn cancelling_nothing_skips_nothing() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text()]);
+        assert_eq!(clipboard.cancel_request(), None);
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert_eq!(
+            clipboard.process(&response(None)).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: None
+            }]
+        );
+    }
+
+    /// A new Monitor Ready starts a new initialization sequence, so no answer of the old one is
+    /// skipped.
+    #[test]
+    fn monitor_ready_forgets_cancelled_requests() {
+        let mut clipboard = ready();
+        server_copied(&mut clipboard, &[unicode_text()]);
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        clipboard.cancel_request();
+        clipboard.process(&VM_MONITOR_READY).unwrap();
+        server_copied(&mut clipboard, &[unicode_text()]);
+        clipboard.request(CF_UNICODETEXT).unwrap();
+        assert_eq!(
+            clipboard.process(&response(None)).unwrap(),
+            vec![ClipboardOutput::FormatData {
+                format_id: CF_UNICODETEXT,
+                data: None
+            }]
+        );
     }
 
     /// A server Format List that does not decode replaced what the server had.

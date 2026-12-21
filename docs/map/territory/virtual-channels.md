@@ -264,7 +264,10 @@ glossary, which is vocabulary rather than a decision.
   - The send-side bound on held messages (`SuspendedQueueFull`) stays a fixed 64 MiB whatever
     a channel's receive cap is.
   - A dropped clipboard response leaves `Clipboard::request` waiting until the host calls
-    `cancel_request`: the helper never sees session events.
+    `response_dropped`: the helper never sees session events. `cancel_request` is the wrong
+    call there, since it skips an answer the server no longer owes (#756). `response_dropped`
+    takes the dropped response as the oldest one owed, so where a cancelled request's answer is
+    still owed it was that one, and the current wait goes on.
   - A dropped server Format List gets no Format List Response, because nothing knows which PDU
     was dropped. The server is left waiting for one.
 
@@ -347,6 +350,16 @@ glossary, which is vocabulary rather than a decision.
     List arrives. justrdp keeps the wait across a new list, because the server still owes the
     answer. A response that does not decode ends the wait and is returned as the error, and
     `cancel_request` ends it for a host that stops waiting; how long to wait is the host's.
+    The cancelled request's answer is still owed, so the helper counts the requests cancelled
+    with no answer yet and skips that many Format Data Responses, decodable or not, before it
+    pairs one with the next request; otherwise that answer would be paired with the next request
+    and the next one's own dropped (#756). `response_dropped` takes a response the session
+    dropped by the same order: one still owed to a cancelled request is taken off the count and
+    the current wait goes on; otherwise it ends the current wait. The maintainer chose this over
+    a drop that always ends the current wait, which lost the next request's answer when a
+    cancelled one was still owed (#756). A new Monitor Ready forgets the count. A server
+    that never answered a cancelled request would have the next request's answer skipped in its
+    place; nothing handles that, because each request is answered.
     `request` also refuses a format the server's latest Format List does not hold
     (`NotAnnounced`), because 2.2.5.1 says the requested ID MUST be one listed. A server Format
     List that does not decode empties that list. A response nothing asked for is skipped with an
@@ -552,6 +565,7 @@ glossary, which is vocabulary rather than a decision.
   `FileRequestError`, `Announcement`, `AnnounceError`, `FileAnnounceError`, `FileRespondError`,
   `channel_def`,
   `CHANNEL_OPTIONS`, `ADVERTISED_FLAGS`, `FILE_TRANSFER_FLAGS`, `Clipboard::without_file_transfer`,
+  `Clipboard::response_dropped`,
   `MAX_SERVER_LOCKS`, `MAX_PENDING_SERVER_REQUESTS`
 - Spec sections cited inline: `[MS-RDPBCGR]` 1.3.3, 2.2.6.1.1, 3.1.5.2.1, 3.1.5.2.2;
   `[MS-RDPEDYC]` 1.7, 2.2.2.2, 2.2.3.3, 2.2.3.4, 3.2;
