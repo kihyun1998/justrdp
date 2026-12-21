@@ -13469,6 +13469,9 @@ mod tests {
         /// The GDI orders VM, Windows Server 2008 R2.
         const GDI_ORDERS_VM_ADDR: &str = "192.168.136.167:3389";
 
+        /// A second Windows Server 2019, a clone of [`VM_ADDR`]'s, so two runs can each hold one.
+        const SECOND_MAIN_VM_ADDR: &str = "192.168.136.131:3389";
+
         /// Which VM a test drives. Each is its own Windows session, so each has its own lock.
         #[derive(Debug, Clone, Copy, PartialEq, Eq)]
         pub(super) enum Target {
@@ -13478,20 +13481,23 @@ mod tests {
             AudioInput,
             /// [`GDI_ORDERS_VM_ADDR`].
             GdiOrders,
+            /// [`SECOND_MAIN_VM_ADDR`].
+            SecondMain,
         }
 
         impl Target {
             /// The VM the main suite drives: [`Target::Main`], or the server named by
-            /// `JUSTRDP_TEST_SERVER` (`ws2019`, `ws2008r2`, `win11`), so the suite can run
-            /// against each row of the interop matrix.
+            /// `JUSTRDP_TEST_SERVER` (`ws2019`, `ws2019-131`, `ws2008r2`, `win11`), so the suite
+            /// can run against each row of the interop matrix.
             fn from_env() -> Target {
                 match std::env::var("JUSTRDP_TEST_SERVER").as_deref() {
                     Err(std::env::VarError::NotPresent) | Ok("ws2019") => Target::Main,
                     Ok("ws2008r2") => Target::GdiOrders,
+                    Ok("ws2019-131") => Target::SecondMain,
                     Ok("win11") => Target::AudioInput,
-                    other => {
-                        panic!("JUSTRDP_TEST_SERVER is ws2019, ws2008r2 or win11, not {other:?}")
-                    }
+                    other => panic!(
+                        "JUSTRDP_TEST_SERVER is ws2019, ws2019-131, ws2008r2 or win11, not {other:?}"
+                    ),
                 }
             }
 
@@ -13500,6 +13506,7 @@ mod tests {
                     Target::Main => VM_ADDR,
                     Target::AudioInput => AUDIO_INPUT_VM_ADDR,
                     Target::GdiOrders => GDI_ORDERS_VM_ADDR,
+                    Target::SecondMain => SECOND_MAIN_VM_ADDR,
                 }
             }
 
@@ -13508,13 +13515,14 @@ mod tests {
                     Target::Main => &VM_SESSION,
                     Target::AudioInput => &AUDIO_INPUT_VM_SESSION,
                     Target::GdiOrders => &GDI_ORDERS_VM_SESSION,
+                    Target::SecondMain => &SECOND_MAIN_VM_SESSION,
                 }
             }
 
             /// The command the teardown types into the Start menu to sign the session out.
             fn sign_out(self) -> &'static str {
                 match self {
-                    Target::Main | Target::GdiOrders => SIGN_OUT,
+                    Target::Main | Target::GdiOrders | Target::SecondMain => SIGN_OUT,
                     Target::AudioInput => "logoff",
                 }
             }
@@ -13538,6 +13546,9 @@ mod tests {
 
         /// [`VM_SESSION`] for [`GDI_ORDERS_VM_ADDR`].
         static GDI_ORDERS_VM_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        /// [`VM_SESSION`] for [`SECOND_MAIN_VM_ADDR`].
+        static SECOND_MAIN_VM_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         /// Credentials from the environment, so none is committed to the repo.
         fn credentials() -> Credentials {
