@@ -285,7 +285,8 @@ defect), #689 (the maintainer's rework that fixed it).
   WS2008 R2 and Win11, and the five GDI orders tests passed on WS2008 R2. Three results were
   not clean:
   - `capture_progressive_corpus_against_real_vm` fails on the clone (it never reaches its
-    2,000 lit pixels) with 0.23.1 and with 0.23.0, and passed with 0.23.1 on the original.
+    2,000 lit pixels) with 0.23.1 and with 0.23.0, and passed with 0.23.1 on the original. It
+    passed on the clone with 0.23.1 in #681's main-suite run (2026-12-21).
   - The two audio input tests ran five times with each version, on Win11: PCM passed 3 of 5
     with 0.23.1 and 5 of 5 with 0.23.0; A-law passed 1 of 5 and 2 of 5. A-law fails on both
     versions. PCM failed only on 0.23.1 here, at the rate [Audio input](audio-input.md) measured

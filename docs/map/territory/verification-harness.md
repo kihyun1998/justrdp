@@ -317,7 +317,9 @@ FreeRDP session took 50.7 s against a median of 9.1. The host was ~40% busy with
 
 Which server a claim was measured on (#428). `JUSTRDP_TEST_SERVER` (`ws2019`, the default;
 `ws2019-131`; `ws2008r2`; `win11`) points the main suite at that VM; its address, lock and sign-out follow,
-so the run serialises with that VM's own tests. `interop_matrix_row_probe_against_real_vm`
+so the run serialises with that VM's own tests. The two OS CredSSP memory tests are the exception:
+their child process connects to .136 whatever the variable names, outside the lock the parent
+took (#681). `interop_matrix_row_probe_against_real_vm`
 (`--nocapture`) prints a row's protocol, desktop, colour depth, Bitmap Codecs and EGFX
 version. The build is read from the NTLM CHALLENGE `Version` (sspi's TRACE log), so it needs no
 in-session query.
@@ -328,7 +330,7 @@ in-session query.
 | WS2008 R2 Standard, .167 | 6.1.7601 | HYBRID | 1280×800, 16 | NSCodec | none | 23/55 (2026-10-22) |
 | Win11 Ent eval 24H2, .163 | 10.0.26100 | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | 47/54 (2026-10-23) |
 | Win11 Ent eval 26H2, .163 | 10.0.26100 (NTLM); 26300.9974 (registry) | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | not re-run (row probed 2026-12-08) |
-| WS2019 Standard, .131 (`ws2019-131`) | not read | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | not run (row probed, `first_frames_render_the_desktop_against_real_vm` passed, 2026-12-21) |
+| WS2019 Standard, .131 (`ws2019-131`) | not read | HYBRID_EX | 1280×800, 32 | NSCodec, RemoteFX, Ignore, Image RemoteFX | 10.4 (`0x000A0400`) | 71/72 (2026-12-21) |
 
 - **.131 is a second WS2019 main target**, a clone of .136 that is also the RD Gateway lab
   (gateway on 443, the PAA sample plugins). It answers on 3389 directly, and `rdptest` reaches
@@ -339,6 +341,14 @@ in-session query.
   one** (#745, 2026-12-21; the measurement is in [MCS / GCC channel
   setup](mcs-gcc-channel-setup.md), Reference behaviour). Proving that `/admin` opens a remote
   administration session needs a server with the role.
+- **The main suite on .131: 71 of 72 at `8fbb531`** (#681, 2026-12-21, one `cargo test` run of
+  4,773 s). The two OS CredSSP memory tests were left out, as the exception above. The four
+  tests one full WS2019 run failed on 2026-12-07 (audio without `drdynvc`, announcing while
+  holding a server lock, both file copies) all passed, after #751 and #757. The one failure,
+  `persistent_key_list_sessions_on_the_real_vm`, is .131's desktop, which differs between
+  sessions: B and C differed in the *Activate Windows* watermark (2,974 px, B brighter in some
+  runs and darker in others), and once in the wallpaper, black in B and the default in C
+  (968,250 px). Run alone it failed 5 times in 6.
 
 - **The 26H2 row carries two builds** (2026-12-08, #680's ask-it). The NTLM CHALLENGE `Version`
   still reads 10.0.26100 (`0A 00 F4 65`), while the VM's registry reads CurrentBuild 26300, UBR
