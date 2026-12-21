@@ -2311,8 +2311,6 @@ mod tests {
         }
     }
 
-    /// A rename target naming a reserved device in any component is `STATUS_ACCESS_DENIED`
-    /// without reaching the host, the response repeating `Length`.
     #[test]
     fn a_rename_to_a_reserved_device_name_is_refused() {
         let mut h = ready();
@@ -2774,8 +2772,6 @@ mod tests {
         assert!(h.pending.is_empty());
     }
 
-    /// A Create naming a reserved device (3.2.5.2.3) in any component, with an extension or
-    /// trailing spaces, is `STATUS_ACCESS_DENIED`; a name that only starts with one opens.
     #[test]
     fn a_reserved_device_name_is_denied() {
         let mut h = ready();
@@ -3004,8 +3000,6 @@ mod tests {
         }
     }
 
-    /// A Query Directory whose directory has a component naming a reserved device is
-    /// `STATUS_ACCESS_DENIED`, without the host; a pattern that names one is still matched.
     #[test]
     fn a_listing_below_a_reserved_device_name_is_denied() {
         let mut h = ready();
