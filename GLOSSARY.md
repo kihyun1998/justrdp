@@ -91,8 +91,18 @@ _Avoid_: capability flag (both kinds travel in capability sets)
 ### Graphics
 
 **Frame Update**:
-A rectangle of the desktop and its new pixels in RGBA8888, the unit justrdp hands the host during
-a Session.
+A rectangle of the **Virtual Desktop** and its new pixels in RGBA8888, the unit justrdp hands the
+host during a Session.
+
+**Virtual Desktop**:
+The one rectangle that encloses every monitor of the session's **Monitor Layout**; a **Frame
+Update**'s rectangle is measured from its top-left corner.
+_Avoid_: desktop (alone, when more than one monitor is meant), screen
+
+**Monitor Layout**:
+The client's monitors as the server is asked to see them: each one's position relative to the one
+primary monitor, size, scale and orientation. A single-monitor session has a layout of one.
+_Avoid_: display configuration, monitor list
 
 **Open frame**:
 A frame the server started and has not yet ended: a drawing-order Frame Marker start, or a Graphics
