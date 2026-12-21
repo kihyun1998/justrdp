@@ -124,6 +124,11 @@ hand-rolled here, but it decides the dependency, not the encoders.
   the length, not a 4 GiB message; a call site that writes `message.len() as u32` instead of the
   checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713), and
   a message past 4 GiB through `encode_data` itself is not run.
+  `displaycontrol::encode_monitor_layout` refuses more than 107,374,181 monitors with
+  `EncodeError::TooLong` naming `NumMonitors` (#715): its 32-bit `Length` counts 16 + 40 bytes
+  a monitor, so it runs out long before `NumMonitors` does, and one more monitor would be written
+  as a `Length` of 0. The core sends one monitor and expects success. The test drives the count
+  through the length computation, not 107 million monitors.
   The static channel and clipboard encoders refuse the same way, each an `EncodeError::TooLong`
   (#717): `svc::encode_chunks` and `encode_chunks_show_protocol` a message past `u32::MAX`
   bytes, which the 32-bit `length` every chunk's `CHANNEL_PDU_HEADER` repeats cannot announce.

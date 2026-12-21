@@ -9,7 +9,7 @@
 //! (ADR-0021 Amendment).
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 /// The dynamic channel name the server uses in its drdynvc Create Request.
 pub const CHANNEL_NAME: &str = "Microsoft::Windows::RDS::DisplayControl";
@@ -30,6 +30,8 @@ pub const MAX_MONITOR_DIMENSION: u32 = 8192;
 /// The size of one `DISPLAYCONTROL_MONITOR_LAYOUT` entry on the wire (`MonitorLayoutSize`
 /// MUST be 40 — 2.2.2.2).
 const MONITOR_LAYOUT_SIZE: u32 = 40;
+
+const MONITOR_LAYOUT_FIXED_SIZE: u32 = 16;
 
 /// The server's Display Control capabilities (2.2.2.1). The total area of all monitors in a
 /// Monitor Layout must not exceed `max_num_monitors × max_monitor_area_factor_a ×
@@ -295,13 +297,16 @@ impl Monitor {
 }
 
 /// Encode a client→server Monitor Layout PDU (2.2.2.2) for `monitors`.
-pub fn encode_monitor_layout(monitors: &[Monitor]) -> Vec<u8> {
-    let length = 8 + 8 + monitors.len() * MONITOR_LAYOUT_SIZE as usize;
-    let mut out = Vec::with_capacity(length);
+///
+/// Refused with [`EncodeError::TooLong`] when `monitors` holds more than 107,374,181 entries,
+/// the most whose PDU its 32-bit `Length` carries.
+pub fn encode_monitor_layout(monitors: &[Monitor]) -> Result<Vec<u8>, EncodeError> {
+    let (length, count) = monitor_layout_lengths(monitors.len())?;
+    let mut out = Vec::with_capacity(length as usize);
     out.extend_from_slice(&TYPE_MONITOR_LAYOUT.to_le_bytes());
-    out.extend_from_slice(&(length as u32).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(&MONITOR_LAYOUT_SIZE.to_le_bytes());
-    out.extend_from_slice(&(monitors.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     for m in monitors {
         out.extend_from_slice(&m.flags.to_le_bytes());
         out.extend_from_slice(&m.left.to_le_bytes());
@@ -314,7 +319,26 @@ pub fn encode_monitor_layout(monitors: &[Monitor]) -> Vec<u8> {
         out.extend_from_slice(&m.desktop_scale_factor.to_le_bytes());
         out.extend_from_slice(&m.device_scale_factor.to_le_bytes());
     }
-    out
+    Ok(out)
+}
+
+const MAX_MONITOR_LAYOUT_COUNT: u32 = (u32::MAX - MONITOR_LAYOUT_FIXED_SIZE) / MONITOR_LAYOUT_SIZE;
+
+fn monitor_layout_lengths(count: usize) -> Result<(u32, u32), EncodeError> {
+    u32::try_from(count)
+        .ok()
+        .filter(|&count| count <= MAX_MONITOR_LAYOUT_COUNT)
+        .map(|count| {
+            (
+                MONITOR_LAYOUT_FIXED_SIZE + count * MONITOR_LAYOUT_SIZE,
+                count,
+            )
+        })
+        .ok_or(EncodeError::TooLong {
+            field: "DISPLAYCONTROL_MONITOR_LAYOUT_PDU.NumMonitors",
+            len: count,
+            max: MAX_MONITOR_LAYOUT_COUNT as usize,
+        })
 }
 
 #[cfg(test)]
@@ -406,7 +430,7 @@ mod tests {
         fn monitor_layout_round_trips(
             monitors in proptest::collection::vec(arb_monitor(), 0..=4),
         ) {
-            let pdu = encode_monitor_layout(&monitors);
+            let pdu = encode_monitor_layout(&monitors).unwrap();
             prop_assert_eq!(
                 DisplayControlClientPdu::decode(&pdu).unwrap(),
                 DisplayControlClientPdu::MonitorLayout(monitors)
@@ -428,7 +452,7 @@ mod tests {
             monitors in proptest::collection::vec(arb_monitor(), 1..=4),
             cut in any::<prop::sample::Index>(),
         ) {
-            let mut pdu = encode_monitor_layout(&monitors);
+            let mut pdu = encode_monitor_layout(&monitors).unwrap();
             let length = 8 + cut.index(pdu.len() - 8);
             pdu[4..8].copy_from_slice(&(length as u32).to_le_bytes());
             let refused = matches!(
@@ -436,6 +460,52 @@ mod tests {
                 Err(DecodeError::NotEnoughBytes { .. })
             );
             prop_assert!(refused);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(2048))]
+        #[test]
+        fn a_monitor_count_is_written_only_where_length_carries_it(
+            count in prop_oneof![
+                2 => 0usize..=4,
+                2 => 107_374_170usize..=107_374_200,
+                1 => any::<usize>(),
+            ],
+        ) {
+            let lengths = monitor_layout_lengths(count);
+            if count <= 107_374_181 {
+                let length = 16 + 40 * count as u64;
+                prop_assert_eq!(lengths, Ok((length as u32, count as u32)));
+                prop_assert!(length <= u64::from(u32::MAX));
+            } else {
+                prop_assert_eq!(
+                    lengths,
+                    Err(EncodeError::TooLong {
+                        field: "DISPLAYCONTROL_MONITOR_LAYOUT_PDU.NumMonitors",
+                        len: count,
+                        max: 107_374_181,
+                    })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_monitor_layout_past_its_u32_length_is_refused() {
+        assert_eq!(
+            monitor_layout_lengths(107_374_181),
+            Ok((4_294_967_256, 107_374_181))
+        );
+        for count in [107_374_182, usize::MAX] {
+            assert_eq!(
+                monitor_layout_lengths(count),
+                Err(EncodeError::TooLong {
+                    field: "DISPLAYCONTROL_MONITOR_LAYOUT_PDU.NumMonitors",
+                    len: count,
+                    max: 107_374_181,
+                })
+            );
         }
     }
 
@@ -469,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_monitor_layout_size_other_than_40_is_a_typed_error() {
-        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]);
+        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]).unwrap();
         pdu[8..12].copy_from_slice(&44u32.to_le_bytes());
         assert_eq!(
             DisplayControlClientPdu::decode(&pdu),
@@ -482,7 +552,7 @@ mod tests {
 
     #[test]
     fn a_monitor_layout_counting_more_monitors_than_it_carries_is_a_typed_error() {
-        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]);
+        let mut pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]).unwrap();
         pdu[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
         assert!(matches!(
             DisplayControlClientPdu::decode(&pdu),
@@ -557,7 +627,7 @@ mod tests {
 
     #[test]
     fn monitor_layout_wire_shape() {
-        let pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]);
+        let pdu = encode_monitor_layout(&[Monitor::primary(1280, 1024)]).unwrap();
         assert_eq!(pdu.len(), 56); // 8 header + 8 + 40
         assert_eq!(&pdu[0..4], &TYPE_MONITOR_LAYOUT.to_le_bytes());
         assert_eq!(&pdu[4..8], &56u32.to_le_bytes());

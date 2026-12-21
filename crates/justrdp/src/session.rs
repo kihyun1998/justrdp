@@ -2426,7 +2426,8 @@ impl SessionStateMachine {
             device_scale_factor: request.device_scale_factor.percent(),
             orientation: request.orientation.degrees(),
             ..displaycontrol::Monitor::primary(width, height)
-        }]);
+        }])
+        .expect("a one-monitor Monitor Layout is 56 bytes, inside its u32 Length");
         let chunks = dvc::encode_data(channel_id, &layout)
             .expect("a one-monitor Monitor Layout is 56 bytes, which one Data PDU carries")
             .iter()
@@ -6456,7 +6457,8 @@ mod tests {
         let frames = sm.request_resize(ResizeRequest::new(1280, 1024)).unwrap();
         assert_eq!(frames.len(), 1, "a 56-byte layout fits one SVC chunk");
         let layout =
-            displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)]);
+            displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)])
+                .unwrap();
         let expected_chunk =
             &svc::encode_chunks(&dvc::encode_data(7, &layout).unwrap()[0]).unwrap()[0];
         assert!(
@@ -7419,7 +7421,8 @@ mod tests {
         // Odd width 1281 → 1280 on the wire (MS-RDPEDISP forbids odd widths).
         let frames = sm.request_resize(ResizeRequest::new(1281, 1024)).unwrap();
         let layout_even =
-            displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)]);
+            displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)])
+                .unwrap();
         assert!(
             frames[0]
                 .windows(layout_even.len())
@@ -7479,7 +7482,8 @@ mod tests {
                 device_scale_factor: wire.1,
                 orientation: wire.2,
                 ..displaycontrol::Monitor::primary(1280, 1024)
-            }]);
+            }])
+            .unwrap();
             assert!(
                 frames[0].windows(layout.len()).any(|w| w == layout),
                 "{request:?} should encode {wire:?}"
