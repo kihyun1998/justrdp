@@ -439,7 +439,7 @@ glossary, which is vocabulary rather than a decision.
 
   All of this is derivation, and it falls to a better one. **The name rule is not:** a
   descriptor name that is empty, holds a `:`, or has an empty, `.` or `..` component, which
-  covers a leading or trailing separator, refuses the whole list as `FileListRejected`.
+  covers a leading or trailing separator, refuses the whole list as `FileListFailed`.
   Relative paths (`dir\f`) pass. **Refusing in the core was the maintainer's call
   (2026-09-23)**. They were shown three options: FreeRDP's (a `..` component fails the whole
   list, though a `goto` bug can still report success), IronRDP's (the core normalises the name
