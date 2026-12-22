@@ -547,7 +547,9 @@ mod tests {
     #[test]
     fn a_run_shorter_than_three_stays_raw_and_a_run_of_32_takes_the_long_form() {
         // MS-RDPEGDI 3.1.9.2 ("BB is too short to be a RUN") and 2.2.2.5.1.2 (nRunLength 2).
-        let cases: [(&[u8], &[u8]); 3] = [
+        let cases: [(&[u8], &[u8]); 5] = [
+            (&[0; 2], &[0x20, 0, 0]),
+            (&[0; 3], &[0x03]),
             (b"ABBB", &[0x40, b'A', b'B', b'B', b'B']),
             (b"ABCDEFGHIJKLMNOOO", b"\xF0ABCDEFGHIJKLMNO\x20OO"),
             (&[b'A'; 48], &[0x1F, b'A', 0x02]),
