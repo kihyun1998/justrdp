@@ -286,7 +286,10 @@ This is the mirror of [ADR-0004](0004-sspi-contribute-and-bridge.md)'s own amend
 the harder direction of it: a record asserting an obligation **was** distributed reads as the
 evidence that it was, so nothing prompts the check.
 **(c) The corrected rule is keyed on role, not on codec, because the role decides the exit
-mechanism.** Decision 2 describes one mechanism; there are five.
+mechanism.** Decision 2 describes one mechanism; there are five. **Note (2026-12-22, #770):** the
+table is not a full list of the tests that use the oracle, and a new one need not be added to it.
+Which files hold them is derived, with the search in
+[Verification harness](../map/territory/verification-harness.md) ("The oracle roster is derived").
 
 | Role | How it exits | Sites today |
 |---|---|---|
