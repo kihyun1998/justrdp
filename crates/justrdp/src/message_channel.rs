@@ -9,10 +9,11 @@ use justrdp_pdu::autodetect::{
     NetworkCharacteristicsResult, RttMeasureRequest, RttMeasureResponse,
 };
 use justrdp_pdu::client_info::{
-    BASIC_SECURITY_HEADER_LEN, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
+    BASIC_SECURITY_HEADER_LEN, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP, SEC_HEARTBEAT,
     decode_basic_security_header, encode_basic_security_header,
 };
 use justrdp_pdu::cursor::ReadCursor;
+use justrdp_pdu::heartbeat::Heartbeat;
 use justrdp_security::standard::{StandardSecurity, StandardSecurityError};
 
 use crate::connect::send_data_frame;
@@ -42,6 +43,8 @@ pub(crate) enum Received {
     BandwidthMeasureStopped,
     /// Nothing: what the server states of the connection, for the host.
     NetworkCharacteristics(NetworkCharacteristicsResult),
+    /// Nothing: the server is alive, for the host.
+    Heartbeat(Heartbeat),
 }
 
 /// What a Bandwidth Measure Payload and a connect-time Stop count beside their payload (3.2.5.14).
@@ -149,8 +152,19 @@ pub(crate) fn receive(
         }
     };
     if flags & SEC_AUTODETECT_REQ == 0 {
-        tracing::debug!(target: "rdp_message_channel", flags, "message channel PDU ignored");
         bandwidth.received(body.len());
+        if flags & SEC_HEARTBEAT != 0 {
+            let heartbeat = Heartbeat::decode(&mut ReadCursor::new(&body, "heartbeat"))?;
+            tracing::trace!(
+                target: "rdp_heartbeat",
+                period_secs = heartbeat.period_secs,
+                warning_count = heartbeat.warning_count,
+                reconnect_count = heartbeat.reconnect_count,
+                "Heartbeat"
+            );
+            return Ok(Received::Heartbeat(heartbeat));
+        }
+        tracing::debug!(target: "rdp_message_channel", flags, "message channel PDU ignored");
         return Ok(Received::Nothing);
     }
     let request = AutoDetectRequest::decode(&mut ReadCursor::new(&body, "auto-detect request"))?;
@@ -418,7 +432,24 @@ pub(crate) fn characteristics_results() -> [(Vec<u8>, NetworkCharacteristicsResu
 
 /// A Heartbeat PDU with its security header (`[MS-RDPBCGR]` 2.2.16.1).
 #[cfg(test)]
-pub(crate) const HEARTBEAT: [u8; 8] = [0x00, 0x40, 0, 0, 0, 1, 8, 8];
+pub(crate) fn heartbeat(period_secs: u8, warning_count: u8, reconnect_count: u8) -> [u8; 8] {
+    [
+        0x00,
+        0x40,
+        0,
+        0,
+        0,
+        period_secs,
+        warning_count,
+        reconnect_count,
+    ]
+}
+
+/// An Initiate Multitransport Request (2.2.15.1) with its security header, its fields zero.
+#[cfg(test)]
+pub(crate) fn multitransport_request() -> Vec<u8> {
+    [&[0x02, 0, 0, 0][..], &[0; 24]].concat()
+}
 
 /// The answer to an RTT Measure Request as FreeRDP 3.33.1 sent it to WS2019 (#770), but for the
 /// user, the channel and the sequence number: a Send Data Request on the message channel,
@@ -432,11 +463,20 @@ pub(crate) fn rtt_answer_frame(user: u16, channel_id: u16, sequence_number: u8) 
     )
 }
 
-/// A cut security header, a cut request, an RTT Measure Request whose `headerLength` is not 6, and a
-/// Network Characteristics Result without its average RTT, each with the error it decodes to.
+/// A cut security header, a cut request, an RTT Measure Request whose `headerLength` is not 6, a
+/// Network Characteristics Result without its average RTT and a Heartbeat without its last count,
+/// each with the error it decodes to.
 #[cfg(test)]
-pub(crate) fn malformed_pdus() -> [(&'static [u8], DecodeError); 4] {
+pub(crate) fn malformed_pdus() -> [(&'static [u8], DecodeError); 5] {
     [
+        (
+            &[0x00, 0x40, 0, 0, 0, 1, 8],
+            DecodeError::NotEnoughBytes {
+                context: "heartbeat",
+                needed: 1,
+                got: 0,
+            },
+        ),
         (
             &[0x00, 0x10, 0],
             DecodeError::NotEnoughBytes {

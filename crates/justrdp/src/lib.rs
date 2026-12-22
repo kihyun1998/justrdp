@@ -69,6 +69,8 @@ pub use justrdp_pdu::session_info::{
 };
 // `SessionOutput::NetworkCharacteristics` carries this (issue #772).
 pub use justrdp_pdu::autodetect::NetworkCharacteristicsResult;
+// `SessionOutput::Heartbeat` carries this (issue #773).
+pub use justrdp_pdu::heartbeat::Heartbeat;
 // `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 pub use session::{

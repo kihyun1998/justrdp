@@ -94,7 +94,7 @@ deciding the exchange itself.
   `nego::encode_neg_failure(code)`. The `RDP_NEG_RSP` flags are an argument of the encoder, and
   `NegResponse::decode` keeps them as sent (#764): the connect machine reads
   `EXTENDED_CLIENT_DATA_SUPPORTED` alone. Without it a Monitor Layout of more than one monitor fails
-  the connect, and a connect that asks for network detection goes on without it (#770;
+  the connect, and a connect that asks for network detection or the heartbeat goes on without it (#770, #773;
   [MCS / GCC channel setup](mcs-gcc-channel-setup.md)); the `RDP_NEG_FAILURE` flags
   are 0, as 2.2.1.2.2 requires. The vectors are 4.1.1 and 4.1.2 (`x224.rs`'s `tests::spec_vectors`);
   4.1.2's SRC-REF is `0x1234`, which its annotation calls bogus, and the encoder writes 0. A CR or

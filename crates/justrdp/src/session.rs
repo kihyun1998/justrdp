@@ -116,8 +116,8 @@ pub struct SessionConfig {
     /// [`SessionOutput::ChannelData`] and [`SessionStateMachine::send_channel`] sends on it.
     pub static_channels: Vec<crate::StaticChannel>,
     /// The MCS message channel ([`crate::McsConnectResult::message_channel_id`]), on which the
-    /// session answers the server's RTT and bandwidth measurements and receives their results, or
-    /// `None` without one.
+    /// session answers the server's RTT and bandwidth measurements and receives their results and
+    /// the server's heartbeats, or `None` without one.
     pub message_channel_id: Option<u16>,
     /// The connect ended inside a bandwidth measurement
     /// ([`crate::ActivationResult::bandwidth_measuring`]). The session measures the rest of it: the
@@ -248,6 +248,15 @@ pub enum SessionOutput {
     /// It comes only on a session with a [`SessionConfig::message_channel_id`]. Those the server
     /// sent during the connect are [`crate::ActivationResult::network_characteristics`].
     NetworkCharacteristics(crate::NetworkCharacteristicsResult),
+    /// The server says it is alive (`[MS-RDPBCGR]` 2.2.16.1, issue #773), one for each Heartbeat
+    /// PDU. The core keeps no clock: timing the gap to the next one, and what a missed one means, are
+    /// the host's. Anything else the server sends says as much, and how far apart the PDUs really come
+    /// is on [`SUPPORT_HEART_BEAT_PDU`](justrdp_pdu::gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU),
+    /// the flag that asks for them.
+    ///
+    /// It comes only on a session with a [`SessionConfig::message_channel_id`]. The last one the
+    /// server sent during the connect is [`crate::ActivationResult::heartbeat`].
+    Heartbeat(crate::Heartbeat),
     /// The Display Control channel is open and the server's caps arrived:
     /// [`SessionStateMachine::request_resize`] is valid from now on.
     DisplayControlReady,
@@ -1324,6 +1333,9 @@ impl SessionStateMachine {
                 }
                 Received::NetworkCharacteristics(result) => {
                     outputs.push(SessionOutput::NetworkCharacteristics(result));
+                }
+                Received::Heartbeat(heartbeat) => {
+                    outputs.push(SessionOutput::Heartbeat(heartbeat));
                 }
             }
             return Ok(());
@@ -8971,9 +8983,9 @@ mod tests {
         sm.process_bytes(&rtt).unwrap();
         for user_data in [
             &crate::message_channel::bandwidth_payload(20)[..],
-            &crate::message_channel::HEARTBEAT,
+            &crate::message_channel::heartbeat(1, 8, 8),
         ] {
-            assert_eq!(sm.process_bytes(&message_frame(user_data)), Ok(vec![]));
+            sm.process_bytes(&message_frame(user_data)).unwrap();
         }
         assert_eq!(
             sm.process_bytes(&bandwidth_stop(5)),
@@ -9210,33 +9222,84 @@ mod tests {
         }
     }
 
-    /// Each form reaches the host with the fields it carries, in every phase, and nothing is sent
-    /// back.
-    #[test]
-    fn a_network_characteristics_result_reaches_the_host_in_every_phase() {
+    /// Each message channel PDU of `pdus` reaches the host as its output, in every phase, and nothing
+    /// is sent back.
+    fn reach_the_host_in_every_phase(pdus: &[(Vec<u8>, SessionOutput)]) {
         let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
-        let reaches_the_host = |sm: &mut SessionStateMachine| {
-            for (user_data, result) in crate::message_channel::characteristics_results() {
+        let reach_the_host = |sm: &mut SessionStateMachine| {
+            for (user_data, output) in pdus {
                 assert_eq!(
-                    sm.process_bytes(&message_frame(&user_data)),
-                    Ok(vec![SessionOutput::NetworkCharacteristics(result)])
+                    sm.process_bytes(&message_frame(user_data)),
+                    Ok(vec![output.clone()])
                 );
             }
         };
-        reaches_the_host(&mut sm);
+        reach_the_host(&mut sm);
         assert_eq!(deactivate_all(&mut sm), [SessionOutput::Deactivated]);
-        reaches_the_host(&mut sm);
+        reach_the_host(&mut sm);
         demand_active(&mut sm, Vec::new());
         assert_eq!(sm.phase, Phase::Reactivating);
-        reaches_the_host(&mut sm);
+        reach_the_host(&mut sm);
     }
 
-    /// A Heartbeat, which WS2019 sends on the message channel (#770).
+    /// Each form with the fields it carries.
+    #[test]
+    fn a_network_characteristics_result_reaches_the_host_in_every_phase() {
+        reach_the_host_in_every_phase(
+            &crate::message_channel::characteristics_results()
+                .into_iter()
+                .map(|(pdu, result)| (pdu.to_vec(), SessionOutput::NetworkCharacteristics(result)))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    /// Each one, a repeated one too, with its three values.
+    #[test]
+    fn a_heartbeat_reaches_the_host_in_every_phase() {
+        reach_the_host_in_every_phase(&[(1, 8, 12), (1, 8, 12), (30, 2, 3)].map(
+            |(period_secs, warning_count, reconnect_count)| {
+                (
+                    crate::message_channel::heartbeat(period_secs, warning_count, reconnect_count)
+                        .to_vec(),
+                    SessionOutput::Heartbeat(crate::Heartbeat {
+                        period_secs,
+                        warning_count,
+                        reconnect_count,
+                    }),
+                )
+            },
+        ));
+    }
+
+    /// 2.2.16.1: under Standard RDP Security a Heartbeat arrives encrypted or in the clear.
+    #[test]
+    fn a_heartbeat_under_standard_security_reaches_the_host() {
+        let (client, mut server) = standard_pair();
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new())
+            .unwrap()
+            .with_standard_security(Some(client));
+        let encrypted =
+            server.protect_slow_path(justrdp_pdu::client_info::SEC_HEARTBEAT, &[0, 1, 8, 12]);
+        for user_data in [&encrypted[..], &crate::message_channel::heartbeat(1, 8, 12)] {
+            assert_eq!(
+                sm.process_bytes(&message_frame(user_data)),
+                Ok(vec![SessionOutput::Heartbeat(crate::Heartbeat {
+                    period_secs: 1,
+                    warning_count: 8,
+                    reconnect_count: 12,
+                })])
+            );
+        }
+    }
+
+    /// An Initiate Multitransport Request, which the core has no use for (#16).
     #[test]
     fn another_message_channel_pdu_is_ignored_in_the_session() {
         let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
         assert_eq!(
-            sm.process_bytes(&message_frame(&crate::message_channel::HEARTBEAT)),
+            sm.process_bytes(&message_frame(
+                &crate::message_channel::multitransport_request()
+            )),
             Ok(Vec::new())
         );
     }

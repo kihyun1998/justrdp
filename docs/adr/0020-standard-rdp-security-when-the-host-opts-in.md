@@ -40,6 +40,8 @@ got `enhanced RDP security not allowed by server`.
    says, for every PDU.
    **Note (2026-12-22, #770):** the connect machine answers an Auto-Detect Request on the message
    channel; the other two are ignored as before.
+   **Note (2026-12-22, #773):** a Heartbeat on the message channel is handed to the host, so an attacker
+   can also inject one of those; the Initiate Multitransport Request is ignored as before.
 5. **The core exposes the server certificate to the host and does not verify its signature.** Trust
    is the host's (ADR-0005), and it cannot judge what it cannot see. The signature proves nothing: the
    signing key's private half is printed in 5.3.3.1.1. FreeRDP skips the check too

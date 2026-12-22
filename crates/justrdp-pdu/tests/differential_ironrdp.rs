@@ -4,7 +4,7 @@
 
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::nego::{NegRequest, NegResponse, SecurityProtocol};
-use justrdp_pdu::{autodetect, gcc, mcs};
+use justrdp_pdu::{autodetect, client_info, gcc, heartbeat, mcs};
 
 use ironrdp_pdu::decode as ironrdp_decode;
 use ironrdp_pdu::encode_vec as ironrdp_encode_vec;
@@ -15,6 +15,8 @@ use ironrdp_pdu::nego::{
     SecurityProtocol as IronProtocol,
 };
 use ironrdp_pdu::rdp::autodetect as iron_autodetect;
+use ironrdp_pdu::rdp::headers::{BasicSecurityHeader, BasicSecurityHeaderFlags};
+use ironrdp_pdu::rdp::heartbeat::HeartbeatPdu;
 use ironrdp_pdu::x224::X224;
 
 /// Build a full Connection Request frame (TPKT + X.224 CR + RDP_NEG_REQ) the way justrdp emits it.
@@ -465,6 +467,34 @@ fn the_network_characteristics_result_agrees_with_ironrdp() {
             ))
         );
     }
+}
+
+/// The Heartbeat PDU (`[MS-RDPBCGR]` 2.2.16.1) behind its security header: ironrdp writes the bytes
+/// we do and reads each field we wrote into the same place.
+#[test]
+fn the_heartbeat_agrees_with_ironrdp() {
+    let ours = heartbeat::Heartbeat {
+        period_secs: 5,
+        warning_count: 2,
+        reconnect_count: 3,
+    };
+    let theirs = HeartbeatPdu {
+        security_header: BasicSecurityHeader {
+            flags: BasicSecurityHeaderFlags::HEARTBEAT,
+        },
+        period: 5,
+        count1: 2,
+        count2: 3,
+    };
+    let mut bytes = Vec::new();
+    client_info::encode_basic_security_header(&mut bytes, client_info::SEC_HEARTBEAT);
+    bytes.extend_from_slice(&ours.encode());
+    assert_eq!(ironrdp_encode_vec(&theirs).unwrap(), bytes);
+    assert_eq!(ironrdp_decode::<HeartbeatPdu>(&bytes).unwrap(), theirs);
+    assert_eq!(
+        heartbeat::Heartbeat::decode(&mut ReadCursor::new(&bytes[4..], "test")),
+        Ok(ours)
+    );
 }
 
 /// The Client Message Channel Data (`[MS-RDPBCGR]` 2.2.1.3.7): ironrdp reads the block only when it

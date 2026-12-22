@@ -316,7 +316,8 @@ pub struct McsConnectResult {
     pub static_channels: Vec<StaticChannel>,
     /// The MCS message channel, for [`crate::SessionConfig::message_channel_id`]: `Some` when
     /// [`ConnectConfig::core`] asked for network characteristics detection
-    /// (`SUPPORT_NET_CHAR_AUTODETECT`) and the server opened one.
+    /// (`SUPPORT_NET_CHAR_AUTODETECT`) or the heartbeat (`SUPPORT_HEART_BEAT_PDU`) and the server
+    /// opened one.
     pub message_channel_id: Option<u16>,
     /// The desktop size requested at GCC. The *final* size is settled at capability exchange
     /// (Demand Active, slice-5); until then this is the client's request.
@@ -383,7 +384,7 @@ pub enum Action {
     },
     /// The server started a bandwidth measurement (`[MS-RDPBCGR]` 3.2.5.14), or started one over:
     /// the time [`Event::BandwidthElapsed`] takes runs from the read that brought the bytes. Only a
-    /// connect that set `SUPPORT_NET_CHAR_AUTODETECT` gets it.
+    /// connect with a [`McsConnectResult::message_channel_id`] gets it.
     BandwidthMeasureStarted,
     /// That measurement stopped, and the adapter must answer with [`Event::BandwidthElapsed`],
     /// ahead of any further [`Event::Received`].
@@ -435,9 +436,12 @@ pub struct ActivationResult {
     /// Every Network Characteristics Result (`[MS-RDPBCGR]` 2.2.14.1.5) the server sent before the
     /// Font Map, in arrival order: the RTT and bandwidth it states for the connection. One need not
     /// carry the fields another did. A later one is [`crate::SessionOutput::NetworkCharacteristics`].
-    /// Always empty unless [`ClientCoreConfig::early_capability_flags`] set
-    /// `SUPPORT_NET_CHAR_AUTODETECT`.
+    /// Always empty without a [`McsConnectResult::message_channel_id`].
     pub network_characteristics: Vec<crate::NetworkCharacteristicsResult>,
+    /// The last Heartbeat PDU (`[MS-RDPBCGR]` 2.2.16.1) the server sent before the Font Map, each of
+    /// which holds every value. A later one is [`crate::SessionOutput::Heartbeat`]. `None` when none
+    /// came: WS2019 and Windows 11 sent their first as the session began (#773).
+    pub heartbeat: Option<crate::Heartbeat>,
 }
 
 /// An input handed to the machine by the host adapter.
@@ -765,11 +769,14 @@ pub struct ConnectStateMachine {
     /// A Persistent Key List PDU was sent; a later Demand Active sends none (2.2.1.17).
     key_list_sent: bool,
     layout: crate::monitor::ConnectLayout,
+    /// The Connect-Initial asks for the message channel.
+    asks_for_message_channel: bool,
     /// The Connect-Initial asks for network characteristics detection.
     asks_for_detection: bool,
     message_channel_id: Option<u16>,
     bandwidth: BandwidthMeter,
     network_characteristics: Vec<crate::NetworkCharacteristicsResult>,
+    heartbeat: Option<crate::Heartbeat>,
 }
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
@@ -836,10 +843,12 @@ impl ConnectStateMachine {
             announced_bitmaps: Vec::new(),
             key_list_sent: false,
             layout,
+            asks_for_message_channel: false,
             asks_for_detection: false,
             message_channel_id: None,
             bandwidth: BandwidthMeter::default(),
             network_characteristics: Vec::new(),
+            heartbeat: None,
         })
     }
 
@@ -993,7 +1002,7 @@ impl ConnectStateMachine {
                 channels: self.config.channels.clone(),
             },
             monitor,
-            message_channel: self.asks_for_detection,
+            message_channel: self.asks_for_message_channel,
             // WS2019 and Windows 11 send no RTT Measure Request to a client without this block.
             multi_transport_flags: self.asks_for_detection.then_some(0),
             monitor_extended,
@@ -1080,7 +1089,7 @@ impl ConnectStateMachine {
                         selected = format_args!("{:#x}", selected.bits()),
                         "X.224 Connection Confirm"
                     );
-                    self.settle_detection(flags);
+                    self.settle_message_channel(flags);
                     self.start_mcs(selected)
                 }
                 Ok(NegResponse::Selected {
@@ -1095,7 +1104,7 @@ impl ConnectStateMachine {
                         selected = format_args!("{:#x}", selected.bits()),
                         "X.224 Connection Confirm"
                     );
-                    self.settle_detection(flags);
+                    self.settle_message_channel(flags);
                     self.stage = Stage::TlsHandshake { selected };
                     vec![Action::StartTls { selected }]
                 }
@@ -1179,6 +1188,10 @@ impl ConnectStateMachine {
                     self.network_characteristics.push(result);
                     Vec::new()
                 }
+                Received::Heartbeat(heartbeat) => {
+                    self.heartbeat = Some(heartbeat);
+                    Vec::new()
+                }
             });
         }
         match self.unprotect(ind.user_data, keep_header, frame.len())? {
@@ -1188,25 +1201,28 @@ impl ConnectStateMachine {
         }
     }
 
-    /// Settle whether the Connect-Initial asks for detection: its two blocks are Extended Client
-    /// Data Blocks, which go only to a server whose Connection Confirm takes them
-    /// (`[MS-RDPBCGR]` 2.2.1.3).
-    fn settle_detection(&mut self, confirm_flags: u8) {
-        if !self
-            .config
-            .core
-            .early_capability_flags
-            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
-        {
+    /// Settle whether the Connect-Initial asks for the message channel, which detection and the
+    /// heartbeat ride on, and for detection. The blocks that ask are Extended Client Data Blocks,
+    /// which go only to a server whose Connection Confirm takes them (`[MS-RDPBCGR]` 2.2.1.3).
+    fn settle_message_channel(&mut self, confirm_flags: u8) {
+        let flags = self.config.core.early_capability_flags;
+        let detection =
+            flags.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT);
+        let heartbeat = flags.contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+        if !detection && !heartbeat {
             return;
         }
-        self.asks_for_detection = confirm_flags & nego::EXTENDED_CLIENT_DATA_SUPPORTED != 0;
-        if !self.asks_for_detection {
+        if confirm_flags & nego::EXTENDED_CLIENT_DATA_SUPPORTED == 0 {
             tracing::debug!(
-                target: "rdp_autodetect",
-                "the server takes no Extended Client Data Block: no network detection"
+                target: "rdp_message_channel",
+                detection,
+                heartbeat,
+                "the server takes no Extended Client Data Block: no message channel"
             );
+            return;
         }
+        self.asks_for_message_channel = true;
+        self.asks_for_detection = detection;
     }
 
     /// The server's Connect-Response arrived: validate it, record the channel topology, and
@@ -1265,7 +1281,7 @@ impl ConnectStateMachine {
 
         self.message_channel_id = blocks
             .message_channel_id
-            .filter(|&id| self.asks_for_detection && id != 0);
+            .filter(|&id| self.asks_for_message_channel && id != 0);
 
         // The join sequence is skipped only when *both* sides advertised it: the server in its
         // Core Data flags, the client in its caller-supplied earlyCapabilityFlags.
@@ -1996,6 +2012,7 @@ impl ConnectStateMachine {
                                 network_characteristics: std::mem::take(
                                     &mut self.network_characteristics,
                                 ),
+                                heartbeat: self.heartbeat,
                             },
                         }])
                     }
@@ -3472,17 +3489,28 @@ pub(crate) mod tests {
 
     // ---- network characteristics detection (#770) ----
 
-    /// `config`'s machine asking for detection, its Connection Request out.
-    fn negotiating_with_detection(mut config: ConnectConfig) -> ConnectStateMachine {
+    /// `config` with `asked` added to its early capability flags.
+    fn asking(mut config: ConnectConfig, asked: ClientEarlyCapabilityFlags) -> ConnectConfig {
         let flags = &mut config.core.early_capability_flags;
-        *flags = *flags | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
-        negotiating_with(config)
+        *flags = *flags | asked;
+        config
     }
 
-    /// [`negotiating_with_detection`]'s machine past a Connection Confirm with `confirm_flags`,
-    /// and the blocks of its Connect-Initial.
-    fn detecting(confirm_flags: u8) -> (ConnectStateMachine, gcc::ClientGccBlocks) {
-        let mut sm = negotiating_with_detection(config());
+    /// `config`'s machine asking for detection, its Connection Request out.
+    fn negotiating_with_detection(config: ConnectConfig) -> ConnectStateMachine {
+        negotiating_with(asking(
+            config,
+            ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT,
+        ))
+    }
+
+    /// The machine of a connect with `asked` set, past a Connection Confirm with `confirm_flags`, and
+    /// the blocks of its Connect-Initial.
+    fn past_confirm(
+        asked: ClientEarlyCapabilityFlags,
+        confirm_flags: u8,
+    ) -> (ConnectStateMachine, gcc::ClientGccBlocks) {
+        let mut sm = negotiating_with(asking(config(), asked));
         let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID, confirm_flags);
         sm.process(Event::Received(&confirm));
         let mut sm = past_tls(sm);
@@ -3490,32 +3518,46 @@ pub(crate) mod tests {
         (sm, blocks)
     }
 
-    /// Detection adds the Message Channel block, the Multitransport block with no transport named,
-    /// and its own flag, and nothing else; a server without `EXTENDED_CLIENT_DATA_SUPPORTED` gets
-    /// neither block (`[MS-RDPBCGR]` 2.2.1.3) and the connect goes on.
+    /// [`past_confirm`] asking for detection.
+    fn detecting(confirm_flags: u8) -> (ConnectStateMachine, gcc::ClientGccBlocks) {
+        past_confirm(
+            ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT,
+            confirm_flags,
+        )
+    }
+
+    /// Detection adds the Message Channel block and the Multitransport block with no transport named,
+    /// the heartbeat the Message Channel block alone, since the other brings RTT requests to a client
+    /// with EGFX whatever its detection flag says (#773). Each adds its own flag and nothing else. A
+    /// server without `EXTENDED_CLIENT_DATA_SUPPORTED` gets neither block (`[MS-RDPBCGR]` 2.2.1.3) and
+    /// the connect goes on.
     #[test]
-    fn a_connect_that_asks_for_detection_sends_its_two_blocks() {
+    fn detection_and_the_heartbeat_each_send_the_blocks_they_need() {
         let (_, plain) = connect_initial_of(config());
         assert!(!plain.message_channel);
         assert_eq!(plain.multi_transport_flags, None);
-        let mut asked = plain.clone();
-        asked.core.early_capability_flags = asked.core.early_capability_flags
-            | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
-
-        for (confirm_flags, message_channel, multi_transport_flags) in [
-            (0x01, true, Some(0)),
-            (0x1f, true, Some(0)),
-            (0x1e, false, None),
+        let detection = ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
+        let heartbeat = ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU;
+        for (asked, confirm_flags, message_channel, multi_transport_flags) in [
+            (detection, 0x01, true, Some(0)),
+            (detection, 0x1f, true, Some(0)),
+            (detection, 0x1e, false, None),
+            (heartbeat, 0x01, true, None),
+            (heartbeat, 0x1f, true, None),
+            (heartbeat, 0x1e, false, None),
+            (detection | heartbeat, 0x1f, true, Some(0)),
+            (detection | heartbeat, 0x1e, false, None),
         ] {
-            let (sm, blocks) = detecting(confirm_flags);
+            let mut expected = gcc::ClientGccBlocks {
+                message_channel,
+                multi_transport_flags,
+                ..plain.clone()
+            };
+            expected.core.early_capability_flags = expected.core.early_capability_flags | asked;
+            let (sm, blocks) = past_confirm(asked, confirm_flags);
             assert_eq!(
-                blocks,
-                gcc::ClientGccBlocks {
-                    message_channel,
-                    multi_transport_flags,
-                    ..asked.clone()
-                },
-                "confirm flags {confirm_flags:#x}"
+                blocks, expected,
+                "{asked:?}, confirm flags {confirm_flags:#x}"
             );
             assert_eq!(sm.stage(), "capability-exchange");
         }
@@ -3610,7 +3652,13 @@ pub(crate) mod tests {
 
     /// A machine that joined the message channel and sent its Client Info.
     fn licensing_with_detection() -> ConnectStateMachine {
-        let (mut sm, response) = detecting_connect_response(Some(MESSAGE_CHANNEL), false);
+        licensing_with(ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
+    }
+
+    /// [`licensing_with_detection`]'s machine for a connect with `asked` set.
+    fn licensing_with(asked: ClientEarlyCapabilityFlags) -> ConnectStateMachine {
+        let (mut sm, _) = past_confirm(asked, 0x1f);
+        let response = connect_response_naming(Some(MESSAGE_CHANNEL), false);
         sm.process(Event::Received(&response));
         sm.process(Event::Received(&attach_user_confirm(1007)));
         for id in [1007, 1003, MESSAGE_CHANNEL, 1004, 1005] {
@@ -3668,6 +3716,30 @@ pub(crate) mod tests {
         finish_activation(sm);
     }
 
+    /// A server can send auto-detect requests to a client that asked only for the heartbeat, and
+    /// WS2019 and Windows 11 stop painting an EGFX desktop when the RTT requests go unanswered (#773).
+    #[test]
+    fn detection_requests_are_answered_for_a_connect_that_asked_only_for_the_heartbeat() {
+        let mut sm = licensing_with(ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+        assert_eq!(
+            sm.process(Event::Received(&rtt_request(3, [0x01, 0x00]))),
+            [rtt_answer(3)]
+        );
+        assert_eq!(
+            sm.process(Event::Received(&bandwidth_start(SESSION_START))),
+            [Action::BandwidthMeasureStarted]
+        );
+        let stop = server_message_frame(&message_channel::bandwidth_stop(0));
+        assert_eq!(
+            sm.process(Event::Received(&stop)),
+            [Action::BandwidthMeasureStopped]
+        );
+        assert_eq!(
+            sm.process(Event::BandwidthElapsed { elapsed_ms: 40 }),
+            [bandwidth_answer(0, 0x0B, 40, 0)]
+        );
+    }
+
     /// Detection starts after the Client Info PDU (1.3.1.1), so a request before the channel join
     /// ends is no message channel PDU but a frame the stage does not expect.
     #[test]
@@ -3709,6 +3781,37 @@ pub(crate) mod tests {
             result.network_characteristics,
             [both.1, base_rtt.1, bandwidth.1]
         );
+    }
+
+    /// A heartbeat holds all its values, so the last one before the Font Map says what the earlier
+    /// ones did, and nothing is sent back.
+    #[test]
+    fn the_last_heartbeat_of_the_connect_rides_out_in_the_activation_result() {
+        let heartbeat = |reconnect_count| {
+            server_message_frame(&message_channel::heartbeat(1, 8, reconnect_count))
+        };
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        for sent in [&[][..], &[8], &[8, 12]] {
+            let mut sm = licensing_with(ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU);
+            for (&count, next) in sent.iter().zip([&license, &demand]) {
+                assert_eq!(sm.process(Event::Received(&heartbeat(count))), []);
+                sm.process(Event::Received(next));
+            }
+            for next in [&license, &demand].into_iter().skip(sent.len()) {
+                sm.process(Event::Received(next));
+            }
+            let (_, result) = finish_activation(sm);
+            assert_eq!(
+                result.heartbeat,
+                sent.last().map(|&reconnect_count| crate::Heartbeat {
+                    period_secs: 1,
+                    warning_count: 8,
+                    reconnect_count,
+                }),
+                "{sent:?}"
+            );
+        }
     }
 
     fn bandwidth_start(request_type: [u8; 2]) -> Vec<u8> {
@@ -3953,30 +4056,18 @@ pub(crate) mod tests {
     }
 
     /// What else arrives on the message channel needs no answer and stops nothing: an Initiate
-    /// Multitransport Request and a Heartbeat, both seen from WS2019 when a client asks for them
-    /// (#770).
+    /// Multitransport Request, seen from WS2019 when a client asks for it (#770).
     #[test]
     fn another_message_channel_pdu_is_ignored_in_the_connect() {
         let mut sm = licensing_with_detection();
-        let others = || {
-            [
-                server_message_frame(&[&[0x02u8, 0, 0, 0][..], &[0; 24]].concat()),
-                server_message_frame(&message_channel::HEARTBEAT),
-            ]
-        };
-        for frame in others() {
-            assert_eq!(sm.process(Event::Received(&frame)), []);
-        }
+        let other = server_message_frame(&message_channel::multitransport_request());
+        assert_eq!(sm.process(Event::Received(&other)), []);
         let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
         assert_eq!(sm.process(Event::Received(&license)), []);
-        for frame in others() {
-            assert_eq!(sm.process(Event::Received(&frame)), []);
-        }
+        assert_eq!(sm.process(Event::Received(&other)), []);
         let demand = server_io_frame(&server_demand_active(1920, 1080));
         sm.process(Event::Received(&demand));
-        for frame in others() {
-            assert_eq!(sm.process(Event::Received(&frame)), []);
-        }
+        assert_eq!(sm.process(Event::Received(&other)), []);
         finish_activation(sm);
     }
 

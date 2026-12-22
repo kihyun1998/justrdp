@@ -46,7 +46,16 @@ impl ClientEarlyCapabilityFlags {
     pub const SUPPORT_DYN_VC_GFX_PROTOCOL: Self = Self(0x0100);
     /// Client supports dynamic time zone updates (`RNS_UD_CS_SUPPORT_DYNAMIC_TIME_ZONE`).
     pub const SUPPORT_DYNAMIC_TIME_ZONE: Self = Self(0x0200);
-    /// Client supports the Heartbeat PDU (`RNS_UD_CS_SUPPORT_HEARTBEAT_PDU`).
+    /// Client supports the Heartbeat PDU (`RNS_UD_CS_SUPPORT_HEARTBEAT_PDU`,
+    /// [`crate::heartbeat::Heartbeat`]), by which it can notice a dead connection early.
+    ///
+    /// Leave slack over the period the PDU states. WS2019 and Windows 11 state 1 second, and on an
+    /// idle desktop their PDUs came about 1 or 2 seconds apart (#773). They came during other
+    /// traffic too, where 2.2.16.1 says a server should send none, so a client should count any PDU
+    /// as a sign of life and not wait for this one.
+    ///
+    /// No heartbeat comes on a connect whose `justrdp::McsConnectResult::message_channel_id` is
+    /// `None`: the server opened no message channel, and the connect goes on without it.
     pub const SUPPORT_HEART_BEAT_PDU: Self = Self(0x0400);
     /// Client supports skipping the channel join sequence
     /// (`RNS_UD_CS_SUPPORT_SKIP_CHANNELJOIN`).

@@ -24,6 +24,7 @@ pub const HONOURED_EARLY_CAPABILITY_FLAGS: ClientEarlyCapabilityFlags =
             | ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU.bits()
             | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT.bits()
             | ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL.bits()
+            | ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU.bits()
             | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN.bits(),
     );
 
@@ -1470,11 +1471,11 @@ mod tests {
             );
         }
         config.core.early_capability_flags = ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU
-            | ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU;
+            | ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU;
         assert_eq!(
             check(&config),
             Err(ConnectConfigError::EarlyCapabilityFlags(
-                ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU
+                ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU
             )),
             "the error names the refused bits alone"
         );
@@ -1618,6 +1619,7 @@ mod tests {
             ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU,
             ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT,
             ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL,
+            ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU,
             ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN,
         ] {
             let mut config = config();
@@ -1668,7 +1670,6 @@ mod tests {
         for flag in [
             ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU,
             ClientEarlyCapabilityFlags::SUPPORT_DYNAMIC_TIME_ZONE,
-            ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU,
         ] {
             let mut config = config();
             config.core.early_capability_flags = flag;

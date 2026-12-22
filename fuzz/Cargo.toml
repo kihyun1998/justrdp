@@ -453,6 +453,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "heartbeat"
+path = "fuzz_targets/heartbeat.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "output_control"
 path = "fuzz_targets/output_control.rs"
 test = false

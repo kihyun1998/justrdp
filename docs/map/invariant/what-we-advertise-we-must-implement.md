@@ -153,7 +153,8 @@ rather than by capability:
   each row derived from the spec and the dispatch that would receive the traffic. The same pass
   found the default's `DYNVC_GFX` obligation to support auto-detect unmet. #770 and #771 met it, and
   `NETCHAR_AUTODETECT` moved to that table's honoured column only when its last request had an
-  answer.
+  answer. #773 measured what the obligation guards: an EGFX desktop whose RTT requests go unanswered
+  stops painting ([MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md)).
 
 - **#150** — the allow-list grew by three sets at once (Surface Commands, Multifragment Update,
   NSCodec in Bitmap Codecs), each row naming what it invites: Set Surface Bits, reassembled

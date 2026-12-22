@@ -26,7 +26,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `ShutdownDenied` · `SaveSessionInfo` · `KeyboardIndicators` · `PlaySound` · `ChannelData` ·
   `ChannelMessageDropped` · `DynamicChannelOpened` · `DynamicChannelData` ·
   `DynamicChannelClosed` · `GraphicsFrameEnded` · `MonitorLayout` ·
-  `NetworkCharacteristics` (the live list is `SessionOutput` in `session.rs`). Anything the
+  `NetworkCharacteristics` · `Heartbeat` (the live list is `SessionOutput` in `session.rs`). Anything the
   host cannot learn from one of these, it cannot learn at all
   — which is the argument #228 turned on: a `pduType2` that falls into the catch-all
   (**skipped, cursor unread** — the arm never decoded anything, whatever its comment said
@@ -282,7 +282,8 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   Indication on `SessionConfig::message_channel_id`, in any phase, goes to
   `message_channel::receive`, whose RTT Measure Response goes out as the session's own bytes. A
   Network Characteristics Result goes to the host instead, as
-  `SessionOutput::NetworkCharacteristics` (#772). What the channel carries, and what is skipped, is
+  `SessionOutput::NetworkCharacteristics` (#772), and so does a Heartbeat, as
+  `SessionOutput::Heartbeat` (#773). What the channel carries, and what is skipped, is
   in [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
 - **`process_bytes` ends at a Bandwidth Measure Stop** (#771). Its results need the elapsed time, which
   only the adapter has, so `SessionOutput::BandwidthMeasureStopped` is the last output of its call

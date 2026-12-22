@@ -5,8 +5,9 @@
 The multiplexing layer underneath every later RDP message: the client packs its
 GCC Conference Create Request blocks (core, cluster when the host asks for the
 administrative session, security, network/channel list, the monitor and monitor
-extended data for a Monitor Layout of more than one monitor, and the message channel and
-multitransport data for a connect that asks for network characteristics detection) into an MCS Connect-Initial, the server answers
+extended data for a Monitor Layout of more than one monitor, the message channel data for a
+connect that asks for network characteristics detection or the heartbeat, and with detection the
+multitransport data) into an MCS Connect-Initial, the server answers
 with a Connect-Response carrying the joined channel IDs, and the client then runs
 Erect Domain → Attach User → Channel Join for each channel. After this, everything
 travels as MCS Send Data on a channel ID.
@@ -83,8 +84,9 @@ places the sequence in a state machine.
   writes the Connect-Initial written before #764 byte for byte (`config()`'s frame, 397 bytes,
   `a_one_monitor_layout_writes_the_connect_initial_it_wrote_before`).
   - **One monitor sends no monitor block; more than one sends both**, after the Network block in
-    the order `[MS-RDPBCGR]` 2.2.1.3 lists them (Monitor, then Monitor Extended; the Message
-    Channel and Multitransport blocks of a connect that asks for detection go between them). FreeRDP 3.32.1
+    the order `[MS-RDPBCGR]` 2.2.1.3 lists them (Monitor, then Monitor Extended). Between them go
+    the Message Channel block of a connect that asks for detection or the heartbeat, and the
+    Multitransport block of one that asks for detection. FreeRDP 3.32.1
     (`gcc_write_client_data_blocks`) writes the same two in the same place. Monitors go in the
     order the host gave them; `[MS-RDPBCGR]` 2.2.1.3.6 names no order.
   - **A layout whose primary is not at the origin is moved so it is**: every monitor is shifted by
@@ -140,9 +142,11 @@ places the sequence in a state machine.
     client data (`gcc_write_client_multitransport_channel_data`), whatever its switches say
     ([verification harness](verification-harness.md)).
   - Both are Extended Client Data Blocks. A server whose `RDP_NEG_RSP` lacks
-    `EXTENDED_CLIENT_DATA_SUPPORTED` gets neither, and the connect goes on without detection, with a
-    `rdp_autodetect` record (the maintainer's call, 2026-12-22): nothing the host asked to see is
-    lost, unlike the monitor blocks. The Core Data flag stays as the host wrote it (ADR-0016).
+    `EXTENDED_CLIENT_DATA_SUPPORTED` gets neither, and the connect goes on without detection, with an
+    `rdp_message_channel` record (the maintainer's call, 2026-12-22). The host can tell, since
+    `McsConnectResult::message_channel_id` is `None`, and it loses only what a server may never send.
+    A Monitor Layout of more than one monitor fails the connect there rather than fall back to one
+    spanned monitor (ADR-0016). The Core Data flag stays as the host wrote it (ADR-0016).
   - A connect that does not ask writes the Connect-Initial it wrote before
     (`a_one_monitor_layout_writes_the_connect_initial_it_wrote_before`, 397 bytes).
   - The server's `MCSChannelId` (2.2.1.4.5) is joined after the I/O channel and handed on as
@@ -198,6 +202,26 @@ places the sequence in a state machine.
   - A relay host reads both blocks back (`ClientGccBlocks::message_channel`,
     `multi_transport_flags`, every flag bit kept); either without its 4 bytes of `flags` is an
     error, as in FreeRDP 3.32.1 and `ironrdp-pdu` 0.11.
+- **A connect that asks for the heartbeat alone sends the Message Channel block and no
+  Multitransport block** (#773); with detection as well it sends both. Asking is
+  `SUPPORT_HEART_BEAT_PDU`, which a host may set without detection (the maintainer's call,
+  2026-12-22, over refusing that, or refusing it where EGFX is on). The join is as for detection
+  above, and so is a server without `EXTENDED_CLIENT_DATA_SUPPORTED`: the connect goes on, and no
+  heartbeat comes.
+  - What the call rests on: with EGFX on, the Multitransport block brings RTT requests whatever the
+    detection flag says, and a desktop whose RTT requests go unanswered stops painting (Reference
+    behaviour). Without the block neither server sent one. The core also answers every auto-detect
+    request on the message channel without reading the detection flag, which is what 2.2.1.3.2 asks of
+    a client with EGFX, so one that comes does not freeze the desktop.
+  - **The host gets each Heartbeat PDU** (2.2.16.1) as a `Heartbeat`: the period in seconds and the two
+    missed-heartbeat counts. `reserved` is read and not checked, as in FreeRDP 3.32.1 and
+    `ironrdp-pdu` 0.11.1; a PDU cut short is an error. Nothing goes back. In the session it is
+    `SessionOutput::Heartbeat`; of those before the Font Map, `ActivationResult::heartbeat` holds the
+    last. That is an `Option` where the detection results are a list, because each heartbeat holds
+    every value, and the host gets nothing before the connect ends, so the moment each came is lost
+    to it either way.
+  - The core keeps no clock and judges no missed heartbeat (ADR-0001 Amendment): the timer, the
+    warning and the reconnect are the host's. 2.2.16.1 lets a client ignore both counts.
 - **A Disconnect Provider Ultimatum ends the connect in every stage whose frames carry MCS**
   (#607): the Connect-Response wait, Attach User, channel join, licensing, capability exchange
   and finalization. `on_frame` tests `DisconnectProviderUltimatum::matches` on the MCS payload
@@ -307,6 +331,7 @@ places the sequence in a state machine.
 - `justrdp-pdu/src/autodetect.rs` — `AutoDetectRequest`, `RttMeasureRequest`, `RttMeasureResponse` (#770),
   `BandwidthMeasureStart`, `BandwidthMeasurePayload`, `BandwidthMeasureStop`, `BandwidthMeasureResults` (#771),
   `NetworkCharacteristicsResult` (#772)
+- `justrdp-pdu/src/heartbeat.rs` — `Heartbeat` (#773)
 - `justrdp-pdu/src/client_info.rs` — `SEC_AUTODETECT_REQ`, `SEC_AUTODETECT_RSP` (#770), `BASIC_SECURITY_HEADER_LEN` (#771)
 - `justrdp/src/message_channel.rs` — `receive`, `MessageChannelError` (#770), `BandwidthMeter`,
   `bandwidth_answer` (#771)
@@ -486,6 +511,42 @@ session-active on an idle desktop. The host's list from the connect was empty on
   bandwidths are low for the reason above.
 - Without EGFX neither server sent one in 60 s (the #771 table).
 
+**Both servers send heartbeats, and an unanswered RTT request freezes an EGFX desktop** (#773,
+2026-12-22). A temporary build against WS2019 at 192.168.136.131 and Windows 11 at 192.168.136.163, 77 s
+a connect from session-active: 45 s idle, 12 s of opening and closing the Start menu every 0.5 s,
+20 s idle. Values are WS2019 / Windows 11. Without the detection flag the build left auto-detect
+requests unanswered, except where the table says answered. "Other PDUs" are those off the message channel
+during the 12 s.
+
+| Early flags beside the heartbeat's | Multitransport block | Heartbeats | Auto-detect requests | Other PDUs |
+|---|---|---|---|---|
+| none | no | 53 / 49 | none | 141 / 113 |
+| none | `flags` 0 | 57 / 50 | none | 137 / 112 |
+| EGFX | no | 58 / 49 | none | 87 / 88 |
+| EGFX, left unanswered, two connects each | `flags` 0 | 76 / 76 in both | RTT 5 / 6 in both | **0 / 0 in both** |
+| EGFX, answered | `flags` 0 | 57 / 48 | RTT 40 / 47 | 84 / 94 |
+| detection | no | 58 / 50 | 117 / 0 bandwidth starts | 134 / 616 |
+| detection | `flags` 0 | 56 / 51 | 119 / 0 bandwidth starts | 136 / 618 |
+| detection, EGFX | no | 60 / 51 | 37 / 38 bandwidth starts | 90 / 116 |
+| detection, EGFX | `flags` 0 | 57 / 50 | RTT 29 / 45, 20 / 21 bandwidth starts | 86 / 126 |
+
+- **The freeze takes three things together: EGFX on, the Multitransport block sent, and the RTT requests
+  left unanswered.** The requests came in the first 1.3 s and then stopped, the server painted part
+  of the logon, and nothing the Start menu did arrived. The session stayed up and the heartbeats went
+  on. Unanswered bandwidth requests stalled nothing (above).
+- Every heartbeat said period 1, and the counts 8 and 8 on WS2019, 8 and 12 on Windows 11. The first
+  came 5 to 12 ms after session-active, and none during the connect.
+- **The period is not the interval.** On an idle desktop most came about 1 or 2 s after the one before,
+  a few about 1.5 s. Only the frozen sessions kept a steady 1.0 s.
+- **They do not stop while other data flows**, where 2.2.16.1 says a server SHOULD send none: 1.0 to 1.5 s
+  apart through the 12 s, in which Windows 11 sent up to 618 other PDUs.
+- The shipped code, heartbeat and EGFX, detection off, 30 s idle, one connect to WS2019 and three to
+  Windows 11: 23 and 19 to 21 heartbeats reached the host, no auto-detect request came, and all painted
+  (`the_servers_heartbeats_reach_the_host_on_the_real_vm`).
+- **Not covered**: other server versions, a server with the RD Session Host role, a session over 77 s, and a
+  network with real delay or loss, on which the heartbeat is meant to be used. Every row but the freeze is
+  one connect to each server.
+
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
 (verification harness, Reference behaviour), sent Connect-Initials of 446 bytes each that differ in
@@ -576,8 +637,8 @@ recorded.
   of several (#765, [virtual channels](virtual-channels.md)) are built, and the host learns the
   layout the server applied (#766, [session loop](session-loop-dispatch.md)). A `FrameUpdate` is
   still measured on the Virtual Desktop, which the host splits per monitor. A server without
-  `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal, and a detection connect going on
-  without its blocks (#770), are proven with scripted confirm bytes only.
+  `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal, and a connect with detection or
+  the heartbeat going on without its blocks (#770, #773), are proven with scripted confirm bytes only.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
   decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
   while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has
@@ -605,5 +666,7 @@ recorded.
   server here. IronRDP's `905c28b3` names one that could: a WS2022 sends auto-detect requests while
   it prepares the Demand Active. Closing it takes the count and the Start's moment, which only the
   adapter has, across the `ConnectOutcome` or the runners' arguments.
+- **A Heartbeat during the connect is proven with scripted bytes only** (#773), and so is one under
+  Standard RDP Security: neither server here sends one before the session.
 - **A Network Characteristics Result during the connect is proven with scripted bytes only** (#772):
   neither server here sends one before the Font Map.

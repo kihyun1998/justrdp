@@ -1406,7 +1406,9 @@ async fn drive_session_with_input(
                 SessionOutput::PlaySound(_) => {
                     // As above: the core already emitted the `rdp_play_sound` record.
                 }
-                SessionOutput::MonitorLayout(_) | SessionOutput::NetworkCharacteristics(_) => {}
+                SessionOutput::MonitorLayout(_)
+                | SessionOutput::NetworkCharacteristics(_)
+                | SessionOutput::Heartbeat(_) => {}
                 SessionOutput::PersistentBitmap(_) => {
                     // No event sink here: a host that keeps persistent bitmaps receives them
                     // through run_session_with_commands.
@@ -1604,6 +1606,10 @@ pub enum SessionEvent {
     /// [`NetworkCharacteristicsResult`](justrdp::NetworkCharacteristicsResult). Those a server
     /// sends during the connect are [`ActivationResult::network_characteristics`].
     NetworkCharacteristics(justrdp::NetworkCharacteristicsResult),
+    /// The server says it is alive (issue #773), one for each Heartbeat PDU, as it arrives. Timing the
+    /// gap to the next one, and warning or reconnecting over a missed one, are the host's:
+    /// [`SessionOutput::Heartbeat`]. The last one of the connect is [`ActivationResult::heartbeat`].
+    Heartbeat(justrdp::Heartbeat),
     /// A bitmap the server cached with a persistent key (issue #570). Keeping it for a later
     /// session, and where, is the host's.
     PersistentBitmap(justrdp::PersistentBitmap),
@@ -1667,6 +1673,7 @@ pub enum SessionEvent {
 /// [`SessionEvent::ShutdownDenied`], [`SessionEvent::SaveSessionInfo`],
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
 /// [`SessionEvent::MonitorLayout`], [`SessionEvent::NetworkCharacteristics`],
+/// [`SessionEvent::Heartbeat`],
 /// [`SessionEvent::ChannelData`], [`SessionEvent::ChannelMessageDropped`],
 /// [`SessionEvent::DynamicChannelOpened`], [`SessionEvent::DynamicChannelData`],
 /// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
@@ -1742,6 +1749,9 @@ async fn drive_session_with_commands(
                 }
                 SessionOutput::NetworkCharacteristics(result) => {
                     on_event(SessionEvent::NetworkCharacteristics(result));
+                }
+                SessionOutput::Heartbeat(heartbeat) => {
+                    on_event(SessionEvent::Heartbeat(heartbeat));
                 }
                 SessionOutput::PersistentBitmap(bitmap) => {
                     on_event(SessionEvent::PersistentBitmap(bitmap));
@@ -2471,7 +2481,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let mut config = test_config();
         config.core.early_capability_flags = gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU
-            | gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU;
+            | gcc::ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU;
         let mut stages = Vec::new();
         let err = connect(addr, config, test_credentials(), |s| {
             stages.push(s.to_string())
@@ -2482,7 +2492,7 @@ mod tests {
             matches!(
                 &err,
                 ConnectFailure::Config(justrdp::ConnectConfigError::EarlyCapabilityFlags(bits))
-                    if *bits == gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU
+                    if *bits == gcc::ClientEarlyCapabilityFlags::SUPPORT_STATUS_INFO_PDU
             ),
             "got {err:?}"
         );
@@ -17614,17 +17624,12 @@ mod tests {
         a_bandwidth_measurement_is_timed_by("run_session_with_commands").await;
     }
 
-    /// The host's event sink gets the server's Network Characteristics Result, and the server
-    /// nothing.
-    #[tokio::test]
-    async fn run_session_with_commands_hands_the_host_the_network_characteristics() {
+    /// What the host's event sink gets of `sent` through `run_session_with_commands`, none of which
+    /// the client answers.
+    async fn events_of_unanswered(sent: &[u8]) -> Vec<SessionEvent> {
         let mut machine = detecting_session();
         let (mut stream, mut server) = tokio::io::duplex(64 * 1024);
-        let result = [14, 0, 5, 0, 0x80, 0x08, 0x1C, 0x14, 0, 0, 9, 0, 0, 0];
-        server
-            .write_all(&auto_detect_request(SESSION_MESSAGE_CHANNEL, &result))
-            .await
-            .unwrap();
+        server.write_all(sent).await.unwrap();
         server.shutdown().await.unwrap();
         let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
         let mut events = Vec::new();
@@ -17639,8 +17644,21 @@ mod tests {
         )
         .await
         .unwrap();
+        drop(stream);
+        let mut answered = Vec::new();
+        server.read_to_end(&mut answered).await.unwrap();
+        assert_eq!(answered, []);
+        events
+    }
+
+    /// The host's event sink gets the server's Network Characteristics Result, and the server
+    /// nothing.
+    #[tokio::test]
+    async fn run_session_with_commands_hands_the_host_the_network_characteristics() {
+        let result = [14, 0, 5, 0, 0x80, 0x08, 0x1C, 0x14, 0, 0, 9, 0, 0, 0];
+        let sent = auto_detect_request(SESSION_MESSAGE_CHANNEL, &result);
         assert_eq!(
-            events,
+            events_of_unanswered(&sent).await,
             [SessionEvent::NetworkCharacteristics(
                 justrdp::NetworkCharacteristicsResult {
                     sequence_number: 5,
@@ -17650,10 +17668,22 @@ mod tests {
                 }
             )]
         );
-        drop(stream);
-        let mut sent = Vec::new();
-        server.read_to_end(&mut sent).await.unwrap();
-        assert_eq!(sent, []);
+    }
+
+    /// The host's event sink gets each Heartbeat, and the server nothing.
+    #[tokio::test]
+    async fn run_session_with_commands_hands_the_host_each_heartbeat() {
+        let sent = clear_wire(client_info::SEC_HEARTBEAT, &[0, 1, 8, 12]);
+        let sent = server_io_frame(SESSION_MESSAGE_CHANNEL, &sent);
+        let event = SessionEvent::Heartbeat(justrdp::Heartbeat {
+            period_secs: 1,
+            warning_count: 8,
+            reconnect_count: 12,
+        });
+        assert_eq!(
+            events_of_unanswered(&[&sent[..], &sent].concat()).await,
+            [event.clone(), event]
+        );
     }
 
     /// One fast-path PDU of `sections` Orders sections, each `rows` full-width ScrBlt rows:
@@ -19395,6 +19425,43 @@ mod tests {
         .await
     }
 
+    /// Run `outcome`'s session for `watch`, over which it must stay up and paint: its events, each with
+    /// the milliseconds since the session began.
+    async fn events_of_a_painting_session(
+        outcome: ConnectOutcome,
+        capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+        watch: Duration,
+    ) -> Vec<(u128, SessionEvent)> {
+        let mut machine = SessionStateMachine::new(
+            session_config_from(&outcome, capabilities),
+            outcome.activation.leftover,
+        )
+        .expect("the test desktop size is within MAX_DESKTOP_DIM");
+        let mut stream = outcome.stream;
+        let mut covered = 0u64;
+        let mut events = Vec::new();
+        let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+        let active = tokio::time::Instant::now();
+        let ended = tokio::time::timeout(
+            watch,
+            run_session_with_commands(
+                &mut stream,
+                &mut machine,
+                |frame, _| covered += u64::from(frame.width) * u64::from(frame.height),
+                |_| {},
+                |event| events.push((active.elapsed().as_millis(), event)),
+                &mut commands,
+                &CancellationToken::new(),
+            ),
+        )
+        .await;
+        assert!(ended.is_err(), "the session ended early: {ended:?}");
+        let desktop = machine.framebuffer();
+        let desktop = u64::from(desktop.width()) * u64::from(desktop.height());
+        assert!(covered >= desktop / 2, "{covered} of {desktop} pixels");
+        events
+    }
+
     /// Issues #771 and #772: with network detection on and connection type 0x07 the session paints,
     /// the server takes the answers, and the host gets its Network Characteristics Results, printed
     /// here. The first with a bandwidth comes before anything is measured; a second only to a
@@ -19408,35 +19475,16 @@ mod tests {
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             assert!(outcome.mcs.message_channel_id.is_some());
-            let mut machine = SessionStateMachine::new(
-                session_config_from(&outcome, capabilities),
-                outcome.activation.leftover,
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-            let mut covered = 0u64;
-            let in_the_connect = outcome.activation.network_characteristics;
-            let mut in_the_session = Vec::new();
-            let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
-            let active = tokio::time::Instant::now();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(60),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| covered += u64::from(frame.width) * u64::from(frame.height),
-                    |_| {},
-                    |event| {
-                        if let SessionEvent::NetworkCharacteristics(result) = event {
-                            in_the_session.push((active.elapsed().as_millis(), result));
-                        }
-                    },
-                    &mut commands,
-                    &CancellationToken::new(),
-                ),
-            )
-            .await;
-            assert!(ended.is_err(), "the session ended early: {ended:?}");
+            let in_the_connect = outcome.activation.network_characteristics.clone();
+            let in_the_session: Vec<_> =
+                events_of_a_painting_session(outcome, capabilities, Duration::from_secs(60))
+                    .await
+                    .into_iter()
+                    .filter_map(|(ms, event)| match event {
+                        SessionEvent::NetworkCharacteristics(result) => Some((ms, result)),
+                        _ => None,
+                    })
+                    .collect();
             eprintln!("network characteristics in the connect: {in_the_connect:?}");
             for (ms, result) in &in_the_session {
                 eprintln!("network characteristics at {ms} ms: {result:?}");
@@ -19445,9 +19493,6 @@ mod tests {
                 .iter()
                 .filter(|(_, result)| result.bandwidth_kbps.is_some())
                 .count();
-            let desktop = machine.framebuffer();
-            let desktop = u64::from(desktop.width()) * u64::from(desktop.height());
-            assert!(covered >= desktop / 2, "{covered} of {desktop} pixels");
             logs_assert(|lines| {
                 let count = |text: &str| lines.iter().filter(|l| l.contains(text)).count();
                 let started = count("Bandwidth Measure Start connect_time");
@@ -19472,6 +19517,40 @@ mod tests {
                     ))
                 }
             });
+        })
+        .await
+    }
+
+    /// Issue #773: with the heartbeat's flag set, detection off and EGFX on, the server's heartbeats
+    /// reach the host and the session paints. How far apart they come is printed here.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn the_servers_heartbeats_reach_the_host_on_the_real_vm() {
+        with_vm_session(|vm| async move {
+            let mut config = test_config();
+            config.core.early_capability_flags = config.core.early_capability_flags
+                | gcc::ClientEarlyCapabilityFlags::SUPPORT_HEART_BEAT_PDU;
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            assert!(outcome.mcs.message_channel_id.is_some());
+            eprintln!(
+                "heartbeat in the connect: {:?}",
+                outcome.activation.heartbeat
+            );
+            let heartbeats: Vec<_> =
+                events_of_a_painting_session(outcome, capabilities, Duration::from_secs(30))
+                    .await
+                    .into_iter()
+                    .filter_map(|(ms, event)| match event {
+                        SessionEvent::Heartbeat(heartbeat) => Some((ms, heartbeat)),
+                        _ => None,
+                    })
+                    .collect();
+            for (ms, heartbeat) in &heartbeats {
+                eprintln!("heartbeat at {ms} ms: {heartbeat:?}");
+            }
+            assert!(heartbeats.len() >= 10, "{} heartbeats", heartbeats.len());
+            assert!(heartbeats.iter().all(|(_, h)| h.period_secs > 0));
         })
         .await
     }
