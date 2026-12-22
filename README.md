@@ -21,7 +21,8 @@
 justrdp is an RDP client written from scratch in Rust. It owns every RDP-native layer — X.224,
 MCS, GCC, capability exchange, the session loop, virtual channels, codecs and surfaces — and
 delegates only security-critical work that is not RDP: TLS to [`rustls`](https://github.com/rustls/rustls)
-and NLA to [`sspi`](https://github.com/Devolutions/sspi-rs).
+and NTLM, for NLA and for signing in to an RD Gateway, to
+[`sspi`](https://github.com/Devolutions/sspi-rs).
 
 ## Why
 

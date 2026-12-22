@@ -162,7 +162,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `evaluate_tls_chain` (the policy on another stack's chain), `chain_verdict`, `check_pin`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream::handshake_tls`, the
   Schannel handshake inside the OS `CREDSSP` package, and `Handles::remote_chain`
-- `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`
+- `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`, and `end_point_hash` for the
+  gateway's channel binding (#744, [RD Gateway](rd-gateway.md))
 - `justrdp-tokio/src/lib.rs` — `Transport`, the `Action::StartTls` arm, `tls_failure`, `peer_certificate`,
   `tls_server_public_key` (the key for a host running `run_credssp` itself; it verifies nothing),
   `tls_key_exchange_group` and `ConnectOutcome::tls_key_exchange_group` (the group the target's

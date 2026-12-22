@@ -20,14 +20,16 @@ use justrdp::gateway::{
     GatewayStateMachine, MAX_DATA_LEN, PaaCookie, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN,
     STAGE_HANDSHAKE, STAGE_TUNNEL_AUTH, STAGE_TUNNEL_CREATE,
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 
+use crate::gateway_auth::{self, GatewaySignIn, GatewaySignInError, UpgradeExchange};
 use crate::trust::{TlsFailure, tls_handshake};
 use crate::websocket::{
-    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, UpgradeError,
+    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, UpgradeAuth,
+    UpgradeError,
 };
-use crate::{ConnectTimeouts, ServerAddr, TrustPolicy};
+use crate::{ConnectTimeouts, Credentials, ServerAddr, TrustPolicy};
 
 /// The stage label of the TCP dial to the gateway.
 pub const STAGE_TCP_CONNECT: &str = "gateway-tcp-connect";
@@ -57,7 +59,9 @@ const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 /// post-quantum default provider.
 #[derive(Debug, Clone)]
 pub struct GatewayOptions {
-    /// The TCP dial timeout, and the timeout of each stage after it. The host's PAA cookie, its
+    /// The TCP dial timeout, and the timeout of each stage after it. Under
+    /// [`GatewaySignIn::Password`] the WebSocket upgrade takes several requests, and the timeout
+    /// bounds each wait for the gateway instead of their sum. The host's PAA cookie or account, its
     /// answer to a consent message, and a [`TrustPolicy::Decider`] answer on the gateway's
     /// certificate are under neither.
     pub timeouts: ConnectTimeouts,
@@ -134,6 +138,8 @@ pub enum GatewayFailureKind {
     },
     /// The gateway did not answer the upgrade request with a WebSocket upgrade.
     Upgrade(UpgradeError),
+    /// Signing in with [`GatewaySignIn::Password`] failed.
+    SignIn(GatewaySignInError),
     /// The gateway sent a WebSocket frame RFC 6455 does not admit.
     WebSocket(FrameError),
     /// The MS-TSGU sequence failed.
@@ -162,6 +168,7 @@ impl std::fmt::Display for GatewayFailureKind {
             GatewayFailureKind::Timeout => f.write_str("timed out"),
             GatewayFailureKind::Tls { reason, .. } => write!(f, "TLS handshake failed: {reason}"),
             GatewayFailureKind::Upgrade(e) => write!(f, "{e}"),
+            GatewayFailureKind::SignIn(e) => write!(f, "{e}"),
             GatewayFailureKind::WebSocket(e) => write!(f, "{e}"),
             GatewayFailureKind::Protocol(kind) => write!(f, "{kind}"),
             GatewayFailureKind::Closed {
@@ -586,21 +593,15 @@ impl AsyncWrite for GatewayStream {
     }
 }
 
-/// Open a tunnel to `config`'s target through the RD Gateway at `gateway`, authenticating with
-/// the PAA cookie `on_cookie` gives: TCP, TLS on `options.crypto_provider` under
-/// `options.trust`, the WebSocket upgrade, then the MS-TSGU handshake, tunnel create, tunnel
-/// authorize and channel create.
+/// Open a tunnel to `config`'s target through the RD Gateway at `gateway`, signing in the way
+/// `sign_in` says: TCP, TLS on `options.crypto_provider` under `options.trust`, the WebSocket
+/// upgrade, then the MS-TSGU handshake, tunnel create, tunnel authorize and channel create.
 ///
 /// `on_stage` is called with each stage label as it is entered, ending with
 /// [`justrdp::gateway::STAGE_CHANNEL_OPEN`]. A failure carries the stage it happened in.
 ///
-/// `on_cookie` is asked for the PAA cookie right before the tunnel create that carries it, in
-/// [`justrdp::gateway::STAGE_TUNNEL_CREATE`]: once at most, and only after the TLS handshake, the
-/// WebSocket upgrade and a handshake response that offers PAA. An attempt that fails before that
-/// never asks. The cookie is written to the gateway and to nothing else. Returning `None` gives no
-/// cookie: the tunnel create is not sent, the connection to the gateway is closed and the failure
-/// is [`justrdp::gateway::GatewayErrorKind::CookieDeclined`] in that stage. A cookie too long to
-/// send fails the same way with [`justrdp::gateway::GatewayErrorKind::Cookie`].
+/// `sign_in` holds the callback that is asked for the PAA cookie or for the account, and
+/// [`GatewaySignIn`]'s variants say when. An attempt that fails before that never asks.
 ///
 /// `on_consent` is called with the consent message of the gateway's tunnel response, when it
 /// carries one: the text its administrator set, which may be empty. It is what the gateway sent,
@@ -617,12 +618,15 @@ pub async fn open_gateway(
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     mut on_stage: impl FnMut(&str),
-    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
     on_consent: impl AsyncFnMut(&str) -> bool,
     options: GatewayOptions,
 ) -> Result<GatewayStream, GatewayFailure> {
     let gateway = gateway.into();
-    let machine = prepared(config, &options)?;
+    let machine = prepared(config, &sign_in, &options)?;
 
     on_stage(STAGE_TCP_CONNECT);
     tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
@@ -633,7 +637,7 @@ pub async fn open_gateway(
     })
     .await?;
     over_transport(
-        tcp, &gateway, machine, on_stage, on_cookie, on_consent, options,
+        tcp, &gateway, machine, on_stage, sign_in, on_consent, options,
     )
     .await
 }
@@ -653,7 +657,10 @@ pub async fn open_gateway_over<T>(
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     on_stage: impl FnMut(&str),
-    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
     on_consent: impl AsyncFnMut(&str) -> bool,
     options: GatewayOptions,
 ) -> Result<GatewayStream, GatewayFailure>
@@ -661,18 +668,23 @@ where
     T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
     let gateway = gateway.into();
-    let machine = prepared(config, &options)?;
+    let machine = prepared(config, &sign_in, &options)?;
     over_transport(
-        transport, &gateway, machine, on_stage, on_cookie, on_consent, options,
+        transport, &gateway, machine, on_stage, sign_in, on_consent, options,
     )
     .await
 }
 
-fn prepared(
+fn prepared<C, P>(
     config: GatewayConfig,
+    sign_in: &GatewaySignIn<C, P>,
     options: &GatewayOptions,
 ) -> Result<GatewayStateMachine, GatewayFailure> {
-    let machine = GatewayStateMachine::new(config).map_err(|e| GatewayFailure {
+    let machine = match sign_in {
+        GatewaySignIn::Cookie(_) => GatewayStateMachine::new(config),
+        GatewaySignIn::Password(_) => GatewayStateMachine::without_cookie(config),
+    };
+    let machine = machine.map_err(|e| GatewayFailure {
         stage: STAGE_TCP_CONNECT,
         kind: GatewayFailureKind::Config(e),
     })?;
@@ -690,7 +702,10 @@ async fn over_transport<T>(
     gateway: &ServerAddr,
     machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
-    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
     on_consent: impl AsyncFnMut(&str) -> bool,
     options: GatewayOptions,
 ) -> Result<GatewayStream, GatewayFailure>
@@ -718,15 +733,20 @@ where
     })?;
 
     let group = crate::tls_key_exchange_group(&tls);
+    let channel_binding = match sign_in {
+        GatewaySignIn::Password(_) => gateway_auth::channel_binding(&tls),
+        GatewaySignIn::Cookie(_) => None,
+    };
     let mut stream = open_over(
         tls,
-        UpgradeHeaders {
+        UpgradeContext {
             host: &host_header(gateway),
             correlation_id: options.correlation_id,
+            channel_binding: channel_binding.as_deref(),
         },
         machine,
         on_stage,
-        on_cookie,
+        sign_in,
         on_consent,
         options.timeouts.stage,
     )
@@ -772,7 +792,7 @@ fn announce_up_to(stage: &str, announced: &mut usize, on_stage: &mut impl FnMut(
 }
 
 /// Await `fut` under `stage`'s timeout, naming the stage in the failure.
-async fn in_stage<T>(
+pub(crate) async fn in_stage<T>(
     stage: &'static str,
     timeout: Duration,
     fut: impl Future<Output = io::Result<T>>,
@@ -809,19 +829,23 @@ fn guid_text(bytes: [u8; 16]) -> String {
     )
 }
 
-struct UpgradeHeaders<'a> {
+struct UpgradeContext<'a> {
     host: &'a str,
     correlation_id: Option<[u8; 16]>,
+    channel_binding: Option<&'a [u8]>,
 }
 
 /// The WebSocket upgrade and the MS-TSGU sequence over `io`, which already reaches the gateway.
 /// `stage_timeout` bounds each stage on its own, and not the host's answer to a question.
 async fn open_over<S>(
     mut io: S,
-    headers: UpgradeHeaders<'_>,
+    context: UpgradeContext<'_>,
     mut machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
-    mut on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    mut sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
     mut on_consent: impl AsyncFnMut(&str) -> bool,
     stage_timeout: Duration,
 ) -> Result<GatewayStream, GatewayFailure>
@@ -829,53 +853,41 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
     on_stage(STAGE_WEBSOCKET_UPGRADE);
-    let upgrade_failure = |kind| GatewayFailure {
-        stage: STAGE_WEBSOCKET_UPGRADE,
-        kind,
-    };
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 16];
     let mut connection_id = [0u8; 16];
     rng.fill(&mut nonce)
         .and_then(|()| rng.fill(&mut connection_id))
-        .map_err(|_| {
-            upgrade_failure(GatewayFailureKind::Io(io::Error::other(
+        .map_err(|_| GatewayFailure {
+            stage: STAGE_WEBSOCKET_UPGRADE,
+            kind: GatewayFailureKind::Io(io::Error::other(
                 "OS RNG failed generating the WebSocket key",
-            )))
+            )),
         })?;
     let key = websocket::base64(&nonce);
-    let correlation_id = headers.correlation_id.map(guid_text);
-    let request = websocket::upgrade_request(
-        headers.host,
-        &key,
-        &guid_text(connection_id),
-        correlation_id.as_deref(),
-    );
-    let expected_accept = websocket::accept_for(&key);
-
-    let mut response = Vec::new();
-    let header_len = in_stage(STAGE_WEBSOCKET_UPGRADE, stage_timeout, async {
-        io.write_all(&request).await?;
-        io.flush().await?;
-        loop {
-            match websocket::parse_upgrade_response(&response, &expected_accept) {
-                Ok(Some(header_len)) => return Ok(Ok(header_len)),
-                Ok(None) => {}
-                Err(e) => return Ok(Err(e)),
-            }
-            let mut chunk = [0u8; 1024];
-            let n = io.read(&mut chunk).await?;
-            if n == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the gateway ended the connection",
-                ));
-            }
-            response.extend_from_slice(&chunk[..n]);
+    let connection_id = guid_text(connection_id);
+    let correlation_id = context.correlation_id.map(guid_text);
+    let exchange = UpgradeExchange {
+        request: |auth: UpgradeAuth<'_>| {
+            websocket::upgrade_request(
+                context.host,
+                &key,
+                &connection_id,
+                correlation_id.as_deref(),
+                auth,
+            )
+        },
+        expected_accept: websocket::accept_for(&key),
+        timeout: stage_timeout,
+    };
+    let after_upgrade = match &mut sign_in {
+        GatewaySignIn::Cookie(_) => exchange.upgrade_for_cookie(&mut io).await?,
+        GatewaySignIn::Password(on_password) => {
+            exchange
+                .upgrade_with_password(&mut io, context.channel_binding, on_password)
+                .await?
         }
-    })
-    .await?
-    .map_err(|e| upgrade_failure(GatewayFailureKind::Upgrade(e)))?;
+    };
     tracing::debug!("the RD Gateway upgraded the connection to WebSocket");
 
     let start = machine.start();
@@ -914,7 +926,7 @@ where
     }
     // One read can carry several responses, so the stage a step ends in is asked of the
     // machine afterwards, and the stages it passed through are announced before the outcome.
-    let mut step = stream.ingest(&response[header_len..]);
+    let mut step = stream.ingest(&after_upgrade);
     loop {
         let stage = stream.machine.stage();
         announce_up_to(stage, &mut announced, &mut on_stage);
@@ -935,7 +947,11 @@ where
         let answer = match stream.question.take() {
             Some(Question::Cookie) => {
                 tracing::debug!("asking the host for the PAA cookie");
-                match on_cookie().await {
+                let cookie = match &mut sign_in {
+                    GatewaySignIn::Cookie(on_cookie) => on_cookie().await,
+                    GatewaySignIn::Password(_) => None,
+                };
+                match cookie {
                     Some(cookie) => stream.machine.supply_cookie(cookie),
                     None => stream.machine.decline_cookie(),
                 }
@@ -963,12 +979,13 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::gateway_auth::NeverAsked;
     use justrdp_pdu::tsgu::{
         self, ChannelResponse, HandshakeResponse, Packet, TunnelAuthResponse, TunnelResponse,
     };
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Wake;
-    use tokio::io::{BufWriter, DuplexStream};
+    use tokio::io::{AsyncReadExt, BufWriter, DuplexStream};
     use tracing_test::traced_test;
 
     /// The gateway's side of a connection, for a test to script.
@@ -993,6 +1010,11 @@ pub(crate) mod tests {
         /// Read the upgrade request and accept it. Returns the request.
         pub(crate) async fn upgrade(&mut self) -> String {
             let request = self.read_request().await;
+            self.accept_upgrade(&request).await;
+            request
+        }
+
+        pub(crate) async fn accept_upgrade(&mut self, request: &str) {
             let key = request
                 .lines()
                 .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
@@ -1003,7 +1025,6 @@ pub(crate) mod tests {
                 websocket::accept_for(key)
             );
             self.io.write_all(response.as_bytes()).await.unwrap();
-            request
         }
 
         /// Read one client frame: its opcode and unmasked payload. `None` at the end of the
@@ -1151,18 +1172,23 @@ pub(crate) mod tests {
         Packet::Data(data).encode().unwrap()
     }
 
-    pub(crate) fn gives(token: &str) -> impl AsyncFnMut() -> Option<PaaCookie> + use<> {
+    pub(crate) fn gives(
+        token: &str,
+    ) -> GatewaySignIn<impl AsyncFnMut() -> Option<PaaCookie> + use<>, NeverAsked<Credentials>>
+    {
         let cookie = PaaCookie::from_token(token).unwrap();
-        async move || Some(cookie.clone())
+        GatewaySignIn::with_cookie(async move || Some(cookie.clone()))
     }
 
-    pub(crate) async fn cookie_never_asked() -> Option<PaaCookie> {
-        panic!("the host was asked for the cookie");
+    pub(crate) fn cookie_never_asked()
+    -> GatewaySignIn<NeverAsked<PaaCookie>, NeverAsked<Credentials>> {
+        GatewaySignIn::with_cookie(|| panic!("the host was asked for the cookie"))
     }
 
-    const UPGRADE: UpgradeHeaders<'static> = UpgradeHeaders {
+    const UPGRADE: UpgradeContext<'static> = UpgradeContext {
         host: "gw.example",
         correlation_id: None,
+        channel_binding: None,
     };
 
     fn config() -> GatewayConfig {
@@ -1376,7 +1402,7 @@ pub(crate) mod tests {
             });
             open_over(
                 client,
-                UpgradeHeaders {
+                UpgradeContext {
                     correlation_id,
                     ..UPGRADE
                 },
@@ -1431,7 +1457,7 @@ pub(crate) mod tests {
                 ServerAddr::new(addr.ip().to_string(), addr.port()),
                 config(),
                 |stage| stages.push(stage.to_string()),
-                cookie_never_asked,
+                cookie_never_asked(),
                 consent_never_asked,
                 GatewayOptions {
                     correlation_id: Some(id),
@@ -1457,7 +1483,7 @@ pub(crate) mod tests {
             ServerAddr::new(addr.ip().to_string(), addr.port()),
             config(),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             consent_never_asked,
             GatewayOptions {
                 correlation_id: Some(SPEC_GUID),
@@ -1882,12 +1908,12 @@ pub(crate) mod tests {
             UPGRADE,
             machine(),
             |stage| events.borrow_mut().push(stage.to_string()),
-            async || {
+            GatewaySignIn::with_cookie(async || {
                 events.borrow_mut().push("cookie".to_string());
                 asked.store(true, Ordering::SeqCst);
                 answer_rx.take().expect("asked once").await.unwrap();
                 Some(PaaCookie::from_token("tok").unwrap())
-            },
+            }),
             consent_never_asked,
             STAGE,
         )
@@ -1933,10 +1959,10 @@ pub(crate) mod tests {
                 UPGRADE,
                 machine(),
                 |_| {},
-                async || {
+                GatewaySignIn::with_cookie(async || {
                     asked += 1;
                     cookie.clone()
-                },
+                }),
                 consent_never_asked,
                 TIMEOUT,
             )
@@ -1976,7 +2002,7 @@ pub(crate) mod tests {
             addr,
             config(),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             consent_never_asked,
             options(),
         )
@@ -1987,7 +2013,7 @@ pub(crate) mod tests {
             addr,
             config(),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             consent_never_asked,
             options(),
         )
@@ -2014,7 +2040,7 @@ pub(crate) mod tests {
             ServerAddr::new("gw.example", 443),
             config(),
             |stage| stages.push(stage.to_string()),
-            cookie_never_asked,
+            cookie_never_asked(),
             consent_never_asked,
             GatewayOptions {
                 correlation_id: Some(id),
@@ -2164,7 +2190,7 @@ pub(crate) mod tests {
     async fn a_tunnel_response_with_the_handshake_response_fails_and_the_host_is_not_asked() {
         for early in [tunnel_response(), tunnel_response_with_consent("Agree?")] {
             let failure = failure_given(
-                cookie_never_asked,
+                cookie_never_asked(),
                 |mut gateway| async move {
                     gateway.upgrade().await;
                     let mut both = handshake_response(0);
@@ -2220,14 +2246,14 @@ pub(crate) mod tests {
             UPGRADE,
             machine(),
             |_| {},
-            async || {
+            GatewaySignIn::with_cookie(async || {
                 let seen = seen_rx.take().expect("asked once");
                 tokio::time::timeout(Duration::from_secs(5), seen)
                     .await
                     .expect("the request reaches the gateway before the host is asked")
                     .unwrap();
                 None
-            },
+            }),
             consent_never_asked,
             TIMEOUT,
         )
@@ -2279,7 +2305,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_gateway_that_closes_with_its_handshake_response_is_not_followed_by_a_question() {
         let failure = failure_given(
-            cookie_never_asked,
+            cookie_never_asked(),
             |mut gateway| async move {
                 gateway.upgrade().await;
                 gateway.read_packets().await;
@@ -2417,7 +2443,10 @@ pub(crate) mod tests {
     }
 
     async fn failure_given<F, Fut>(
-        mut on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+        sign_in: GatewaySignIn<
+            impl AsyncFnMut() -> Option<PaaCookie>,
+            impl AsyncFnMut() -> Option<Credentials>,
+        >,
         serve: F,
         stage_timeout: Duration,
     ) -> GatewayFailure
@@ -2428,15 +2457,18 @@ pub(crate) mod tests {
         let (client, gateway) = pipe();
         let server = tokio::spawn(serve(gateway));
         let mut asked = false;
+        let GatewaySignIn::Cookie(mut on_cookie) = sign_in else {
+            panic!("a cookie is given");
+        };
         let failure = open_over(
             client,
             UPGRADE,
             machine(),
             |_| {},
-            async || {
+            GatewaySignIn::with_cookie(async || {
                 asked = true;
                 on_cookie().await
-            },
+            }),
             consent_never_asked,
             stage_timeout,
         )
@@ -2571,7 +2603,7 @@ pub(crate) mod tests {
             UPGRADE,
             machine(),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             consent_never_asked,
             TIMEOUT,
         )

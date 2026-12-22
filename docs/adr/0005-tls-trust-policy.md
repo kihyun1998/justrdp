@@ -40,7 +40,8 @@ TLS handshakes: the client's with the gateway, and the client's with the target 
 tunnel. Each is checked under its own `TrustPolicy`, and the host chooses both:
 `GatewayOptions::trust` for the gateway and `ConnectOptions::trust` for the target. Both default
 to `Chain`. A gateway the policy refuses fails the `gateway-tls-handshake` stage before the
-upgrade request, so the PAA cookie is never sent to it.
+upgrade request, so neither the PAA cookie nor an NTLM message made from a password (#744) is ever
+sent to it.
 
 What it did not cover: pin-store keys. `Tofu` keys a pin by host name, so one store shared by
 both policies holds one pin for a name the gateway and a target share.

@@ -77,12 +77,20 @@ fuzz_target!(|data: &[u8]| {
     let Some((&shape, rest)) = data.split_first() else {
         return;
     };
-    let mut machine = GatewayStateMachine::new(GatewayConfig {
+    let config = GatewayConfig {
         target_host: "target".to_string(),
         target_port: 3389,
         client_name: "client".to_string(),
-    })
-    .expect("a short config encodes");
+    };
+    for machine in [
+        GatewayStateMachine::new(config.clone()),
+        GatewayStateMachine::without_cookie(config),
+    ] {
+        drive(machine.expect("a short config encodes"), shape, rest);
+    }
+});
+
+fn drive(mut machine: GatewayStateMachine, shape: u8, rest: &[u8]) {
     machine.start();
     if shape & 3 != 0 {
         let _ = machine.receive(&handshake_response());
@@ -114,4 +122,4 @@ fuzz_target!(|data: &[u8]| {
         let _ = machine.send(read);
     }
     let _ = machine.close();
-});
+}

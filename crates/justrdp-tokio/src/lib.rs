@@ -42,6 +42,7 @@ use tokio_rustls::client::TlsStream;
 pub use tokio_util::sync::CancellationToken;
 
 mod gateway;
+mod gateway_auth;
 #[cfg(windows)]
 mod os_credssp;
 mod trust;
@@ -51,6 +52,7 @@ pub use gateway::{
     STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway,
     open_gateway_over,
 };
+pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
 pub use websocket::{FrameError, UpgradeError};
@@ -60,7 +62,10 @@ pub use websocket::{FrameError, UpgradeError};
 #[doc(hidden)]
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing {
-    pub use crate::websocket::{Control, FrameDecoder, FrameError, parse_upgrade_response};
+    pub use crate::websocket::{
+        Control, FrameDecoder, FrameError, base64_decode, parse_unauthorized,
+        parse_upgrade_response,
+    };
 }
 pub use trust::{
     CertificateKind, ChainVerdict, DecisionFuture, FilePinStore, MemoryPinStore, PinStore,
@@ -310,7 +315,8 @@ impl<W: ConnectWire> Transport<W> {
     }
 }
 
-/// Credentials for NLA (CredSSP / NTLM). The adapter converts these into an `sspi` auth identity and
+/// Credentials for NLA (CredSSP / NTLM), and for signing in to an RD Gateway with a password
+/// ([`GatewaySignIn::Password`]). For NLA the adapter converts these into an `sspi` auth identity and
 /// drives the CredSSP exchange with them, or on `NlaPath::OsCredSsp` hands them to the operating
 /// system's package; they never enter the sans-IO core (no secrets in the pure machine — ADR-0002).
 #[derive(Clone)]
@@ -325,11 +331,16 @@ pub struct Credentials {
 }
 
 impl Credentials {
-    /// Build the `sspi` auth identity the `CredSspClient` consumes. The `username` field may be a
-    /// bare account name (with the domain supplied separately) or already qualified
-    /// (`DOMAIN\user` / `user@domain`); an unparseable name surfaces as an [`ConnectFailure::Nla`]
-    /// rather than a panic.
     fn to_sspi(&self) -> Result<SspiCredentials, ConnectFailure> {
+        self.identity()
+            .map(SspiCredentials::AuthIdentity)
+            .map_err(nla_without_status)
+    }
+
+    /// Build the `sspi` auth identity. The `username` field may be a bare account name (with the
+    /// domain supplied separately) or already qualified (`DOMAIN\user` / `user@domain`); an
+    /// unparseable name is an error saying so.
+    fn identity(&self) -> Result<AuthIdentity, String> {
         let username = match self.domain.as_deref() {
             Some(domain) => Username::new(&self.username, Some(domain)),
             // No explicit domain: accept a qualified name, else treat it as a bare account.
@@ -337,11 +348,11 @@ impl Credentials {
                 Username::parse(&self.username).or_else(|_| Username::new(&self.username, None))
             }
         }
-        .map_err(|e| nla_without_status(format!("invalid username: {e}")))?;
-        Ok(SspiCredentials::AuthIdentity(AuthIdentity {
+        .map_err(|e| format!("invalid username: {e}"))?;
+        Ok(AuthIdentity {
             username,
             password: String::clone(&self.password).into(),
-        }))
+        })
     }
 }
 
@@ -1991,19 +2002,11 @@ where
     // The CredSSP SPN identifies the target service; RDP uses `TERMSRV/<host>`, with the host as
     // dialed (hostname when available — the form Kerberos will require, #45).
     let spn = credssp_spn(server_name);
-    let client_computer_name =
-        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "justrdp".to_string());
-    let negotiate = NegotiateConfig::new(
-        Box::new(NtlmConfig::default()),
-        // Pin to NTLM: enable ntlm, disable Kerberos and PKU2U so no KDC round-trip is attempted.
-        Some("ntlm,!kerberos,!pku2u".to_string()),
-        client_computer_name,
-    );
     let mut client = CredSspClient::new(
         server_public_key,
         credentials.to_sspi()?,
         CredSspMode::WithCredentials,
-        ClientMode::Negotiate(negotiate),
+        ClientMode::Negotiate(ntlm_only_negotiate()),
         spn,
     )
     .map_err(nla_failure)?;
@@ -2039,6 +2042,16 @@ where
             }
         }
     }
+}
+
+pub(crate) fn ntlm_only_negotiate() -> NegotiateConfig {
+    let client_computer_name =
+        std::env::var("COMPUTERNAME").unwrap_or_else(|_| "justrdp".to_string());
+    NegotiateConfig::new(
+        Box::new(NtlmConfig::default()),
+        Some("ntlm,!kerberos,!pku2u".to_string()),
+        client_computer_name,
+    )
 }
 
 fn nla_failure(e: sspi::Error) -> ConnectFailure {
@@ -2264,7 +2277,10 @@ mod tests {
         justrdp_pdu::tpkt::encode(&cc).unwrap()
     }
 
-    fn server_config(cert: CertificateDer<'static>, key_pkcs8: Vec<u8>) -> rustls::ServerConfig {
+    pub(crate) fn server_config(
+        cert: CertificateDer<'static>,
+        key_pkcs8: Vec<u8>,
+    ) -> rustls::ServerConfig {
         server_config_on(
             rustls::crypto::aws_lc_rs::default_provider(),
             rustls::DEFAULT_VERSIONS,
@@ -3094,7 +3110,7 @@ mod tests {
             gateway,
             gateway_config(target),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::Decider(refuse.clone()),
@@ -3121,7 +3137,7 @@ mod tests {
             relay_gateway().await,
             gateway_config(target),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4507,15 +4523,18 @@ mod tests {
     /// tunnel, dials the target the channel create names, and relays data packets both ways
     /// until either side ends.
     async fn relay_gateway() -> SocketAddr {
-        relay_gateway_with(None).await.0
+        relay_gateway_with(None, None).await.0
     }
 
     async fn relay_gateway_closing(close: Arc<tokio::sync::Notify>, status: u32) -> SocketAddr {
-        relay_gateway_with(Some(GatewayClose {
-            notify: close,
-            status,
-            with_next_data: false,
-        }))
+        relay_gateway_with(
+            Some(GatewayClose {
+                notify: close,
+                status,
+                with_next_data: false,
+            }),
+            None,
+        )
         .await
         .0
     }
@@ -4524,11 +4543,14 @@ mod tests {
         close: Arc<tokio::sync::Notify>,
         status: u32,
     ) -> SocketAddr {
-        relay_gateway_with(Some(GatewayClose {
-            notify: close,
-            status,
-            with_next_data: true,
-        }))
+        relay_gateway_with(
+            Some(GatewayClose {
+                notify: close,
+                status,
+                with_next_data: true,
+            }),
+            None,
+        )
         .await
         .0
     }
@@ -4541,11 +4563,13 @@ mod tests {
 
     async fn relay_gateway_with(
         close: Option<GatewayClose>,
+        account: Option<(&'static str, &'static str)>,
     ) -> (
         SocketAddr,
         tokio::sync::oneshot::Receiver<Option<rustls::NamedGroup>>,
     ) {
         use crate::gateway::tests::StandIn;
+        use crate::gateway_auth::tests::{NtlmGateway, sha_256_binding};
         use justrdp_pdu::tsgu::{Packet, PacketHeader};
 
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
@@ -4564,7 +4588,17 @@ mod tests {
             let negotiated = tls.get_ref().1.negotiated_key_exchange_group();
             let _ = group_tx.send(negotiated.map(|g| g.name()));
             let mut gateway = StandIn::new(tls);
-            gateway.upgrade().await;
+            if let Some((username, password)) = account {
+                let ntlm = NtlmGateway {
+                    offers: "Negotiate, NTLM",
+                    username,
+                    password,
+                    channel_binding: sha_256_binding(ck.cert.der()),
+                };
+                assert!(ntlm.upgrade(&mut gateway).await.1);
+            } else {
+                gateway.upgrade().await;
+            }
             let requests = gateway.open_channel().await;
             let Ok(Packet::ChannelCreate(create)) = Packet::decode(&requests[3]) else {
                 panic!("the fourth request is the channel create");
@@ -4761,6 +4795,58 @@ mod tests {
         assert_eq!(delegated, "test");
     }
 
+    /// #744: one account signs in to the gateway and then to the target behind it, from one
+    /// `Credentials` value, and the log holds its password in no form.
+    #[tokio::test]
+    async fn the_same_credentials_sign_in_to_the_gateway_and_to_the_target() {
+        const USER: &str = "gatewayprobe";
+        const PASSWORD: &str = "Leak-probe-744!pw";
+        let (target, finished_rx) = mock_credssp_server(USER, PASSWORD, Duration::ZERO).await;
+        let (gateway, _) = relay_gateway_with(None, Some((USER, PASSWORD))).await;
+        let credentials = Credentials {
+            username: USER.to_string(),
+            password: PASSWORD.to_string().into(),
+            domain: None,
+        };
+
+        let for_gateway = credentials.clone();
+        let tunnel = open_gateway(
+            gateway,
+            gateway_config(target),
+            |_| {},
+            GatewaySignIn::with_password(async move || Some(for_gateway.clone())),
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..GatewayOptions::default()
+            },
+        );
+        let tunnel = require_send(tunnel).await.unwrap();
+        let _ = connect_over_gateway(
+            tunnel,
+            ServerAddr::new("localhost", 3389),
+            test_config(),
+            credentials,
+            |_| {},
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..ConnectOptions::default()
+            },
+        )
+        .await;
+        assert_eq!(finished_rx.await.as_deref(), Ok(USER));
+
+        let captured = {
+            let buf = tracing_test::internal::global_buf().lock().unwrap();
+            String::from_utf8_lossy(&buf).into_owned()
+        };
+        assert!(captured.contains("asking the host for the RD Gateway credentials"));
+        for form in secret_forms(PASSWORD) {
+            let leaked = captured.lines().any(|line| line.contains(&form));
+            assert!(!leaked, "the captured log holds the password as {form:?}");
+        }
+    }
+
     #[tokio::test]
     async fn open_gateway_over_opens_a_tunnel_on_the_hosts_connection_from_the_tls_handshake_on() {
         let (target, _) = mock_credssp_server("test", "test", Duration::ZERO).await;
@@ -4805,7 +4891,7 @@ mod tests {
             ServerAddr::new("localhost", gateway.port()),
             gateway_config(target),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4835,7 +4921,7 @@ mod tests {
                 conn.negotiated_key_exchange_group().map(|g| g.name())
             })
             .await;
-            let (gateway, gateway_rx) = relay_gateway_with(None).await;
+            let (gateway, gateway_rx) = relay_gateway_with(None, None).await;
 
             let tunnel = open_gateway(
                 gateway,
@@ -4884,7 +4970,7 @@ mod tests {
             rustls::DEFAULT_VERSIONS,
         )))
         .await;
-        let (gateway, gateway_rx) = relay_gateway_with(None).await;
+        let (gateway, gateway_rx) = relay_gateway_with(None, None).await;
 
         let tunnel = open_gateway(
             gateway,
@@ -4936,7 +5022,7 @@ mod tests {
             addr,
             gateway_config(addr),
             |_| {},
-            cookie_never_asked,
+            cookie_never_asked(),
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4954,7 +5040,8 @@ mod tests {
     /// - `JUSTRDP_TEST_GATEWAY`: the gateway, `host` or `host:port` (443 when omitted);
     /// - `JUSTRDP_TEST_GATEWAY_TARGET`: the target as the gateway resolves it, `host` or
     ///   `host:port` (3389 when omitted);
-    /// - `JUSTRDP_TEST_GATEWAY_COOKIE`: the PAA cookie;
+    /// - `JUSTRDP_TEST_GATEWAY_COOKIE`: the PAA cookie, or unset to sign in to the gateway with
+    ///   the target's logon;
     /// - `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`: the target's
     ///   logon, as for the real-VM tests.
     ///
@@ -4976,8 +5063,7 @@ mod tests {
         }
         let gateway = endpoint("JUSTRDP_TEST_GATEWAY", 443);
         let target = endpoint("JUSTRDP_TEST_GATEWAY_TARGET", 3389);
-        let cookie =
-            std::env::var("JUSTRDP_TEST_GATEWAY_COOKIE").expect("set JUSTRDP_TEST_GATEWAY_COOKIE");
+        let cookie = std::env::var("JUSTRDP_TEST_GATEWAY_COOKIE").ok();
         let credentials = Credentials {
             username: std::env::var("JUSTRDP_TEST_USERNAME").expect("set JUSTRDP_TEST_USERNAME"),
             password: std::env::var("JUSTRDP_TEST_PASSWORD")
@@ -4986,6 +5072,19 @@ mod tests {
             domain: std::env::var("JUSTRDP_TEST_DOMAIN").ok(),
         };
 
+        let sign_in = match &cookie {
+            Some(cookie) => GatewaySignIn::Cookie(async || {
+                eprintln!("gateway asks for the PAA cookie");
+                Some(
+                    justrdp::gateway::PaaCookie::from_token(cookie)
+                        .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
+                )
+            }),
+            None => GatewaySignIn::Password(async || {
+                eprintln!("gateway asks for the credentials");
+                Some(credentials.clone())
+            }),
+        };
         let tunnel = open_gateway(
             gateway,
             justrdp::gateway::GatewayConfig {
@@ -4994,13 +5093,7 @@ mod tests {
                 client_name: "justrdp".to_string(),
             },
             |stage| eprintln!("gateway stage: {stage}"),
-            async || {
-                eprintln!("gateway asks for the PAA cookie");
-                Some(
-                    justrdp::gateway::PaaCookie::from_token(&cookie)
-                        .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
-                )
-            },
+            sign_in,
             async |message: &str| {
                 eprintln!("gateway consent message, accepted: {message:?}");
                 true

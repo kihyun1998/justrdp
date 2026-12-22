@@ -10,7 +10,10 @@
 //! we must too.
 
 use x509_cert::Certificate;
-use x509_cert::der::Decode;
+use x509_cert::der::asn1::{Any, ContextSpecific, ObjectIdentifier};
+use x509_cert::der::oid::db::rfc5912;
+use x509_cert::der::{Decode, SliceReader, TagNumber};
+use x509_cert::spki::AlgorithmIdentifierOwned;
 
 /// Why extracting the server public key failed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +39,86 @@ pub fn extract_subject_public_key(cert_der: &[u8]) -> Result<Vec<u8>, TlsCertErr
         .map(<[u8]>::to_vec)
         // `None` only if the BIT STRING is not byte-aligned, which a valid public key never is.
         .ok_or(TlsCertError::PublicKeyEncoding)
+}
+
+/// The hash a server certificate's `tls-server-end-point` channel binding is made with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EndPointHash {
+    /// SHA-224.
+    Sha224,
+    /// SHA-256, also for a certificate signed over MD5 or SHA-1.
+    Sha256,
+    /// SHA-384.
+    Sha384,
+    /// SHA-512.
+    Sha512,
+}
+
+/// Which hash of the leaf certificate `cert_der` its `tls-server-end-point` channel binding
+/// carries (RFC 5929 section 4.1): the one its signature algorithm uses, with SHA-256 in place of
+/// MD5 and SHA-1.
+///
+/// `None` where RFC 5929 leaves the binding undefined, a signature algorithm with no hash of its
+/// own such as Ed25519 or with two different ones, and for an algorithm this function does not
+/// know.
+pub fn end_point_hash(cert_der: &[u8]) -> Result<Option<EndPointHash>, TlsCertError> {
+    let cert = Certificate::from_der(cert_der).map_err(|_| TlsCertError::MalformedCertificate)?;
+    let algorithm = cert.signature_algorithm();
+    let hash = if algorithm.oid == rfc5912::ID_RSASSA_PSS {
+        pss_hash(algorithm.parameters.as_ref())
+    } else {
+        SIGNATURE_HASHES
+            .iter()
+            .find(|(signature, _)| *signature == algorithm.oid)
+            .map(|(_, hash)| *hash)
+    };
+    Ok(hash.and_then(|hash| match hash {
+        rfc5912::ID_MD_5 | rfc5912::ID_SHA_1 | rfc5912::ID_SHA_256 => Some(EndPointHash::Sha256),
+        rfc5912::ID_SHA_224 => Some(EndPointHash::Sha224),
+        rfc5912::ID_SHA_384 => Some(EndPointHash::Sha384),
+        rfc5912::ID_SHA_512 => Some(EndPointHash::Sha512),
+        _ => None,
+    }))
+}
+
+/// `ecdsa-with-SHA1` (RFC 5758 section 3.2).
+const ECDSA_WITH_SHA_1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.1");
+
+/// The signature algorithms whose OID names their hash: RSA with PKCS #1 v1.5 (RFC 8017 appendix
+/// A.2.4) and ECDSA (RFC 5758 section 3.2).
+const SIGNATURE_HASHES: [(ObjectIdentifier, ObjectIdentifier); 11] = [
+    (rfc5912::MD_5_WITH_RSA_ENCRYPTION, rfc5912::ID_MD_5),
+    (rfc5912::SHA_1_WITH_RSA_ENCRYPTION, rfc5912::ID_SHA_1),
+    (rfc5912::SHA_224_WITH_RSA_ENCRYPTION, rfc5912::ID_SHA_224),
+    (rfc5912::SHA_256_WITH_RSA_ENCRYPTION, rfc5912::ID_SHA_256),
+    (rfc5912::SHA_384_WITH_RSA_ENCRYPTION, rfc5912::ID_SHA_384),
+    (rfc5912::SHA_512_WITH_RSA_ENCRYPTION, rfc5912::ID_SHA_512),
+    (ECDSA_WITH_SHA_1, rfc5912::ID_SHA_1),
+    (rfc5912::ECDSA_WITH_SHA_224, rfc5912::ID_SHA_224),
+    (rfc5912::ECDSA_WITH_SHA_256, rfc5912::ID_SHA_256),
+    (rfc5912::ECDSA_WITH_SHA_384, rfc5912::ID_SHA_384),
+    (rfc5912::ECDSA_WITH_SHA_512, rfc5912::ID_SHA_512),
+];
+
+/// The one hash `RSASSA-PSS-params` names, as `hashAlgorithm` and as the hash of MGF1, each SHA-1
+/// when absent (RFC 4055 section 3.1).
+fn pss_hash(params: Option<&Any>) -> Option<ObjectIdentifier> {
+    let mut fields = SliceReader::new(params?.value()).ok()?;
+    let mut field = |tag| {
+        ContextSpecific::<AlgorithmIdentifierOwned>::decode_explicit(&mut fields, TagNumber(tag))
+    };
+    let hash = field(0)
+        .ok()?
+        .map_or(rfc5912::ID_SHA_1, |hash| hash.value.oid);
+    let mask_hash = match field(1).ok()? {
+        None => rfc5912::ID_SHA_1,
+        Some(mask) if mask.value.oid == rfc5912::ID_MGF_1 => {
+            let hash = mask.value.parameters?;
+            hash.decode_as::<AlgorithmIdentifierOwned>().ok()?.oid
+        }
+        Some(_) => return None,
+    };
+    (hash == mask_hash).then_some(hash)
 }
 
 #[cfg(test)]
@@ -89,7 +172,8 @@ mod tests {
             keep in 0.0f64..=1.0,
             edits in proptest::collection::vec((any::<proptest::sample::Index>(), any::<u8>()), 0..4),
         ) {
-            let _ = extract_subject_public_key(&mutated(keep, &edits));
+            let der = mutated(keep, &edits);
+            let _ = extract_subject_public_key(&der);
         }
 
         /// And over undirected bytes, which is the shape a hostile server is free to send even
@@ -101,6 +185,32 @@ mod tests {
             bytes in proptest::collection::vec(any::<u8>(), 0..2048),
         ) {
             let _ = extract_subject_public_key(&bytes);
+        }
+
+        #[test]
+        fn end_point_hash_never_panics_on_a_mutated_certificate(
+            keep in 0.0f64..=1.0,
+            edits in proptest::collection::vec((any::<proptest::sample::Index>(), any::<u8>()), 0..4),
+        ) {
+            let _ = end_point_hash(&mutated(keep, &edits));
+        }
+
+        #[test]
+        fn end_point_hash_never_panics_on_pss_parameters(
+            params in proptest::collection::vec(any::<u8>(), 0..100),
+            shaped in any::<bool>(),
+        ) {
+            const RSA: [u8; 10] = [0x06, 9, 0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01];
+            let algorithm = |last: u8, params: &[u8]| {
+                tlv(0x30, &[&RSA[..], &[last], params].concat())
+            };
+            let params = if shaped {
+                tlv(0xA1, &algorithm(0x08, &params))
+            } else {
+                params
+            };
+            let algorithm = algorithm(0x0A, &tlv(0x30, &params));
+            let _ = end_point_hash(&signed_with(&algorithm));
         }
     }
 
@@ -156,6 +266,82 @@ mod tests {
                 .windows(inner.len())
                 .any(|w| w == inner.as_slice()),
             "the inner subjectPublicKey must be contained verbatim within the full SPKI"
+        );
+    }
+
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+        match body.len() {
+            len @ 0..=0x7F => out.push(len as u8),
+            len => {
+                out.push(0x82);
+                out.extend((len as u16).to_be_bytes());
+            }
+        }
+        out.extend_from_slice(body);
+        out
+    }
+
+    fn signed_with(algorithm: &[u8]) -> Vec<u8> {
+        use x509_cert::der::Encode;
+        let cert = Certificate::from_der(certificate_der()).unwrap();
+        let mut body = cert.tbs_certificate().to_der().unwrap();
+        body.extend_from_slice(algorithm);
+        body.extend(cert.signature().to_der().unwrap());
+        tlv(0x30, &body)
+    }
+
+    /// RFC 5929 section 4.1, over the OIDs of RFC 8017, RFC 5758, RFC 4055 and RFC 8410.
+    #[test]
+    fn the_end_point_hash_is_the_signatures_own_with_sha_256_for_md5_and_sha_1() {
+        use EndPointHash::{Sha224, Sha256, Sha384, Sha512};
+        const RSA: &[u8] = &[0x2A, 0x86, 0x48, 0x86, 0xF7, 0x0D, 0x01, 0x01];
+        const ECDSA: &[u8] = &[0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x04];
+        const SHA2: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02];
+        let oid = |prefix: &[u8], last: &[u8]| tlv(0x06, &[prefix, last].concat());
+        let plain = |oid: Vec<u8>| tlv(0x30, &oid);
+        let pss = |params: &[u8]| tlv(0x30, &[oid(RSA, &[0x0A]), tlv(0x30, params)].concat());
+        let sha_2 = |last: u8| tlv(0x30, &[oid(SHA2, &[last]), vec![0x05, 0x00]].concat());
+        let salt = tlv(0xA2, &[0x02, 0x01, 0x20]);
+        let mask =
+            |generator: u8, hash: u8| tlv(0x30, &[oid(RSA, &[generator]), sha_2(hash)].concat());
+        let pss_with = |hash: u8, mask: &[u8]| {
+            pss(&[tlv(0xA0, &sha_2(hash)), tlv(0xA1, mask), salt.clone()].concat())
+        };
+        for (algorithm, expected) in [
+            (plain(oid(RSA, &[0x04])), Some(Sha256)),
+            (plain(oid(RSA, &[0x05])), Some(Sha256)),
+            (plain(oid(RSA, &[0x0E])), Some(Sha224)),
+            (plain(oid(RSA, &[0x0B])), Some(Sha256)),
+            (plain(oid(RSA, &[0x0C])), Some(Sha384)),
+            (plain(oid(RSA, &[0x0D])), Some(Sha512)),
+            (plain(oid(ECDSA, &[0x01])), Some(Sha256)),
+            (plain(oid(ECDSA, &[0x03, 0x01])), Some(Sha224)),
+            (plain(oid(ECDSA, &[0x03, 0x02])), Some(Sha256)),
+            (plain(oid(ECDSA, &[0x03, 0x03])), Some(Sha384)),
+            (plain(oid(ECDSA, &[0x03, 0x04])), Some(Sha512)),
+            (pss_with(0x01, &mask(0x08, 0x01)), Some(Sha256)),
+            (pss_with(0x02, &mask(0x08, 0x02)), Some(Sha384)),
+            (pss_with(0x03, &mask(0x08, 0x03)), Some(Sha512)),
+            (pss(&[]), Some(Sha256)),
+            (pss(&[tlv(0xA0, &sha_2(0x01)), salt.clone()].concat()), None),
+            (pss(&tlv(0xA1, &mask(0x08, 0x01))), None),
+            (pss_with(0x01, &mask(0x08, 0x02)), None),
+            (pss_with(0x01, &mask(0x09, 0x01)), None),
+            (pss_with(0x01, &tlv(0x30, &oid(RSA, &[0x08]))), None),
+            (plain(oid(RSA, &[0x0A])), None),
+            (plain(oid(&[0x2B, 0x65, 0x70], &[])), None),
+        ] {
+            assert_eq!(
+                end_point_hash(&signed_with(&algorithm)),
+                Ok(expected),
+                "{algorithm:02x?}"
+            );
+        }
+        assert_eq!(end_point_hash(certificate_der()), Ok(Some(Sha256)));
+        assert_eq!(
+            end_point_hash(&[0xDE, 0xAD]),
+            Err(TlsCertError::MalformedCertificate)
         );
     }
 

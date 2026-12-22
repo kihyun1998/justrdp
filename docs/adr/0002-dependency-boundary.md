@@ -163,3 +163,12 @@ the last), with their parent `Win32_Security_Authentication`, and no crate. Meas
 `cargo tree -e features -i windows-sys@0.61.2` before and after; the list the path enables is
 `crates/justrdp-tokio/Cargo.toml`. It is a leaf OS binding, security-critical
 and non-RDP. `sspi` stays the in-process path and the only one off Windows.
+
+## Amendment (2026-12-22, #744): `sspi` also signs in to an RD Gateway
+
+- Kind: **derivation**, from this record's own criterion: NTLM is security-critical and not RDP's.
+
+The Decision takes `sspi` for NLA. Since #744 `justrdp-tokio` also runs `sspi`'s Negotiate and NTLM
+clients over HTTP, to sign in to an RD Gateway with a password. No crate and no feature is added, and
+`sspi` stays in the adapter: the core opens the tunnel without a cookie and sees no NTLM message.
+What the HTTP exchange does is in [RD Gateway](../map/territory/rd-gateway.md).

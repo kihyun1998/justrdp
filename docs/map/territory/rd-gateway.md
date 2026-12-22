@@ -10,14 +10,16 @@ before the tunnel is authorized. After
 that the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
 CredSSP) runs end to end with the target inside data packets.
 
-One combination is built: the WebSocket transport, authenticated by a PAA cookie the host gives
-when it is asked, right before the tunnel create. See `## Known holes / open` for the rest.
+The WebSocket transport is built, with two ways to sign in to the gateway: a PAA cookie, which the
+host gives when it is asked, right before the tunnel create, or an account and password over HTTP
+NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the rest.
 
 ## Governing decisions
 
 - [ADR-0001](../../adr/0001-sans-io-state-machine-core.md) — the MS-TSGU sequence is a sans-IO
   machine in the core; sockets, TLS and the WebSocket are the adapter's.
-- [ADR-0002](../../adr/0002-dependency-boundary.md), 2026-11-16 amendment — the WebSocket client
+- [ADR-0002](../../adr/0002-dependency-boundary.md), 2026-12-22 amendment — `sspi` signs in to the
+  gateway; 2026-11-16 amendment — the WebSocket client
   is owned, inside `justrdp-tokio`, with no new dependency.
 - [ADR-0005](../../adr/0005-tls-trust-policy.md), 2026-11-16 amendment — the gateway's
   certificate is checked under a `TrustPolicy` of its own, chosen by the host.
@@ -117,10 +119,10 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
   `decline_cookie` fails that stage with `CookieDeclined`. `GatewayConfig` holds no cookie, so a
   host that keeps it encrypted decrypts it only for an attempt that got this far: any failure
   before it, the TLS handshake and the trust policy's refusal included, never asks.
-  - `open_gateway` and `open_gateway_over` take the answer as `on_cookie`, an async callback
-    returning `Option<PaaCookie>`. That it is the one way to give the cookie, with no config
-    field beside it, and that it is asked here rather than right after TLS, are **the
-    maintainer's judgements** (#736).
+  - The host's answer is the async callback in `GatewaySignIn::Cookie`, returning
+    `Option<PaaCookie>` (an argument of its own, `on_cookie`, until #744). That it is the one way
+    to give the cookie, with no config field beside it, and that it is asked here rather than
+    right after TLS, are **the maintainer's judgements** (#736).
   - A tunnel response in the same read as the handshake response fails the stage as an unexpected
     packet, and the host is not asked: the tunnel create it would answer has not been sent. Before
     #736 it was accepted, since that read already queued the tunnel create. One that arrives in a
@@ -130,6 +132,37 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
     It was a config refusal before the dial while the config held the cookie.
   - A refusal, or a cookie that cannot be sent, ends as a declined consent does: the WebSocket
     close frame, then the connection's shutdown.
+- **How the host signs in is one argument, `GatewaySignIn`** (#744): `Cookie` or `Password`, each
+  holding its callback. One argument in `on_cookie`'s place, over a second callback beside it or a
+  field of `GatewayOptions`, is **the maintainer's judgement**, a breaking change. The variants'
+  two callback types differ, so `with_cookie` and `with_password` fill in the unused one
+  (`NeverAsked`), and a host that chooses while running names the variants.
+- **With a password the sequence carries no cookie** (#744). `GatewayStateMachine::without_cookie`
+  sends `ExtendedAuth` 0 (`HTTP_EXTENDED_AUTH_NONE`, 2.2.5.3.2), reads nothing into the response's
+  `ExtendedAuth`, since what authenticated was the HTTP request, and sends the tunnel create with
+  `fieldsPresent` 0 without asking. The cookie sequence's bytes are unchanged.
+- **HTTP NTLM is three requests on one connection** (#744, `UpgradeExchange`): one that
+  authenticates nothing, one with the negotiate message, one with the authenticate message, each
+  the whole upgrade request with the same key and `RDG-Connection-Id`, and no `RDG-Auth-Scheme`.
+  - 3.3.5.1 has the client preselect `Negotiate` in its first request, as FreeRDP does (`rdg.c`).
+    This client's first request carries no token, so the host is asked only by a gateway that wants
+    a password. It costs one round trip.
+  - `Negotiate` is used when it is offered, `NTLM` otherwise. Both carry NTLM alone, with the
+    configuration NLA has (`ntlm_only_negotiate`). Basic and Digest are not used.
+  - The answer is final: a 401 to the authenticate message is `GatewaySignInError::Refused`, and
+    the exchange is not started again.
+  - NTLM authenticates a connection, and `open_gateway_over` cannot dial another, so a 401 after
+    which no request can follow (`Connection: close`, HTTP/1.0, no `Content-Length`) is
+    `ConnectionNotKept`. A chunked body counts as one: no gateway has been seen to send it. The
+    body of any other 401 is read past, up to 64 KiB.
+- **The NTLM response is bound to the gateway's certificate** (#744): `tls-server-end-point:` and
+  the certificate's hash (RFC 5929 section 4), always, with no option to leave it out. The hash is
+  the certificate signature's own, SHA-256 for MD5 and SHA-1 (`justrdp::tls::end_point_hash`).
+  RFC 5929 defines no binding for a signature with no hash of its own, such as Ed25519, or with
+  two, such as RSASSA-PSS over SHA-256 with MGF1 over SHA-1; one is then not sent. For the first,
+  FreeRDP sends OpenSSL's fallback digest (`x509_utils.c`).
+  - Always sending it is **the maintainer's judgement** (#744), on the measurement under
+    `## Reference behaviour`: a Windows gateway as installed refuses a response without it.
 - **A consent message stops the sequence until the host answers.** `[MS-TSGU]` 3.7.5.2 step 5
   has the client "pass the consentMsg to the higher layer if it is present" in the tunnel
   response (`fieldsPresent` 0x10, 2.2.10.21). The core emits
@@ -145,8 +178,8 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
     callback is optional and its absence accepts (`rdg.c`, `IFCALLRESULT(TRUE, ...
     PresentGatewayMessage ...)`); the `ironrdp-mstsgu` source read for this change accepts
     when no callback is given (`evaluate_consent_message`, `ConsentFallback::Accept`).
-  - Neither this answer nor the cookie's is under the stage timeout, since a person may be reading
-    the message or unlocking the cookie. The gateway is not read while one is awaited, so a
+  - Neither this answer, the cookie's nor the account's is under the stage timeout, since a person
+    may be reading the message, unlocking the cookie or typing the password. The gateway is not read while one is awaited, so a
     keep-alive or a WebSocket ping it sends then goes unanswered until the answer. A gateway that
     gives up meanwhile shows as a failure of `gateway-tunnel-auth` after an accept, and of
     `gateway-tunnel-create` after a cookie. How long a Windows gateway waits is not measured.
@@ -171,7 +204,7 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
 - **The handshake response has to answer version 1.0 and offer PAA, or the cookie is not
   asked for.** `[MS-TSGU]` 3.7.3: "The RDG client MUST match the version and capabilities of the
   RDG server. If no match can be made, the RDG client SHOULD stop further progress on the protocol
-  connection." The client sends 1.0 and asks for PAA alone, so a response with another
+  connection." With a cookie the client sends 1.0 and asks for PAA alone, so a response with another
   `verMajor`.`verMinor` fails `gateway-handshake` with `VersionMismatch`, and one whose
   `ExtendedAuth` lacks `HTTP_EXTENDED_AUTH_PAA` fails it with `PaaNotOffered`. Both fail before
   the tunnel create, the request that carries the cookie, is written.
@@ -187,7 +220,8 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
     request of 0x2. The measurement decides it, and that gateway passes. 3.3.5.3.2 also has the
     same rule for NTLM: a client that negotiated it and gets a response without the bit "MUST
     close the connection".
-  - The version and the flag checked are the ones `start` sends (`VERSION`, `EXTENDED_AUTH`).
+  - The version and the flag checked are the ones `start` sends (`VERSION`, the machine's
+    `extended_auth`).
   - A refusal is checked first, so a gateway that refuses with the version zeroed is reported by
     its code.
   - `serverVersion` is not checked. 2.2.10.11: "This field is not used and MUST be set to
@@ -248,7 +282,8 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
   bit or opcode, and a malformed control frame end the tunnel (RFC 6455 5.1, 5.2, 5.5).
 - **The upgrade request carries what RFC 6455, `[MS-TSGU]` 3.3.5.1 and the observed client
   require**: `Host`, `Connection`, `Upgrade`, `Sec-WebSocket-Version`, `Sec-WebSocket-Key`,
-  `RDG-Connection-Id`, `RDG-Auth-Scheme: PAA`, and `Accept: */*`, `Cache-Control: no-cache` and
+  `RDG-Connection-Id`, `RDG-Auth-Scheme: PAA` for a cookie or `Authorization` for a password, and
+  `Accept: */*`, `Cache-Control: no-cache` and
   `Pragma: no-cache`, since 3.3.5.1 has the client disallow caching and accept `*/*`. The
   scheme header is spelled as FreeRDP spells it; #613 records `mstsc.exe`'s as
   `Rdg-Auth-Scheme`, and header names compare without case. FreeRDP
@@ -320,14 +355,17 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
   #670)
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayConfigError` (#708), `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
-  `MAX_DATA_LEN`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
+  `MAX_DATA_LEN`, `without_cookie`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
   `prepared`, `over_transport`, `open_over`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
   `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
   `GATEWAY_CAPTURE_FILE`
-- `justrdp-tokio/src/websocket.rs` — `upgrade_request`, `parse_upgrade_response`, `accept_for`,
-  `base64`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
+- `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
+  `channel_binding`, `UpgradeExchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
+- `justrdp/src/tls.rs` — `end_point_hash`, `EndPointHash`
+- `justrdp-tokio/src/websocket.rs` — `upgrade_request`, `UpgradeAuth`, `parse_upgrade_response`,
+  `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
   `MAX_UPGRADE_RESPONSE_LEN`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
   `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
@@ -340,7 +378,7 @@ when it is asked, right before the tunnel create. See `## Known holes / open` fo
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
 - Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.5.3, 2.2.6, 2.2.10, 3.3.5.1, 3.3.5.3.2,
   3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
-  RFC 6455 1.3, 4.1, 5.1 to 5.5
+  RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4
 
 ## Reference behaviour
 
@@ -387,7 +425,7 @@ none is committed:
 |---|---|
 | `JUSTRDP_TEST_GATEWAY` | the gateway, `host` or `host:port` (443 when omitted) |
 | `JUSTRDP_TEST_GATEWAY_TARGET` | the target as the gateway resolves it, `host` or `host:port` (3389 when omitted) |
-| `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie |
+| `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie; unset, the test signs in to the gateway with the target's logon |
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
@@ -416,6 +454,39 @@ was asked once `gateway-tunnel-create` was announced, the gateway took the cooki
 connect reached session-active, desktop 1280×800. The test ends there without signing out, which
 leaves the session disconnected on the target; a harness test run against it next
 (`JUSTRDP_TEST_SERVER=ws2019-131`) signs it out.
+
+**HTTP NTLM on the same gateway** (#744, 2026-12-22), first as it was, set to pluggable
+authentication, then switched to native authentication.
+Its 401 to a request that authenticates nothing offers `Negotiate`, `NTLM`,
+`Digest` and `Basic`, with `Content-Length: 0`; the 401 that carries the challenge has a 341-byte
+body.
+
+| Sent | Answer |
+|---|---|
+| the right password with the certificate's binding, as `Negotiate` or as `NTLM` | 101 |
+| the right password with no binding, or with a wrong one (a probe, not this client) | the TLS connection is reset after the authenticate message |
+| a wrong password | 401 |
+| after the 101: `ExtendedAuth` 0 and a tunnel create without a cookie | `0x800759F9`, `E_PROXY_UNSUPPORTED_AUTHENTICATION_METHOD`, in `gateway-tunnel-create` |
+
+2.2.6 gives the last code to a client that authenticates natively to a gateway in pluggable mode,
+or the other way round: the gateway's configuration takes one of the two. Its
+`EnforceChannelBinding` setting (`Win32_TSGatewayServerSettings`) was on, which is what the reset
+without a binding is laid to; it was not tried off.
+
+Switched to native authentication (`SetDefaultPluginsAndRecycleRpcApplicationPools` of the same WMI
+class, after which both plugin names read `native`):
+
+| Sent | Answer |
+|---|---|
+| the right password, before any authorization policy existed | the consent message, then `0x800759DB` in `gateway-tunnel-auth` |
+| the right password, with a connection and a resource authorization policy for the account's group | the channel opens, `redirFlags` 0x80000000 and no `idleTimeout`, and the same account's connect reached session-active, desktop 1280×800 |
+| a PAA cookie | `0x800759F9` in `gateway-tunnel-create` |
+
+The policies are made after the switch: the `RDS:\GatewayServer\CAP` and `RAP` paths of the
+`RemoteDesktopServices` PowerShell module do not exist in pluggable mode.
+`SetAuthenticationPlugin("RdgTestAuthenticationPlugin")` and
+`SetAuthorizationPlugin("RdgTestAuthorizationPlugin")` name the sample plugins again. All three runs used
+`Negotiate`; `NTLM` alone was tried to the 101.
 
 **A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
 measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on
@@ -467,9 +538,9 @@ presents neither.
 
 ## Cross-cutting invariants
 
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — four parsers
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — five parsers
   read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
-  `FrameDecoder::feed` and `parse_upgrade_response`. Each has a property and a fuzz target.
+  `FrameDecoder::feed`, `parse_upgrade_response` and `parse_unauthorized`. Each has a property and a fuzz target.
   **`tsgu`'s undirected property reaches only the header** (#612): random bytes rarely form a
   `packetLength` that covers a body, so the bodies are reached by its corrupted-packet property,
   which overwrites and truncates valid packets. The properties here are built the same way, from
@@ -499,7 +570,9 @@ presents neither.
 - [X.224 negotiation](x224-negotiation.md) — the first bytes inside the tunnel, and the correlation
   id: `advertise::check_correlation_id` refuses the same ids for the Connection Request and for
   `RDG-Correlation-Id`, so a change to that rule moves both (#666).
-- [NLA / CredSSP authentication](nla-credssp.md) — runs over `TlsStream<GatewayStream>`.
+- [NLA / CredSSP authentication](nla-credssp.md) — runs over `TlsStream<GatewayStream>`. The
+  gateway's sign-in takes the same `Credentials` and the same `ntlm_only_negotiate`, so an `sspi`
+  bump or a change to either moves both (#744).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
   `SessionStream`; keep-alives are answered only while they read.
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
@@ -510,8 +583,8 @@ presents neither.
 
 ## Known holes / open
 
-- **Not built**: NTLM, Negotiate and Basic HTTP authentication, `SSPI_NTLM` extended
-  authentication, the legacy dual-channel HTTP transport and the RPC transport, reauthentication,
+- **Not built**: Kerberos to the gateway (#45), Basic and Digest HTTP authentication, `SSPI_NTLM`
+  extended authentication, the legacy dual-channel HTTP transport and the RPC transport, reauthentication,
   service messages, UDP, and HTTP proxies. A service message or a reauth message
   that arrives is skipped; a gateway that then closes for a failed reauthentication says so only
   in its close status.
@@ -528,6 +601,9 @@ presents neither.
 - **Standard RDP Security through a tunnel is untested.** `SessionStream::Gateway` exists
   because `connect_inner` is generic; the server's refusal of that protection is recognised by
   a reset or an end of the socket, which a tunnel may report differently.
+- **A gateway may end the connection while the host is asked for the account.** Nothing is read then,
+  so it shows as an I/O failure of `gateway-websocket-upgrade` after the answer. How long a Windows
+  gateway keeps the connection after its 401 is not measured.
 - **`RDG-User-Id` is not sent.** `[MS-TSGU]` 3.3.5.1 says the request SHOULD carry it; it is
   the user's name, for the gateway's event log.
 - **Only the real-gateway test runs a whole connect after an accepted consent message.** The

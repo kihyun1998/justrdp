@@ -116,10 +116,10 @@ property of the whole untrusted surface.
   `orders_never_panic` in both `orders` modules, and the `orders` and `session_orders` fuzz
   targets. Edge and artifacts added by #460.
   Edge added by #237; the code has carried both artifacts since #200.
-- [RD Gateway](../territory/rd-gateway.md) — the gateway's bytes cross four parsers before a
-  connect sees them: the upgrade response check, the WebSocket frame reader, the packet framing
-  of `GatewayStateMachine::receive` and `tsgu::Packet::decode`. Each has a property and a fuzz
-  target (#612, #613). The frame reader and the response check are the first parsers in
+- [RD Gateway](../territory/rd-gateway.md) — the gateway's bytes cross five parsers before a
+  connect sees them: the upgrade response check, the 401 reader and its base64 challenge (#744),
+  the WebSocket frame reader, the packet framing of `GatewayStateMachine::receive` and
+  `tsgu::Packet::decode`. Each has a property and a fuzz target (#612, #613). The frame reader and the response check are the first parsers in
   `justrdp-tokio`, so the fuzz crate reaches that crate from #613 on.
 - [Verification harness](../territory/verification-harness.md) — the only territory
   that *enforces* rather than obeys it: proptest in the PR gate, cargo-fuzz weekly.
@@ -643,9 +643,10 @@ different module. That is the same substring trap this note already records twic
 census command itself.
 
 **② was widened rather than exempted, and the rule that adjudicates its new members is part of
-the widening.** `crates/justrdp/src` holds exactly one live parser of server bytes that
-`justrdp-pdu` does not own — `tls::extract_subject_public_key`, whose parse is
-`x509_cert::Certificate::from_der`. A parse performed entirely inside a security-critical leaf
+the widening.** `crates/justrdp/src` holds two live parsers of server bytes that
+`justrdp-pdu` does not own — `tls::extract_subject_public_key` and, since #744,
+`tls::end_point_hash` — whose parse is `x509_cert::Certificate::from_der`; the second also
+walks the RSASSA-PSS parameters itself, with the same crate's reader. A parse performed entirely inside a security-critical leaf
 dependency (ADR-0002) is that dependency's contract, so what this note requires of such a member
 is coverage of **our wrapper on the live path**, not a claim about the decoder. The audit that
 produced that answer is cheap and worth repeating rather than trusting: `connect.rs:507`'s

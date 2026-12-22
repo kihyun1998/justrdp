@@ -34,7 +34,7 @@
 | Windows Server 2019 Standard (주 VM) | 192.168.136.136 | 연결 전체, EGFX, NSCodec, 입력, 오디오 출력, 대부분의 실측 테스트 | 최대 색 농도 32비트 정책(#150), `Audiosrv`와 `AudioEndpointBuilder` 자동 시작(#386) |
 | Windows 11 Enterprise 평가판 | 192.168.136.163 | 오디오 입력(`AUDIO_INPUT`), Win11 동작 | `rdptest`를 Remote Desktop Users에 추가, 기본 터미널을 Windows Console Host로 변경. 평가판은 2027-01 무렵 만료됩니다 |
 | Windows Server 2008 R2 | 192.168.136.167 | WS2019가 보내지 않는 GDI order (MultiOpaqueRect, offscreen, Polyline 등) | SP1과 TLS 1.2 업데이트, GCM suite, ECDSA P-256 인증서. 정품 인증은 하지 않았습니다 |
-| RD Gateway (WS2019 복제) | 192.168.136.131 | RD Gateway 경유 연결 | Microsoft 샘플 PAA plugin, 로그온 메시지 |
+| RD Gateway (WS2019 복제) | 192.168.136.131 | RD Gateway 경유 연결 | Microsoft 샘플 PAA plugin, 로그온 메시지. 비밀번호 로그인(#744)은 기본 인증으로 바꿔야 끝까지 시험할 수 있고, 그동안 쿠키 로그인 테스트는 실패합니다. 방법은 [RD Gateway](map/territory/rd-gateway.md)에 있습니다 |
 | xrdp (WSL 안) | WSL IP, 포트 3390 | xrdp 로그인 화면의 GDI order, TLS-only 연결 | `apt-get install xrdp xorgxrdp xterm openbox x11-apps`, 포트를 3389에서 3390으로 변경, 로컬 사용자 `xrdptest` |
 
 VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들면 위 설정을 다시 해야 하고, 빠뜨려도 테스트가 실패하지 않고 증명 대상만 조용히 사라지는 경우가 있습니다(색 농도 정책, 오디오 서비스).
@@ -45,7 +45,7 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 |---|---|
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`(선택) | VM 계정 |
 | `JUSTRDP_TEST_SERVER` | 주 테스트 묶음을 다른 VM으로 돌림 (`ws2019`, `ws2019-131`, `ws2008r2`, `win11`) |
-| `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE` | RD Gateway 테스트 |
+| `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE`(선택) | RD Gateway 테스트. 쿠키가 없으면 VM 계정의 비밀번호로 게이트웨이에 로그인합니다 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
 | `JUSTRDP_WRITE_CONNECT_FIXTURES` | 연결 fixture를 의도적으로 다시 쓸 때만 |

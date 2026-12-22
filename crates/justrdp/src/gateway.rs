@@ -1,7 +1,8 @@
 //! The RD Gateway client sequence over the HTTP transport (MS-TSGU 3.7.5.2 to 3.7.5.4), as a
 //! sans-IO state machine: handshake, the PAA cookie asked of the host, tunnel create with it, the
 //! host's answer to a consent message when the gateway sends one, tunnel authorize, channel
-//! create, then the target's bytes inside data packets.
+//! create, then the target's bytes inside data packets. Over a connection the gateway has already
+//! authenticated, [`GatewayStateMachine::without_cookie`] runs it with no cookie.
 //!
 //! [`GatewayStateMachine::receive`] takes the bytes the gateway sent, in any split, and frames
 //! them into packets by `packetLength`. [`GatewayStateMachine::send`] wraps bytes for the target.
@@ -18,10 +19,6 @@ pub use justrdp_pdu::tsgu::PaaCookie;
 /// The protocol version the handshake request sends and the handshake response has to name, as
 /// (`verMajor`, `verMinor`).
 const VERSION: (u8, u8) = (1, 0);
-
-/// The `ExtendedAuth` the handshake request sends, and the flag the handshake response has to
-/// carry: PAA.
-const EXTENDED_AUTH: u16 = tsgu::HTTP_EXTENDED_AUTH_PAA;
 
 /// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): consent messaging.
 pub const ADVERTISED_CAPS: u32 = tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN;
@@ -45,7 +42,7 @@ pub const STAGE_CHANNEL_CREATE: &str = "gateway-channel-create";
 pub const STAGE_CHANNEL_OPEN: &str = "gateway-channel-open";
 
 /// What the gateway sequence needs from the host before it starts. The PAA cookie is not in it:
-/// the sequence asks for it with [`GatewayAction::CookieRequested`].
+/// a sequence that needs one asks for it with [`GatewayAction::CookieRequested`].
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     /// The target server's name, as the gateway resolves it. [`GatewayStateMachine::new`] refuses
@@ -148,8 +145,8 @@ pub enum GatewayErrorKind {
         /// `verMinor` of the handshake response.
         minor: u8,
     },
-    /// The handshake response's `ExtendedAuth` lacks `HTTP_EXTENDED_AUTH_PAA`, the one
-    /// authentication this client asks for.
+    /// The handshake response's `ExtendedAuth` lacks `HTTP_EXTENDED_AUTH_PAA`, which a sequence
+    /// that authenticates with a cookie asks for.
     PaaNotOffered {
         /// `ExtendedAuth` of the handshake response, `HTTP_EXTENDED_AUTH_*` flags.
         extended_auth: u16,
@@ -277,6 +274,7 @@ enum State {
 pub struct GatewayStateMachine {
     state: State,
     stage: &'static str,
+    extended_auth: u16,
     tunnel_auth: Vec<u8>,
     channel_create: Vec<u8>,
     /// Received bytes that do not yet make a whole packet.
@@ -293,10 +291,27 @@ impl core::fmt::Debug for GatewayStateMachine {
 }
 
 impl GatewayStateMachine {
-    /// A machine for `config`, or why it cannot be sent: a field that does not fit its length
-    /// prefix ([`GatewayConfigError::Encode`]), or a `target_host` or `client_name` holding
-    /// U+0000 ([`GatewayConfigError::Nul`]).
+    /// A machine for `config` that authenticates with a PAA cookie, asked of the host with
+    /// [`GatewayAction::CookieRequested`]. An error says why `config` cannot be sent: a field
+    /// that does not fit its length prefix ([`GatewayConfigError::Encode`]), or a `target_host`
+    /// or `client_name` holding U+0000 ([`GatewayConfigError::Nul`]).
     pub fn new(config: GatewayConfig) -> Result<Self, GatewayConfigError> {
+        Self::with_extended_auth(config, tsgu::HTTP_EXTENDED_AUTH_PAA)
+    }
+
+    /// A machine for `config` over a connection the gateway already authenticated, where the
+    /// sequence carries no PAA cookie: the handshake request's `ExtendedAuth` is
+    /// `HTTP_EXTENDED_AUTH_NONE`, any `ExtendedAuth` in the response is accepted, and the tunnel
+    /// create follows it with no [`GatewayAction::CookieRequested`]. It fails as
+    /// [`GatewayStateMachine::new`] does.
+    pub fn without_cookie(config: GatewayConfig) -> Result<Self, GatewayConfigError> {
+        Self::with_extended_auth(config, tsgu::HTTP_EXTENDED_AUTH_NONE)
+    }
+
+    fn with_extended_auth(
+        config: GatewayConfig,
+        extended_auth: u16,
+    ) -> Result<Self, GatewayConfigError> {
         for (field, value) in [
             ("client_name", &config.client_name),
             ("target_host", &config.target_host),
@@ -306,17 +321,17 @@ impl GatewayStateMachine {
             }
         }
         let tunnel_auth = Packet::TunnelAuth(TunnelAuth {
-            client_name: UnicodeString::from_str_nul(&config.client_name).expect(
-                "GatewayStateMachine::new refused U+0000 in client_name and target_host above",
-            ),
+            client_name: UnicodeString::from_str_nul(&config.client_name)
+                .expect("the check above refused U+0000 in client_name and target_host"),
             statement_of_health: None,
         })
         .encode()
         .map_err(GatewayConfigError::Encode)?;
         let channel_create = Packet::ChannelCreate(ChannelCreate {
-            resources: vec![UnicodeString::from_str_nul(&config.target_host).expect(
-                "GatewayStateMachine::new refused U+0000 in client_name and target_host above",
-            )],
+            resources: vec![
+                UnicodeString::from_str_nul(&config.target_host)
+                    .expect("the check above refused U+0000 in client_name and target_host"),
+            ],
             alt_resources: Vec::new(),
             port: config.target_port,
             protocol: 3,
@@ -326,6 +341,7 @@ impl GatewayStateMachine {
         Ok(Self {
             state: State::Handshake,
             stage: STAGE_HANDSHAKE,
+            extended_auth,
             tunnel_auth,
             channel_create,
             inbox: Vec::new(),
@@ -349,7 +365,7 @@ impl GatewayStateMachine {
             ver_major: VERSION.0,
             ver_minor: VERSION.1,
             client_version: 0,
-            extended_auth: EXTENDED_AUTH,
+            extended_auth: self.extended_auth,
         });
         vec![GatewayAction::WriteBytes(encode_fixed(&request))]
     }
@@ -449,13 +465,7 @@ impl GatewayStateMachine {
         if self.state != State::Cookie {
             return actions;
         }
-        let tunnel_create = Packet::TunnelCreate(TunnelCreate {
-            caps_flags: ADVERTISED_CAPS,
-            reauth_tunnel_context: None,
-            paa_cookie: Some(cookie),
-        })
-        .encode();
-        match tunnel_create {
+        match tunnel_create(Some(cookie)).encode() {
             Ok(request) => {
                 self.state = State::TunnelCreate;
                 actions.push(GatewayAction::WriteBytes(request));
@@ -544,7 +554,8 @@ impl GatewayStateMachine {
                     let (major, minor) = (response.ver_major, response.ver_minor);
                     return self.fail(GatewayErrorKind::VersionMismatch { major, minor }, actions);
                 }
-                if response.extended_auth & EXTENDED_AUTH == 0 {
+                let by_cookie = self.extended_auth == tsgu::HTTP_EXTENDED_AUTH_PAA;
+                if by_cookie && response.extended_auth & tsgu::HTTP_EXTENDED_AUTH_PAA == 0 {
                     let extended_auth = response.extended_auth;
                     return self.fail(GatewayErrorKind::PaaNotOffered { extended_auth }, actions);
                 }
@@ -555,8 +566,15 @@ impl GatewayStateMachine {
                         "accepting a handshake response with a non-zero serverVersion"
                     );
                 }
-                self.enter(State::Cookie, STAGE_TUNNEL_CREATE);
-                actions.push(GatewayAction::CookieRequested);
+                if by_cookie {
+                    self.enter(State::Cookie, STAGE_TUNNEL_CREATE);
+                    actions.push(GatewayAction::CookieRequested);
+                } else {
+                    self.enter(State::TunnelCreate, STAGE_TUNNEL_CREATE);
+                    actions.push(GatewayAction::WriteBytes(encode_fixed(&tunnel_create(
+                        None,
+                    ))));
+                }
             }
             (State::TunnelCreate, Packet::TunnelResponse(response)) => {
                 if response.status_code != 0 {
@@ -639,6 +657,14 @@ impl GatewayStateMachine {
     fn refuse(&mut self, code: u32, actions: &mut Vec<GatewayAction>) {
         self.fail(GatewayErrorKind::Refused { code }, actions);
     }
+}
+
+fn tunnel_create(paa_cookie: Option<PaaCookie>) -> Packet<'static> {
+    Packet::TunnelCreate(TunnelCreate {
+        caps_flags: ADVERTISED_CAPS,
+        reauth_tunnel_context: None,
+        paa_cookie,
+    })
 }
 
 /// Encode a packet whose fields all fit their length prefixes by construction.
@@ -867,6 +893,56 @@ mod tests {
         assert_eq!(machine.supply_cookie(cookie()), [], "it is taken once");
         assert_eq!(machine.decline_cookie(), []);
         assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
+    }
+
+    /// MS-TSGU 2.2.10.10 with `ExtendedAuth` `HTTP_EXTENDED_AUTH_NONE` (2.2.5.3.2).
+    const HANDSHAKE_REQUEST_WITHOUT_COOKIE: [u8; 14] = [
+        0x01, 0x00, // packetType PKT_TYPE_HANDSHAKE_REQUEST
+        0x00, 0x00, // reserved
+        0x0E, 0x00, 0x00, 0x00, // packetLength 14
+        0x01, // verMajor
+        0x00, // verMinor
+        0x00, 0x00, // clientVersion
+        0x00, 0x00, // ExtendedAuth HTTP_EXTENDED_AUTH_NONE
+    ];
+
+    /// MS-TSGU 2.2.10.18 with no optional field.
+    const TUNNEL_CREATE_WITHOUT_COOKIE: [u8; 16] = [
+        0x04, 0x00, // packetType PKT_TYPE_TUNNEL_CREATE
+        0x00, 0x00, // reserved
+        0x10, 0x00, 0x00, 0x00, // packetLength 16
+        0x04, 0x00, 0x00, 0x00, // capsFlags HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
+        0x00, 0x00, // fieldsPresent
+        0x00, 0x00, // reserved
+    ];
+
+    #[test]
+    fn without_a_cookie_the_tunnel_create_follows_the_handshake_response_unasked() {
+        for extended_auth in [
+            tsgu::HTTP_EXTENDED_AUTH_NONE,
+            tsgu::HTTP_EXTENDED_AUTH_PAA,
+            tsgu::HTTP_EXTENDED_AUTH_SSPI_NTLM,
+        ] {
+            let mut machine = GatewayStateMachine::without_cookie(config()).unwrap();
+            assert_eq!(machine.start(), [write(&HANDSHAKE_REQUEST_WITHOUT_COOKIE)]);
+            assert_eq!(
+                machine.receive(&handshake_response_answering(1, 0, extended_auth)),
+                [write(&TUNNEL_CREATE_WITHOUT_COOKIE)],
+                "ExtendedAuth {extended_auth:#06x}"
+            );
+            assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
+            assert_eq!(machine.supply_cookie(cookie()), [], "none was asked for");
+            assert_eq!(machine.decline_cookie(), []);
+            assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
+            assert_eq!(
+                machine.receive(&tunnel_auth_response(0)),
+                [write(&CHANNEL_CREATE)]
+            );
+            assert_eq!(
+                machine.receive(&channel_response(0)),
+                [GatewayAction::ChannelOpen(granted())]
+            );
+        }
     }
 
     #[test]
@@ -1843,14 +1919,21 @@ mod tests {
         fn receive_never_panics_and_never_buffers_past_the_limit(
             reads in gateway_reads(),
             cookie_given in proptest::bool::weighted(0.9),
+            by_cookie in any::<bool>(),
         ) {
-            let mut machine = GatewayStateMachine::new(config()).unwrap();
+            let mut machine = if by_cookie {
+                GatewayStateMachine::new(config())
+            } else {
+                GatewayStateMachine::without_cookie(config())
+            }
+            .unwrap();
             machine.start();
             let mut finished = false;
             for read in reads {
                 let mut actions = machine.receive(&read);
                 prop_assert!(machine.inbox.len() < MAX_PACKET_LEN);
                 let cookie_asked = actions.contains(&GatewayAction::CookieRequested);
+                prop_assert!(by_cookie || !cookie_asked);
                 let cookie_answer = if cookie_given {
                     machine.supply_cookie(cookie())
                 } else {

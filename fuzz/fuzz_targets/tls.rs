@@ -10,9 +10,11 @@
 //! The parse itself is `x509_cert::Certificate::from_der`, a leaf dependency — which is exactly
 //! why the census could not see it and why nothing here asserts it is *ours* to get right; what
 //! this target asserts is that the wrapper on the live path is total over what a server sends.
+//! `end_point_hash` reads the RD Gateway's certificate, its RSASSA-PSS parameters included (#744).
 
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
     let _ = justrdp::tls::extract_subject_public_key(data);
+    let _ = justrdp::tls::end_point_hash(data);
 });
