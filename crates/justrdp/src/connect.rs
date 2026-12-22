@@ -432,6 +432,12 @@ pub struct ActivationResult {
     /// A bandwidth measurement of the session started during the connect and has not stopped, for
     /// [`crate::SessionConfig::bandwidth_measuring`].
     pub bandwidth_measuring: bool,
+    /// Every Network Characteristics Result (`[MS-RDPBCGR]` 2.2.14.1.5) the server sent before the
+    /// Font Map, in arrival order: the RTT and bandwidth it states for the connection. One need not
+    /// carry the fields another did. A later one is [`crate::SessionOutput::NetworkCharacteristics`].
+    /// Always empty unless [`ClientCoreConfig::early_capability_flags`] set
+    /// `SUPPORT_NET_CHAR_AUTODETECT`.
+    pub network_characteristics: Vec<crate::NetworkCharacteristicsResult>,
 }
 
 /// An input handed to the machine by the host adapter.
@@ -763,6 +769,7 @@ pub struct ConnectStateMachine {
     asks_for_detection: bool,
     message_channel_id: Option<u16>,
     bandwidth: BandwidthMeter,
+    network_characteristics: Vec<crate::NetworkCharacteristicsResult>,
 }
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
@@ -832,6 +839,7 @@ impl ConnectStateMachine {
             asks_for_detection: false,
             message_channel_id: None,
             bandwidth: BandwidthMeter::default(),
+            network_characteristics: Vec::new(),
         })
     }
 
@@ -1167,6 +1175,10 @@ impl ConnectStateMachine {
                 Received::Answer(frame) => vec![Action::WriteBytes(frame)],
                 Received::BandwidthMeasureStarted => vec![Action::BandwidthMeasureStarted],
                 Received::BandwidthMeasureStopped => vec![Action::BandwidthMeasureStopped],
+                Received::NetworkCharacteristics(result) => {
+                    self.network_characteristics.push(result);
+                    Vec::new()
+                }
             });
         }
         match self.unprotect(ind.user_data, keep_header, frame.len())? {
@@ -1981,6 +1993,9 @@ impl ConnectStateMachine {
                                 monitor_layout: self.monitor_layout.take(),
                                 persistent_bitmaps: std::mem::take(&mut self.announced_bitmaps),
                                 bandwidth_measuring: self.bandwidth.is_measuring(),
+                                network_characteristics: std::mem::take(
+                                    &mut self.network_characteristics,
+                                ),
                             },
                         }])
                     }
@@ -3672,6 +3687,28 @@ pub(crate) mod tests {
                 "{actions:?}"
             );
         }
+    }
+
+    /// Each form reaches the host with the fields it carries, in the order they came, from licensing
+    /// to the Font Map, and nothing is sent back.
+    #[test]
+    fn the_network_characteristics_of_the_connect_ride_out_in_the_activation_result() {
+        let [base_rtt, bandwidth, both] = message_channel::characteristics_results();
+        let mut sm = licensing_with_detection();
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        for ((result, _), next) in [(&both, license), (&base_rtt, demand)] {
+            let frame = server_message_frame(result);
+            assert_eq!(sm.process(Event::Received(&frame)), []);
+            sm.process(Event::Received(&next));
+        }
+        let frame = server_message_frame(&bandwidth.0);
+        assert_eq!(sm.process(Event::Received(&frame)), []);
+        let (_, result) = finish_activation(sm);
+        assert_eq!(
+            result.network_characteristics,
+            [both.1, base_rtt.1, bandwidth.1]
+        );
     }
 
     fn bandwidth_start(request_type: [u8; 2]) -> Vec<u8> {

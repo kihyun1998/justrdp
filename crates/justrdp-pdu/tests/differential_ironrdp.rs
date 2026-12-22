@@ -424,6 +424,49 @@ fn the_bandwidth_measure_pdus_agree_with_ironrdp() {
     }
 }
 
+/// The Network Characteristics Result (`[MS-RDPBCGR]` 2.2.14.1.5) in its three forms: ironrdp reads
+/// the fields we wrote and no other, and writes the same bytes.
+#[test]
+fn the_network_characteristics_result_agrees_with_ironrdp() {
+    use iron_autodetect::AutoDetectRequest as Theirs;
+    for (request_type, base_rtt_ms, bandwidth_kbps) in [
+        (iron_autodetect::NETCHAR_RESULT_RTT, Some(0x0102_0304), None),
+        (
+            iron_autodetect::NETCHAR_RESULT_BW_RTT,
+            None,
+            Some(0xA0B0_C0D0),
+        ),
+        (
+            iron_autodetect::NETCHAR_RESULT_ALL,
+            Some(0x0102_0304),
+            Some(0xA0B0_C0D0),
+        ),
+    ] {
+        let ours = autodetect::NetworkCharacteristicsResult {
+            sequence_number: 0x1234,
+            base_rtt_ms,
+            bandwidth_kbps,
+            average_rtt_ms: 0x1122_3344,
+        };
+        let theirs = Theirs::NetworkCharacteristicsResult {
+            sequence_number: 0x1234,
+            request_type,
+            base_rtt_ms,
+            bandwidth_kbps,
+            average_rtt_ms: 0x1122_3344,
+        };
+        let bytes = ironrdp_encode_vec(&theirs).unwrap();
+        assert_eq!(ours.encode().unwrap(), bytes);
+        assert_eq!(ironrdp_decode::<Theirs>(&bytes).unwrap(), theirs);
+        assert_eq!(
+            autodetect::AutoDetectRequest::decode(&mut ReadCursor::new(&bytes, "test")),
+            Ok(autodetect::AutoDetectRequest::NetworkCharacteristicsResult(
+                ours
+            ))
+        );
+    }
+}
+
 /// The Client Message Channel Data (`[MS-RDPBCGR]` 2.2.1.3.7): ironrdp reads the block only when it
 /// is sent, writes the same body, and our decoder reads what ironrdp wrote.
 #[test]

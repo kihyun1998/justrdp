@@ -67,6 +67,8 @@ pub use justrdp_pdu::session_info::{
     LogonErrorNotification, LogonErrorsInfo, LogonInfo, LogonInfoExtended, SaveSessionInfo,
     ServerAutoReconnect,
 };
+// `SessionOutput::NetworkCharacteristics` carries this (issue #772).
+pub use justrdp_pdu::autodetect::NetworkCharacteristicsResult;
 // `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 pub use session::{

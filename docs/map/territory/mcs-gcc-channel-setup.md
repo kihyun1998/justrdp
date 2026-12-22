@@ -153,8 +153,8 @@ places the sequence in a state machine.
     the PDU (`SEC_AUTODETECT_REQ` 0x1000, `SEC_AUTODETECT_RSP` 0x2000). `message_channel::receive`
     is the one reader for the connect and the session: an RTT Measure Request (0x1001 or 0x0001) is
     answered at once with its sequence number (3.2.5.14), under Standard RDP Security encrypted;
-    a bandwidth measurement is below; another request type or PDU is logged and skipped (ADR-0009),
-    and a malformed one is an error.
+    a bandwidth measurement and the server's results are below; another request type or PDU is
+    logged and skipped (ADR-0009), and a malformed one is an error.
     The connect dispatches by channel ID before the stage reads the PDU it expects, only once Client
     Info is out, so a request between Client Info and licensing does not disturb the licensing.
   - **A bandwidth measurement counts what 3.2.5.14 names, and the adapter times it** (#771).
@@ -181,6 +181,20 @@ places the sequence in a state machine.
     - A Stop without a Start is answered at once with 1 ms and 0 bytes, or the Stop's own bytes, as
       IronRDP does, because FreeRDP-based servers wait for the connect-time result before they go on
       (`905c28b3`).
+  - **The host gets every Network Characteristics Result as the server sent it** (2.2.14.1.5, #772),
+    and nothing goes back: 3.2.5.14 only has the client extract the metrics.
+    - One type carries the three forms: 0x0840 has the base RTT, 0x0880 the bandwidth, 0x08C0 both,
+      and a field a form leaves out is `None`. It is not zero, which a server does send as a base RTT
+      (Reference behaviour). The spec marks `averageRTT` optional too, but all three forms have it, so
+      it is no `Option`. The encoder refuses a result with neither of the others, which is no form.
+    - One that came before the Font Map is in `ActivationResult::network_characteristics`, a later
+      one is `SessionOutput::NetworkCharacteristics`. The first is a list in arrival order, as
+      `save_session_info` is and for its reason: nothing bounds the count, and the last one need
+      not have the fields an earlier one had.
+    - The first result two servers send is a fixed starting value and no measurement (Reference
+      behaviour). Nothing on the wire says so, so the core passes it on like the others and the
+      public documentation tells the host. Judging the values, and keeping them for a reconnect, is
+      the host's.
   - A relay host reads both blocks back (`ClientGccBlocks::message_channel`,
     `multi_transport_flags`, every flag bit kept); either without its 4 bytes of `flags` is an
     error, as in FreeRDP 3.32.1 and `ironrdp-pdu` 0.11.
@@ -291,7 +305,8 @@ places the sequence in a state machine.
   `ConferenceCreateResponse::encode` (#687), `ClientMonitorData`, `MonitorDef`, `MonitorFlags`,
   `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764), `ClientGccBlocks` (#770)
 - `justrdp-pdu/src/autodetect.rs` — `AutoDetectRequest`, `RttMeasureRequest`, `RttMeasureResponse` (#770),
-  `BandwidthMeasureStart`, `BandwidthMeasurePayload`, `BandwidthMeasureStop`, `BandwidthMeasureResults` (#771)
+  `BandwidthMeasureStart`, `BandwidthMeasurePayload`, `BandwidthMeasureStop`, `BandwidthMeasureResults` (#771),
+  `NetworkCharacteristicsResult` (#772)
 - `justrdp-pdu/src/client_info.rs` — `SEC_AUTODETECT_REQ`, `SEC_AUTODETECT_RSP` (#770), `BASIC_SECURITY_HEADER_LEN` (#771)
 - `justrdp/src/message_channel.rs` — `receive`, `MessageChannelError` (#770), `BandwidthMeter`,
   `bandwidth_answer` (#771)
@@ -450,6 +465,27 @@ connect each; all painted:
   as 1), so the bandwidth they give the server is a floor's, below the link's.
 - With the defaults, detection off, WS2019 named no message channel, sent nothing on one, and painted.
 
+**The results a host receives** (#772, 2026-12-22): WS2019 at 192.168.136.131 and Windows 11 at
+192.168.136.163, one connect each, detection on, connection type 0x07, EGFX, a debug build, 60 s from
+session-active on an idle desktop. The host's list from the connect was empty on both.
+
+| | WS2019 | Windows 11 |
+|---|---|---|
+| Results in the session | 18 | 42 |
+| 0x0840, 0x0880, 0x08C0 | 14, 1, 3 | 40, 1, 1 |
+| First, 0x08C0: base RTT, bandwidth, average RTT | 400, 512, 400, at 60 ms | 400, 512, 400, at 249 ms |
+| Base RTT ms after it | 4 once, then 0 | 3 once, then 0 |
+| Average RTT ms after it | 0 to 54 | 0 to 53 |
+| Bandwidth kbit/s after it | 5184, 4442, 3904 | 757 |
+| Last result | 3.2 s | 5.9 s |
+
+- 1.3.9 lists this message on the main connection only for the connect, and afterwards only for the
+  UDP sideband channels. Both servers send it over TCP all through the session's first seconds, and
+  neither sent one during the connect.
+- Both VMs run on the machine the client runs on, so the RTTs say nothing of a real link, and the
+  bandwidths are low for the reason above.
+- Without EGFX neither server sent one in 60 s (the #771 table).
+
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
 (verification harness, Reference behaviour), sent Connect-Initials of 446 bytes each that differ in
@@ -569,5 +605,5 @@ recorded.
   server here. IronRDP's `905c28b3` names one that could: a WS2022 sends auto-detect requests while
   it prepares the Demand Active. Closing it takes the count and the Start's moment, which only the
   adapter has, across the `ConnectOutcome` or the runners' arguments.
-- **The results reach no host** (#771): the Network Characteristics Results are logged and skipped
-  until #772.
+- **A Network Characteristics Result during the connect is proven with scripted bytes only** (#772):
+  neither server here sends one before the Font Map.

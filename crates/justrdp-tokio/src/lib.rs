@@ -1404,7 +1404,7 @@ async fn drive_session_with_input(
                 SessionOutput::PlaySound(_) => {
                     // As above: the core already emitted the `rdp_play_sound` record.
                 }
-                SessionOutput::MonitorLayout(_) => {}
+                SessionOutput::MonitorLayout(_) | SessionOutput::NetworkCharacteristics(_) => {}
                 SessionOutput::PersistentBitmap(_) => {
                     // No event sink here: a host that keeps persistent bitmaps receives them
                     // through run_session_with_commands.
@@ -1597,6 +1597,11 @@ pub enum SessionEvent {
     /// same layout can come again: [`SessionOutput::MonitorLayout`]. The one a server sends during
     /// the connect is [`ActivationResult::monitor_layout`].
     MonitorLayout(justrdp::ServerMonitorLayout),
+    /// The RTT and bandwidth the server states for the connection (issue #772), with the fields that
+    /// message carried. The first may be no measurement:
+    /// [`NetworkCharacteristicsResult`](justrdp::NetworkCharacteristicsResult). Those a server
+    /// sends during the connect are [`ActivationResult::network_characteristics`].
+    NetworkCharacteristics(justrdp::NetworkCharacteristicsResult),
     /// A bitmap the server cached with a persistent key (issue #570). Keeping it for a later
     /// session, and where, is the host's.
     PersistentBitmap(justrdp::PersistentBitmap),
@@ -1659,7 +1664,7 @@ pub enum SessionEvent {
 /// [`SessionEvent::Reactivated`], [`SessionEvent::DisplayControlReady`],
 /// [`SessionEvent::ShutdownDenied`], [`SessionEvent::SaveSessionInfo`],
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
-/// [`SessionEvent::MonitorLayout`],
+/// [`SessionEvent::MonitorLayout`], [`SessionEvent::NetworkCharacteristics`],
 /// [`SessionEvent::ChannelData`], [`SessionEvent::ChannelMessageDropped`],
 /// [`SessionEvent::DynamicChannelOpened`], [`SessionEvent::DynamicChannelData`],
 /// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
@@ -1732,6 +1737,9 @@ async fn drive_session_with_commands(
                 }
                 SessionOutput::MonitorLayout(layout) => {
                     on_event(SessionEvent::MonitorLayout(layout));
+                }
+                SessionOutput::NetworkCharacteristics(result) => {
+                    on_event(SessionEvent::NetworkCharacteristics(result));
                 }
                 SessionOutput::PersistentBitmap(bitmap) => {
                     on_event(SessionEvent::PersistentBitmap(bitmap));
@@ -17505,24 +17513,30 @@ mod tests {
         (delivered, ended)
     }
 
-    /// `runner` times a measurement from the read that brought its last Start to the read that
-    /// brought its Stop: neither the first Start nor the frame sink's 500 ms are in it.
-    async fn a_bandwidth_measurement_is_timed_by(runner: &str) {
-        const CHANNEL: u16 = 1006;
-        let mut machine = SessionStateMachine::new(
+    const SESSION_MESSAGE_CHANNEL: u16 = 1006;
+
+    /// A session with a message channel, [`SESSION_MESSAGE_CHANNEL`].
+    fn detecting_session() -> SessionStateMachine {
+        SessionStateMachine::new(
             justrdp::SessionConfig {
-                message_channel_id: Some(CHANNEL),
+                message_channel_id: Some(SESSION_MESSAGE_CHANNEL),
                 ..scrblt_session_config()
             },
             Vec::new(),
         )
-        .unwrap();
+        .unwrap()
+    }
+
+    /// `runner` times a measurement from the read that brought its last Start to the read that
+    /// brought its Stop: neither the first Start nor the frame sink's 500 ms are in it.
+    async fn a_bandwidth_measurement_is_timed_by(runner: &str) {
+        let mut machine = detecting_session();
         let painted = orders_update(&[scrblt_order(12, 2)]);
         let counted = painted.len() as u32;
         let (mut stream, mut server) = tokio::io::duplex(64 * 1024);
         let peer = tokio::spawn(async move {
-            let start = auto_detect_request(CHANNEL, &[6, 0, 0, 0, 0x14, 0x00]);
-            let stop = auto_detect_request(CHANNEL, &[6, 0, 4, 0, 0x29, 0x04]);
+            let start = auto_detect_request(SESSION_MESSAGE_CHANNEL, &[6, 0, 0, 0, 0x14, 0x00]);
+            let stop = auto_detect_request(SESSION_MESSAGE_CHANNEL, &[6, 0, 4, 0, 0x29, 0x04]);
             server.write_all(&start).await.unwrap();
             tokio::time::sleep(Duration::from_millis(500)).await;
             server.write_all(&start).await.unwrap();
@@ -17572,6 +17586,48 @@ mod tests {
     #[tokio::test]
     async fn run_session_with_commands_times_a_bandwidth_measurement() {
         a_bandwidth_measurement_is_timed_by("run_session_with_commands").await;
+    }
+
+    /// The host's event sink gets the server's Network Characteristics Result, and the server
+    /// nothing.
+    #[tokio::test]
+    async fn run_session_with_commands_hands_the_host_the_network_characteristics() {
+        let mut machine = detecting_session();
+        let (mut stream, mut server) = tokio::io::duplex(64 * 1024);
+        let result = [14, 0, 5, 0, 0x80, 0x08, 0x1C, 0x14, 0, 0, 9, 0, 0, 0];
+        server
+            .write_all(&auto_detect_request(SESSION_MESSAGE_CHANNEL, &result))
+            .await
+            .unwrap();
+        server.shutdown().await.unwrap();
+        let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+        let mut events = Vec::new();
+        run_session_with_commands(
+            &mut stream,
+            &mut machine,
+            |_, _| {},
+            |_| {},
+            |event| events.push(event),
+            &mut commands,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            events,
+            [SessionEvent::NetworkCharacteristics(
+                justrdp::NetworkCharacteristicsResult {
+                    sequence_number: 5,
+                    base_rtt_ms: None,
+                    bandwidth_kbps: Some(5148),
+                    average_rtt_ms: 9,
+                }
+            )]
+        );
+        drop(stream);
+        let mut sent = Vec::new();
+        server.read_to_end(&mut sent).await.unwrap();
+        assert_eq!(sent, []);
     }
 
     /// One fast-path PDU of `sections` Orders sections, each `rows` full-width ScrBlt rows:
@@ -19313,10 +19369,10 @@ mod tests {
         .await
     }
 
-    /// Issue #771: with network detection on and connection type 0x07 the session paints, and the
-    /// server takes the answers. Its first Network Characteristics Result (`requestType` 0x08C0)
-    /// comes before anything is measured; a second, or a 0x0880, only to a client that answers the
-    /// bandwidth requests (#770).
+    /// Issues #771 and #772: with network detection on and connection type 0x07 the session paints,
+    /// the server takes the answers, and the host gets its Network Characteristics Results, printed
+    /// here. The first with a bandwidth comes before anything is measured; a second only to a
+    /// client that answers the bandwidth requests (#770).
     #[tokio::test]
     #[traced_test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
@@ -19333,17 +19389,36 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
             let mut covered = 0u64;
+            let in_the_connect = outcome.activation.network_characteristics;
+            let mut in_the_session = Vec::new();
+            let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+            let active = tokio::time::Instant::now();
             let ended = tokio::time::timeout(
                 Duration::from_secs(60),
-                run_session(
+                run_session_with_commands(
                     &mut stream,
                     &mut machine,
                     |frame, _| covered += u64::from(frame.width) * u64::from(frame.height),
                     |_| {},
+                    |event| {
+                        if let SessionEvent::NetworkCharacteristics(result) = event {
+                            in_the_session.push((active.elapsed().as_millis(), result));
+                        }
+                    },
+                    &mut commands,
+                    &CancellationToken::new(),
                 ),
             )
             .await;
             assert!(ended.is_err(), "the session ended early: {ended:?}");
+            eprintln!("network characteristics in the connect: {in_the_connect:?}");
+            for (ms, result) in &in_the_session {
+                eprintln!("network characteristics at {ms} ms: {result:?}");
+            }
+            let bandwidths = in_the_session
+                .iter()
+                .filter(|(_, result)| result.bandwidth_kbps.is_some())
+                .count();
             let desktop = machine.framebuffer();
             let desktop = u64::from(desktop.width()) * u64::from(desktop.height());
             assert!(covered >= desktop / 2, "{covered} of {desktop} pixels");
@@ -19351,17 +19426,23 @@ mod tests {
                 let count = |text: &str| lines.iter().filter(|l| l.contains(text)).count();
                 let started = count("Bandwidth Measure Start connect_time");
                 let answered = count("Bandwidth Measure Stop answered");
-                let results = count("request_type=0x0880") + count("request_type=0x08c0");
+                let received = count("Network Characteristics Result");
                 let rtt = count("RTT Measure Request answered");
                 eprintln!(
                     "network detection: {started} started, {answered} answered, {rtt} RTT, \
-                     {results} results"
+                     {received} results, {bandwidths} with a bandwidth"
                 );
-                if answered > 0 && results > 1 && started.abs_diff(answered) <= 1 {
+                let delivered = in_the_connect.len() + in_the_session.len();
+                if answered > 0
+                    && bandwidths > 1
+                    && received == delivered
+                    && started.abs_diff(answered) <= 1
+                {
                     Ok(())
                 } else {
                     Err(format!(
-                        "{started} started, {answered} answered, {results} results"
+                        "{started} started, {answered} answered, {bandwidths} bandwidths, \
+                         {delivered} of {received} results delivered"
                     ))
                 }
             });

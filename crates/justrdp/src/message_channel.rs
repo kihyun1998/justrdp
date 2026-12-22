@@ -6,7 +6,7 @@ use std::borrow::Cow;
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::autodetect::{
     AutoDetectRequest, BandwidthMeasureResults, BandwidthMeasureStart, BandwidthMeasureStop,
-    RttMeasureRequest, RttMeasureResponse,
+    NetworkCharacteristicsResult, RttMeasureRequest, RttMeasureResponse,
 };
 use justrdp_pdu::client_info::{
     BASIC_SECURITY_HEADER_LEN, SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP,
@@ -40,6 +40,8 @@ pub(crate) enum Received {
     BandwidthMeasureStarted,
     /// The time since then, which [`bandwidth_answer`] takes.
     BandwidthMeasureStopped,
+    /// Nothing: what the server states of the connection, for the host.
+    NetworkCharacteristics(NetworkCharacteristicsResult),
 }
 
 /// What a Bandwidth Measure Payload and a connect-time Stop count beside their payload (3.2.5.14).
@@ -185,6 +187,17 @@ pub(crate) fn receive(
             tracing::debug!(target: "rdp_autodetect", "Bandwidth Measure Stop without a Start");
             let answer = bandwidth_answer(bandwidth, 0, initiator, channel_id, security);
             Ok(answer.map_or(Received::Nothing, Received::Answer))
+        }
+        AutoDetectRequest::NetworkCharacteristicsResult(result) => {
+            tracing::debug!(
+                target: "rdp_autodetect",
+                sequence_number = result.sequence_number,
+                base_rtt_ms = result.base_rtt_ms,
+                bandwidth_kbps = result.bandwidth_kbps,
+                average_rtt_ms = result.average_rtt_ms,
+                "Network Characteristics Result"
+            );
+            Ok(Received::NetworkCharacteristics(result))
         }
         AutoDetectRequest::Other {
             sequence_number,
@@ -360,6 +373,49 @@ fn answer_frame(user: u16, channel_id: u16, response: &[u8]) -> Vec<u8> {
     .concat()
 }
 
+/// The three forms of the Network Characteristics Result (`[MS-RDPBCGR]` 2.2.14.1.5) with their
+/// security headers, 0x0840, 0x0880 and 0x08C0, and what each says. The last is the first one
+/// WS2019 sends (#771).
+#[cfg(test)]
+pub(crate) fn characteristics_results() -> [(Vec<u8>, NetworkCharacteristicsResult); 3] {
+    [
+        (
+            vec![
+                0x00, 0x10, 0, 0, 0x0E, 0x00, 2, 0, 0x40, 0x08, 3, 0, 0, 0, 7, 1, 0, 0,
+            ],
+            NetworkCharacteristicsResult {
+                sequence_number: 2,
+                base_rtt_ms: Some(3),
+                bandwidth_kbps: None,
+                average_rtt_ms: 263,
+            },
+        ),
+        (
+            vec![
+                0x00, 0x10, 0, 0, 0x0E, 0x00, 5, 0, 0x80, 0x08, 0x1C, 0x14, 0, 0, 9, 0, 0, 0,
+            ],
+            NetworkCharacteristicsResult {
+                sequence_number: 5,
+                base_rtt_ms: None,
+                bandwidth_kbps: Some(5148),
+                average_rtt_ms: 9,
+            },
+        ),
+        (
+            vec![
+                0x00, 0x10, 0, 0, 0x12, 0x00, 0, 0, 0xC0, 0x08, 0x90, 0x01, 0, 0, 0x00, 0x02, 0, 0,
+                0x90, 0x01, 0, 0,
+            ],
+            NetworkCharacteristicsResult {
+                sequence_number: 0,
+                base_rtt_ms: Some(400),
+                bandwidth_kbps: Some(512),
+                average_rtt_ms: 400,
+            },
+        ),
+    ]
+}
+
 /// A Heartbeat PDU with its security header (`[MS-RDPBCGR]` 2.2.16.1).
 #[cfg(test)]
 pub(crate) const HEARTBEAT: [u8; 8] = [0x00, 0x40, 0, 0, 0, 1, 8, 8];
@@ -376,10 +432,10 @@ pub(crate) fn rtt_answer_frame(user: u16, channel_id: u16, sequence_number: u8) 
     )
 }
 
-/// A cut security header, a cut request, and an RTT Measure Request whose `headerLength` is not 6,
-/// each with the error it decodes to.
+/// A cut security header, a cut request, an RTT Measure Request whose `headerLength` is not 6, and a
+/// Network Characteristics Result without its average RTT, each with the error it decodes to.
 #[cfg(test)]
-pub(crate) fn malformed_pdus() -> [(&'static [u8], DecodeError); 3] {
+pub(crate) fn malformed_pdus() -> [(&'static [u8], DecodeError); 4] {
     [
         (
             &[0x00, 0x10, 0],
@@ -402,6 +458,14 @@ pub(crate) fn malformed_pdus() -> [(&'static [u8], DecodeError); 3] {
             DecodeError::InvalidField {
                 field: "headerLength",
                 reason: "not the length of the auto-detect PDU's type",
+            },
+        ),
+        (
+            &[0x00, 0x10, 0, 0, 0x0E, 0x00, 1, 0, 0x40, 0x08, 3, 0, 0, 0],
+            DecodeError::NotEnoughBytes {
+                context: "auto-detect request",
+                needed: 4,
+                got: 0,
             },
         ),
     ]

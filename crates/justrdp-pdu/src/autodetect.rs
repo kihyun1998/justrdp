@@ -1,7 +1,8 @@
 //! Network Characteristics Detection (`[MS-RDPBCGR]` 2.2.14): the RTT and bandwidth measure
-//! requests a server sends on the MCS message channel and the responses a client answers with. Each
-//! follows a basic security header, whose flag is [`SEC_AUTODETECT_REQ`] on a request and
-//! [`SEC_AUTODETECT_RSP`] on a response; the types here are what follows that header.
+//! requests a server sends on the MCS message channel, the responses a client answers with, and the
+//! results the server then states. Each follows a basic security header, whose flag is
+//! [`SEC_AUTODETECT_REQ`] on what the server sends and [`SEC_AUTODETECT_RSP`] on what the client
+//! answers; the types here are what follows that header.
 //!
 //! [`SEC_AUTODETECT_REQ`]: crate::client_info::SEC_AUTODETECT_REQ
 //! [`SEC_AUTODETECT_RSP`]: crate::client_info::SEC_AUTODETECT_RSP
@@ -26,6 +27,13 @@ const HEADER_LEN: u8 = 0x06;
 /// `headerLength` of a request that carries a payload, whose `payloadLength` it counts.
 const PAYLOAD_HEADER_LEN: u8 = 0x08;
 const BANDWIDTH_RESULTS_LEN: u8 = 0x0E;
+const CHARACTERISTICS_BASE_RTT: u16 = 0x0840;
+const CHARACTERISTICS_BANDWIDTH: u16 = 0x0880;
+const CHARACTERISTICS_BASE_RTT_AND_BANDWIDTH: u16 = 0x08C0;
+/// `headerLength` of a Network Characteristics Result with two fields.
+const TWO_CHARACTERISTICS_LEN: u8 = 0x0E;
+/// `headerLength` of a Network Characteristics Result with three.
+const THREE_CHARACTERISTICS_LEN: u8 = 0x12;
 
 /// An auto-detect request (2.2.14.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +46,8 @@ pub enum AutoDetectRequest<'a> {
     BandwidthMeasurePayload(BandwidthMeasurePayload<'a>),
     /// A Bandwidth Measure Stop.
     BandwidthMeasureStop(BandwidthMeasureStop<'a>),
+    /// A Network Characteristics Result.
+    NetworkCharacteristicsResult(NetworkCharacteristicsResult),
     /// Another request type, whose fields after `requestType` are not read.
     Other {
         /// `sequenceNumber`.
@@ -92,6 +102,28 @@ pub struct BandwidthMeasureStop<'a> {
     pub payload: Option<&'a [u8]>,
 }
 
+/// Network Characteristics Result (`RDP_NETCHAR_RESULTS`, 2.2.14.1.5): the round-trip time and
+/// bandwidth of the connection, as the server states them. A server sends one of three forms: with
+/// the base RTT, with the bandwidth, or with both, and the average RTT in each.
+///
+/// **The first one may be no measurement.** Windows Server 2019 and Windows 11 were seen to open with
+/// a base RTT of 400, a bandwidth of 512 and an average RTT of 400 before they had measured
+/// anything. Nothing in the message says so.
+///
+/// A time of 0 is a value the server sent, not one it left out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NetworkCharacteristicsResult {
+    /// `sequenceNumber`.
+    pub sequence_number: u16,
+    /// `baseRTT`, the lowest round-trip time detected, in milliseconds. `None` when the server did
+    /// not send it.
+    pub base_rtt_ms: Option<u32>,
+    /// `bandwidth`, the current one, in kilobits per second. `None` when the server did not send it.
+    pub bandwidth_kbps: Option<u32>,
+    /// `averageRTT`, the current average round-trip time, in milliseconds.
+    pub average_rtt_ms: u32,
+}
+
 /// Bandwidth Measure Results (`RDP_BW_RESULTS`, 2.2.14.2.2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BandwidthMeasureResults {
@@ -106,8 +138,8 @@ pub struct BandwidthMeasureResults {
 }
 
 impl<'a> AutoDetectRequest<'a> {
-    /// Decode a request. A `headerTypeId` other than 0, and a `headerLength` other than the one an
-    /// RTT or bandwidth measure request of its type has, are errors.
+    /// Decode a request. A `headerTypeId` other than 0 is an error, and so is a `headerLength` other
+    /// than the one its type has, except on [`Self::Other`].
     pub fn decode(cur: &mut ReadCursor<'a>) -> Result<Self, DecodeError> {
         let (header_length, sequence_number, request_type) =
             read_header(cur, TYPE_ID_AUTODETECT_REQUEST)?;
@@ -146,6 +178,39 @@ impl<'a> AutoDetectRequest<'a> {
                     sequence_number,
                     payload: None,
                 }))
+            }
+            CHARACTERISTICS_BASE_RTT => {
+                expect_header_length(header_length, TWO_CHARACTERISTICS_LEN)?;
+                Ok(Self::NetworkCharacteristicsResult(
+                    NetworkCharacteristicsResult {
+                        sequence_number,
+                        base_rtt_ms: Some(cur.read_u32_le()?),
+                        bandwidth_kbps: None,
+                        average_rtt_ms: cur.read_u32_le()?,
+                    },
+                ))
+            }
+            CHARACTERISTICS_BANDWIDTH => {
+                expect_header_length(header_length, TWO_CHARACTERISTICS_LEN)?;
+                Ok(Self::NetworkCharacteristicsResult(
+                    NetworkCharacteristicsResult {
+                        sequence_number,
+                        base_rtt_ms: None,
+                        bandwidth_kbps: Some(cur.read_u32_le()?),
+                        average_rtt_ms: cur.read_u32_le()?,
+                    },
+                ))
+            }
+            CHARACTERISTICS_BASE_RTT_AND_BANDWIDTH => {
+                expect_header_length(header_length, THREE_CHARACTERISTICS_LEN)?;
+                Ok(Self::NetworkCharacteristicsResult(
+                    NetworkCharacteristicsResult {
+                        sequence_number,
+                        base_rtt_ms: Some(cur.read_u32_le()?),
+                        bandwidth_kbps: Some(cur.read_u32_le()?),
+                        average_rtt_ms: cur.read_u32_le()?,
+                    },
+                ))
             }
             _ => Ok(Self::Other {
                 sequence_number,
@@ -215,6 +280,42 @@ impl BandwidthMeasureStop<'_> {
             )
             .to_vec()),
         }
+    }
+}
+
+impl NetworkCharacteristicsResult {
+    /// The result's bytes. One with neither a base RTT nor a bandwidth is refused: no form of the
+    /// message carries the average RTT alone.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        let (header_length, request_type) = match (self.base_rtt_ms, self.bandwidth_kbps) {
+            (Some(_), None) => (TWO_CHARACTERISTICS_LEN, CHARACTERISTICS_BASE_RTT),
+            (None, Some(_)) => (TWO_CHARACTERISTICS_LEN, CHARACTERISTICS_BANDWIDTH),
+            (Some(_), Some(_)) => (
+                THREE_CHARACTERISTICS_LEN,
+                CHARACTERISTICS_BASE_RTT_AND_BANDWIDTH,
+            ),
+            (None, None) => {
+                return Err(EncodeError::InvalidField {
+                    field: "requestType",
+                    reason: "a Network Characteristics Result with neither a base RTT nor a bandwidth",
+                });
+            }
+        };
+        let mut out = header(
+            header_length,
+            TYPE_ID_AUTODETECT_REQUEST,
+            self.sequence_number,
+            request_type,
+        )
+        .to_vec();
+        for value in [self.base_rtt_ms, self.bandwidth_kbps]
+            .into_iter()
+            .flatten()
+        {
+            out.extend_from_slice(&value.to_le_bytes());
+        }
+        out.extend_from_slice(&self.average_rtt_ms.to_le_bytes());
+        Ok(out)
     }
 }
 
@@ -473,6 +574,65 @@ mod tests {
         }
     }
 
+    /// 2.2.14.1.5's three forms. The last is WS2019's first result, as captured (#771).
+    #[test]
+    fn the_network_characteristics_results_are_these_bytes() {
+        for (bytes, base_rtt_ms, bandwidth_kbps, average_rtt_ms) in [
+            (
+                &[0x0E, 0x00, 0x34, 0x12, 0x40, 0x08, 3, 0, 0, 0, 7, 1, 0, 0][..],
+                Some(3),
+                None,
+                263,
+            ),
+            (
+                &[
+                    0x0E, 0x00, 0x34, 0x12, 0x80, 0x08, 0x1C, 0x14, 0, 0, 9, 0, 0, 0,
+                ],
+                None,
+                Some(5148),
+                9,
+            ),
+            (
+                &[
+                    0x12, 0x00, 0x00, 0x00, 0xC0, 0x08, 0x90, 0x01, 0, 0, 0x00, 0x02, 0, 0, 0x90,
+                    0x01, 0, 0,
+                ],
+                Some(400),
+                Some(512),
+                400,
+            ),
+        ] {
+            let result = NetworkCharacteristicsResult {
+                sequence_number: u16::from_le_bytes([bytes[2], bytes[3]]),
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+            };
+            assert_eq!(result.encode().unwrap(), bytes);
+            assert_eq!(
+                request(bytes),
+                Ok(AutoDetectRequest::NetworkCharacteristicsResult(result))
+            );
+        }
+    }
+
+    #[test]
+    fn a_result_of_the_average_rtt_alone_is_not_written() {
+        let result = NetworkCharacteristicsResult {
+            sequence_number: 1,
+            base_rtt_ms: None,
+            bandwidth_kbps: None,
+            average_rtt_ms: 5,
+        };
+        assert!(matches!(
+            result.encode(),
+            Err(EncodeError::InvalidField {
+                field: "requestType",
+                ..
+            })
+        ));
+    }
+
     /// 2.2.14.1.4 wants a connect-time Stop's payload to be longer than zero: one that is not is
     /// read, since its answer needs nothing more, and is not written.
     #[test]
@@ -517,21 +677,17 @@ mod tests {
         assert_eq!(stop(&too_long).encode(), refused);
     }
 
-    /// The Network Characteristics Result WS2019 sends in a session (#770), whose two fields here
-    /// are made up and left unread, and the two types only a UDP transport carries (2.2.14.1.2,
-    /// 2.2.14.1.4).
+    /// The two types only a UDP transport carries (2.2.14.1.2, 2.2.14.1.4), and a Network
+    /// Characteristics Result's bits without either optional field, which 2.2.14.1.5 does not name.
     #[test]
     fn another_request_type_is_named_and_its_body_left_unread() {
         for (bytes, request_type) in [
-            (
-                &[0x0E, 0x00, 0x00, 0x00, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0][..],
-                0x0840,
-            ),
-            (&[0x06, 0x00, 0x00, 0x00, 0x14, 0x01], 0x0114),
-            (&[0x06, 0x00, 0x00, 0x00, 0x29, 0x06], 0x0629),
+            ([0x06, 0x00, 0x00, 0x00, 0x14, 0x01], 0x0114),
+            ([0x06, 0x00, 0x00, 0x00, 0x29, 0x06], 0x0629),
+            ([0x0A, 0x00, 0x00, 0x00, 0x00, 0x08], 0x0800),
         ] {
             assert_eq!(
-                request(bytes),
+                request(&bytes),
                 Ok(AutoDetectRequest::Other {
                     sequence_number: 0,
                     request_type,
@@ -540,7 +696,7 @@ mod tests {
         }
     }
 
-    /// 2.2.14.1.1 to 2.2.14.1.4, 2.2.14.2.1 and 2.2.14.2.2 fix `headerLength` by the type,
+    /// 2.2.14.1.1 to 2.2.14.1.5, 2.2.14.2.1 and 2.2.14.2.2 fix `headerLength` by the type,
     /// `headerTypeId` at 0 or 1 and each response's `responseType`.
     #[test]
     fn a_field_outside_what_the_section_allows_is_refused() {
@@ -561,6 +717,10 @@ mod tests {
         assert_eq!(request(&[6, 0, 1, 0, 0x02, 0x00, 0, 0]), "headerLength");
         assert_eq!(request(&[6, 0, 1, 0, 0x2B, 0x00, 1, 0, 0]), "headerLength");
         assert_eq!(request(&[8, 0, 1, 0, 0x29, 0x04]), "headerLength");
+        for (header_length, request_type) in [(0x12, 0x40), (0x12, 0x80), (0x0E, 0xC0)] {
+            let bytes = [&[header_length, 0, 1, 0, request_type, 0x08][..], &[0; 12]].concat();
+            assert_eq!(request(&bytes), "headerLength", "{request_type:#x}");
+        }
         let results = |head: [u8; 6]| {
             let bytes = [&head[..], &[0; 8]].concat();
             field(results(&bytes).map(drop))
@@ -584,18 +744,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_network_characteristics_result_cut_short_is_refused() {
+        for (header_length, request_type) in [(0x0E, 0x40), (0x0E, 0x80), (0x12, 0xC0)] {
+            let whole = [&[header_length, 0, 1, 0, request_type, 0x08][..], &[0; 12]].concat();
+            let whole = &whole[..usize::from(header_length)];
+            assert!(request(whole).is_ok(), "{request_type:#x}");
+            for len in 0..whole.len() {
+                assert!(
+                    matches!(
+                        request(&whole[..len]),
+                        Err(DecodeError::NotEnoughBytes { .. })
+                    ),
+                    "{request_type:#x} cut to {len}"
+                );
+            }
+        }
+    }
+
     proptest! {
         // ADR-0008. The fixed fields are weighted onto the values that pass, so the reads after
         // them are reached.
         #![proptest_config(ProptestConfig::with_cases(2048))]
         #[test]
         fn decode_never_panics_on_arbitrary_input(
-            header_length in prop_oneof![6 => prop::sample::select(vec![6u8, 8, 14]), 1 => any::<u8>()],
+            header_length in prop_oneof![6 => prop::sample::select(vec![6u8, 8, 14, 18]), 1 => any::<u8>()],
             type_id in prop_oneof![3 => 0u8..=1, 1 => any::<u8>()],
             sequence_number in any::<[u8; 2]>(),
             pdu_type in prop_oneof![
                 6 => prop::sample::select(vec![
                     0x0001u16, 0x1001, 0x0014, 0x1014, 0x0002, 0x002B, 0x0429, 0x0000, 0x0003, 0x000B,
+                    0x0840, 0x0880, 0x08C0,
                 ]),
                 1 => any::<u16>(),
             ],
@@ -647,6 +826,26 @@ mod tests {
                 byte_count,
             };
             prop_assert_eq!(results(&measured.encode()), Ok(measured));
+        }
+
+        #[test]
+        fn a_network_characteristics_result_round_trips(
+            sequence_number in any::<u16>(),
+            (base_rtt_ms, bandwidth_kbps) in any::<(Option<u32>, Option<u32>)>()
+                .prop_filter("a form of the message", |fields| *fields != (None, None)),
+            average_rtt_ms in any::<u32>(),
+        ) {
+            let result = NetworkCharacteristicsResult {
+                sequence_number,
+                base_rtt_ms,
+                bandwidth_kbps,
+                average_rtt_ms,
+            };
+            let bytes = result.encode().unwrap();
+            prop_assert_eq!(
+                request(&bytes),
+                Ok(AutoDetectRequest::NetworkCharacteristicsResult(result))
+            );
         }
     }
 }

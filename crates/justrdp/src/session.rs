@@ -116,7 +116,8 @@ pub struct SessionConfig {
     /// [`SessionOutput::ChannelData`] and [`SessionStateMachine::send_channel`] sends on it.
     pub static_channels: Vec<crate::StaticChannel>,
     /// The MCS message channel ([`crate::McsConnectResult::message_channel_id`]), on which the
-    /// session answers the server's RTT and bandwidth measurements, or `None` without one.
+    /// session answers the server's RTT and bandwidth measurements and receives their results, or
+    /// `None` without one.
     pub message_channel_id: Option<u16>,
     /// The connect ended inside a bandwidth measurement
     /// ([`crate::ActivationResult::bandwidth_measuring`]). The session measures the rest of it: the
@@ -237,6 +238,14 @@ pub enum SessionOutput {
     /// what the server sent after it is read once the call is resumed
     /// ([`SessionStateMachine::has_pending_input`]).
     BandwidthMeasureStopped,
+    /// The RTT and bandwidth the server states for the connection (`[MS-RDPBCGR]` 2.2.14.1.5, issue
+    /// #772), one for each Network Characteristics Result, with the fields that one carried. What
+    /// they say of the connection's quality is the host's to judge, and the first may be no
+    /// measurement: [`crate::NetworkCharacteristicsResult`].
+    ///
+    /// It comes only on a session with a [`SessionConfig::message_channel_id`]. Those the server
+    /// sent during the connect are [`crate::ActivationResult::network_characteristics`].
+    NetworkCharacteristics(crate::NetworkCharacteristicsResult),
     /// The Display Control channel is open and the server's caps arrived:
     /// [`SessionStateMachine::request_resize`] is valid from now on.
     DisplayControlReady,
@@ -1276,6 +1285,9 @@ impl SessionStateMachine {
                 }
                 Received::BandwidthMeasureStopped => {
                     outputs.push(SessionOutput::BandwidthMeasureStopped);
+                }
+                Received::NetworkCharacteristics(result) => {
+                    outputs.push(SessionOutput::NetworkCharacteristics(result));
                 }
             }
             return Ok(());
@@ -8987,20 +8999,35 @@ mod tests {
         }
     }
 
-    /// The rest of what WS2019 sends on the message channel (#770): a Network Characteristics
-    /// Result, and a Heartbeat.
+    /// Each form reaches the host with the fields it carries, in every phase, and nothing is sent
+    /// back.
+    #[test]
+    fn a_network_characteristics_result_reaches_the_host_in_every_phase() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        let reaches_the_host = |sm: &mut SessionStateMachine| {
+            for (user_data, result) in crate::message_channel::characteristics_results() {
+                assert_eq!(
+                    sm.process_bytes(&message_frame(&user_data)),
+                    Ok(vec![SessionOutput::NetworkCharacteristics(result)])
+                );
+            }
+        };
+        reaches_the_host(&mut sm);
+        assert_eq!(deactivate_all(&mut sm), [SessionOutput::Deactivated]);
+        reaches_the_host(&mut sm);
+        demand_active(&mut sm, Vec::new());
+        assert_eq!(sm.phase, Phase::Reactivating);
+        reaches_the_host(&mut sm);
+    }
+
+    /// A Heartbeat, which WS2019 sends on the message channel (#770).
     #[test]
     fn another_message_channel_pdu_is_ignored_in_the_session() {
         let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
-        for user_data in [
-            &[
-                0x00, 0x10, 0, 0, 0x0E, 0x00, 2, 0, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0,
-            ][..],
-            &crate::message_channel::HEARTBEAT,
-        ] {
-            let frame = server_channel_frame(MESSAGE_CHANNEL, user_data);
-            assert_eq!(sm.process_bytes(&frame), Ok(Vec::new()), "{user_data:x?}");
-        }
+        assert_eq!(
+            sm.process_bytes(&message_frame(&crate::message_channel::HEARTBEAT)),
+            Ok(Vec::new())
+        );
     }
 
     /// ADR-0009: malformed input ends the session.
