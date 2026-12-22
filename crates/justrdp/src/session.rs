@@ -1433,7 +1433,6 @@ impl SessionStateMachine {
         )
     }
 
-    /// Dispatch a Share Data PDU's (decompressed) body.
     fn tell_monitor_layout(
         &self,
         source: &'static str,
@@ -1446,6 +1445,7 @@ impl SessionStateMachine {
         );
     }
 
+    /// Dispatch a Share Data PDU's (decompressed) body.
     fn on_share_data(
         &mut self,
         data: share::ShareDataHeader,
@@ -2465,10 +2465,17 @@ impl SessionStateMachine {
 
     /// Encode a client-initiated resize to `layout` as a Display Control Monitor Layout PDU
     /// (`[MS-RDPEDISP]` 2.2.2.2) carrying every monitor. The returned frames go to the socket
-    /// verbatim; the server answers with Deactivation–Reactivation (DeactivateAll → Demand Active
-    /// carrying the new size, the Virtual Desktop that encloses every monitor), which this
-    /// machine already consumes — the framebuffer rebuilds and a full-screen
-    /// [`SessionOutput::Frame`] re-emit follows the reactivation Font Map.
+    /// verbatim. The new size is the Virtual Desktop that encloses every monitor, and the server
+    /// brings it in one of two ways:
+    ///
+    /// - With legacy graphics it answers with Deactivation–Reactivation (DeactivateAll → Demand
+    ///   Active carrying the new size), which this machine already consumes: the framebuffer
+    ///   rebuilds and a full-screen [`SessionOutput::Frame`] re-emit follows the reactivation
+    ///   Font Map.
+    /// - With the Graphics Pipeline it sends a Reset Graphics PDU (`[MS-RDPEGFX]` 2.2.2.14)
+    ///   instead. The framebuffer takes the new size with no [`SessionOutput::Reactivated`] and no
+    ///   full-screen frame of its own, so a host must not wait for either. A
+    ///   [`SessionOutput::MonitorLayout`] comes where the PDU names monitors that fit.
     ///
     /// Valid only after [`SessionOutput::DisplayControlReady`]. A layout whose primary is not at
     /// the origin is moved so it is, as the connect does, and an odd monitor width is rounded down

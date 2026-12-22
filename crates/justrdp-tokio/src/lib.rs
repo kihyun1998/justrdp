@@ -1496,8 +1496,11 @@ pub enum SessionCommand {
     /// [`MonitorLayout::single`]. Valid once [`SessionEvent::DisplayControlReady`] has fired; a
     /// layout the machine refuses
     /// ([`justrdp::ResizeError`]) is logged and dropped — the session keeps running and the
-    /// host may retry. The server answers with Deactivation–Reactivation; the new size, the
-    /// Virtual Desktop that encloses every monitor, shows up as a full-screen frame update.
+    /// host may retry. The new size is the Virtual Desktop that encloses every monitor. With
+    /// legacy graphics the server answers with Deactivation–Reactivation and the new size shows up
+    /// as a full-screen frame update. With the Graphics Pipeline neither comes: the framebuffer
+    /// changes size, with a [`SessionEvent::MonitorLayout`] where the server names monitors that
+    /// fit ([`justrdp::SessionStateMachine::request_resize`]).
     Resize(MonitorLayout),
     /// Ask the server to end the session — the Shutdown Request PDU (MS-RDPBCGR 2.2.2.1,
     /// issue #228). The server decides: a refusal arrives as
@@ -1673,7 +1676,7 @@ pub enum SessionEvent {
 /// [`SessionEvent::ShutdownDenied`], [`SessionEvent::SaveSessionInfo`],
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
 /// [`SessionEvent::MonitorLayout`], [`SessionEvent::NetworkCharacteristics`],
-/// [`SessionEvent::Heartbeat`],
+/// [`SessionEvent::Heartbeat`], [`SessionEvent::PersistentBitmap`],
 /// [`SessionEvent::ChannelData`], [`SessionEvent::ChannelMessageDropped`],
 /// [`SessionEvent::DynamicChannelOpened`], [`SessionEvent::DynamicChannelData`],
 /// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
