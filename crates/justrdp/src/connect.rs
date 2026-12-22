@@ -6,6 +6,7 @@
 //! (Synchronize / Control / Font List ↔ Font Map) → `session-active`.
 
 use crate::advertise::ConnectConfigError;
+use crate::message_channel::{self, MessageChannelError};
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
@@ -308,6 +309,10 @@ pub struct McsConnectResult {
     pub io_channel_id: u16,
     /// The granted static channels (refused channels — ID 0 — are omitted).
     pub static_channels: Vec<StaticChannel>,
+    /// The MCS message channel, for [`crate::SessionConfig::message_channel_id`]: `Some` when
+    /// [`ConnectConfig::core`] asked for network characteristics detection
+    /// (`SUPPORT_NET_CHAR_AUTODETECT`) and the server opened one.
+    pub message_channel_id: Option<u16>,
     /// The desktop size requested at GCC. The *final* size is settled at capability exchange
     /// (Demand Active, slice-5); until then this is the client's request.
     pub desktop_size: (u16, u16),
@@ -561,6 +566,15 @@ pub enum ConnectError {
     },
 }
 
+impl From<MessageChannelError> for ConnectError {
+    fn from(error: MessageChannelError) -> Self {
+        match error {
+            MessageChannelError::Decode(e) => ConnectError::Decode(e),
+            MessageChannelError::StandardSecurity(e) => ConnectError::StandardSecurity(e),
+        }
+    }
+}
+
 /// The labeled connect sub-step the machine is in (GLOSSARY.md "Connect Stage"). Stages that
 /// follow the X.224 confirm carry the server-selected protocol, so a stage being reachable
 /// proves the data it needs exists — no `Option` to unwrap, no panic path.
@@ -665,8 +679,9 @@ impl Stage {
     }
 }
 
-/// The server PDUs a connect sequence has no use for: they read as neither licensing nor share
-/// data, whether or not they arrive encrypted.
+/// The server PDUs the connect does not read on the I/O channel: they are neither licensing nor
+/// share data, whether or not they arrive encrypted. An Auto-Detect Request is answered on the
+/// message channel.
 const NOT_FOR_THE_CONNECT_SEQUENCE: u16 = client_info::SEC_AUTODETECT_REQ
     | client_info::SEC_TRANSPORT_REQ
     | client_info::SEC_HEARTBEAT
@@ -680,15 +695,6 @@ enum Inbound {
     Decrypted(Vec<u8>),
     /// A PDU the connect sequence does not read.
     Ignored,
-}
-
-impl Inbound {
-    fn or<'a>(&'a self, clear: &'a [u8]) -> &'a [u8] {
-        match self {
-            Inbound::Decrypted(data) => data,
-            Inbound::Clear | Inbound::Ignored => clear,
-        }
-    }
 }
 
 /// The sans-IO RDP connect state machine. Construct it with [`ConnectStateMachine::new`], kick
@@ -727,6 +733,9 @@ pub struct ConnectStateMachine {
     /// A Persistent Key List PDU was sent; a later Demand Active sends none (2.2.1.17).
     key_list_sent: bool,
     layout: crate::monitor::ConnectLayout,
+    /// The Connect-Initial asks for network characteristics detection.
+    asks_for_detection: bool,
+    message_channel_id: Option<u16>,
 }
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
@@ -793,6 +802,8 @@ impl ConnectStateMachine {
             announced_bitmaps: Vec::new(),
             key_list_sent: false,
             layout,
+            asks_for_detection: false,
+            message_channel_id: None,
         })
     }
 
@@ -928,6 +939,9 @@ impl ConnectStateMachine {
                 channels: self.config.channels.clone(),
             },
             monitor,
+            message_channel: self.asks_for_detection,
+            // WS2019 and Windows 11 send no RTT Measure Request to a client without this block.
+            multi_transport_flags: self.asks_for_detection.then_some(0),
             monitor_extended,
         };
         let frame = mcs::encode_connect_initial(&blocks)
@@ -1002,7 +1016,8 @@ impl ConnectStateMachine {
                 // PROTOCOL_RDP is the empty set, so it is matched by value: only a host that
                 // asked for it reaches the arm, and every other host's refusal is below.
                 Ok(NegResponse::Selected {
-                    protocol: selected, ..
+                    protocol: selected,
+                    flags,
                 }) if selected.bits() == 0 && self.config.standard_security.is_some() => {
                     tracing::debug!(
                         target: "rdp_x224",
@@ -1010,10 +1025,12 @@ impl ConnectStateMachine {
                         selected = format_args!("{:#x}", selected.bits()),
                         "X.224 Connection Confirm"
                     );
+                    self.settle_detection(flags);
                     self.start_mcs(selected)
                 }
                 Ok(NegResponse::Selected {
-                    protocol: selected, ..
+                    protocol: selected,
+                    flags,
                 }) if selected.bits() != 0 && self.config.requested.contains(selected) => {
                     // The server picked a TLS-based protocol we advertised: remember it and ask
                     // the adapter to upgrade the socket.
@@ -1023,6 +1040,7 @@ impl ConnectStateMachine {
                         selected = format_args!("{:#x}", selected.bits()),
                         "X.224 Connection Confirm"
                     );
+                    self.settle_detection(flags);
                     self.stage = Stage::TlsHandshake { selected };
                     vec![Action::StartTls { selected }]
                 }
@@ -1050,59 +1068,79 @@ impl ConnectStateMachine {
                     Err(e) => self.fail(ConnectError::Decode(e)),
                 }
             }
-            // Post-MCS stages: every inbound frame is a Send Data Indication on the I/O
-            // channel; the per-stage step functions parse its payload.
             Stage::Licensing { selected } => {
-                match decode_mcs_frame(frame).and_then(mcs::SendDataIndication::decode) {
-                    Ok(ind) => match self.unprotect(ind.user_data, true) {
-                        Ok(Inbound::Ignored) => Vec::new(),
-                        Ok(inbound) => {
-                            match self.license_step(selected, inbound.or(ind.user_data)) {
-                                Ok(actions) => actions,
-                                Err(e) => self.fail(e),
-                            }
-                        }
-                        Err(e) => self.fail(e),
-                    },
-                    Err(e) => self.fail(ConnectError::Decode(e)),
-                }
+                self.on_send_data(frame, true, |sm, data| sm.license_step(selected, data))
             }
             Stage::CapabilityExchange { selected } => {
-                match decode_mcs_frame(frame).and_then(mcs::SendDataIndication::decode) {
-                    Ok(ind) => match self.unprotect(ind.user_data, false) {
-                        Ok(Inbound::Ignored) => Vec::new(),
-                        Ok(inbound) => {
-                            match self.capability_step(selected, inbound.or(ind.user_data)) {
-                                Ok(actions) => actions,
-                                Err(e) => self.fail(e),
-                            }
-                        }
-                        Err(e) => self.fail(e),
-                    },
-                    Err(e) => self.fail(ConnectError::Decode(e)),
-                }
+                self.on_send_data(frame, false, |sm, data| sm.capability_step(selected, data))
             }
-            Stage::Finalization { selected } => {
-                match decode_mcs_frame(frame).and_then(mcs::SendDataIndication::decode) {
-                    Ok(ind) => match self.unprotect(ind.user_data, false) {
-                        Ok(Inbound::Ignored) => Vec::new(),
-                        Ok(inbound) => {
-                            match self.finalization_step(selected, inbound.or(ind.user_data)) {
-                                Ok(actions) => actions,
-                                Err(e) => self.fail(e),
-                            }
-                        }
-                        Err(e) => self.fail(e),
-                    },
-                    Err(e) => self.fail(ConnectError::Decode(e)),
-                }
-            }
+            Stage::Finalization { selected } => self.on_send_data(frame, false, |sm, data| {
+                sm.finalization_step(selected, data)
+            }),
             // drain_frames only runs in receiving stages; anything else is unreachable by
             // construction, but fail typed rather than panic if that invariant ever breaks.
             stage => self.fail(ConnectError::UnexpectedEvent {
                 stage: stage.label(),
                 event: EventKind::Received,
             }),
+        }
+    }
+
+    /// A Send Data Indication, all that arrives after the Client Info PDU: a message channel PDU is
+    /// answered here, and any other goes to the stage's `step`, past the security layer.
+    fn on_send_data(
+        &mut self,
+        frame: &[u8],
+        keep_header: bool,
+        step: impl FnOnce(&mut Self, &[u8]) -> Result<Vec<Action>, ConnectError>,
+    ) -> Vec<Action> {
+        self.try_send_data(frame, keep_header, step)
+            .unwrap_or_else(|e| self.fail(e))
+    }
+
+    fn try_send_data(
+        &mut self,
+        frame: &[u8],
+        keep_header: bool,
+        step: impl FnOnce(&mut Self, &[u8]) -> Result<Vec<Action>, ConnectError>,
+    ) -> Result<Vec<Action>, ConnectError> {
+        let ind = decode_mcs_frame(frame)
+            .and_then(mcs::SendDataIndication::decode)
+            .map_err(ConnectError::Decode)?;
+        if self.message_channel_id == Some(ind.channel_id) {
+            let answer = message_channel::answer(
+                ind.user_data,
+                self.user_channel_id,
+                ind.channel_id,
+                self.security.as_mut(),
+            )?;
+            return Ok(answer.into_iter().map(Action::WriteBytes).collect());
+        }
+        match self.unprotect(ind.user_data, keep_header)? {
+            Inbound::Ignored => Ok(Vec::new()),
+            Inbound::Clear => step(self, ind.user_data),
+            Inbound::Decrypted(data) => step(self, &data),
+        }
+    }
+
+    /// Settle whether the Connect-Initial asks for detection: its two blocks are Extended Client
+    /// Data Blocks, which go only to a server whose Connection Confirm takes them
+    /// (`[MS-RDPBCGR]` 2.2.1.3).
+    fn settle_detection(&mut self, confirm_flags: u8) {
+        if !self
+            .config
+            .core
+            .early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
+        {
+            return;
+        }
+        self.asks_for_detection = confirm_flags & nego::EXTENDED_CLIENT_DATA_SUPPORTED != 0;
+        if !self.asks_for_detection {
+            tracing::debug!(
+                target: "rdp_autodetect",
+                "the server takes no Extended Client Data Block: no network detection"
+            );
         }
     }
 
@@ -1160,6 +1198,10 @@ impl ConnectStateMachine {
             })
             .collect();
 
+        self.message_channel_id = blocks
+            .message_channel_id
+            .filter(|&id| self.asks_for_detection && id != 0);
+
         // The join sequence is skipped only when *both* sides advertised it: the server in its
         // Core Data flags, the client in its caller-supplied earlyCapabilityFlags.
         let server_skips = blocks
@@ -1177,6 +1219,7 @@ impl ConnectStateMachine {
             step = "connect-response",
             io_channel_id = self.io_channel_id,
             static_channels = self.static_channels.len(),
+            message_channel_id = self.message_channel_id,
             skip_channel_join = self.skip_channel_join,
             "MCS Connect-Response; Erect Domain + Attach User sent"
         );
@@ -1306,10 +1349,12 @@ impl ConnectStateMachine {
             return self.finish(selected);
         }
 
-        // Join the user channel, the I/O channel, and every granted static channel. All
-        // requests go out in one batch (RDP 8.1+ behavior); confirms may arrive in any order.
+        // Join the user channel, the I/O channel, the message channel and every granted static
+        // channel. All requests go out in one batch (RDP 8.1+ behavior); confirms may arrive in
+        // any order.
         self.pending_joins = std::iter::once(self.user_channel_id)
             .chain(std::iter::once(self.io_channel_id))
+            .chain(self.message_channel_id)
             .chain(self.static_channels.iter().map(|c| c.id))
             .collect();
         let actions = self
@@ -1437,6 +1482,7 @@ impl ConnectStateMachine {
                 user_channel_id: self.user_channel_id,
                 io_channel_id: self.io_channel_id,
                 static_channels: std::mem::take(&mut self.static_channels),
+                message_channel_id: self.message_channel_id,
                 desktop_size: self.layout.desktop_size,
                 channel_join_skipped: self.skip_channel_join,
             },
@@ -1465,9 +1511,7 @@ impl ConnectStateMachine {
     /// [`Self::send_io`] without the security layer. A licensing PDU carries its own basic
     /// security header, and its encryption is optional (`[MS-RDPBCGR]` 5.3.6).
     fn send_clear(&self, payload: &[u8]) -> Result<Action, EncodeError> {
-        Ok(Action::WriteBytes(tpkt::encode(&x224::encode_data(
-            &mcs::encode_send_data_request(self.user_channel_id, self.io_channel_id, payload)?,
-        ))?))
+        send_data_frame(self.user_channel_id, self.io_channel_id, payload).map(Action::WriteBytes)
     }
 
     /// One licensing message arrived (MS-RDPELE 3.2.5). Advances to capability exchange on
@@ -1977,6 +2021,17 @@ fn decode_mcs_frame(frame: &[u8]) -> Result<&[u8], justrdp_pdu::DecodeError> {
     x224::decode_data(tpdu)
 }
 
+/// A client PDU as a complete frame: MCS Send Data Request, X.224 Data, TPKT.
+pub(crate) fn send_data_frame(
+    initiator: u16,
+    channel_id: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
+        initiator, channel_id, payload,
+    )?))
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -2225,7 +2280,10 @@ pub(crate) mod tests {
     }
 
     fn awaiting_nla_with(config: ConnectConfig, selected: SecurityProtocol) -> ConnectStateMachine {
-        let mut sm = awaiting_tls_with(config, selected);
+        past_tls(awaiting_tls_with(config, selected))
+    }
+
+    fn past_tls(mut sm: ConnectStateMachine) -> ConnectStateMachine {
         let key = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         sm.process(Event::TlsEstablished(key.cert.der().as_ref()));
         sm
@@ -2476,33 +2534,38 @@ pub(crate) mod tests {
         skip_join: bool,
         channel_ids: Vec<u16>,
     ) -> Vec<u8> {
+        connect_response_with(0, server_blocks(echoed, skip_join, channel_ids))
+    }
+
+    fn server_blocks(
+        echoed: Option<SecurityProtocol>,
+        skip_join: bool,
+        channel_ids: Vec<u16>,
+    ) -> gcc::ServerGccBlocks {
         let flags = if skip_join {
             ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED
         } else {
             ServerEarlyCapabilityFlags::from_bits(0)
         };
-        connect_response_with(
-            0,
-            gcc::ServerGccBlocks {
-                core: gcc::ServerCoreData {
-                    version: RDP_VERSION_10_12,
-                    client_requested_protocols: echoed,
-                    early_capability_flags: echoed.map(|_| flags),
-                },
-                network: gcc::ServerNetworkData {
-                    io_channel: 1003,
-                    channel_ids,
-                },
-                security: gcc::ServerSecurityData {
-                    encryption_method: 0,
-                    encryption_level: 0,
-                    server_random: Vec::new(),
-                    server_certificate: Vec::new(),
-                },
-                message_channel_id: None,
-                multi_transport_flags: None,
+        gcc::ServerGccBlocks {
+            core: gcc::ServerCoreData {
+                version: RDP_VERSION_10_12,
+                client_requested_protocols: echoed,
+                early_capability_flags: echoed.map(|_| flags),
             },
-        )
+            network: gcc::ServerNetworkData {
+                io_channel: 1003,
+                channel_ids,
+            },
+            security: gcc::ServerSecurityData {
+                encryption_method: 0,
+                encryption_level: 0,
+                server_random: Vec::new(),
+                server_certificate: Vec::new(),
+            },
+            message_channel_id: None,
+            multi_transport_flags: None,
+        }
     }
 
     fn connect_response_with(result: u8, blocks: gcc::ServerGccBlocks) -> Vec<u8> {
@@ -2733,6 +2796,7 @@ pub(crate) mod tests {
                             options: CHANNEL_OPTION_INITIALIZED,
                         },
                     ],
+                    message_channel_id: None,
                     desktop_size: (1280, 800),
                     channel_join_skipped: false,
                 }
@@ -3082,7 +3146,10 @@ pub(crate) mod tests {
     /// The Connect-Initial the machine writes for `config` once the security exchange is done,
     /// as justrdp's own decoder reads it.
     fn connect_initial_of(config: ConnectConfig) -> (Vec<u8>, gcc::ClientGccBlocks) {
-        let mut sm = awaiting_nla_with(config, SecurityProtocol::HYBRID);
+        connect_initial_from(&mut awaiting_nla_with(config, SecurityProtocol::HYBRID))
+    }
+
+    fn connect_initial_from(sm: &mut ConnectStateMachine) -> (Vec<u8>, gcc::ClientGccBlocks) {
         let actions = sm.process(Event::NlaComplete);
         let Action::WriteBytes(frame) = &actions[0] else {
             panic!("expected the Connect-Initial write, got {actions:?}");
@@ -3111,6 +3178,8 @@ pub(crate) mod tests {
                 channels: config().channels,
             },
             monitor: None,
+            message_channel: false,
+            multi_transport_flags: None,
             monitor_extended: None,
         };
         assert_eq!(blocks, expected);
@@ -3313,6 +3382,308 @@ pub(crate) mod tests {
                 selected: SecurityProtocol::HYBRID
             }],
             "one monitor needs no Extended Client Data Block"
+        );
+    }
+
+    // ---- network characteristics detection (#770) ----
+
+    /// `config`'s machine asking for detection, its Connection Request out. The flag is set after
+    /// `new`, which refuses it (`advertise::check`).
+    fn negotiating_with_detection(config: ConnectConfig) -> ConnectStateMachine {
+        let mut sm = negotiating_with(config);
+        let flags = &mut sm.config.core.early_capability_flags;
+        *flags = *flags | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
+        sm
+    }
+
+    /// [`negotiating_with_detection`]'s machine past a Connection Confirm with `confirm_flags`,
+    /// and the blocks of its Connect-Initial.
+    fn detecting(confirm_flags: u8) -> (ConnectStateMachine, gcc::ClientGccBlocks) {
+        let mut sm = negotiating_with_detection(config());
+        let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID, confirm_flags);
+        sm.process(Event::Received(&confirm));
+        let mut sm = past_tls(sm);
+        let (_, blocks) = connect_initial_from(&mut sm);
+        (sm, blocks)
+    }
+
+    /// Detection adds the Message Channel block, the Multitransport block with no transport named,
+    /// and its own flag, and nothing else; a server without `EXTENDED_CLIENT_DATA_SUPPORTED` gets
+    /// neither block (`[MS-RDPBCGR]` 2.2.1.3) and the connect goes on.
+    #[test]
+    fn a_connect_that_asks_for_detection_sends_its_two_blocks() {
+        let (_, plain) = connect_initial_of(config());
+        assert!(!plain.message_channel);
+        assert_eq!(plain.multi_transport_flags, None);
+        let mut asked = plain.clone();
+        asked.core.early_capability_flags = asked.core.early_capability_flags
+            | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
+
+        for (confirm_flags, message_channel, multi_transport_flags) in [
+            (0x01, true, Some(0)),
+            (0x1f, true, Some(0)),
+            (0x1e, false, None),
+        ] {
+            let (sm, blocks) = detecting(confirm_flags);
+            assert_eq!(
+                blocks,
+                gcc::ClientGccBlocks {
+                    message_channel,
+                    multi_transport_flags,
+                    ..asked.clone()
+                },
+                "confirm flags {confirm_flags:#x}"
+            );
+            assert_eq!(sm.stage(), "capability-exchange");
+        }
+    }
+
+    fn connect_response_naming(message_channel_id: Option<u16>, skip_join: bool) -> Vec<u8> {
+        connect_response_with(
+            0,
+            gcc::ServerGccBlocks {
+                message_channel_id,
+                ..server_blocks(Some(requested()), skip_join, vec![1004, 1005])
+            },
+        )
+    }
+
+    /// [`detecting`]'s machine and the Connect-Response of a server that names `message_channel_id`.
+    fn detecting_connect_response(
+        message_channel_id: Option<u16>,
+        skip_join: bool,
+    ) -> (ConnectStateMachine, Vec<u8>) {
+        (
+            detecting(0x1f).0,
+            connect_response_naming(message_channel_id, skip_join),
+        )
+    }
+
+    fn join_requests(channel_ids: &[u16]) -> Vec<Action> {
+        channel_ids
+            .iter()
+            .map(|&id| {
+                Action::WriteBytes(frame_mcs(
+                    &mcs::encode_channel_join_request(1007, id).unwrap(),
+                ))
+            })
+            .collect()
+    }
+
+    fn mcs_result(actions: &[Action]) -> &McsConnectResult {
+        match actions {
+            [Action::WriteBytes(_), Action::McsConnected { result }] => result,
+            other => panic!("expected McsConnected, got {other:?}"),
+        }
+    }
+
+    /// 2.2.1.4.5: a nonzero `MCSChannelID` is joined and handed on, and zero is not joined.
+    #[test]
+    fn the_message_channel_is_joined_and_reported() {
+        for (named, joined) in [(Some(1006), Some(1006)), (Some(0), None), (None, None)] {
+            let (mut sm, response) = detecting_connect_response(named, false);
+            sm.process(Event::Received(&response));
+            let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
+            let ids: Vec<u16> = [1007, 1003]
+                .into_iter()
+                .chain(joined)
+                .chain([1004, 1005])
+                .collect();
+            assert_eq!(actions, join_requests(&ids), "server named {named:?}");
+
+            let confirms: Vec<u8> = ids
+                .iter()
+                .flat_map(|&id| channel_join_confirm(1007, id, 0))
+                .collect();
+            let actions = sm.process(Event::Received(&confirms));
+            assert_eq!(mcs_result(&actions).message_channel_id, joined);
+        }
+    }
+
+    /// Windows 11 skips the channel join and still uses the message channel (#770).
+    #[test]
+    fn a_skipped_channel_join_still_reports_the_message_channel() {
+        let (mut sm, response) = detecting_connect_response(Some(1006), true);
+        let flags = &mut sm.config.core.early_capability_flags;
+        *flags = *flags | ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN;
+        sm.process(Event::Received(&response));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
+        let result = mcs_result(&actions);
+        assert!(result.channel_join_skipped);
+        assert_eq!(result.message_channel_id, Some(1006));
+    }
+
+    /// A connect that does not ask joins what it joined before, whatever the server names.
+    #[test]
+    fn a_message_channel_nobody_asked_for_is_not_joined() {
+        let mut sm = awaiting_connect_response(config());
+        let response = connect_response_naming(Some(1006), false);
+        sm.process(Event::Received(&response));
+        let actions = sm.process(Event::Received(&attach_user_confirm(1007)));
+        assert_eq!(actions, join_requests(&[1007, 1003, 1004, 1005]));
+    }
+
+    const MESSAGE_CHANNEL: u16 = 1006;
+
+    /// A machine that joined the message channel and sent its Client Info.
+    fn licensing_with_detection() -> ConnectStateMachine {
+        let (mut sm, response) = detecting_connect_response(Some(MESSAGE_CHANNEL), false);
+        sm.process(Event::Received(&response));
+        sm.process(Event::Received(&attach_user_confirm(1007)));
+        for id in [1007, 1003, MESSAGE_CHANNEL, 1004, 1005] {
+            sm.process(Event::Received(&channel_join_confirm(1007, id, 0)));
+        }
+        sm
+    }
+
+    fn server_message_frame(user_data: &[u8]) -> Vec<u8> {
+        frame_mcs(&mcs::encode_send_data_indication(1002, MESSAGE_CHANNEL, user_data).unwrap())
+    }
+
+    fn rtt_request(sequence_number: u8, request_type: [u8; 2]) -> Vec<u8> {
+        server_message_frame(&message_channel::rtt_request(sequence_number, request_type))
+    }
+
+    fn rtt_answer(sequence_number: u8) -> Action {
+        Action::WriteBytes(message_channel::rtt_answer_frame(
+            1007,
+            MESSAGE_CHANNEL,
+            sequence_number,
+        ))
+    }
+
+    /// 3.2.5.14: each request is answered at once with its own sequence number, from Client Info
+    /// to the Font Map, and the connect goes on around it.
+    #[test]
+    fn rtt_requests_are_answered_through_the_connect_and_it_still_completes() {
+        const CONNECT_TIME: [u8; 2] = [0x01, 0x10];
+        const AFTER_CONNECT: [u8; 2] = [0x01, 0x00];
+        let mut sm = licensing_with_detection();
+        for sequence_number in [0, 1, 7] {
+            assert_eq!(
+                sm.process(Event::Received(&rtt_request(sequence_number, CONNECT_TIME))),
+                [rtt_answer(sequence_number)]
+            );
+        }
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        assert_eq!(sm.process(Event::Received(&license)), []);
+
+        assert_eq!(
+            sm.process(Event::Received(&rtt_request(8, CONNECT_TIME))),
+            [rtt_answer(8)]
+        );
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        assert_eq!(
+            sm.process(Event::Received(&demand)),
+            expected_confirm_and_batch(1920, 1080)
+        );
+
+        assert_eq!(
+            sm.process(Event::Received(&rtt_request(9, AFTER_CONNECT))),
+            [rtt_answer(9)]
+        );
+        finish_activation(sm);
+    }
+
+    /// Detection starts after the Client Info PDU (1.3.1.1), so a request before the channel join
+    /// ends is no message channel PDU but a frame the stage does not expect.
+    #[test]
+    fn an_rtt_request_before_client_info_fails_the_connect() {
+        for confirm_the_user in [false, true] {
+            let (mut sm, response) = detecting_connect_response(Some(MESSAGE_CHANNEL), false);
+            sm.process(Event::Received(&response));
+            if confirm_the_user {
+                sm.process(Event::Received(&attach_user_confirm(1007)));
+            }
+            let actions = sm.process(Event::Received(&rtt_request(0, [0x01, 0x10])));
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::FailWith(ConnectError::Decode(_))]
+                ),
+                "{actions:?}"
+            );
+        }
+    }
+
+    /// What else arrives on the message channel needs no answer and stops nothing: an Initiate
+    /// Multitransport Request and a Heartbeat, both seen from WS2019 when a client asks for them
+    /// (#770), and a Bandwidth Measure Start.
+    #[test]
+    fn another_message_channel_pdu_is_ignored_in_the_connect() {
+        let mut sm = licensing_with_detection();
+        let others = || {
+            [
+                server_message_frame(&[&[0x02u8, 0, 0, 0][..], &[0; 24]].concat()),
+                server_message_frame(&message_channel::HEARTBEAT),
+                server_message_frame(&[0x00, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x14, 0x10]),
+            ]
+        };
+        for frame in others() {
+            assert_eq!(sm.process(Event::Received(&frame)), []);
+        }
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        assert_eq!(sm.process(Event::Received(&license)), []);
+        for frame in others() {
+            assert_eq!(sm.process(Event::Received(&frame)), []);
+        }
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        sm.process(Event::Received(&demand));
+        for frame in others() {
+            assert_eq!(sm.process(Event::Received(&frame)), []);
+        }
+        finish_activation(sm);
+    }
+
+    /// ADR-0009: malformed input ends the connect.
+    #[test]
+    fn a_malformed_message_channel_pdu_fails_the_connect() {
+        for (user_data, error) in message_channel::malformed_pdus() {
+            let mut sm = licensing_with_detection();
+            assert_eq!(
+                sm.process(Event::Received(&server_message_frame(user_data))),
+                [Action::FailWith(ConnectError::Decode(error))]
+            );
+        }
+    }
+
+    /// Under Standard RDP Security the request arrives encrypted or in the clear (2.2.14.3), and
+    /// the answer goes out encrypted, in step with the connect's own PDUs.
+    #[test]
+    fn an_rtt_request_under_standard_security_gets_an_encrypted_answer() {
+        let (mut sm, last) = standard_joined_from(
+            negotiating_with_detection(standard_config()),
+            Some(MESSAGE_CHANNEL),
+        );
+        let [_, Action::WriteBytes(info), Action::McsConnected { .. }] = last.as_slice() else {
+            panic!("{last:?}");
+        };
+        let mut peer = standard_peer();
+        peer.unprotect_slow_path(&client_user_data(info)).unwrap();
+
+        const REQUEST: [u8; 6] = [0x06, 0x00, 0x05, 0x00, 0x01, 0x10];
+        let clear = [&[0x00u8, 0x10, 0, 0][..], &REQUEST].concat();
+        let encrypted = peer.protect_slow_path(client_info::SEC_AUTODETECT_REQ, &REQUEST);
+        for user_data in [clear, encrypted] {
+            let actions = sm.process(Event::Received(&server_message_frame(&user_data)));
+            let [Action::WriteBytes(answer)] = actions.as_slice() else {
+                panic!("{actions:?}");
+            };
+            let pdu = peer.unprotect_slow_path(&client_user_data(answer)).unwrap();
+            assert_eq!(
+                pdu.flags,
+                client_info::SEC_AUTODETECT_RSP | client_info::SEC_ENCRYPT
+            );
+            assert_eq!(pdu.payload, [0x06, 0x01, 0x05, 0x00, 0x00, 0x00]);
+        }
+
+        let mut tampered = peer.protect_slow_path(client_info::SEC_AUTODETECT_REQ, &REQUEST);
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            sm.process(Event::Received(&server_message_frame(&tampered))),
+            [Action::FailWith(ConnectError::StandardSecurity(
+                StandardSecurityError::MacMismatch
+            ))]
         );
     }
 
@@ -5029,28 +5400,29 @@ pub(crate) mod tests {
 
     /// A Connect-Response selecting `method` and `level`, whose certificate holds [`TEST_MODULUS`].
     fn standard_connect_response(method: u32, level: u32) -> Vec<u8> {
-        connect_response_with(
-            0,
-            gcc::ServerGccBlocks {
-                core: gcc::ServerCoreData {
-                    version: RDP_VERSION_10_12,
-                    client_requested_protocols: None,
-                    early_capability_flags: None,
-                },
-                network: gcc::ServerNetworkData {
-                    io_channel: 1003,
-                    channel_ids: vec![1004, 1005],
-                },
-                security: gcc::ServerSecurityData {
-                    encryption_method: method,
-                    encryption_level: level,
-                    server_random: SERVER_RANDOM.to_vec(),
-                    server_certificate: proprietary_cert(),
-                },
-                message_channel_id: None,
-                multi_transport_flags: None,
+        connect_response_with(0, standard_server_blocks(method, level))
+    }
+
+    fn standard_server_blocks(method: u32, level: u32) -> gcc::ServerGccBlocks {
+        gcc::ServerGccBlocks {
+            core: gcc::ServerCoreData {
+                version: RDP_VERSION_10_12,
+                client_requested_protocols: None,
+                early_capability_flags: None,
             },
-        )
+            network: gcc::ServerNetworkData {
+                io_channel: 1003,
+                channel_ids: vec![1004, 1005],
+            },
+            security: gcc::ServerSecurityData {
+                encryption_method: method,
+                encryption_level: level,
+                server_random: SERVER_RANDOM.to_vec(),
+                server_certificate: proprietary_cert(),
+            },
+            message_channel_id: None,
+            multi_transport_flags: None,
+        }
     }
 
     /// `encryptionMethod` and `encryptionLevel` wire values ([MS-RDPBCGR] 2.2.1.4.3).
@@ -5096,7 +5468,10 @@ pub(crate) mod tests {
 
     /// A machine that asked for Standard RDP Security and whose Connect-Initial is out.
     fn standard_awaiting_connect_response(config: ConnectConfig) -> ConnectStateMachine {
-        let mut sm = negotiating_with(config);
+        standard_confirmed(negotiating_with(config))
+    }
+
+    fn standard_confirmed(mut sm: ConnectStateMachine) -> ConnectStateMachine {
         let actions = sm.process(Event::Received(&connection_confirm(
             SecurityProtocol::from_bits(0),
         )));
@@ -5122,10 +5497,22 @@ pub(crate) mod tests {
     }
 
     fn standard_joined_with(config: ConnectConfig) -> (ConnectStateMachine, Vec<Action>) {
-        let mut sm = standard_awaiting_connect_response(config);
-        let actions = sm.process(Event::Received(&standard_connect_response(
-            METHOD_128BIT,
-            LEVEL_CLIENT_COMPATIBLE,
+        standard_joined_from(negotiating_with(config), None)
+    }
+
+    /// A `negotiating` machine through the channel join, on a server that names
+    /// `message_channel_id`.
+    fn standard_joined_from(
+        sm: ConnectStateMachine,
+        message_channel_id: Option<u16>,
+    ) -> (ConnectStateMachine, Vec<Action>) {
+        let mut sm = standard_confirmed(sm);
+        let actions = sm.process(Event::Received(&connect_response_with(
+            0,
+            gcc::ServerGccBlocks {
+                message_channel_id,
+                ..standard_server_blocks(METHOD_128BIT, LEVEL_CLIENT_COMPATIBLE)
+            },
         )));
         assert_eq!(actions.len(), 3, "{actions:?}");
         let Action::ServerCertificate { certificate } = &actions[0] else {
@@ -5134,7 +5521,11 @@ pub(crate) mod tests {
         assert_eq!(certificate, &proprietary_cert());
         sm.process(Event::Received(&attach_user_confirm(1007)));
         let mut last = Vec::new();
-        for id in [1007, 1003, 1004, 1005] {
+        for id in [1007, 1003]
+            .into_iter()
+            .chain(message_channel_id)
+            .chain([1004, 1005])
+        {
             last = sm.process(Event::Received(&channel_join_confirm(1007, id, 0)));
         }
         (sm, last)

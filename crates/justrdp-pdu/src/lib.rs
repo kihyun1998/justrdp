@@ -12,6 +12,7 @@
 )]
 
 pub mod audin;
+pub mod autodetect;
 pub mod ber;
 pub mod capability;
 pub mod client_info;

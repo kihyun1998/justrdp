@@ -22,6 +22,8 @@ pub const SEC_EXCHANGE_PKT: u16 = 0x0001;
 pub const SEC_TRANSPORT_REQ: u16 = 0x0002;
 /// `TS_SECURITY_HEADER` flag: an Auto-Detect Request PDU (`SEC_AUTODETECT_REQ`).
 pub const SEC_AUTODETECT_REQ: u16 = 0x1000;
+/// `TS_SECURITY_HEADER` flag: an Auto-Detect Response PDU (`SEC_AUTODETECT_RSP`).
+pub const SEC_AUTODETECT_RSP: u16 = 0x2000;
 /// `TS_SECURITY_HEADER` flag: a Heartbeat PDU (`SEC_HEARTBEAT`).
 pub const SEC_HEARTBEAT: u16 = 0x4000;
 /// `TS_SECURITY_HEADER` flag: the payload is encrypted and a MAC precedes it (`SEC_ENCRYPT`).

@@ -4,8 +4,9 @@
 
 The multiplexing layer underneath every later RDP message: the client packs its
 GCC Conference Create Request blocks (core, cluster when the host asks for the
-administrative session, security, network/channel list, and the monitor and monitor
-extended data for a Monitor Layout of more than one monitor) into an MCS Connect-Initial, the server answers
+administrative session, security, network/channel list, the monitor and monitor
+extended data for a Monitor Layout of more than one monitor, and the message channel and
+multitransport data for a connect that asks for network characteristics detection) into an MCS Connect-Initial, the server answers
 with a Connect-Response carrying the joined channel IDs, and the client then runs
 Erect Domain → Attach User → Channel Join for each channel. After this, everything
 travels as MCS Send Data on a channel ID.
@@ -83,7 +84,7 @@ places the sequence in a state machine.
   `a_one_monitor_layout_writes_the_connect_initial_it_wrote_before`).
   - **One monitor sends no monitor block; more than one sends both**, after the Network block in
     the order `[MS-RDPBCGR]` 2.2.1.3 lists them (Monitor, then Monitor Extended; the Message
-    Channel and Multitransport blocks between them are never sent). FreeRDP 3.32.1
+    Channel and Multitransport blocks of a connect that asks for detection go between them). FreeRDP 3.32.1
     (`gcc_write_client_data_blocks`) writes the same two in the same place. Monitors go in the
     order the host gave them; `[MS-RDPBCGR]` 2.2.1.3.6 names no order.
   - **A layout whose primary is not at the origin is moved so it is**: every monitor is shifted by
@@ -121,6 +122,38 @@ places the sequence in a state machine.
     `ironrdp-pdu` 0.11.1 an orientation outside 0, 90, 180 and 270; justrdp keeps both, as the
     receiver ignores what it does not read. `ClientGccBlocks::encode` refuses the same count
     mismatch, and both blocks' encoders more than 16 entries.
+- **A connect that asks for network characteristics detection sends the Message Channel and
+  Multitransport blocks, and joins the channel the server names** (#770). Asking is
+  `SUPPORT_NET_CHAR_AUTODETECT` in `earlyCapabilityFlags`; whether a host may set it is in the
+  [capability table](capability-exchange-activation.md).
+  - The Message Channel block (0xC006, 2.2.1.3.7) carries `flags` 0, which are reserved. The
+    Multitransport block (0xC00A, 2.2.1.3.8) right after it carries `flags` 0, no transport named,
+    because the core has none (#16). It is there because **WS2019 and Windows 11 send no RTT request
+    without it** (Reference behaviour). The text of `[MS-RDPBCGR]` searched for #770 says neither
+    that `flags` 0 is allowed nor that RTT requests depend on the block; the ground is that
+    measurement and FreeRDP 3.32.1, which writes the block to every server that takes extended
+    client data (`gcc_write_client_multitransport_channel_data`), whatever its switches say
+    ([verification harness](verification-harness.md)).
+  - Both are Extended Client Data Blocks. A server whose `RDP_NEG_RSP` lacks
+    `EXTENDED_CLIENT_DATA_SUPPORTED` gets neither, and the connect goes on without detection, with a
+    `rdp_autodetect` record (the maintainer's call, 2026-12-22): nothing the host asked to see is
+    lost, unlike the monitor blocks. The Core Data flag stays as the host wrote it (ADR-0016).
+  - A connect that does not ask writes the Connect-Initial it wrote before
+    (`a_one_monitor_layout_writes_the_connect_initial_it_wrote_before`, 397 bytes).
+  - The server's `MCSChannelId` (2.2.1.4.5) is joined after the I/O channel and handed on as
+    `McsConnectResult::message_channel_id`, which the host passes to
+    `SessionConfig::message_channel_id`. Zero is not joined, as 2.2.1.4.5 says, and neither is a
+    channel the client did not ask for.
+  - A message channel PDU opens with the basic security header, under TLS too, and its flags name
+    the PDU (`SEC_AUTODETECT_REQ` 0x1000, `SEC_AUTODETECT_RSP` 0x2000). `message_channel::answer`
+    is the one reader for the connect and the session: an RTT Measure Request (0x1001 or 0x0001) is
+    answered at once with its sequence number (3.2.5.14), under Standard RDP Security encrypted;
+    another request type or PDU is logged and skipped (ADR-0009), and a malformed one is an error.
+    The connect dispatches by channel ID before the stage reads the PDU it expects, only once Client
+    Info is out, so a request between Client Info and licensing does not disturb the licensing.
+  - A relay host reads both blocks back (`ClientGccBlocks::message_channel`,
+    `multi_transport_flags`, every flag bit kept); either without its 4 bytes of `flags` is an
+    error, as in FreeRDP 3.32.1 and `ironrdp-pdu` 0.11.
 - **A Disconnect Provider Ultimatum ends the connect in every stage whose frames carry MCS**
   (#607): the Connect-Response wait, Attach User, channel join, licensing, capability exchange
   and finalization. `on_frame` tests `DisconnectProviderUltimatum::matches` on the MCS payload
@@ -139,8 +172,9 @@ places the sequence in a state machine.
   and hands the user data to `gcc::decode_conference_create_request`, which checks the wrapper
   against the constants the encoder writes (the 4.1.3 example's) and refuses a request that selects
   an optional field besides `userData`, since it does not parse them. The client blocks then go
-  through `ClientGccBlocks::decode`, which reads the Cluster block (#745) and the Monitor and Monitor
-  Extended blocks (#764) and skips a block type it does not know (Message Channel, Multitransport); `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
+  through `ClientGccBlocks::decode`, which reads the Cluster block (#745), the Monitor and Monitor
+  Extended blocks (#764) and the Message Channel and Multitransport blocks (#770), and skips a block
+  type it does not know; `ClientCoreData::decode`'s limit is under *Known holes*. The relay host's three
   decoders hold the peer's lengths exactly: the Connect-Initial's `[APPLICATION 101]` length must cover the body, the client blocks
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
@@ -225,7 +259,10 @@ places the sequence in a state machine.
   `ClientNetworkData::encode_into` (#708), `ChannelDef::name_unterminated` (#710), `ServerCoreData::encode_into`,
   `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
   `ConferenceCreateResponse::encode` (#687), `ClientMonitorData`, `MonitorDef`, `MonitorFlags`,
-  `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764)
+  `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764), `ClientGccBlocks` (#770)
+- `justrdp-pdu/src/autodetect.rs` — `AutoDetectRequest`, `RttMeasureRequest`, `RttMeasureResponse` (#770)
+- `justrdp-pdu/src/client_info.rs` — `SEC_AUTODETECT_REQ`, `SEC_AUTODETECT_RSP` (#770)
+- `justrdp/src/message_channel.rs` — `answer`, `MessageChannelError` (#770)
 - `justrdp-pdu/src/nego.rs` — `EXTENDED_CLIENT_DATA_SUPPORTED`, `NegResponse::Selected`'s `flags` (#764)
 - `justrdp/src/monitor.rs` — `Monitor`, `MonitorLayout`, `MonitorLayoutError`, and
   `MonitorLayout::for_connect`, which derives the Core Data fields and the two blocks (#764)
@@ -245,7 +282,7 @@ places the sequence in a state machine.
 - `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `ConnectConfigError::ClusterFlags` (#745),
   `ConnectConfigError::MonitorLayout` (#764)
 - `justrdp/src/connect.rs` — `ConnectConfig::cluster` (#745), `ConnectConfig::monitor_layout`, `ClientCoreConfig`,
-  `ConnectError::ExtendedClientDataUnsupported` (#764), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
+  `ConnectError::ExtendedClientDataUnsupported` (#764), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`, `send_data_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)
 - Stage strings: `sm-user`, `sm-test`, and the MCS half of `capability-exchange`
@@ -302,6 +339,59 @@ Virtual Desktop as a single monitor. A resize to the same layouts is ignored
 then refused it as `FramebufferError::DesktopTooLarge`, past `MAX_DESKTOP_DIM`. Windows 11 was not
 measured.
 
+**Neither VM sends an RTT request without the Multitransport block, and with it both do on a connect
+with EGFX** (#770, 2026-12-22; WS2019 at 192.168.136.131, Windows 11 evaluation at 192.168.136.163). justrdp, the
+refusal lifted for the runs:
+
+| Connect | WS2019: RTT requests answered | Windows 11 |
+|---|---|---|
+| Message Channel block only, EGFX not noted per test | 0, in every connect of 8 tests | 0, in every connect of 5 tests |
+| Message Channel block only, EGFX, 20 s | 0 | 0 |
+| and the Multitransport block, `flags` 0, the same connect | 88 | 135 |
+| and the Multitransport block, `flags` 0, EGFX, 20 s | 101 | 203 |
+| the shipped code, EGFX, 60 s, desktop painted | 91 | 217 |
+| the shipped code, EGFX, before and after a resize to two monitors (#765) | 170, 111 | 413, 69 |
+| the shipped code, no EGFX, before and after the same resize | 0, 0 | 0, 1 |
+
+Without EGFX, one connect to each, WS2019 sent 237 bandwidth starts and stops and no RTT request in
+64 s, and Windows 11 sent nothing until 6 s after the resize, then one result and one RTT request. With
+EGFX the resize arrives as a ResetGraphics with no Deactivate-All, and the next RTT request came 11 ms
+(WS2019) and 20 ms (Windows 11) after it.
+
+Without the block WS2019 still sent bandwidth requests, unless the connect asked for no static
+channel, and Windows 11 sent them only to a connect with EGFX. On WS2019 nothing else tried brought
+an RTT request: every early capability flag through 0x0BFF, connection type, performance flags,
+Client Info flags, the Cluster block, the DPI tail, more static channels, and FreeRDP's other
+capability sets; nor, on both, did answering the bandwidth requests. The server returned its own
+Multitransport block with `flags` 0 and sent no Initiate Multitransport Request.
+
+What arrives, from the runs with EGFX and from FreeRDP 3.33.1 (`/network:auto`, 9 connects, each with RTT
+requests, 98 to 605 of them):
+
+- **No request before the session, from two servers that end licensing at once.** Neither VM sent an
+  auto-detect request before the session to either client: not RTT 0x1001, not bandwidth 0x1014 or
+  0x002B. Both answer Client Info with `STATUS_VALID_CLIENT` (`rdp_licensing`
+  `branch="valid-client"`), and a longer [licensing](licensing.md) exchange is where others have seen one. FreeRDP
+  3.33.1 reads the message channel there, with a comment that names 2012 R2 and 2019
+  (`libfreerdp/core/connection.c`). IronRDP's commit `905c28b3` measured a WS2022 RD Session Host
+  with RDS licensing: a Bandwidth Measure Start between the platform challenge response and the new
+  license, on every connect, from continuous detection starting early. A WS2025 set up the same way
+  sent its first request once the session was up. The connect here reads the message channel from
+  Client Info to the Font Map, so such a request does not stop it.
+- The first message is mostly a Network Characteristics Result (0x08C0, sequence number 0: base RTT
+  400, bandwidth 512, average RTT 400, before anything was measured), with RTT request 0x0001,
+  sequence number 1, right behind it, 30 to 779 ms after the session is active. In one FreeRDP
+  connect to Windows 11 a bandwidth start and stop came first.
+- RTT requests and results share one rising sequence counter. Bandwidth start (0x0014) and stop
+  (0x0429, no payload) always carry 0, and RTT requests also arrive between a start and its stop.
+- After the first answer come results 0x0840 (RTT only). 0x0880, and 0x08C0 again, came only to
+  FreeRDP, which answers the bandwidth requests. Leaving those unanswered stalled nothing: the
+  server kept sending both kinds, and stopped within 6 s (WS2019) and 13 s (Windows 11) on an idle
+  desktop, as it does for FreeRDP after about 10 s, until there is activity again.
+- On the wire: request `00 10 00 00 06 00 01 00 01 00`, response `00 20 00 00 06 01 01 00 00 00`.
+- With its defaults (heartbeat and multitransport on) FreeRDP also got an Initiate Multitransport
+  Request (0x0002) between licensing and Demand Active, and a Heartbeat (0x4000) every second.
+
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
 (verification harness, Reference behaviour), sent Connect-Initials of 446 bytes each that differ in
@@ -356,6 +446,8 @@ recorded.
 
 ## Cross-cutting invariants
 
+- [Capture coverage follows what we advertise](../invariant/capture-coverage-follows-what-we-advertise.md)
+  — the RTT requests that came only once the Multitransport block was sent (#770).
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md)
   — the early capability flags are the outermost instance: `SUPPORT_DYN_VC_GFX_PROTOCOL` is
   what makes the graphics channel exist at all, so a flag set here is a promise about a whole
@@ -381,6 +473,8 @@ recorded.
 - [PDU constants & flag tables](pdu-constants.md) — the early-capability bits and
   channel-option flags live there.
 - [Wire framing primitives](wire-framing.md) — BER/PER readers are the substrate.
+- [Session loop & PDU dispatch](session-loop-dispatch.md) — answers the message channel this phase
+  opened, through the same `message_channel::answer` (#770).
 
 ## Known holes / open
 
@@ -388,8 +482,8 @@ recorded.
   of several (#765, [virtual channels](virtual-channels.md)) are built, and the host learns the
   layout the server applied (#766, [session loop](session-loop-dispatch.md)). A `FrameUpdate` is
   still measured on the Virtual Desktop, which the host splits per monitor. A server without
-  `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal is proven with scripted confirm
-  bytes only.
+  `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal, and a detection connect going on
+  without its blocks (#770), are proven with scripted confirm bytes only.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
   decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
   while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has
@@ -401,6 +495,10 @@ recorded.
   are covered by feeding that frame to the sans-IO machine, not by a server. No server has been
   seen sending an X.224 Disconnect Request in any stage; the six are covered with bytes built from
   X.224 13.5.
-- The skip-channel-join path is proven only against the scripted server
-  (`skip_channel_join_bypasses_joins_when_both_sides_advertise_it`): the test VM never skips
-  (`rdp_mcs` records `skip_channel_join=false`, #429), so no live server has exercised it.
+- The skip-channel-join path has a scripted test
+  (`skip_channel_join_bypasses_joins_when_both_sides_advertise_it`), and Windows 11 at
+  192.168.136.163 takes it (`rdp_mcs` records `skip_channel_join=true`, #770), the message channel
+  included; WS2019 never skips (`skip_channel_join=false`, #429).
+- **The answer to a connect-time RTT request (0x1001) is proven with scripted bytes only** (#770): no
+  real server has been seen sending one, to justrdp or to FreeRDP. So is the answer to a request that
+  arrives inside a reactivation, between its Deactivate-All and its Font Map.

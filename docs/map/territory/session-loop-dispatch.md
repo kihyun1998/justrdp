@@ -275,6 +275,11 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   ID that was never granted is skipped with an `rdp_svc` record. Inside `drdynvc`, a channel
   the host registered surfaces as the three `DynamicChannel*` outputs (#385, ADR-0018). See
   [Virtual channels](virtual-channels.md) for the reassembly rules and whose call each was.
+- **A PDU on the message channel is answered before any channel dispatch** (#770). A Send Data
+  Indication on `SessionConfig::message_channel_id`, in any phase, goes to
+  `message_channel::answer`, whose RTT Measure Response goes out as the session's own bytes; nothing
+  reaches the host. What the channel carries, and what is skipped, is in
+  [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
 - **The host can ask for a redraw or a pause; the server's General set says whether it may**
   (#438). Refresh Rect and Suppress Output are client-to-server only. `refreshRectSupport` and
   `suppressOutputSupport` are server-only fields (2.2.7.1.1; the client's own copy is ignored), so
@@ -309,6 +314,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `apply_surface_bits` (#150), `PAINT_BUDGET_FRAMEBUFFERS`, `apply_bitmap_update`,
   `note_paint_budget` (#367), `on_fastpath_pdu`, `on_data_pdu`, `on_pointer` and
   `set_cursor_shape`, which charge work that paints nothing (#507)
+- `justrdp/src/message_channel.rs` — `answer`, `MessageChannelError` (#770)
 - `justrdp/src/disconnect.rs` — `classify`, `DisconnectClass`, `DisconnectReason`,
   `ServerDisconnectCause`
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`, `FastPathUpdate`
@@ -437,6 +443,8 @@ Measured with throwaway probes and by mutating the adapter's command handler
 
 ## Blast radius
 
+- [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the connect answers the message channel with
+  the same `message_channel::answer` (#770).
 - [RD Gateway](rd-gateway.md) — inside a tunnel the gateway's keep-alives and pings are
   answered from the stream's read side, so a runner that stops reading stops answering them,
   and the gateway's close status reaches the runner only through a read or write error.

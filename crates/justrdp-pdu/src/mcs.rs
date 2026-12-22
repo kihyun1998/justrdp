@@ -1160,6 +1160,8 @@ mod tests {
                 channels: vec![crate::gcc::ChannelDef::new("cliprdr", 0x8000_0000).unwrap()],
             },
             monitor: None,
+            message_channel: false,
+            multi_transport_flags: None,
             monitor_extended: None,
         }
     }
@@ -1536,6 +1538,8 @@ mod tests {
                     ],
                 },
                 monitor: None,
+                message_channel: false,
+                multi_transport_flags: None,
                 monitor_extended: None,
             };
             assert_eq!(

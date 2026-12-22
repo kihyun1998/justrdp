@@ -205,6 +205,25 @@ client sent. That is how #306 read FreeRDP's GCC core data, Client Info and Conf
 found the one capability bit that gates the cookie. **The dump holds the Client Info password
 in clear**, so delete it once read.
 
+**FreeRDP with nothing on the screen** (#770, 2026-12-22, FreeRDP 3.33.1). Under Xvfb it takes neither
+the screen nor the keyboard, and the server gets the same connect. Xvfb needs no installation:
+
+```sh
+apt-get download xvfb && dpkg -x xvfb_*.deb x        # in a folder of its own
+x/usr/bin/Xvfb :77 -screen 0 1280x900x24 -nolisten tcp &
+export DISPLAY=:77
+WLOG_FILTER=com.freerdp.core.autodetect:TRACE,com.freerdp.core.state:DEBUG timeout 240 xfreerdp3 \
+  /v:<vm> /u:<user> "/p:$PW" /cert:ignore /network:auto /size:1024x768 -heartbeat -multitransport > fr.log 2>&1 &
+sleep 40                                             # an idle desktop
+xdotool windowfocus "$(xdotool search --onlyvisible --name <user> | head -1)"
+xdotool key super+r; sleep 3; xdotool type --delay 60 'shutdown /l /f'; xdotool key Return
+```
+
+- The sign-out is confirmed by `ERRINFO_LOGOFF_BY_USER` in the log and exit code 12.
+- **`-multitransport` still sends the Multitransport block**, with `flags` 0.
+- **WSL empties `/tmp` when it shuts down idle**: read a `/dump:record` file in the same `wsl` call that
+  wrote it, and delete it there.
+
 **A FreeRDP auto-reconnect on demand** (#306). WSL's kernel has no `INET_DIAG_DESTROY`, so
 `ss -K` cannot cut a socket; a proxy can. Run
 `socat TCP-LISTEN:13389,bind=127.0.0.1,fork,reuseaddr TCP:192.168.136.136:3389`, connect

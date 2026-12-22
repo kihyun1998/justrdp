@@ -98,6 +98,8 @@ property of the whole untrusted surface.
   (`read_domain_choice` compares the top six bits), so the generator gives each CHOICE an arm of
   its own, four unweighted `prop_oneof!` arms with undirected bytes, about a quarter of the
   cases each.
+  `autodetect::AutoDetectRequest::decode` and `RttMeasureResponse::decode` (#770) share a no-panic
+  property and the `autodetect` fuzz target; neither has a length that sizes anything.
 - [X.224 negotiation](../territory/x224-negotiation.md) — the connect-sequence entry point.
 - [Logon & Save Session Info](../territory/logon-session-info.md) — three fixed pads (576,
   570, 558) and four server-declared lengths in one PDU, dispatched on both legs. Added by

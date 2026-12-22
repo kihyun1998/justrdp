@@ -9,10 +9,12 @@
 //! #461; the private `orders` module). The robustness policy is ADR-0009's: unknown-but-well-formed
 //! never kills the session, malformed input does.
 
+use crate::connect::send_data_frame;
 use crate::cursor::{CursorEvent, CursorImage};
 use crate::disconnect::{DisconnectReason, ServerDisconnectCause};
 use crate::dvc::{Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
+use crate::message_channel::{self, MessageChannelError};
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
@@ -113,6 +115,9 @@ pub struct SessionConfig {
     /// but [`Self::drdynvc_channel_id`] is the host's: its messages surface as
     /// [`SessionOutput::ChannelData`] and [`SessionStateMachine::send_channel`] sends on it.
     pub static_channels: Vec<crate::StaticChannel>,
+    /// The MCS message channel ([`crate::McsConnectResult::message_channel_id`]), on which the
+    /// session answers the server's RTT Measure Requests, or `None` without one.
+    pub message_channel_id: Option<u16>,
     /// The dynamic channel names the host terminates (ADR-0018): a Create Request for one is
     /// accepted, and its messages surface as [`SessionOutput::DynamicChannelData`]. A name the
     /// core terminates (Display Control, the Graphics Pipeline) is refused by
@@ -560,6 +565,15 @@ impl core::fmt::Display for SessionError {
 }
 
 impl core::error::Error for SessionError {}
+
+impl From<MessageChannelError> for SessionError {
+    fn from(error: MessageChannelError) -> Self {
+        match error {
+            MessageChannelError::Decode(e) => SessionError::Decode(e),
+            MessageChannelError::StandardSecurity(e) => SessionError::StandardSecurity(e),
+        }
+    }
+}
 
 impl From<DvcError> for SessionError {
     fn from(error: DvcError) -> Self {
@@ -1213,6 +1227,16 @@ impl SessionStateMachine {
             return Ok(());
         }
         let indication = mcs::SendDataIndication::decode(body).map_err(SessionError::Decode)?;
+        if self.config.message_channel_id == Some(indication.channel_id) {
+            let answer = message_channel::answer(
+                indication.user_data,
+                self.config.user_channel_id,
+                indication.channel_id,
+                self.security.as_mut(),
+            )?;
+            outputs.extend(answer.map(SessionOutput::WriteBytes));
+            return Ok(());
+        }
         let decrypted = match self.security.as_mut() {
             Some(security) => {
                 let pdu = security
@@ -2454,11 +2478,11 @@ impl SessionStateMachine {
             .security
             .as_mut()
             .map(|security| security.protect_slow_path(0, payload));
-        tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
+        send_data_frame(
             self.config.user_channel_id,
             channel_id,
             protected.as_deref().unwrap_or(payload),
-        )?))
+        )
     }
 
     fn wrap_chunk(&mut self, channel: u16, chunk: &[u8]) -> Vec<u8> {
@@ -2915,6 +2939,7 @@ mod tests {
                 options,
             })
             .collect(),
+            message_channel_id: None,
             dynamic_channels: vec![HOST_DVC.to_string()],
             egfx: Default::default(),
             persistent_bitmaps: Vec::new(),
@@ -8558,6 +8583,119 @@ mod tests {
                 field: "fpOutputHeader.flags",
                 reason: "encrypted fast-path output under TLS transport security",
             })
+        );
+    }
+
+    const MESSAGE_CHANNEL: u16 = 1008;
+
+    fn detecting_config() -> SessionConfig {
+        SessionConfig {
+            user_channel_id: 1009,
+            message_channel_id: Some(MESSAGE_CHANNEL),
+            ..config()
+        }
+    }
+
+    #[test]
+    fn an_rtt_request_is_answered_with_its_sequence_number_in_every_phase() {
+        let request = |sequence_number| {
+            server_channel_frame(
+                MESSAGE_CHANNEL,
+                &crate::message_channel::rtt_request(sequence_number, [0x01, 0x00]),
+            )
+        };
+        let answer = |sequence_number| {
+            SessionOutput::WriteBytes(crate::message_channel::rtt_answer_frame(
+                1009,
+                MESSAGE_CHANNEL,
+                sequence_number,
+            ))
+        };
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        for sequence_number in [1, 3, 4] {
+            assert_eq!(
+                sm.process_bytes(&request(sequence_number)),
+                Ok(vec![answer(sequence_number)])
+            );
+        }
+        assert_eq!(deactivate_all(&mut sm), [SessionOutput::Deactivated]);
+        assert_eq!(sm.process_bytes(&request(6)), Ok(vec![answer(6)]));
+        demand_active(&mut sm, Vec::new());
+        assert_eq!(sm.phase, Phase::Reactivating);
+        assert_eq!(sm.process_bytes(&request(7)), Ok(vec![answer(7)]));
+        font_map(&mut sm);
+        assert_eq!(sm.phase, Phase::Active);
+        assert_eq!(sm.process_bytes(&request(8)), Ok(vec![answer(8)]));
+    }
+
+    /// The rest of what WS2019 sends on the message channel (#770): a Bandwidth Measure Start and
+    /// Stop, a Network Characteristics Result, and a Heartbeat.
+    #[test]
+    fn another_message_channel_pdu_is_ignored_in_the_session() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        for user_data in [
+            &[0x00u8, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x14, 0x00][..],
+            &[0x00, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x29, 0x04],
+            &[
+                0x00, 0x10, 0, 0, 0x0E, 0x00, 2, 0, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0,
+            ],
+            &crate::message_channel::HEARTBEAT,
+        ] {
+            let frame = server_channel_frame(MESSAGE_CHANNEL, user_data);
+            assert_eq!(sm.process_bytes(&frame), Ok(Vec::new()), "{user_data:x?}");
+        }
+    }
+
+    /// ADR-0009: malformed input ends the session.
+    #[test]
+    fn a_malformed_message_channel_pdu_ends_the_session() {
+        for (user_data, error) in crate::message_channel::malformed_pdus() {
+            let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+            assert_eq!(
+                sm.process_bytes(&server_channel_frame(MESSAGE_CHANNEL, user_data)),
+                Err(SessionError::Decode(error))
+            );
+        }
+    }
+
+    /// The answer's keystream follows the session's own PDUs, so what goes out after it decrypts.
+    #[test]
+    fn an_rtt_request_under_standard_security_gets_a_protected_answer() {
+        let (client, mut server) = standard_pair();
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new())
+            .unwrap()
+            .with_standard_security(Some(client));
+        let request = server.protect_slow_path(
+            justrdp_pdu::client_info::SEC_AUTODETECT_REQ,
+            &[0x06, 0x00, 0x05, 0x00, 0x01, 0x00],
+        );
+        let outputs = sm
+            .process_bytes(&server_channel_frame(MESSAGE_CHANNEL, &request))
+            .unwrap();
+        let [SessionOutput::WriteBytes(answer)] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        let pdu = server
+            .unprotect_slow_path(&client_user_data(answer))
+            .unwrap();
+        assert_eq!(
+            pdu.flags,
+            justrdp_pdu::client_info::SEC_AUTODETECT_RSP | justrdp_pdu::client_info::SEC_ENCRYPT
+        );
+        assert_eq!(pdu.payload, [0x06, 0x01, 0x05, 0x00, 0x00, 0x00]);
+        let shutdown = sm.request_shutdown();
+        server
+            .unprotect_slow_path(&client_user_data(&shutdown[0]))
+            .expect("what follows the answer decrypts");
+
+        let mut tampered =
+            server.protect_slow_path(justrdp_pdu::client_info::SEC_AUTODETECT_REQ, &[6, 0]);
+        *tampered.last_mut().unwrap() ^= 1;
+        assert_eq!(
+            sm.process_bytes(&server_channel_frame(MESSAGE_CHANNEL, &tampered)),
+            Err(SessionError::StandardSecurity(
+                justrdp_security::standard::StandardSecurityError::MacMismatch
+            ))
         );
     }
 

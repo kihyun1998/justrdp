@@ -2,8 +2,9 @@
 //! both `justrdp-pdu` and `ironrdp-pdu` and assert the parsed protocol fields agree. This guards
 //! our hand-rolled TPKT/X.224/NEG wire code against an independently-written reference.
 
+use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::nego::{NegRequest, NegResponse, SecurityProtocol};
-use justrdp_pdu::{gcc, mcs};
+use justrdp_pdu::{autodetect, gcc, mcs};
 
 use ironrdp_pdu::decode as ironrdp_decode;
 use ironrdp_pdu::encode_vec as ironrdp_encode_vec;
@@ -13,6 +14,7 @@ use ironrdp_pdu::nego::{
     ConnectionConfirm as IronConfirm, ConnectionRequest as IronRequest,
     SecurityProtocol as IronProtocol,
 };
+use ironrdp_pdu::rdp::autodetect as iron_autodetect;
 use ironrdp_pdu::x224::X224;
 
 /// Build a full Connection Request frame (TPKT + X.224 CR + RDP_NEG_REQ) the way justrdp emits it.
@@ -156,6 +158,8 @@ fn our_gcc_blocks() -> gcc::ClientGccBlocks {
             ],
         },
         monitor: None,
+        message_channel: false,
+        multi_transport_flags: None,
         monitor_extended: None,
     }
 }
@@ -297,6 +301,91 @@ fn ironrdp_cluster_block_decodes_identically_in_justrdp() {
     let mut body = Vec::new();
     ours.encode_into(&mut body);
     assert_eq!(body, theirs);
+}
+
+/// The RTT Measure Request and Response (`[MS-RDPBCGR]` 2.2.14.1.1, 2.2.14.2.1): each side reads
+/// what the other writes, and both write the same bytes.
+#[test]
+fn the_rtt_measure_pdus_agree_with_ironrdp() {
+    for sequence_number in [0, 1, 0x1234, u16::MAX] {
+        for connect_time in [false, true] {
+            let ours = autodetect::RttMeasureRequest {
+                sequence_number,
+                connect_time,
+            };
+            let theirs = if connect_time {
+                iron_autodetect::AutoDetectRequest::rtt_connect_time(sequence_number)
+            } else {
+                iron_autodetect::AutoDetectRequest::rtt_continuous(sequence_number)
+            };
+            let bytes = ironrdp_encode_vec(&theirs).unwrap();
+            assert_eq!(ours.encode().as_slice(), bytes);
+            assert_eq!(
+                autodetect::AutoDetectRequest::decode(&mut ReadCursor::new(&bytes, "test")),
+                Ok(autodetect::AutoDetectRequest::RttMeasure(ours))
+            );
+        }
+        let ours = autodetect::RttMeasureResponse { sequence_number };
+        let theirs = iron_autodetect::AutoDetectResponse::RttResponse { sequence_number };
+        assert_eq!(
+            ironrdp_decode::<iron_autodetect::AutoDetectResponse>(&ours.encode()).unwrap(),
+            theirs
+        );
+        let bytes = ironrdp_encode_vec(&theirs).unwrap();
+        assert_eq!(
+            autodetect::RttMeasureResponse::decode(&mut ReadCursor::new(&bytes, "test")),
+            Ok(ours)
+        );
+    }
+}
+
+/// The Client Message Channel Data (`[MS-RDPBCGR]` 2.2.1.3.7): ironrdp reads the block only when it
+/// is sent, writes the same body, and our decoder reads what ironrdp wrote.
+#[test]
+fn our_message_channel_block_decodes_identically_in_ironrdp() {
+    for message_channel in [false, true] {
+        let blocks = gcc::ClientGccBlocks {
+            message_channel,
+            ..our_gcc_blocks()
+        };
+        let body = mcs::encode_connect_initial(&blocks).unwrap();
+        let parsed: iron_mcs::ConnectInitial =
+            ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
+        let theirs = parsed.conference_create_request.gcc_blocks();
+        assert_eq!(theirs.message_channel.is_some(), message_channel);
+        assert_eq!(
+            ironrdp_encode_vec(theirs).unwrap(),
+            blocks.encode().unwrap()
+        );
+    }
+}
+
+/// The Client Multitransport Channel Data (`[MS-RDPBCGR]` 2.2.1.3.8): ironrdp reads the flags we
+/// wrote, a bit the spec does not name included, and writes the same blocks in the same order.
+#[test]
+fn our_multitransport_block_decodes_identically_in_ironrdp() {
+    for multi_transport_flags in [None, Some(0), Some(0x305), Some(0x8000_0000)] {
+        let blocks = gcc::ClientGccBlocks {
+            message_channel: true,
+            multi_transport_flags,
+            ..our_gcc_blocks()
+        };
+        let body = mcs::encode_connect_initial(&blocks).unwrap();
+        let parsed: iron_mcs::ConnectInitial =
+            ironrdp_decode(&body).expect("ironrdp decodes our Connect-Initial");
+        let theirs = parsed.conference_create_request.gcc_blocks();
+        assert_eq!(
+            theirs
+                .multi_transport_channel
+                .as_ref()
+                .map(|data| data.flags.bits()),
+            multi_transport_flags
+        );
+        assert_eq!(
+            ironrdp_encode_vec(theirs).unwrap(),
+            blocks.encode().unwrap()
+        );
+    }
 }
 
 /// The Client Monitor Data and Client Monitor Extended Data (`[MS-RDPBCGR]` 2.2.1.3.6, 2.2.1.3.10)

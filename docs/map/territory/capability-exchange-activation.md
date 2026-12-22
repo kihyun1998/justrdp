@@ -84,7 +84,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
 
   | Advertisement | Honoured | Refused, and why |
   |---|---|---|
-  | `earlyCapabilityFlags` (2.2.1.3.2) | `ERRINFO` (Set Error Info is decoded), `WANT_32BPP` (planar decodes 32 bpp), `STRONG_ASYMMETRIC_KEYS` (Standard RDP Security only, which the connect refuses), `RELATIVE_MOUSE_INPUT` (client to server only), `VALID_CONNECTION_TYPE`, `DYNVC_GFX` (EGFX), `SKIP_CHANNELJOIN`, `MONITOR_LAYOUT` (the Monitor Layout PDU is decoded, #766) | `STATUSINFO` (a PDU the session skips); `NETCHAR_AUTODETECT`, `HEARTBEAT` (message-channel PDUs nothing handles); `DYNAMIC_TIME_ZONE` (obliges dynamic DST fields the Client Info encoder does not write); undefined `0x1000`–`0x8000` |
+  | `earlyCapabilityFlags` (2.2.1.3.2) | `ERRINFO` (Set Error Info is decoded), `WANT_32BPP` (planar decodes 32 bpp), `STRONG_ASYMMETRIC_KEYS` (Standard RDP Security only, which the connect refuses), `RELATIVE_MOUSE_INPUT` (client to server only), `VALID_CONNECTION_TYPE`, `DYNVC_GFX` (EGFX), `SKIP_CHANNELJOIN`, `MONITOR_LAYOUT` (the Monitor Layout PDU is decoded, #766) | `STATUSINFO` (a PDU the session skips); `NETCHAR_AUTODETECT` (its bandwidth requests have no answer, #771; RTT requests have one, #770); `HEARTBEAT` (a message-channel PDU nothing handles); `DYNAMIC_TIME_ZONE` (obliges dynamic DST fields the Client Info encoder does not write); undefined `0x1000`–`0x8000` |
   | GCC colour depths (2.2.1.3.2) | `highColorDepth` 8, 15, 16, 24; `postBeta2ColorDepth` `0xCA01`–`0xCA04`, the same four (#590); `supportedColorDepths` its four defined bits | any other value: `HIGH_COLOR_4BPP` and `RNS_UD_COLOR_4BPP`, which no decoder renders; 32 in `highColorDepth`, which has no such value and is requested with `WANT_32BPP`; undefined `supportedColorDepths` bits. `postBeta2ColorDepth` is checked though 2.2.1.3.2 has a server ignore it beside `highColorDepth`, which `ClientCoreData` always writes: the maintainer's call, so no 4 bpp request reaches the wire. `supportedColorDepths` has no 4 bpp bit |
   | Client Info `flags` (2.2.1.11.1.1) | `MOUSE`, `DISABLECTRLALTDEL`, `AUTOLOGON`, `UNICODE`, `MAXIMIZESHELL`, `LOGONNOTIFY` and `LOGONERRORS` (Save Session Info is decoded), `ENABLEWINDOWSKEY`, `REMOTECONSOLEAUDIO`, `NOAUDIOPLAYBACK`, `VIDEO_DISABLE`, `FORCE_ENCRYPTED_CS_PDU`, `PASSWORD_IS_SC_PIN`, `USING_SAVED_CREDS`, `MOUSE_HAS_WHEEL`, `AUDIOCAPTURE` (audio input, #401), `COMPRESSION` with `CompressionTypeMask` 0 to 3 (MPPC 8K/64K #454, NCRUSH #455, XCRUSH #456, which the session decompresses; the mask is a value) | `CompressionTypeMask` 4 and above, which nothing decompresses; `RAIL`, `HIDEF_RAIL_SUPPORTED` (RemoteApp, #14); every undefined or reserved bit |
   | Static channel `options` (2.2.1.3.4.1) | `INITIALIZED`, `ENCRYPT_*`, `PRI_*`, `SHOW_PROTOCOL`, `REMOTE_CONTROL_PERSISTENT` | `COMPRESS_RDP`, `COMPRESS` (compressed chunks, which the SVC layer refuses); undefined bits |
@@ -230,9 +230,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   wanting lossless pixels sets the properties or leaves NSCodec out of its capability sets.
 - **`DYNVC_GFX` carries an obligation the core does not meet, and it is latent.** 2.2.1.3.2:
   *"Setting this flag requires that the client support network characteristics detection"*.
-  The core does not implement auto-detect, but those PDUs ride the message channel, which the
-  client never requests (Client Message Channel Data is not sent). So none can arrive. The
-  default keeps the bit; requesting a message channel would make the gap live.
+  Those PDUs ride the message channel, which the client requests only with `NETCHAR_AUTODETECT`
+  (#770), so none can arrive while the table above refuses that bit. The default keeps `DYNVC_GFX`.
 
 ## Code
 

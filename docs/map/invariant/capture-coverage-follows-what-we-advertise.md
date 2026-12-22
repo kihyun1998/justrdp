@@ -55,6 +55,9 @@ concluding anything is absent.
   where the epic looked: this server enters order mode on a bitmap cache advertisement, not on
   `orderSupport`. "Orders are not observed" in the epic's text was the advertisement speaking.
 
+- [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md) — no RTT request came until the
+  Connect-Initial carried the Multitransport block, with no transport named in it (#770).
+
 ## What a violation looks like
 
 A negative result promoted into a fact about the server, with no mention of the config that
@@ -101,6 +104,12 @@ confusion arises here.
   to the default one, which was the only one asked. The same issue found the depth half from
   the server side: no advertisement gets 24 bpp bitmaps from either VM, because each server's
   configuration answers 24 with 32 or 16, and FreeRDP was told the same.
+
+- **#770** — justrdp asked for network detection and both VMs sent it no RTT request, while FreeRDP
+  got them on every connect. The sweep over flags, capability sets and channels missed the gate
+  because FreeRDP's `-multitransport` was taken to leave the Multitransport block out; it only sets
+  its flags to 0. Compare the second client's wire bytes, not the names of its switches. The note
+  first said both VMs do with the block, from connects with EGFX alone; without EGFX WS2019 sent none.
 
 ## Where it will recur
 

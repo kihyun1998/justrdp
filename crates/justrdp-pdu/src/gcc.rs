@@ -921,7 +921,9 @@ const CS_SECURITY: u16 = 0xC002;
 const CS_NET: u16 = 0xC003;
 const CS_CLUSTER: u16 = 0xC004;
 const CS_MONITOR: u16 = 0xC005;
+const CS_MCS_MSGCHANNEL: u16 = 0xC006;
 const CS_MONITOR_EX: u16 = 0xC008;
+const CS_MULTITRANSPORT: u16 = 0xC00A;
 /// GCC user-data block types the server sends.
 const SC_CORE: u16 = 0x0C01;
 const SC_SECURITY: u16 = 0x0C02;
@@ -940,6 +942,17 @@ pub struct ClientGccBlocks {
     pub network: ClientNetworkData,
     /// Sent after the Network block when `Some`; `None` sends no Monitor block.
     pub monitor: Option<ClientMonitorData>,
+    /// Whether to send the Client Message Channel Data (TS_UD_CS_MCS_MSGCHANNEL, 0xC006,
+    /// `[MS-RDPBCGR]` 2.2.1.3.7), which asks the server for the MCS message channel
+    /// ([`ServerGccBlocks::message_channel_id`]). Sent after the Monitor block. An Extended Client
+    /// Data Block, like [`ClientMonitorData`]. Its reserved `flags` field is written 0 and not
+    /// kept.
+    pub message_channel: bool,
+    /// `flags` of the Client Multitransport Channel Data (TS_UD_CS_MULTITRANSPORT, 0xC00A,
+    /// `[MS-RDPBCGR]` 2.2.1.3.8), the transports the client's multitransport layer supports.
+    /// Every bit is kept as sent. Sent after the Message Channel block when `Some`; `None` sends
+    /// no such block. An Extended Client Data Block, like [`ClientMonitorData`].
+    pub multi_transport_flags: Option<u32>,
     /// Sent after the Monitor block when `Some`, with as many entries as it has monitors;
     /// `None` sends no Monitor Extended block.
     pub monitor_extended: Option<ClientMonitorExtendedData>,
@@ -956,9 +969,11 @@ fn write_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) -> Result<(), En
 }
 
 impl ClientGccBlocks {
-    /// Encode all blocks (Core, Cluster when set, Security, Network, then Monitor and Monitor
-    /// Extended when set) back to back, the order FreeRDP 3.32.1 writes
-    /// (`gcc_write_client_data_blocks`).
+    /// Encode all blocks (Core, Cluster when set, Security, Network, then Monitor, Message Channel,
+    /// Multitransport and Monitor Extended when set) back to back. FreeRDP 3.32.1
+    /// (`gcc_write_client_data_blocks`) writes the same order, except that its Message Channel
+    /// and Multitransport blocks follow the Monitor Extended block; `[MS-RDPBCGR]` 2.2.1.3 lists
+    /// them before.
     ///
     /// Refused with [`EncodeError::TooLong`] when a block is past the 65535 bytes its
     /// `TS_UD_HEADER.length` carries, which only the Network block's channels can reach, when a
@@ -990,6 +1005,12 @@ impl ClientGccBlocks {
             monitor.encode_into(&mut body)?;
             write_block(&mut out, CS_MONITOR, &body)?;
         }
+        if self.message_channel {
+            write_block(&mut out, CS_MCS_MSGCHANNEL, &0u32.to_le_bytes())?;
+        }
+        if let Some(flags) = self.multi_transport_flags {
+            write_block(&mut out, CS_MULTITRANSPORT, &flags.to_le_bytes())?;
+        }
         if let Some(extended) = &self.monitor_extended {
             if !monitor_counts_agree(self.monitor.as_ref(), Some(extended)) {
                 return Err(EncodeError::InvalidField {
@@ -1016,6 +1037,8 @@ impl ClientGccBlocks {
         let mut network = None;
         let mut monitor = None;
         let mut monitor_extended = None;
+        let mut message_channel = false;
+        let mut multi_transport_flags = None;
         while cur.remaining() >= 4 {
             let (block_type, body) = read_block(&mut cur)?;
             match block_type {
@@ -1024,6 +1047,14 @@ impl ClientGccBlocks {
                 CS_SECURITY => security = Some(ClientSecurityData::decode(body)?),
                 CS_NET => network = Some(ClientNetworkData::decode(body)?),
                 CS_MONITOR => monitor = Some(ClientMonitorData::decode(body)?),
+                CS_MCS_MSGCHANNEL => {
+                    ReadCursor::new(body, "client message channel data").read_u32_le()?; // flags (reserved)
+                    message_channel = true;
+                }
+                CS_MULTITRANSPORT => {
+                    let mut c = ReadCursor::new(body, "client multitransport channel data");
+                    multi_transport_flags = Some(c.read_u32_le()?);
+                }
                 CS_MONITOR_EX => monitor_extended = Some(ClientMonitorExtendedData::decode(body)?),
                 _ => {} // unknown blocks are skipped (length-prefixed)
             }
@@ -1046,6 +1077,8 @@ impl ClientGccBlocks {
             })?,
             network: network.unwrap_or_default(),
             monitor,
+            message_channel,
+            multi_transport_flags,
             monitor_extended,
         })
     }
@@ -1551,6 +1584,8 @@ pub(crate) fn blocks_with_channels(channels: usize) -> ClientGccBlocks {
             ],
         },
         monitor: None,
+        message_channel: false,
+        multi_transport_flags: None,
         monitor_extended: None,
     }
 }
@@ -1697,14 +1732,20 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
             )
         }
     });
-    (core, cluster, security, network, monitors).prop_map(
-        |(core, cluster, security, network, (monitor, monitor_extended))| ClientGccBlocks {
-            core,
-            cluster,
-            security,
-            network,
-            monitor,
-            monitor_extended,
+    let extended = (any::<bool>(), proptest::option::of(any::<u32>()));
+    (core, cluster, security, network, monitors, extended).prop_map(
+        |(core, cluster, security, network, monitors, (message_channel, multi_transport_flags))| {
+            let (monitor, monitor_extended) = monitors;
+            ClientGccBlocks {
+                core,
+                cluster,
+                security,
+                network,
+                monitor,
+                message_channel,
+                multi_transport_flags,
+                monitor_extended,
+            }
         },
     )
 }
@@ -2006,6 +2047,8 @@ mod tests {
             security: ClientSecurityData::default(),
             network: ClientNetworkData::default(),
             monitor: None,
+            message_channel: false,
+            multi_transport_flags: None,
             monitor_extended: None,
         }
     }
@@ -2153,6 +2196,8 @@ mod tests {
                 ],
             },
             monitor: None,
+            message_channel: false,
+            multi_transport_flags: None,
             monitor_extended: None,
         };
         let bytes = blocks.encode().unwrap();
@@ -2437,6 +2482,96 @@ mod tests {
             Err(DecodeError::InvalidField {
                 field: "TS_UD_CS_MONITOR_EX.monitorAttributeSize",
                 reason: "not 20",
+            })
+        );
+    }
+
+    /// `[MS-RDPBCGR]` 2.2.1.3.7: type 0xC006, length 8, `flags` zero, between the Monitor and the
+    /// Monitor Extended blocks (2.2.1.3). Without it the blocks are the ones written before (#770).
+    #[test]
+    fn the_message_channel_block_is_sent_between_the_monitor_blocks_only_when_asked_for() {
+        const BLOCK: [u8; 8] = [0x06, 0xC0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00];
+        let (monitor, extended) = two_monitor_blocks();
+        let without = ClientGccBlocks {
+            monitor: Some(monitor),
+            monitor_extended: Some(extended.clone()),
+            ..client_blocks()
+        };
+        let asked = ClientGccBlocks {
+            message_channel: true,
+            ..without.clone()
+        };
+        let plain = without.encode().unwrap();
+        let mut extended_body = Vec::new();
+        extended.encode_into(&mut extended_body).unwrap();
+        let at = plain.len() - 4 - extended_body.len();
+        let expected = [&plain[..at], &BLOCK, &plain[at..]].concat();
+        assert_eq!(asked.encode().unwrap(), expected);
+        assert_eq!(ClientGccBlocks::decode(&expected), Ok(asked));
+        assert_eq!(ClientGccBlocks::decode(&plain), Ok(without));
+    }
+
+    /// `[MS-RDPBCGR]` 2.2.1.3 lists the Multitransport block between the Message Channel and the
+    /// Monitor Extended blocks. A bit 2.2.1.3.8 does not name is kept.
+    #[test]
+    fn the_multitransport_block_follows_the_message_channel_block() {
+        let (monitor, extended) = two_monitor_blocks();
+        let without = ClientGccBlocks {
+            monitor: Some(monitor),
+            message_channel: true,
+            monitor_extended: Some(extended.clone()),
+            ..client_blocks()
+        };
+        let plain = without.encode().unwrap();
+        let mut extended_body = Vec::new();
+        extended.encode_into(&mut extended_body).unwrap();
+        let at = plain.len() - 4 - extended_body.len();
+        for (flags, block) in [
+            (0, [0x0A, 0xC0, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]),
+            (
+                0x8000_0305,
+                [0x0A, 0xC0, 0x08, 0x00, 0x05, 0x03, 0x00, 0x80],
+            ),
+        ] {
+            let with = ClientGccBlocks {
+                multi_transport_flags: Some(flags),
+                ..without.clone()
+            };
+            let expected = [&plain[..at], &block, &plain[at..]].concat();
+            assert_eq!(with.encode().unwrap(), expected);
+            assert_eq!(ClientGccBlocks::decode(&expected), Ok(with));
+        }
+        assert_eq!(ClientGccBlocks::decode(&plain), Ok(without));
+    }
+
+    /// The block without its `flags` is an error, as in FreeRDP 3.32.1
+    /// (`gcc_read_client_multitransport_channel_data`) and `ironrdp-pdu` 0.11.
+    #[test]
+    fn a_multitransport_block_without_its_flags_is_refused() {
+        let mut bytes = client_blocks().encode().unwrap();
+        write_block(&mut bytes, 0xC00A, &[0, 0, 0]).unwrap();
+        assert_eq!(
+            ClientGccBlocks::decode(&bytes),
+            Err(DecodeError::NotEnoughBytes {
+                context: "client multitransport channel data",
+                needed: 4,
+                got: 3,
+            })
+        );
+    }
+
+    /// The block without its `flags` is an error, as in FreeRDP 3.32.1
+    /// (`gcc_read_client_message_channel_data`) and `ironrdp-pdu` 0.11.
+    #[test]
+    fn a_message_channel_block_without_its_flags_is_refused() {
+        let mut bytes = client_blocks().encode().unwrap();
+        write_block(&mut bytes, 0xC006, &[0, 0, 0]).unwrap();
+        assert_eq!(
+            ClientGccBlocks::decode(&bytes),
+            Err(DecodeError::NotEnoughBytes {
+                context: "client message channel data",
+                needed: 4,
+                got: 3,
             })
         );
     }

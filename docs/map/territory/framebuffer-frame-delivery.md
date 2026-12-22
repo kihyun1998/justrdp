@@ -116,5 +116,8 @@ the exact shape the map's *reference behaviour* section exists to make visible.
   several, gets one buffer of the Virtual Desktop, and a `FrameUpdate` is measured from its top-left corner; the host splits it per
   monitor, by the rectangles the server tells in the same coordinates (#766,
   [session loop](session-loop-dispatch.md)). Sessions of several monitors were run on WS2019 with
-  legacy graphics and with EGFX, and on Windows 11 with legacy graphics only
-  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)).
+  legacy graphics and with EGFX, and on Windows 11 with legacy graphics
+  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)). On Windows 11 with EGFX one resize from one
+  monitor to two was run (#770, 2026-12-22): the server sent a `ResetGraphics` of 2304x800 and one
+  surface per monitor, mapped where the layout puts it. The picture after it and the monitors that
+  `ResetGraphics` named were not read.
