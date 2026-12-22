@@ -545,6 +545,13 @@ fast-path Bitmap Update a host's test server sends (#690).
     (`compress_refuses_dimensions_past_usize_as_a_typed_error`, both factors mutated off once,
     2026-12-16); the `allocatable` band past it is closed on the contract, since reaching it
     needs an input of about 2 GB in a 32-bit address space.
+  - **The scanline above is copied, one channel wide, instead of read from the input** (#726,
+    2026-12-22). `compress_rle_plane` keeps it in `above`, which the three planes share with
+    `line`. Read from the previous BGR24 row instead, the 1016 bitmaps of `planar/ws2019-32bpp.bin`
+    took a median 26 to 32 % longer to RLE-encode in each of five alternating rounds against the
+    code before #726 (12.63 to 16.48 ms in the second; i7-14700K, one pinned core, host busy). Two
+    other forms without the copy were slower too; the copy with both buffers shared was within 3 %.
+    The `planar` benchmark group times `decompress` only and does not show this.
 
 ## Code
 

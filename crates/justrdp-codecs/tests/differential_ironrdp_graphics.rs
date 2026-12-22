@@ -191,11 +191,20 @@ fn test_image(width: usize, height: usize, seed: u64) -> Vec<u8> {
     img
 }
 
+fn swap_red_and_blue(pixels: &[u8]) -> Vec<u8> {
+    pixels
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .flat_map(|&[first, green, last]| [last, green, first])
+        .collect()
+}
+
 #[test]
 fn rdp6_planar_encoder_output_decodes_identically_in_both_stacks() {
     use ironrdp_graphics::rdp6::BitmapStreamDecoder;
 
-    let solid = |width: usize, height: usize| -> Vec<u8> {
+    let two_tone = |width: usize, height: usize| -> Vec<u8> {
         (0..width * height)
             .flat_map(|i| {
                 if i % 97 < 60 {
@@ -212,17 +221,11 @@ fn rdp6_planar_encoder_output_decodes_identically_in_both_stacks() {
         (64, 24, true, test_image(64, 24, 3)),
         (33, 17, true, test_image(33, 17, 4)), // odd dimensions
         (33, 17, false, test_image(33, 17, 5)),
-        (130, 3, true, solid(130, 3)), // runs past 16 and 32
+        (130, 3, true, two_tone(130, 3)), // runs past 16 and 32
     ] {
-        let bgr: Vec<u8> = image
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|rgb| [rgb[2], rgb[1], rgb[0]])
-            .collect();
+        let bgr = swap_red_and_blue(&image);
         let stream = planar::compress(&bgr, width, height, rle_mode).expect("ours encodes it");
 
-        // Their decoder (RGB24) reads our bytes back to the encoded pixels…
         let mut theirs = Vec::new();
         BitmapStreamDecoder::default()
             .decode_bitmap_stream_to_rgb24(&stream, &mut theirs, width, height)
@@ -232,17 +235,9 @@ fn rdp6_planar_encoder_output_decodes_identically_in_both_stacks() {
             "the oracle misreads our stream at {width}x{height} rle={rle_mode}"
         );
 
-        // …and ours (BGR24) reads the same bytes to the same pixels, modulo the documented
-        // channel order of each API.
         let ours = planar::decompress(&stream, width, height).expect("ours decodes the stream");
-        let ours_as_rgb: Vec<u8> = ours
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|bgr| [bgr[2], bgr[1], bgr[0]])
-            .collect();
         assert_eq!(
-            ours_as_rgb, theirs,
+            ours, bgr,
             "planar divergence at {width}x{height} rle={rle_mode}"
         );
     }
@@ -294,14 +289,9 @@ fn rdp6_aycocg_variants_match_the_oracle_decoder() {
             .decode_bitmap_stream_to_rgb24(&stream, &mut theirs, width, height)
             .expect("oracle decodes the AYCoCg stream");
         let ours = planar::decompress(&stream, width, height).expect("ours decodes it too");
-        let ours_as_rgb: Vec<u8> = ours
-            .as_chunks::<3>()
-            .0
-            .iter()
-            .flat_map(|bgr| [bgr[2], bgr[1], bgr[0]])
-            .collect();
         assert_eq!(
-            ours_as_rgb, theirs,
+            swap_red_and_blue(&ours),
+            theirs,
             "AYCoCg divergence at cll={cll} cs={subsample} alpha={alpha}"
         );
     }

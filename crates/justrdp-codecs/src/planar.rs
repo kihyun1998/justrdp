@@ -214,55 +214,63 @@ pub fn compress(
     if width == 0 || height == 0 {
         return Err(PlanarError::EmptyImage);
     }
-    let overflow = PlanarError::DimensionsOverflow { width, height };
+    let overflow = || PlanarError::DimensionsOverflow { width, height };
     let expected = width
         .checked_mul(height)
         .and_then(|pixels| pixels.checked_mul(3))
-        .ok_or_else(|| overflow.clone())?;
+        .ok_or_else(overflow)?;
     if bgr.len() != expected {
         return Err(PlanarError::WrongInputLength {
             expected,
             actual: bgr.len(),
         });
     }
-    let capacity = if rle {
-        width
-            .checked_add(width / 15 + 1)
-            .and_then(|line| line.checked_mul(height))
-            .and_then(|plane| plane.checked_mul(3))
-            .and_then(|planes| planes.checked_add(1))
-    } else {
-        expected.checked_add(2)
-    }
-    .and_then(crate::allocatable)
-    .ok_or(overflow)?;
-
-    let mut out = Vec::with_capacity(capacity);
-    out.push(if rle {
-        HEADER_NA | HEADER_RLE
-    } else {
-        HEADER_NA
-    });
     // MS-RDPEGDI 2.2.2.5.1: the ARGB planes go red, green, blue; BGR24 holds them at 2, 1, 0.
-    for channel in [2, 1, 0] {
-        if rle {
-            compress_rle_plane(bgr, channel, width, &mut out);
-        } else {
+    let channels = [2, 1, 0];
+    let mut out;
+    if rle {
+        let capacity = rle_capacity(width, height).ok_or_else(overflow)?;
+        out = Vec::with_capacity(capacity);
+        out.push(HEADER_NA | HEADER_RLE);
+        let mut above = vec![0u8; width];
+        let mut line = vec![0u8; width];
+        for channel in channels {
+            compress_rle_plane(bgr, channel, &mut above, &mut line, &mut out);
+        }
+    } else {
+        let capacity = expected
+            .checked_add(2)
+            .and_then(crate::allocatable)
+            .ok_or_else(overflow)?;
+        out = Vec::with_capacity(capacity);
+        out.push(HEADER_NA);
+        for channel in channels {
             out.extend(bgr.iter().skip(channel).step_by(3));
         }
-    }
-    if !rle {
         out.push(0);
     }
     Ok(out)
 }
 
+fn rle_capacity(width: usize, height: usize) -> Option<usize> {
+    width
+        .checked_add(width / 15 + 1)
+        .and_then(|line| line.checked_mul(height))
+        .and_then(|plane| plane.checked_mul(3))
+        .and_then(|planes| planes.checked_add(1))
+        .and_then(crate::allocatable)
+}
+
 /// RLE-compress one plane of `bgr`, the inverse of [`decode_rle_plane`]: the first scanline
 /// as is, every later one as zigzag-folded deltas to the line above.
-fn compress_rle_plane(bgr: &[u8], channel: usize, width: usize, out: &mut Vec<u8>) {
-    let mut above = vec![0u8; width];
-    let mut line = vec![0u8; width];
-    for (row, pixels) in bgr.chunks_exact(width * 3).enumerate() {
+fn compress_rle_plane(
+    bgr: &[u8],
+    channel: usize,
+    above: &mut [u8],
+    line: &mut [u8],
+    out: &mut Vec<u8>,
+) {
+    for (row, pixels) in bgr.chunks_exact(line.len() * 3).enumerate() {
         for ((value, prior), pixel) in line
             .iter_mut()
             .zip(above.iter_mut())
@@ -276,16 +284,24 @@ fn compress_rle_plane(bgr: &[u8], channel: usize, width: usize, out: &mut Vec<u8
             };
             *prior = current;
         }
-        compress_rle_scanline(&line, out);
+        compress_rle_scanline(line, out);
     }
 }
 
-/// MS-RDPEGDI 3.1.9.2.1's delta encoding, which [`decode_rle_plane`] unfolds.
+/// MS-RDPEGDI 3.1.9.2.1's delta encoding, which [`unfold_delta`] reverses.
 fn fold_delta(delta: u8) -> u8 {
     if delta < 128 {
         delta << 1
     } else {
         ((255 - delta) << 1) + 1
+    }
+}
+
+fn unfold_delta(folded: u8) -> u8 {
+    if folded % 2 == 1 {
+        255 - (folded >> 1)
+    } else {
+        folded >> 1
     }
 }
 
@@ -380,13 +396,7 @@ fn decode_rle_plane(
             let (above, current) = dst.split_at_mut(row * width);
             let above = &above[(row - 1) * width..];
             for (value, &above_value) in current[..width].iter_mut().zip(above.iter()) {
-                let delta = *value;
-                let unfolded = if delta % 2 == 1 {
-                    255u8.wrapping_sub((delta.wrapping_sub(1)) >> 1)
-                } else {
-                    delta >> 1
-                };
-                *value = above_value.wrapping_add(unfolded);
+                *value = above_value.wrapping_add(unfold_delta(*value));
             }
         }
     }
@@ -480,10 +490,31 @@ mod tests {
         ) {
             let stream = compress(&bgr, width, height, rle).unwrap();
             if rle {
-                prop_assert!(stream.len() <= 1 + 3 * height * (width + width / 15 + 1));
+                prop_assert!(stream.len() <= rle_capacity(width, height).unwrap());
             }
             prop_assert_eq!(decompress(&stream, width, height), Ok(bgr));
         }
+    }
+
+    #[test]
+    fn unfold_delta_reverses_fold_delta() {
+        for delta in 0..=255 {
+            assert_eq!(unfold_delta(fold_delta(delta)), delta, "delta {delta}");
+        }
+    }
+
+    #[track_caller]
+    fn assert_gray_planes_encode_as(plane: &[u8], width: usize, segments: &[u8]) {
+        let gray: Vec<u8> = plane.iter().flat_map(|&v| [v, v, v]).collect();
+        let mut expected = vec![HEADER_NA | HEADER_RLE];
+        for _ in 0..3 {
+            expected.extend_from_slice(segments);
+        }
+        assert_eq!(
+            compress(&gray, width, plane.len() / width, true),
+            Ok(expected),
+            "{width}-wide plane"
+        );
     }
 
     #[test]
@@ -509,16 +540,7 @@ mod tests {
             (&[b'A'; 100], 100, &[0x1F, b'A', 0xF2, 0x52]),
         ];
         for (plane, width, segments) in cases {
-            let gray: Vec<u8> = plane.iter().flat_map(|&v| [v, v, v]).collect();
-            let mut expected = vec![HEADER_NA | HEADER_RLE];
-            for _ in 0..3 {
-                expected.extend_from_slice(segments);
-            }
-            assert_eq!(
-                compress(&gray, width, plane.len() / width, true),
-                Ok(expected),
-                "{width}-wide plane"
-            );
+            assert_gray_planes_encode_as(plane, width, segments);
         }
     }
 
@@ -531,12 +553,7 @@ mod tests {
             (&[b'A'; 48], &[0x1F, b'A', 0x02]),
         ];
         for (plane, segments) in cases {
-            let gray: Vec<u8> = plane.iter().flat_map(|&v| [v, v, v]).collect();
-            let mut expected = vec![HEADER_NA | HEADER_RLE];
-            for _ in 0..3 {
-                expected.extend_from_slice(segments);
-            }
-            assert_eq!(compress(&gray, plane.len(), 1, true), Ok(expected));
+            assert_gray_planes_encode_as(plane, plane.len(), segments);
         }
     }
 
