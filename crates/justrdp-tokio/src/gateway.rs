@@ -9,7 +9,7 @@ use std::future::poll_fn;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll, Waker, ready};
+use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
@@ -22,6 +22,8 @@ use justrdp::gateway::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::time::{Instant, Interval, Sleep};
+use tokio_rustls::client::TlsStream;
 
 use crate::gateway_auth::{self, GatewaySignIn, GatewaySignInError, UpgradeExchange};
 use crate::trust::{TlsFailure, tls_handshake};
@@ -44,6 +46,8 @@ const MAX_PENDING_OUT: usize = 256 * 1024;
 /// How many bytes one read from the gateway takes.
 const READ_CHUNK: usize = 16 * 1024;
 
+const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
 /// The env var naming a file that every MS-TSGU byte the gateway sends is appended to, as
 /// `JUSTRDP_CONNECT_CAPTURE_FILE` does for the connect sequence. An empty value counts as unset.
 const GATEWAY_CAPTURE_FILE: &str = "JUSTRDP_GATEWAY_CAPTURE_FILE";
@@ -63,7 +67,8 @@ pub struct GatewayOptions {
     /// [`GatewaySignIn::Password`] the WebSocket upgrade takes several requests, and the timeout
     /// bounds each wait for the gateway instead of their sum. The host's PAA cookie or account, its
     /// answer to a consent message, and a [`TrustPolicy::Decider`] answer on the gateway's
-    /// certificate are under neither.
+    /// certificate are under neither. The stage timeout also bounds shutting down the
+    /// [`GatewayStream`].
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
@@ -91,6 +96,26 @@ pub struct GatewayOptions {
     /// [`GatewayFailureKind::CorrelationId`] before anything is dialed, and [`open_gateway_over`]
     /// before anything is written.
     pub correlation_id: Option<[u8; 16]>,
+    /// The name of the user asking for the gateway, sent as `RDG-User-Id` (`[MS-TSGU]` 2.2.3.2.3),
+    /// which a gateway uses for its event log only. `None`, the default, sends no such header.
+    ///
+    /// It is the host's to give: the account [`GatewaySignIn::Password`] signs in with is never put
+    /// here for it. The header holds the base64 of the name's UTF-16LE bytes, and it is on every
+    /// request of the upgrade, the first included, which goes out before the gateway has
+    /// authenticated anyone.
+    pub user_id: Option<String>,
+    /// How often the client sends the gateway a keep-alive while the Gateway Channel is open, the
+    /// timer of `[MS-TSGU]` 3.3.3.1. The default is its 15 minutes. `None`, or a zero
+    /// interval, sends none.
+    ///
+    /// The gateway's own keep-alives are answered either way, except the next one to arrive after any
+    /// the client sent, an answer included: that one may itself be an answer. A gateway that sends
+    /// keep-alives and answers none so has every other one answered.
+    ///
+    /// The timer runs from the channel's opening, whatever else is sent, and is looked at while
+    /// the [`GatewayStream`] is read: one that came due while nothing read it is sent once, with
+    /// the next read, and the next interval starts there.
+    pub keep_alive_interval: Option<Duration>,
 }
 
 impl Default for GatewayOptions {
@@ -100,6 +125,8 @@ impl Default for GatewayOptions {
             trust: TrustPolicy::default(),
             crypto_provider: crate::trust::default_crypto_provider(),
             correlation_id: None,
+            user_id: None,
+            keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
         }
     }
 }
@@ -203,11 +230,17 @@ enum Ended {
 }
 
 /// The byte stream to the target server through an RD Gateway: what is written goes out in
-/// MS-TSGU data packets, and reads yield what the target sent. Flushing sends everything written;
-/// shutting down closes the Gateway Channel and the WebSocket.
+/// MS-TSGU data packets, and reads yield what the target sent. Flushing sends everything written.
 ///
-/// The gateway's keep-alive packets and WebSocket pings are answered while the stream is read,
-/// so an idle session must keep reading.
+/// Shutting down closes the Gateway Channel and the WebSocket (`[MS-TSGU]` 3.7.5.4): it waits for
+/// the gateway's response to the close and discards the data that arrives before it.
+/// The `stage` timeout of [`GatewayOptions::timeouts`] bounds the shutdown, and that of a
+/// [`SessionStream`](crate::SessionStream) over this stream. When it runs out, a gateway that did
+/// not answer is no failure, and one that does not take the bytes is `TimedOut`.
+///
+/// The gateway's keep-alive packets and WebSocket pings are answered, and the client's own
+/// keep-alives sent, while the stream is read, so an idle session must keep reading.
+/// [`GatewayOptions::keep_alive_interval`] says which keep-alives those are.
 pub struct GatewayStream {
     io: Box<dyn GatewayIo>,
     frames: FrameDecoder,
@@ -236,6 +269,12 @@ pub struct GatewayStream {
     /// A reader waiting for `out` to drain below the limit.
     read_waker: Option<Waker>,
     tls_key_exchange_group: Option<rustls::NamedGroup>,
+    keep_alive: Option<Interval>,
+    close_timeout: Duration,
+    close_deadline: Option<Pin<Box<Sleep>>>,
+    awaits_close_response: bool,
+    fill_waker: Option<Waker>,
+    close_waker: Option<Waker>,
 }
 
 impl std::fmt::Debug for GatewayStream {
@@ -368,6 +407,9 @@ impl GatewayStream {
 
     /// Write queued frames until none remain, and flush them.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let waiting = [&self.write_waker, &self.read_waker, &self.fill_waker].map(Option::clone);
+        let all = waking_all(cx.waker(), waiting);
+        let cx = &mut Context::from_waker(&all);
         while self.out_pos < self.out.len() {
             let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.out[self.out_pos..]))?;
             if n == 0 {
@@ -409,6 +451,52 @@ impl GatewayStream {
         };
         self.chunk = chunk;
         result
+    }
+
+    fn poll_drain_as_writer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        let drained = self.poll_drain(cx);
+        if drained.is_pending() {
+            self.write_waker = Some(cx.waker().clone());
+        }
+        drained
+    }
+
+    fn poll_receive(&mut self, cx: &mut Context<'_>, also_waiting: Option<Waker>) -> Poll<()> {
+        let all = waking_all(cx.waker(), [also_waiting]);
+        if let Err(kind) = ready!(self.poll_fill(&mut Context::from_waker(&all))) {
+            self.fail(kind);
+        }
+        self.note_end();
+        Poll::Ready(())
+    }
+
+    fn poll_close_deadline(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        let timeout = self.close_timeout;
+        self.close_deadline
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(timeout)))
+            .as_mut()
+            .poll(cx)
+    }
+
+    fn poll_close_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        while self.ended.is_none() {
+            if self.poll_drain_as_writer(cx)?.is_pending() && self.pending_out() > MAX_PENDING_OUT {
+                return Poll::Pending;
+            }
+            self.close_waker = Some(cx.waker().clone());
+            ready!(self.poll_receive(cx, self.fill_waker.clone()));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_close_websocket(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        if !self.close_sent {
+            self.close_sent = true;
+            self.queue_frame(OPCODE_CLOSE, &CLOSE_NORMAL)
+                .map_err(queue_error)?;
+        }
+        ready!(self.poll_drain_as_writer(cx))?;
+        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 
     /// Drive the sequence until it leaves `stage`, or until a question awaits the host with every
@@ -515,10 +603,18 @@ impl AsyncRead for GatewayStream {
                 this.read_waker = Some(cx.waker().clone());
                 return Poll::Pending;
             }
-            if let Err(kind) = ready!(this.poll_fill(cx)) {
-                this.fail(kind);
+            if let Some(timer) = &mut this.keep_alive
+                && timer.poll_tick(cx).is_ready()
+            {
+                timer.reset();
+                let keep_alive = this.machine.keep_alive();
+                if let Err(kind) = this.act(keep_alive) {
+                    this.fail(kind);
+                }
+                continue;
             }
-            this.note_end();
+            this.fill_waker = Some(cx.waker().clone());
+            ready!(this.poll_receive(cx, this.close_waker.clone()));
         }
     }
 }
@@ -542,10 +638,7 @@ impl AsyncWrite for GatewayStream {
                 "the RD Gateway channel is closed",
             )));
         }
-        if this.poll_drain(cx)?.is_pending() {
-            this.write_waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
+        ready!(this.poll_drain_as_writer(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
@@ -555,7 +648,7 @@ impl AsyncWrite for GatewayStream {
             .send(&buf[..n])
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
         this.queue_frame(OPCODE_BINARY, &packet)
-            .map_err(|kind| io::Error::other(kind.to_string()))?;
+            .map_err(queue_error)?;
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             return Poll::Ready(Err(e));
         }
@@ -564,32 +657,74 @@ impl AsyncWrite for GatewayStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.poll_drain(cx)?.is_pending() {
-            this.write_waker = Some(cx.waker().clone());
-            return Poll::Pending;
-        }
+        ready!(this.poll_drain_as_writer(cx))?;
         Pin::new(&mut this.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.close_sent {
-            this.close_sent = true;
-            let queued = (|| {
-                for action in this.machine.close() {
-                    if let GatewayAction::WriteBytes(packet) = action {
-                        this.queue_frame(OPCODE_BINARY, &packet)?;
-                    }
-                }
-                this.queue_frame(OPCODE_CLOSE, &CLOSE_NORMAL)
-            })();
-            queued.map_err(|kind| io::Error::other(kind.to_string()))?;
+            let close = this.machine.close();
+            this.awaits_close_response |= !close.is_empty();
+            this.act(close).map_err(queue_error)?;
         }
-        if this.poll_drain(cx)?.is_pending() {
-            this.write_waker = Some(cx.waker().clone());
-            return Poll::Pending;
+        let expired = this.poll_close_deadline(cx).is_ready();
+        if expired {
+            if this.awaits_close_response {
+                tracing::debug!("the RD Gateway did not answer the close");
+            }
+            this.ended.get_or_insert(Ended::Eof);
+            for reader in [this.fill_waker.take(), this.read_waker.take()]
+                .into_iter()
+                .flatten()
+            {
+                reader.wake();
+            }
+        } else if this.awaits_close_response {
+            ready!(this.poll_close_response(cx))?;
         }
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        this.awaits_close_response = false;
+        match this.poll_close_websocket(cx) {
+            Poll::Pending if expired => Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "the RD Gateway did not take the close",
+            ))),
+            closed => closed,
+        }
+    }
+}
+
+pub(crate) fn poll_shutdown_through_tls(
+    tls: &mut TlsStream<GatewayStream>,
+    cx: &mut Context<'_>,
+) -> Poll<io::Result<()>> {
+    let gateway = tls.get_mut().0;
+    if gateway.ended.is_some() || gateway.poll_close_deadline(cx).is_ready() {
+        return Pin::new(gateway).poll_shutdown(cx);
+    }
+    Pin::new(tls).poll_shutdown(cx)
+}
+
+fn queue_error(kind: GatewayFailureKind) -> io::Error {
+    io::Error::other(kind.to_string())
+}
+
+fn waking_all(waker: &Waker, others: impl IntoIterator<Item = Option<Waker>>) -> Waker {
+    others
+        .into_iter()
+        .flatten()
+        .filter(|other| !waker.will_wake(other))
+        .fold(waker.clone(), |all, other| {
+            Waker::from(Arc::new(BothWakers(all, other)))
+        })
+}
+
+struct BothWakers(Waker, Waker);
+
+impl Wake for BothWakers {
+    fn wake(self: Arc<Self>) {
+        self.0.wake_by_ref();
+        self.1.wake_by_ref();
     }
 }
 
@@ -742,6 +877,7 @@ where
         UpgradeContext {
             host: &host_header(gateway),
             correlation_id: options.correlation_id,
+            user_id: options.user_id.as_deref(),
             channel_binding: channel_binding.as_deref(),
         },
         machine,
@@ -752,7 +888,14 @@ where
     )
     .await?;
     stream.tls_key_exchange_group = group;
+    stream.keep_alive = keep_alive_timer(options.keep_alive_interval);
     Ok(stream)
+}
+
+fn keep_alive_timer(interval: Option<Duration>) -> Option<Interval> {
+    let interval = interval.filter(|interval| !interval.is_zero())?;
+    let first = Instant::now().checked_add(interval)?;
+    Some(tokio::time::interval_at(first, interval))
 }
 
 /// The `Host` header's value for `gateway`: an IPv6 literal in brackets, and the port unless it
@@ -832,6 +975,7 @@ fn guid_text(bytes: [u8; 16]) -> String {
 struct UpgradeContext<'a> {
     host: &'a str,
     correlation_id: Option<[u8; 16]>,
+    user_id: Option<&'a str>,
     channel_binding: Option<&'a [u8]>,
 }
 
@@ -874,6 +1018,7 @@ where
                 &key,
                 &connection_id,
                 correlation_id.as_deref(),
+                context.user_id,
                 auth,
             )
         },
@@ -911,6 +1056,12 @@ where
         write_waker: None,
         read_waker: None,
         tls_key_exchange_group: None,
+        keep_alive: None,
+        close_timeout: stage_timeout,
+        close_deadline: None,
+        awaits_close_response: false,
+        fill_waker: None,
+        close_waker: None,
     };
     on_stage(SEQUENCE[0]);
     let mut announced = 0;
@@ -979,13 +1130,15 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::SessionStream;
     use crate::gateway_auth::NeverAsked;
     use justrdp_pdu::tsgu::{
         self, ChannelResponse, HandshakeResponse, Packet, TunnelAuthResponse, TunnelResponse,
     };
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::task::Wake;
-    use tokio::io::{AsyncReadExt, BufWriter, DuplexStream};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, BufWriter, DuplexStream, duplex};
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::server::TlsStream as ServerTlsStream;
     use tracing_test::traced_test;
 
     /// The gateway's side of a connection, for a test to script.
@@ -1062,6 +1215,11 @@ pub(crate) mod tests {
             let (opcode, payload) = self.read_frame().await;
             assert_eq!(opcode, OPCODE_BINARY);
             payload
+        }
+
+        async fn silent_for(&mut self, quiet: Duration) {
+            let early = tokio::time::timeout(quiet, self.io.read_u8()).await;
+            assert!(early.is_err(), "the client sent something: {early:?}");
         }
 
         /// Write one unmasked frame with this first byte (FIN and opcode).
@@ -1188,6 +1346,7 @@ pub(crate) mod tests {
     const UPGRADE: UpgradeContext<'static> = UpgradeContext {
         host: "gw.example",
         correlation_id: None,
+        user_id: None,
         channel_binding: None,
     };
 
@@ -1215,13 +1374,23 @@ pub(crate) mod tests {
     /// A client and the stand-in gateway it talks to, on an in-memory pipe. The client's end
     /// holds what is written until it is flushed, as a TLS stream can.
     fn pipe() -> (BufWriter<DuplexStream>, StandIn<DuplexStream>) {
-        let (client, gateway) = tokio::io::duplex(64 * 1024);
+        let (client, gateway) = duplex(64 * 1024);
         (BufWriter::new(client), StandIn::new(gateway))
     }
 
     /// Open a tunnel against a stand-in gateway that grants everything. Returns both ends.
     pub(crate) async fn opened() -> (GatewayStream, StandIn<DuplexStream>) {
-        let (client, mut gateway) = pipe();
+        let (client, gateway) = pipe();
+        opened_on(client, gateway).await
+    }
+
+    async fn opened_on<S>(
+        client: S,
+        mut gateway: StandIn<DuplexStream>,
+    ) -> (GatewayStream, StandIn<DuplexStream>)
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
         let serve = tokio::spawn(async move {
             gateway.upgrade().await;
             gateway.open_channel().await;
@@ -1239,6 +1408,11 @@ pub(crate) mod tests {
         .await
         .unwrap();
         (stream, serve.await.unwrap())
+    }
+
+    async fn opened_on_a_narrow_pipe() -> (GatewayStream, StandIn<DuplexStream>) {
+        let (client, gateway) = duplex(1024);
+        opened_on(client, StandIn::new(gateway)).await
     }
 
     /// The handshake request with the `extendedAuth` mstsc sends for PAA (#613).
@@ -1654,6 +1828,9 @@ pub(crate) mod tests {
             stream.write(b"x").await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+        // RFC 6455 section 5.5.1: no data frame follows a close frame.
+        within(stream.shutdown()).await.unwrap();
+        assert_eq!(gateway.try_read_frame().await, None);
     }
 
     #[tokio::test]
@@ -1680,21 +1857,414 @@ pub(crate) mod tests {
         );
     }
 
-    /// MS-TSGU 3.7.5.4, client-initiated: the close packet, then the WebSocket close frame.
-    #[tokio::test]
-    async fn shutting_down_closes_the_channel_and_then_the_websocket() {
-        let (mut stream, mut gateway) = opened().await;
-        stream.shutdown().await.unwrap();
-        assert_eq!(
-            gateway.read_packets().await,
-            Packet::CloseChannel { status_code: 0 }.encode().unwrap()
-        );
+    fn close_packet() -> Vec<u8> {
+        Packet::CloseChannel { status_code: 0 }.encode().unwrap()
+    }
+
+    fn close_response() -> Vec<u8> {
+        Packet::CloseChannelResponse { status_code: 0 }
+            .encode()
+            .unwrap()
+    }
+
+    const TOLERANCE: Duration = Duration::from_millis(100);
+
+    #[track_caller]
+    fn assert_took_the_timeout(started: Instant) {
+        let took = started.elapsed();
+        assert!(took >= TIMEOUT && took < TIMEOUT + TOLERANCE, "{took:?}");
+    }
+
+    async fn assert_websocket_closed<S: AsyncRead + AsyncWrite + Unpin>(gateway: &mut StandIn<S>) {
         assert_eq!(gateway.read_frame().await, (OPCODE_CLOSE, vec![0x03, 0xE8]));
         assert_eq!(gateway.try_read_frame().await, None, "the pipe is shut");
+    }
+
+    pub(crate) type GatewayEnd = StandIn<ServerTlsStream<DuplexStream>>;
+
+    pub(crate) const P256: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
+
+    pub(crate) async fn open_with<C, P, F, Fut, T>(
+        algorithm: &'static rcgen::SignatureAlgorithm,
+        sign_in: GatewaySignIn<C, P>,
+        options: GatewayOptions,
+        serve: F,
+    ) -> (Result<GatewayStream, GatewayFailure>, T)
+    where
+        C: AsyncFnMut() -> Option<PaaCookie>,
+        P: AsyncFnMut() -> Option<Credentials>,
+        F: FnOnce(GatewayEnd, Vec<u8>) -> Fut,
+        Fut: Future<Output = T>,
+    {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let acceptor = TlsAcceptor::from(Arc::new(crate::tests::server_config(
+            certificate.der().clone(),
+            key.serialize_der(),
+        )));
+        let (client, server) = duplex(64 * 1024);
+        let options = GatewayOptions {
+            trust: TrustPolicy::DangerAcceptAny,
+            ..options
+        };
+        let open = open_gateway_over(
+            client,
+            crate::ServerAddr::new("localhost", 443),
+            config(),
+            |_| {},
+            sign_in,
+            consent_never_asked,
+            options,
+        );
+        let gateway = async {
+            let tls = acceptor.accept(server).await.unwrap();
+            serve(StandIn::new(tls), certificate.der().to_vec()).await
+        };
+        tokio::join!(open, gateway)
+    }
+
+    async fn opened_with(options: GatewayOptions) -> (GatewayStream, GatewayEnd) {
+        let (opened, gateway) = open_with(P256, gives("tok"), options, async |mut gateway, _| {
+            gateway.upgrade().await;
+            gateway.open_channel().await;
+            gateway
+        })
+        .await;
+        (opened.unwrap(), gateway)
+    }
+
+    const SECOND: Duration = Duration::from_secs(1);
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_tunnel_sends_a_keep_alive_every_interval() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        let quarter_hour = Duration::from_secs(900);
+        let every_minute = GatewayOptions {
+            keep_alive_interval: Some(60 * SECOND),
+            ..GatewayOptions::default()
+        };
+        for (options, interval) in [
+            (GatewayOptions::default(), quarter_hour),
+            (every_minute, 60 * SECOND),
+        ] {
+            let (mut stream, mut gateway) = opened_with(options).await;
+            let reader = tokio::spawn(async move { stream.read_u8().await });
+            for _ in 0..3 {
+                gateway.silent_for(interval - SECOND).await;
+                let waiting = tokio::time::Instant::now();
+                assert_eq!(gateway.read_packets().await, keep_alive);
+                assert!(waiting.elapsed() <= SECOND + SECOND / 10);
+            }
+            reader.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_turns_the_keep_alive_timer_off() {
+        for interval in [None, Some(Duration::ZERO), Some(Duration::MAX)] {
+            let (mut stream, mut gateway) = opened_with(GatewayOptions {
+                keep_alive_interval: interval,
+                ..GatewayOptions::default()
+            })
+            .await;
+            let reader = tokio::spawn(async move { stream.read_u8().await });
+            gateway.silent_for(86_400 * SECOND).await;
+
+            let keep_alive = Packet::KeepAlive.encode().unwrap();
+            gateway.send(&keep_alive).await;
+            gateway.io.flush().await.unwrap();
+            assert_eq!(gateway.read_packets().await, keep_alive);
+            reader.abort();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gateways_answer_to_a_keep_alive_is_not_answered() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        let (mut stream, mut gateway) = opened_with(GatewayOptions::default()).await;
+        let reader = tokio::spawn(async move { stream.read_u8().await });
+        for _ in 0..2 {
+            tokio::time::sleep(899 * SECOND).await;
+            assert_eq!(gateway.read_packets().await, keep_alive);
+            gateway.send(&keep_alive).await;
+            gateway.io.flush().await.unwrap();
+            gateway.silent_for(SECOND / 2).await;
+        }
+        reader.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_host_that_read_nothing_for_hours_sends_one_keep_alive_when_it_reads_again() {
+        let (mut stream, mut gateway) = opened_with(GatewayOptions::default()).await;
+        gateway.silent_for(36_000 * SECOND).await;
+        let reader = tokio::spawn(async move { stream.read_u8().await });
+        assert_eq!(
+            gateway.read_packets().await,
+            Packet::KeepAlive.encode().unwrap()
+        );
+        gateway.silent_for(899 * SECOND).await;
+        reader.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutting_down_waits_for_the_close_response_and_then_closes_the_websocket() {
+        let (mut stream, mut gateway) = opened().await;
+        let closing = tokio::spawn(async move { (stream.shutdown().await, stream) });
+        assert_eq!(gateway.read_packets().await, close_packet());
+        gateway.silent_for(TIMEOUT / 2).await;
+        assert!(!closing.is_finished());
+
+        gateway.write_frame(0x89, b"p1").await;
+        gateway.send(&data_packet(b"late")).await;
+        gateway.send(&close_response()).await;
+        assert_eq!(gateway.read_frame().await, (OPCODE_PONG, b"p1".to_vec()));
+        assert_websocket_closed(&mut gateway).await;
+
+        let (closed, mut stream) = within(closing).await.unwrap();
+        closed.unwrap();
+        assert_eq!(stream.close_status(), Some(0));
         assert_eq!(
             stream.write(b"x").await.unwrap_err().kind(),
             io::ErrorKind::BrokenPipe
         );
+        let mut rest = Vec::new();
+        assert_eq!(within(stream.read_to_end(&mut rest)).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_that_never_answers_the_close_holds_the_shutdown_for_the_stage_timeout() {
+        let (mut stream, mut gateway) = opened().await;
+        let started = Instant::now();
+        within(stream.shutdown()).await.unwrap();
+        assert_took_the_timeout(started);
+        assert_eq!(gateway.read_packets().await, close_packet());
+        assert_websocket_closed(&mut gateway).await;
+        assert_eq!(stream.close_status(), None);
+        let mut rest = Vec::new();
+        assert_eq!(within(stream.read_to_end(&mut rest)).await.unwrap(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_that_ends_the_tunnel_ends_the_wait_for_its_close_response() {
+        let crossing = Packet::CloseChannel {
+            status_code: 0x8007_59D8,
+        }
+        .encode()
+        .unwrap();
+        for ending in [
+            "the websocket",
+            "the channel",
+            "the connection",
+            "a bad frame",
+        ] {
+            let (mut stream, mut gateway) = opened().await;
+            let started = Instant::now();
+            let closing = tokio::spawn(async move { stream.shutdown().await });
+            assert_eq!(gateway.read_packets().await, close_packet());
+            match ending {
+                "the websocket" => {
+                    gateway.write_frame(0x88, &[0x03, 0xE8]).await;
+                    assert_websocket_closed(&mut gateway).await;
+                }
+                "the channel" => {
+                    gateway.send(&crossing).await;
+                    assert_eq!(gateway.read_packets().await, close_response());
+                    assert_websocket_closed(&mut gateway).await;
+                }
+                "the connection" => gateway.io.shutdown().await.unwrap(),
+                _ => {
+                    gateway.write_frame(0x83, b"").await;
+                    assert_websocket_closed(&mut gateway).await;
+                }
+            }
+            within(closing).await.unwrap().unwrap();
+            assert_eq!(started.elapsed(), Duration::ZERO, "{ending}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_that_reads_nothing_does_not_hold_the_shutdown() {
+        let (mut stream, _gateway) = opened_on_a_narrow_pipe().await;
+        stream.write_all(&[0xAB; 4096]).await.unwrap();
+
+        let started = Instant::now();
+        let error = within(stream.shutdown()).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_took_the_timeout(started);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_ends_a_read_on_another_task() {
+        for (reader_first, answered) in [(true, true), (false, true), (true, false), (false, false)]
+        {
+            let (stream, mut gateway) = opened().await;
+            let (mut reads, mut writes) = tokio::io::split(stream);
+            let read = async move { reads.read_u8().await.map_err(|e| e.kind()) };
+            let shut = async move { writes.shutdown().await };
+            let started = Instant::now();
+            let moment = Duration::from_millis(1);
+            let (reader, closer) = if reader_first {
+                let reader = tokio::spawn(read);
+                tokio::time::sleep(moment).await;
+                (reader, tokio::spawn(shut))
+            } else {
+                let closer = tokio::spawn(shut);
+                tokio::time::sleep(moment).await;
+                (tokio::spawn(read), closer)
+            };
+            assert_eq!(gateway.read_packets().await, close_packet());
+            tokio::time::sleep(moment).await;
+            if answered {
+                gateway.send(&close_response()).await;
+            }
+            within(closer).await.unwrap().unwrap();
+            assert_eq!(
+                within(reader).await.unwrap(),
+                Err(io::ErrorKind::UnexpectedEof)
+            );
+            let took = started.elapsed();
+            assert_eq!(took < TIMEOUT, answered, "{took:?}");
+            assert!(took < TIMEOUT + TOLERANCE, "{took:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_read_does_not_delay_a_shutdown() {
+        let (stream, mut gateway) = opened().await;
+        let (mut reads, mut writes) = tokio::io::split(stream);
+        let moment = Duration::from_millis(1);
+        let started = Instant::now();
+        let closer = tokio::spawn(async move { writes.shutdown().await });
+        tokio::time::sleep(moment).await;
+        let reader = tokio::spawn(async move { reads.read_u8().await });
+        tokio::time::sleep(moment).await;
+        reader.abort();
+        assert!(reader.await.unwrap_err().is_cancelled());
+
+        assert_eq!(gateway.read_packets().await, close_packet());
+        gateway.send(&close_response()).await;
+        within(closer).await.unwrap().unwrap();
+        assert!(started.elapsed() < TIMEOUT / 2, "{:?}", started.elapsed());
+    }
+
+    fn hand_to_target(target: &mut rustls::ServerConnection, packet: &[u8]) -> rustls::IoState {
+        let Packet::Data(mut data) = Packet::decode(packet).unwrap() else {
+            panic!("the client sends data only");
+        };
+        target.read_tls(&mut data).unwrap();
+        target.process_new_packets().unwrap()
+    }
+
+    async fn targets_tls_on_a_narrow_pipe() -> (
+        SessionStream,
+        StandIn<DuplexStream>,
+        rustls::ServerConnection,
+    ) {
+        let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let mut config = crate::tests::server_config(
+            certified.cert.der().clone(),
+            certified.signing_key.serialize_der(),
+        );
+        config.send_tls13_tickets = 0;
+        let mut target = rustls::ServerConnection::new(Arc::new(config)).unwrap();
+        let (stream, mut gateway) = opened_on_a_narrow_pipe().await;
+        let serve = tokio::spawn(async move {
+            while target.is_handshaking() {
+                hand_to_target(&mut target, &gateway.read_packets().await);
+                let mut answer = Vec::new();
+                while target.wants_write() {
+                    target.write_tls(&mut answer).unwrap();
+                }
+                if !answer.is_empty() {
+                    gateway.send(&data_packet(&answer)).await;
+                }
+            }
+            (gateway, target)
+        });
+        let tls = tls_handshake(
+            &TrustPolicy::DangerAcceptAny,
+            &ServerAddr::new("localhost", 3389),
+            &crate::trust::default_crypto_provider(),
+            stream,
+            TIMEOUT,
+        )
+        .await
+        .map_err(|_| "the target's TLS handshake failed")
+        .unwrap();
+        let (gateway, target) = within(serve).await.unwrap();
+        (SessionStream::GatewayTls(Box::new(tls)), gateway, target)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_through_the_targets_tls_closes_the_tls_and_then_the_tunnel() {
+        let (mut stream, mut gateway, mut target) = targets_tls_on_a_narrow_pipe().await;
+        let closing = tokio::spawn(async move { stream.shutdown().await });
+        let state = hand_to_target(&mut target, &gateway.read_packets().await);
+        assert!(state.peer_has_closed());
+        assert_eq!(gateway.read_packets().await, close_packet());
+        gateway.send(&close_response()).await;
+        assert_websocket_closed(&mut gateway).await;
+        within(closing).await.unwrap().unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_that_reads_nothing_does_not_hold_a_shutdown_through_the_targets_tls() {
+        for written in [0, 4096] {
+            let (mut stream, _gateway, _target) = targets_tls_on_a_narrow_pipe().await;
+            stream.write_all(&vec![0xAB; written]).await.unwrap();
+            let started = Instant::now();
+            let closed = within(stream.shutdown()).await;
+            if written == 0 {
+                closed.unwrap();
+            } else {
+                assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            }
+            assert_took_the_timeout(started);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_shut_down_after_the_gateway_closed_closes_the_websocket() {
+        for status_code in [0, 0x8007_59D8] {
+            let (mut stream, mut gateway, _target) = targets_tls_on_a_narrow_pipe().await;
+            gateway
+                .send(&Packet::CloseChannel { status_code }.encode().unwrap())
+                .await;
+            within(stream.read_u8()).await.unwrap_err();
+            assert_eq!(gateway.read_packets().await, close_response());
+
+            let started = Instant::now();
+            within(stream.shutdown()).await.unwrap();
+            assert_eq!(started.elapsed(), Duration::ZERO, "{status_code:#x}");
+            assert_websocket_closed(&mut gateway).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_cancelled_write_does_not_hold_back_the_replies() {
+        const COUNT: usize = 20;
+        let payload = [0xAA; 100];
+        let (stream, mut gateway) = opened_on_a_narrow_pipe().await;
+        let (mut reads, mut writes) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move { reads.read_u8().await });
+        for _ in 0..COUNT {
+            gateway.write_frame(0x89, &payload).await;
+        }
+        let moment = Duration::from_millis(1);
+        tokio::time::sleep(moment).await;
+        let writer = tokio::spawn(async move { writes.write_all(b"x").await });
+        tokio::time::sleep(moment).await;
+        writer.abort();
+        assert!(writer.await.unwrap_err().is_cancelled());
+
+        for _ in 0..COUNT {
+            let pong = within(gateway.read_frame()).await;
+            assert_eq!(pong, (OPCODE_PONG, payload.to_vec()));
+        }
+        reader.abort();
     }
 
     /// 1 MiB of pings, which the client answers with as many bytes of pongs and more.
@@ -1710,25 +2280,8 @@ pub(crate) mod tests {
         GatewayReads,
         tokio::task::JoinHandle<tokio::io::WriteHalf<DuplexStream>>,
     ) {
-        let (client, gateway) = tokio::io::duplex(1024);
-        let mut gateway = StandIn::new(gateway);
-        let serve = tokio::spawn(async move {
-            gateway.upgrade().await;
-            gateway.open_channel().await;
-            gateway
-        });
-        let mut stream = open_over(
-            client,
-            UPGRADE,
-            machine(),
-            |_| {},
-            gives("tok"),
-            consent_never_asked,
-            TIMEOUT,
-        )
-        .await
-        .unwrap();
-        let (gateway_reads, mut gateway_writes) = tokio::io::split(serve.await.unwrap().io);
+        let (mut stream, gateway) = opened_on_a_narrow_pipe().await;
+        let (gateway_reads, mut gateway_writes) = tokio::io::split(gateway.io);
 
         let flood = tokio::spawn(async move {
             let mut ping = vec![0x89, 125];
@@ -1749,6 +2302,14 @@ pub(crate) mod tests {
         assert!(stalled.is_err(), "nothing but pings has arrived");
         let gateway = StandIn::new(tokio::io::join(gateway_reads, tokio::io::sink()));
         (stream, gateway, flood)
+    }
+
+    async fn answer_close(
+        writes: tokio::io::WriteHalf<DuplexStream>,
+    ) -> StandIn<impl AsyncRead + AsyncWrite + Unpin> {
+        let mut gateway = StandIn::new(tokio::io::join(tokio::io::empty(), writes));
+        gateway.send(&close_response()).await;
+        gateway
     }
 
     /// A gateway that pings without reading does not make the client hold its replies without
@@ -1777,6 +2338,21 @@ pub(crate) mod tests {
         let (done, _stream) = reader.await.unwrap();
         assert_eq!(&done, b"done");
         flood.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_on_a_shutdown_ends_a_read_held_back_by_replies() {
+        let (stream, _gateway, _flood) = flooded().await;
+        let (mut reads, mut writes) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move { reads.read_u8().await.map_err(|e| e.kind()) });
+        tokio::time::sleep(Duration::from_millis(1)).await;
+        assert!(!reader.is_finished());
+        let closed = within(writes.shutdown()).await;
+        assert_eq!(closed.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(
+            within(reader).await.unwrap(),
+            Err(io::ErrorKind::UnexpectedEof)
+        );
     }
 
     /// A waker that records being woken.
@@ -1828,6 +2404,160 @@ pub(crate) mod tests {
             reader.0.load(Ordering::SeqCst),
             "the reader is woken once the replies have drained"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn giving_up_after_the_close_response_ends_a_read_held_back_by_replies() {
+        let (mut stream, mut gateway, flood) = flooded().await;
+        let reader = Arc::new(Woken::default());
+        let reader_waker = Waker::from(reader.clone());
+        let mut reader_cx = Context::from_waker(&reader_waker);
+        let mut byte = [0u8; 1];
+        let mut buf = ReadBuf::new(&mut byte);
+        let read = Pin::new(&mut stream).poll_read(&mut reader_cx, &mut buf);
+        assert!(read.is_pending(), "the reader is held back");
+
+        let closer_waker = Waker::from(Arc::new(Woken::default()));
+        let mut closer_cx = Context::from_waker(&closer_waker);
+        let mut taken = [0u8; 1024];
+        while !flood.is_finished() {
+            within(gateway.io.read(&mut taken)).await.unwrap();
+            tokio::task::yield_now().await;
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_shutdown(&mut closer_cx)
+                    .is_pending()
+            );
+        }
+        let _flood = answer_close(flood.await.unwrap()).await;
+        while stream.close_status().is_none() {
+            within(gateway.io.read(&mut taken)).await.unwrap();
+            assert!(
+                Pin::new(&mut stream)
+                    .poll_shutdown(&mut closer_cx)
+                    .is_pending()
+            );
+        }
+
+        reader.0.store(false, Ordering::SeqCst);
+        tokio::time::sleep(TIMEOUT).await;
+        assert!(!reader.0.load(Ordering::SeqCst));
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_shutdown(&mut closer_cx) else {
+            panic!("the shutdown gives up");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(reader.0.load(Ordering::SeqCst));
+        let read = Pin::new(&mut stream).poll_read(&mut reader_cx, &mut buf);
+        assert!(matches!(read, Poll::Ready(Ok(()))));
+        assert!(buf.filled().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reader_that_stops_reading_does_not_hold_up_a_write_or_a_shutdown() {
+        for (closing, cancelled) in [(false, false), (false, true), (true, false), (true, true)] {
+            let (stream, mut gateway, flood) = flooded().await;
+            let (mut reads, mut writes) = tokio::io::split(stream);
+            let writer = tokio::spawn(async move {
+                if closing {
+                    writes.shutdown().await
+                } else {
+                    writes.write_all(b"x").await
+                }
+            });
+            let moment = Duration::from_millis(1);
+            tokio::time::sleep(moment).await;
+            let reader = tokio::spawn(async move { reads.read_u8().await });
+            tokio::time::sleep(moment).await;
+            if cancelled {
+                reader.abort();
+            }
+
+            let started = Instant::now();
+            tokio::spawn(async move { while gateway.try_read_frame().await.is_some() {} });
+            tokio::spawn(async move {
+                let _flood = answer_close(flood.await.unwrap()).await;
+                std::future::pending::<()>().await;
+            });
+            let done = within(writer).await.unwrap();
+            assert!(done.is_ok(), "{closing} {cancelled}: {done:?}");
+            assert!(started.elapsed() < TIMEOUT / 2, "{closing} {cancelled}");
+        }
+    }
+
+    #[derive(Default)]
+    struct TimesWoken(AtomicUsize);
+
+    impl Wake for TimesWoken {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reader_polled_again_is_woken_once() {
+        let (mut stream, mut gateway, _flood) = flooded().await;
+        let reader = Arc::new(TimesWoken::default());
+        let waker = Waker::from(reader.clone());
+        let mut byte = [0u8; 1];
+        for _ in 0..2 {
+            let mut buf = ReadBuf::new(&mut byte);
+            let read = Pin::new(&mut stream).poll_read(&mut Context::from_waker(&waker), &mut buf);
+            assert!(read.is_pending());
+        }
+        assert_eq!(reader.0.load(Ordering::SeqCst), 0);
+        within(gateway.io.read(&mut [0u8; 1024])).await.unwrap();
+        assert_eq!(reader.0.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_waiting_writer_is_woken_when_another_task_drains_the_replies() {
+        let (mut stream, mut gateway, _flood) = flooded().await;
+        let writer = Arc::new(Woken::default());
+        let writer_waker = Waker::from(writer.clone());
+        assert!(
+            Pin::new(&mut stream)
+                .poll_write(&mut Context::from_waker(&writer_waker), b"x")
+                .is_pending()
+        );
+        let reader_waker = Waker::from(Arc::new(Woken::default()));
+        let mut byte = [0u8; 1];
+        for _ in 0..PINGS {
+            let _ = Pin::new(&mut stream).poll_read(
+                &mut Context::from_waker(&reader_waker),
+                &mut ReadBuf::new(&mut byte),
+            );
+            gateway.read_frame().await;
+            if writer.0.load(Ordering::SeqCst) {
+                return;
+            }
+        }
+        panic!("the writer is never woken");
+    }
+
+    #[tokio::test]
+    async fn replies_the_gateway_does_not_read_stop_a_shutdowns_reading() {
+        let (mut stream, _gateway, flood) = flooded().await;
+        let waiting = tokio::time::timeout(Duration::from_millis(300), stream.shutdown()).await;
+        assert!(waiting.is_err(), "the close response is awaited");
+        assert!(
+            stream.pending_out() <= MAX_PENDING_OUT + 2 * READ_CHUNK,
+            "{} reply bytes held",
+            stream.pending_out()
+        );
+        assert!(!flood.is_finished(), "the gateway's writes are held back");
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_does_not_wake_the_task_it_runs_on() {
+        let (mut stream, _gateway) = opened().await;
+        let task = Arc::new(Woken::default());
+        let waker = Waker::from(task.clone());
+        let mut cx = Context::from_waker(&waker);
+        let mut byte = [0u8; 1];
+        let read = Pin::new(&mut stream).poll_read(&mut cx, &mut ReadBuf::new(&mut byte));
+        assert!(read.is_pending());
+        assert!(Pin::new(&mut stream).poll_shutdown(&mut cx).is_pending());
+        assert!(!task.0.load(Ordering::SeqCst));
     }
 
     /// `[MS-TSGU]` responses that arrive in one read are each acted on: every stage they pass
@@ -2031,7 +2761,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn open_gateway_over_refuses_a_ruled_out_correlation_id_with_nothing_written() {
-        let (client, mut gateway) = tokio::io::duplex(64 * 1024);
+        let (client, mut gateway) = duplex(64 * 1024);
         let mut id = SPEC_GUID;
         id[0] = 0x00;
         let mut stages = Vec::new();
@@ -2798,6 +3528,7 @@ pub(crate) mod tests {
         gateway.send(&data_packet(b"data")).await;
         stream.read_u8().await.unwrap();
         let debugged = format!("{stream:?}");
+        gateway.send(&close_response()).await;
         stream.shutdown().await.unwrap();
 
         // A tunnel the gateway refuses after it received the cookie.

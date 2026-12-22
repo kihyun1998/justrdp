@@ -118,7 +118,9 @@ pub enum SessionStream {
     Tls(Box<TlsStream<TcpStream>>),
     /// The plain socket, whose PDUs the security layer protects.
     Tcp(TcpStream),
-    /// The server's TLS stream inside an RD Gateway tunnel.
+    /// The server's TLS stream inside an RD Gateway tunnel. Shutting it down through
+    /// [`SessionStream`] is bounded as [`GatewayStream`] describes; a host that takes the TLS stream
+    /// out bounds its shutdown itself, since TLS writes what it holds before the tunnel closes.
     GatewayTls(Box<TlsStream<GatewayStream>>),
     /// The RD Gateway tunnel itself, whose PDUs the security layer protects.
     Gateway(Box<GatewayStream>),
@@ -210,7 +212,7 @@ impl AsyncWrite for SessionStream {
         match self.get_mut() {
             SessionStream::Tls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             SessionStream::Tcp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
-            SessionStream::GatewayTls(s) => std::pin::Pin::new(s).poll_shutdown(cx),
+            SessionStream::GatewayTls(s) => gateway::poll_shutdown_through_tls(s, cx),
             SessionStream::Gateway(s) => std::pin::Pin::new(s).poll_shutdown(cx),
             #[cfg(windows)]
             SessionStream::OsCredSsp(s) => std::pin::Pin::new(s).poll_shutdown(cx),
@@ -5320,7 +5322,7 @@ mod tests {
     ///   logon, as for the real-VM tests.
     ///
     /// Both certificates are accepted unchecked, as a lab's are self-signed. A consent message
-    /// the gateway sends is printed and accepted.
+    /// the gateway sends is printed and accepted. The client sends a keep-alive every 10 ms.
     #[tokio::test]
     #[ignore = "requires a real RD Gateway and the JUSTRDP_TEST_GATEWAY* env vars"]
     async fn a_real_rd_gateway_reaches_the_target_server() {
@@ -5375,6 +5377,8 @@ mod tests {
                 },
                 GatewayOptions {
                     trust: TrustPolicy::DangerAcceptAny,
+                    user_id: Some("justrdp".to_string()),
+                    keep_alive_interval: Some(Duration::from_millis(10)),
                     ..GatewayOptions::default()
                 },
             )

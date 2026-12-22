@@ -7,7 +7,9 @@
 //! what arrives first, so the arms behind it are reached: the four responses of the sequence
 //! (the open channel), a handshake response and a tunnel response with a consent message (the
 //! pending consent answer), or a handshake response alone (the pending cookie). It also picks how
-//! the rest is split across reads. A cookie answer and a consent answer follow every read.
+//! the rest is split across reads. A cookie answer and a consent answer follow every read, the
+//! client's own keep-alive some of them, and its close a few, so that reads arrive while it waits for
+//! the gateway's response.
 
 use justrdp::gateway::{GatewayConfig, GatewayStateMachine, PaaCookie};
 use justrdp_pdu::tsgu::{
@@ -120,6 +122,12 @@ fn drive(mut machine: GatewayStateMachine, shape: u8, rest: &[u8]) {
             machine.decline_consent()
         };
         let _ = machine.send(read);
+        if read[0] % 4 == 0 {
+            let _ = machine.keep_alive();
+        }
+        if read[0] % 16 == 1 {
+            let _ = machine.close();
+        }
     }
     let _ = machine.close();
 }

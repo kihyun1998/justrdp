@@ -400,18 +400,12 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
 
 #[cfg(test)]
 pub(crate) mod tests {
-    use std::sync::Arc;
-
     use sspi::builders::EmptyAcceptSecurityContext;
     use sspi::{AuthIdentity, SecurityStatus, ServerRequestFlags, SspiEx, Username};
-    use tokio::io::DuplexStream;
-    use tokio_rustls::TlsAcceptor;
-    use tokio_rustls::server::TlsStream as ServerTlsStream;
 
     use super::*;
-    use crate::gateway::tests::{StandIn, within};
-    use crate::{GatewayOptions, GatewayStream, TrustPolicy, open_gateway_over};
-    use justrdp::gateway::GatewayConfig;
+    use crate::gateway::tests::{GatewayEnd, P256, StandIn, gives, open_with, within};
+    use crate::{GatewayOptions, GatewayStream};
 
     const USER: &str = "gwuser";
     const PASSWORD: &str = "gateway-pass-744";
@@ -594,8 +588,6 @@ pub(crate) mod tests {
         }
     }
 
-    type GatewayEnd = StandIn<ServerTlsStream<DuplexStream>>;
-
     async fn open_against<C, P, F, Fut, T>(
         algorithm: &'static rcgen::SignatureAlgorithm,
         sign_in: GatewaySignIn<C, P>,
@@ -608,41 +600,12 @@ pub(crate) mod tests {
         F: FnOnce(GatewayEnd, Vec<u8>) -> Fut,
         Fut: Future<Output = T>,
     {
-        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
-        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-            .unwrap()
-            .self_signed(&key)
-            .unwrap();
-        let config = crate::tests::server_config(certificate.der().clone(), key.serialize_der());
-        let acceptor = TlsAcceptor::from(Arc::new(config));
-        let (client, server) = tokio::io::duplex(64 * 1024);
-        let mut options = GatewayOptions {
-            trust: TrustPolicy::DangerAcceptAny,
-            ..GatewayOptions::default()
-        };
+        let mut options = GatewayOptions::default();
         options.timeouts.stage = stage;
-        let open = open_gateway_over(
-            client,
-            crate::ServerAddr::new("localhost", 443),
-            GatewayConfig {
-                target_host: "srv".to_string(),
-                target_port: 3389,
-                client_name: "pc".to_string(),
-            },
-            |_| {},
-            sign_in,
-            async |_: &str| panic!("the gateway sent no consent message"),
-            options,
-        );
-        let gateway = async {
-            let tls = acceptor.accept(server).await.unwrap();
-            serve(StandIn::new(tls), certificate.der().to_vec()).await
-        };
-        tokio::join!(open, gateway)
+        open_with(algorithm, sign_in, options, serve).await
     }
 
     const STAGE: Duration = Duration::from_secs(5);
-    const P256: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
 
     fn error_of(opened: Result<GatewayStream, GatewayFailure>) -> GatewaySignInError {
         let failure = opened.expect_err("the tunnel must not open");
@@ -694,6 +657,56 @@ pub(crate) mod tests {
                 sequence[1],
                 [4, 0, 0, 0, 16, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_name_the_host_gives_rides_every_upgrade_request() {
+        for (user_id, header) in [
+            (
+                Some("justrdp-623"),
+                Some("RDG-User-Id: agB1AHMAdAByAGQAcAAtADYAMgAzAA==\r\n"),
+            ),
+            (Some("\u{BC15}\u{1F600}"), Some("RDG-User-Id: Fbw92ADe\r\n")),
+            (None, None),
+        ] {
+            let options = || GatewayOptions {
+                user_id: user_id.map(str::to_string),
+                ..GatewayOptions::default()
+            };
+            let by_password = GatewaySignIn::with_password(async || Some(credentials(PASSWORD)));
+            let (opened, mut requests) = open_with(
+                P256,
+                by_password,
+                options(),
+                async |mut gateway, certificate| {
+                    let ntlm = ntlm_gateway("Negotiate", sha_256_binding(&certificate));
+                    let (requests, _) = ntlm.upgrade(&mut gateway).await;
+                    gateway.open_channel().await;
+                    requests
+                },
+            )
+            .await;
+            opened.unwrap();
+            assert_eq!(requests.len(), 3);
+
+            let (opened, request) =
+                open_with(P256, gives("tok"), options(), async |mut gateway, _| {
+                    let request = gateway.upgrade().await;
+                    gateway.open_channel().await;
+                    request
+                })
+                .await;
+            opened.unwrap();
+            requests.push(request);
+
+            for request in requests {
+                let names = request.to_ascii_lowercase().matches("rdg-user-id").count();
+                assert_eq!(names, usize::from(header.is_some()), "{request}");
+                if let Some(header) = header {
+                    assert!(request.contains(header), "{request}");
+                }
+            }
         }
     }
 

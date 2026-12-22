@@ -459,9 +459,8 @@ Measured with throwaway probes and by mutating the adapter's command handler
 
 - [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the connect answers the message channel with
   the same `message_channel::receive` (#770) and the same `BandwidthMeter` type (#771).
-- [RD Gateway](rd-gateway.md) — inside a tunnel the gateway's keep-alives and pings are
-  answered from the stream's read side, so a runner that stops reading stops answering them,
-  and the gateway's close status reaches the runner only through a read or write error.
+- [RD Gateway](rd-gateway.md) — inside a tunnel a runner that stops reading stops every keep-alive
+  and pong, and the gateway's close status reaches the runner only through a read or write error.
 - [Framebuffer & frame delivery](framebuffer-frame-delivery.md) — every bitmap
   update lands there, and the frame-sink contract is shared.
 - [Bitmap codecs](bitmap-codecs.md) — slow-path bitmap updates route here by codec.

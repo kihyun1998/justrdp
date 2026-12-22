@@ -180,9 +180,11 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     when no callback is given (`evaluate_consent_message`, `ConsentFallback::Accept`).
   - Neither this answer, the cookie's nor the account's is under the stage timeout, since a person
     may be reading the message, unlocking the cookie or typing the password. The gateway is not read while one is awaited, so a
-    keep-alive or a WebSocket ping it sends then goes unanswered until the answer. A gateway that
+    WebSocket ping it sends then goes unanswered until the answer. A gateway that
     gives up meanwhile shows as a failure of `gateway-tunnel-auth` after an accept, and of
-    `gateway-tunnel-create` after a cookie. How long a Windows gateway waits is not measured.
+    `gateway-tunnel-create` after a cookie. A Windows gateway sent nothing during 1100 s of
+    pending consent and took the accept after it (#623, under `## Reference behaviour`). Leaving
+    the gateway unread there is **the maintainer's judgement** (#623), made on that measurement.
   - Either question is put to the host once the stage it belongs to is announced, the requests
     before it are written, and only while the gateway is still there. A gateway may answer ahead
     of a request (the handshake response can share a read with the 101), and asking first would
@@ -245,16 +247,22 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   name, so a host that pins both gives each its own store when the two names could collide. A
   `TrustDecider` is not told which hop it is judging (#682): a host that judges the two
   differently gives each policy its own decider. While the target's decider decides, nothing
-  reads the tunnel, so the gateway's keep-alives and pings go unanswered as during a consent
-  answer; how long a gateway waits then is not measured.
-- **Replies go out while the stream is read.** A keep-alive or a WebSocket ping is answered from
-  `poll_read`, ahead of the bytes it returns, and flushed, since a TLS stream can hold a write
-  until the next one. The answer to the gateway's close goes out the same way, with the read
-  that saw it. A session that stops reading stops answering. When the gateway does not read
-  the replies, reading pauses at 256 KiB of them.
+  reads the tunnel, so nothing keeps it alive (the next item); how long a gateway waits then is not
+  measured.
+- **Replies and the client's own keep-alives go out while the stream is read.** A keep-alive or a
+  WebSocket ping is answered from `poll_read`, ahead of the bytes it returns, and flushed, since a
+  TLS stream can hold a write until the next one. The answer to the gateway's close goes out the same
+  way, with the read that saw it, and so does the keep-alive of the client's timer (#623). A session
+  that stops reading stops sending all of them. When the gateway does not read the replies, reading
+  pauses at 256 KiB of them.
 - **The two directions may run on different tasks.** A reader held back by unsent replies and a
-  writer waiting for them share the connection's one write registration, so the stream keeps a
-  waker for each and the drain wakes both.
+  writer waiting for them share the connection's one write registration, and a reader and a shutdown
+  that waits for the close response share its one read registration (#623). The stream keeps a waker
+  for each, and whichever polls registers one that wakes all that wait (`waking_all`); a pending
+  write also wakes a reader that waits for bytes, since replies of its own may be unsent. With a
+  registration that wakes only the task that took it last, a reader that is cancelled, or that
+  returns and is not polled again, leaves the others asleep: a write then never finished, and a
+  shutdown sat out its whole timeout with the response already there.
 - **Why the gateway closed is the session's terminal value** (#622). A non-zero close status
   fails every later read with `ConnectionAborted` and every later write with `BrokenPipe`,
   each carrying a `GatewayClosed`. The write can come first: data that arrived with the close is
@@ -272,13 +280,50 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   gateway sends when it ends a session itself is not measured; what it sends after the target
   ended one is in *Reference behaviour* (#774). `GatewayStream::close_status` still returns the
   code.
-- **The client answers keep-alives and does not originate them**, as FreeRDP
-  (`rdg_process_keep_alive_packet`). `[MS-TSGU]` 3.3.3.1 and 3.3.6.4 give the client a
-  keep-alive timer of its own (15 minutes by default, 8 in the clients note <53> lists). It is
-  not run.
-- **Shutting down does not wait for the gateway's close response.** `[MS-TSGU]` 3.7.5.4 has the
-  client wait for `PKT_TYPE_CLOSE_CHANNEL_RESPONSE`. `poll_shutdown` sends the close packet and
-  the WebSocket close frame and shuts the connection, so a dead gateway cannot hold it.
+- **The client runs the keep-alive timer of `[MS-TSGU]` 3.3.3.1 and 3.3.6.4** (#623). The interval
+  is `GatewayOptions::keep_alive_interval`, 15 minutes by default, the period 3.3.3.1 gives, and
+  `None` turns it off. That it is the host's setting, and on by default, is **the maintainer's
+  judgement**. Note <53> lists Windows clients that use 8 minutes, and 1 minute once updated.
+  - The timer is `GatewayStream`'s and `GatewayStateMachine::keep_alive` gives the packet
+    (ADR-0001). It runs from the channel's opening at a fixed interval, whatever data is sent, as
+    `ironrdp-mstsgu` does every 15 minutes (`lib.rs`).
+  - A tick that nothing was reading for is sent once, with the next read, and the interval starts
+    again there.
+- **A keep-alive is neither sent nor answered before the channel is open** (#623), nor after the
+  client's close. One that arrives then is skipped and logged under `rdg_packet`. Until #623 the
+  core answered in every state, and a Windows gateway fails a tunnel authorization that follows a
+  keep-alive (`## Reference behaviour`).
+- **The next keep-alive to arrive after one the client sent is not answered** (#623). It may be the
+  gateway's answer, and two sides that answer everything would go on without end. The packet is a
+  bare header, so an answer cannot be told from a keep-alive of the gateway's own timer.
+  - Hence a gateway that originates and does not answer gets every other one of its keep-alives
+    answered. `[MS-TSGU]` asks for no answer at all: 3.3.6.4 has each side send on its own timer.
+  - FreeRDP answers and sends none of its own (`rdg.c`, `rdg_process_keep_alive_packet`);
+    `ironrdp-mstsgu` sends and does not answer. Neither does both, so neither needs the rule.
+- **Shutting down waits for the gateway's close response** (#623, `[MS-TSGU]` 3.7.5.4).
+  `poll_shutdown` sends the close packet, reads and discards data until
+  `PKT_TYPE_CLOSE_CHANNEL_RESPONSE`, then sends the WebSocket close frame and shuts the connection.
+  - The whole shutdown is bounded by `GatewayOptions::timeouts.stage`. A gateway that does not
+    answer gets the close frame then, and the shutdown succeeds; one that does not even take the
+    bytes fails it with `TimedOut`.
+  - `SessionStream`'s shutdown is bounded with it. `tokio-rustls` 0.26.6 writes all TLS holds,
+    `close_notify` included, before it shuts the stream under it down (`common/mod.rs`,
+    `poll_shutdown`), so a gateway that takes no bytes would keep it from ever reaching
+    `GatewayStream`. `poll_shutdown_through_tls` starts the same deadline first, and once it has
+    passed shuts the tunnel down without waiting for TLS. It does so at once when the tunnel has
+    already ended, as after a sign-out, when the gateway closes first: TLS fails to write its
+    `close_notify` then and never shuts the tunnel down. A host that takes the TLS stream out of
+    `SessionStream::GatewayTls` has no such bound.
+  - The wait also ends when the tunnel does: the connection's end, a WebSocket close, a frame or
+    packet that does not decode, or a close packet of the gateway's own that crosses the client's,
+    which is answered as any other.
+  - A read after it, or one waiting on another task, ends as the tunnel did: as the end of the stream,
+    also when the gateway never answered; with `GatewayClosed` when the gateway's response, or a close
+    of its own that crossed the client's, has a non-zero status (#622, above). The shutdown itself
+    succeeds then. `[MS-TSGU]` 3.3.5.5 gives the client's close precedence over a crossing one of the
+    server's; the status is still handed on. It ends with `InvalidData` after a frame or packet that
+    does not decode.
+  - No WebSocket close frame is waited for: the Windows gateway sends none.
 - **A text frame is dropped**, as FreeRDP drops what is not binary. A masked frame, a reserved
   bit or opcode, and a malformed control frame end the tunnel (RFC 6455 5.1, 5.2, 5.5).
 - **The upgrade request carries what RFC 6455, `[MS-TSGU]` 3.3.5.1 and the observed client
@@ -291,6 +336,12 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   also sends `User-Agent: MS-RDGateway/1.0`, `RDG-Correlation-Id` and a `Content-Length`
   (`http.c`, `http_request_write`). The Windows lab gateway accepts the request without them
   (#613); one third-party gateway needs `RDG-Correlation-Id` (#666, under Reference behaviour).
+- **`RDG-User-Id` is the host's** (#623). `GatewayOptions::user_id` adds it to every request of the
+  upgrade; `None`, the default, sends none, although 3.3.5.1 says the request SHOULD carry it. It is
+  never filled in from the account that signs in, which is **the maintainer's judgement**: the first
+  request goes out before the gateway has authenticated anyone. The value is the base64 of the
+  name's UTF-16LE bytes with no terminator. 2.2.3.2.3 says only "in Unicode, encoded using BASE64";
+  the gateway's event log settled the form.
 - **`RDG-Correlation-Id` is the host's** (#666, ADR-0016). `GatewayOptions::correlation_id` adds it
   after `RDG-Connection-Id`; `None`, the default, leaves the request as it was. FreeRDP sets the
   same header (`rdg.c`, `rdg_new`) from its own per-settings id, and writes its headers in
@@ -356,12 +407,13 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   #670)
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayConfigError` (#708), `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
-  `MAX_DATA_LEN`, `without_cookie`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
+  `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
   `prepared`, `over_transport`, `open_over`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
   `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
-  `GATEWAY_CAPTURE_FILE`
+  `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`, `poll_close_response`,
+  `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`, `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
   `channel_binding`, `UpgradeExchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
 - `justrdp/src/tls.rs` — `end_point_hash`, `EndPointHash`
@@ -377,8 +429,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `gateway-handshake`, `gateway-tunnel-create`, `gateway-tunnel-auth`, `gateway-channel-create`,
   `gateway-channel-open`
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
-- Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.5.3, 2.2.6, 2.2.10, 3.3.5.1, 3.3.5.3.2,
-  3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
+- Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.3.3.1,
+  3.3.5.1, 3.3.5.3.2, 3.3.6.4, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
   RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4
 
 ## Reference behaviour
@@ -503,6 +555,31 @@ The policies are made after the switch: the `RDS:\GatewayServer\CAP` and `RAP` p
 `SetAuthorizationPlugin("RdgTestAuthorizationPlugin")` name the sample plugins again. All three runs used
 `Negotiate`; `NTLM` alone was tried to the 101.
 
+**Keep-alives, the close and the user's name on the same gateway** (#623, 2026-12-22, native
+authentication). A probe that is not this client signed in over HTTP NTLM on the WebSocket
+transport with `capsFlags` 0x4 and never logged on to the target:
+
+| Sent | Answer |
+|---|---|
+| three keep-alives on the open channel, 3 s apart | none; the channel stays open |
+| a keep-alive while the consent message awaits its answer, then the tunnel authorization | `errorCode` 0x8000FFFF, then a reset (2 of 2) |
+| nothing for 5 s, 60 s or 1100 s there, or an unsolicited WebSocket pong, then the tunnel authorization | the sequence goes on; the gateway itself sent nothing in the 1100 s |
+| a close channel packet | the close response, status 0, in 1 to 3 ms (4 runs and more); the WebSocket stays open (10 s listened) |
+| a WebSocket close frame after that | a TCP reset, no close frame |
+| `RDG-User-Id` with the base64 of a name's UTF-16LE bytes, no terminator | the sequence is unchanged; the maintainer found the name in the gateway's `TerminalServices-Gateway/Operational` event log |
+
+**When the target drops the connection** the same gateway sends a close channel packet with status
+`0x800759D8` (`E_PROXY_INTERNALERROR`), and resets the connection 25 s later when the close goes
+unanswered. The target there was an RDP listener that gave up after 90 s without an X.224 request. After a
+sign-out the status is the same (#774, above).
+
+This client then ran against it with a keep-alive every 10 ms and a user name, in the real-gateway
+test as it was before #774 had it sign out, ending in a shutdown of the client's own:
+nine keep-alives went out between the channel's opening and session-active, desktop 1280×800, and
+the shutdown got the close response with status 0 in under 1 ms, and in 18 ms in a later run. Whether the gateway originates
+keep-alives on an open channel is not measured, since the probe's idle target ends at 90 s. No other
+gateway was measured.
+
 **A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
 measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on
 2026-11-10 and 2026-11-30). Without the header it resets the connection before the first
@@ -587,7 +664,7 @@ presents neither.
   gateway's sign-in takes the same `Credentials` and the same `ntlm_only_negotiate`, so an `sspi`
   bump or a change to either moves both (#744).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
-  `SessionStream`; keep-alives are answered only while they read.
+  `SessionStream`, and what goes out only while the stream is read stops with them.
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
 - [Verification harness](verification-harness.md) — the stand-in gateway (`StandIn`,
   `relay_gateway`) and the `JUSTRDP_TEST_GATEWAY*` variables.
@@ -617,8 +694,6 @@ presents neither.
 - **A gateway may end the connection while the host is asked for the account.** Nothing is read then,
   so it shows as an I/O failure of `gateway-websocket-upgrade` after the answer. How long a Windows
   gateway keeps the connection after its 401 is not measured.
-- **`RDG-User-Id` is not sent.** `[MS-TSGU]` 3.3.5.1 says the request SHOULD carry it; it is
-  the user's name, for the gateway's event log.
 - **Only the real-gateway test runs a whole connect after an accepted consent message.** The
   stand-in gateway of the adapter's unit tests sends one and opens the tunnel; `relay_gateway`,
   which the loopback connect runs through, sends none.
@@ -626,7 +701,8 @@ presents neither.
   The third-party gateway that needs it is not reachable, and the Windows lab gateway accepts the
   request without it. Which byte order `mstsc.exe` uses is derived from the specifications, not
   captured ([X.224 negotiation](x224-negotiation.md)).
-- **The client's keep-alive timer is not run**, so a gateway that expects the client to
-  originate keep-alives would see none.
+- **No test closes a real gateway's tunnel from the client's side.** The real-gateway test signs the
+  session out, and the gateway then closes first (#774). The close response was measured before that
+  (`## Reference behaviour`); the loopback tests cover the order.
 - **`JUSTRDP_GATEWAY_CAPTURE_FILE` has no test of its own**: it calls the same `append_capture`
   the connect and session captures use.

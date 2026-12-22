@@ -280,6 +280,7 @@ pub struct GatewayStateMachine {
     /// Received bytes that do not yet make a whole packet.
     inbox: Vec<u8>,
     channel: GatewayChannel,
+    keep_alive_awaits_answer: bool,
 }
 
 impl core::fmt::Debug for GatewayStateMachine {
@@ -346,6 +347,7 @@ impl GatewayStateMachine {
             channel_create,
             inbox: Vec::new(),
             channel: GatewayChannel::default(),
+            keep_alive_awaits_answer: false,
         })
     }
 
@@ -445,7 +447,8 @@ impl GatewayStateMachine {
     }
 
     /// Close the Gateway Channel from the client's side (MS-TSGU 3.7.5.4): the close packet to
-    /// send, or nothing when the channel is not open. Data that arrives after it is discarded.
+    /// send, or nothing when the channel is not open. Data that arrives after it is discarded, until
+    /// [`GatewayAction::Closed`] says the gateway responded, or closed the channel itself.
     pub fn close(&mut self) -> Vec<GatewayAction> {
         if self.state != State::Open {
             return Vec::new();
@@ -454,6 +457,24 @@ impl GatewayStateMachine {
         vec![GatewayAction::WriteBytes(encode_fixed(
             &Packet::CloseChannel { status_code: 0 },
         ))]
+    }
+
+    /// The client's keep-alive timer expired (MS-TSGU 3.3.6.4): the keep-alive to send, or
+    /// nothing when the channel is not open. The timer is the caller's.
+    ///
+    /// [`GatewayStateMachine::receive`] answers a keep-alive the gateway sends, except the next
+    /// one after any the client sent: that one may be the gateway's answer, and answering it could
+    /// go on without end.
+    pub fn keep_alive(&mut self) -> Vec<GatewayAction> {
+        if self.state != State::Open {
+            return Vec::new();
+        }
+        vec![self.send_keep_alive()]
+    }
+
+    fn send_keep_alive(&mut self) -> GatewayAction {
+        self.keep_alive_awaits_answer = true;
+        GatewayAction::WriteBytes(encode_fixed(&Packet::KeepAlive))
     }
 
     /// The host gives the PAA cookie [`GatewayAction::CookieRequested`] asked for: the tunnel
@@ -535,8 +556,18 @@ impl GatewayStateMachine {
 
     fn on_packet(&mut self, packet: Packet<'_>, actions: &mut Vec<GatewayAction>) {
         match (self.state, packet) {
+            (State::Open, Packet::KeepAlive) => {
+                if !core::mem::take(&mut self.keep_alive_awaits_answer) {
+                    let answer = self.send_keep_alive();
+                    actions.push(answer);
+                }
+            }
             (_, Packet::KeepAlive) => {
-                actions.push(GatewayAction::WriteBytes(encode_fixed(&Packet::KeepAlive)));
+                tracing::debug!(
+                    target: "rdg_packet",
+                    packet_type = tsgu::PKT_TYPE_KEEPALIVE,
+                    "skipping a keep-alive while the gateway channel is not open"
+                );
             }
             (_, Packet::Other { packet_type, body }) => {
                 tracing::debug!(
@@ -629,7 +660,7 @@ impl GatewayStateMachine {
                 actions.push(GatewayAction::ChannelOpen(self.channel.clone()));
             }
             (State::Open, Packet::Data(data)) => actions.push(GatewayAction::Data(data.to_vec())),
-            (State::Open, Packet::CloseChannel { status_code }) => {
+            (State::Open | State::Closing, Packet::CloseChannel { status_code }) => {
                 actions.push(GatewayAction::WriteBytes(encode_fixed(
                     &Packet::CloseChannelResponse { status_code: 0 },
                 )));
@@ -984,10 +1015,10 @@ mod tests {
     }
 
     #[test]
-    fn a_keep_alive_is_answered_while_the_cookie_is_awaited_and_a_response_is_not_admitted() {
+    fn a_keep_alive_is_skipped_while_the_cookie_is_awaited_and_a_response_is_not_admitted() {
         let keep_alive = Packet::KeepAlive.encode().unwrap();
         let mut machine = machine_awaiting_cookie();
-        assert_eq!(machine.receive(&keep_alive), [write(&keep_alive)]);
+        assert_eq!(machine.receive(&keep_alive), []);
         assert_eq!(
             machine.receive(&tunnel_response(0)),
             [GatewayAction::FailWith(GatewayError {
@@ -1192,10 +1223,10 @@ mod tests {
     }
 
     #[test]
-    fn a_keep_alive_is_answered_while_consent_is_awaited_and_a_response_is_not_admitted() {
+    fn a_keep_alive_is_skipped_while_consent_is_awaited_and_a_response_is_not_admitted() {
         let keep_alive = Packet::KeepAlive.encode().unwrap();
         let mut machine = machine_awaiting_consent();
-        assert_eq!(machine.receive(&keep_alive), [write(&keep_alive)]);
+        assert_eq!(machine.receive(&keep_alive), []);
         assert_eq!(
             machine.receive(&tunnel_auth_response(0)),
             [GatewayAction::FailWith(GatewayError {
@@ -1659,16 +1690,79 @@ mod tests {
     }
 
     #[test]
-    fn a_keep_alive_is_answered_in_every_stage() {
+    fn a_keep_alive_is_answered_only_while_the_channel_is_open() {
         let keep_alive = Packet::KeepAlive.encode().unwrap();
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
-        assert_eq!(machine.receive(&keep_alive), [write(&keep_alive)]);
-        assert_eq!(machine.stage(), STAGE_HANDSHAKE);
+        assert_eq!(machine.receive(&keep_alive), []);
+        machine.receive(&handshake_response(0));
+        assert_eq!(machine.receive(&keep_alive), []);
+        machine.supply_cookie(cookie());
+        assert_eq!(machine.receive(&keep_alive), []);
+        machine.receive(&tunnel_response(0));
+        assert_eq!(machine.receive(&keep_alive), []);
+        machine.receive(&tunnel_auth_response(0));
+        assert_eq!(machine.receive(&keep_alive), []);
+        machine.receive(&channel_response(0));
+        assert!(machine.is_open());
 
-        let mut machine = open_machine();
         assert_eq!(machine.receive(&keep_alive), [write(&keep_alive)]);
         assert!(machine.is_open());
+
+        machine.close();
+        assert_eq!(machine.receive(&keep_alive), []);
+    }
+
+    #[test]
+    fn a_keep_alive_is_originated_only_while_the_channel_is_open() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        for mut machine in [
+            GatewayStateMachine::new(config()).unwrap(),
+            machine_awaiting_cookie(),
+            machine_awaiting_consent(),
+        ] {
+            assert_eq!(machine.keep_alive(), []);
+        }
+
+        let mut machine = open_machine();
+        assert_eq!(machine.keep_alive(), [write(&keep_alive)]);
+        assert_eq!(
+            machine.keep_alive(),
+            [write(&keep_alive)],
+            "the next one does not wait for an answer"
+        );
+        machine.close();
+        assert_eq!(machine.keep_alive(), []);
+    }
+
+    #[test]
+    fn a_gateway_that_answers_every_keep_alive_does_not_exchange_them_without_end() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        for (by_client, by_gateway) in [(1, 0), (0, 1), (1, 1), (3, 0), (0, 3), (3, 3)] {
+            let mut machine = open_machine();
+            for _ in 0..by_client {
+                machine.keep_alive();
+            }
+            let sent = by_client + by_gateway;
+            let mut arriving = sent;
+            let mut answered = 0;
+            while arriving > 0 {
+                arriving -= 1;
+                let actions = machine.receive(&keep_alive);
+                if !actions.is_empty() {
+                    assert_eq!(actions, [write(&keep_alive)]);
+                    answered += 1;
+                    arriving += 1;
+                    assert!(answered <= sent, "{by_client} and {by_gateway} do not end");
+                }
+            }
+            if by_gateway == 0 && by_client == 1 {
+                assert_eq!(answered, 0, "the answer to our own is not answered");
+            }
+            if by_client == 0 {
+                assert_eq!(answered, by_gateway);
+            }
+        }
     }
 
     /// Service messages, reauth and extended auth were not advertised; one that arrives anyway
@@ -1761,6 +1855,28 @@ mod tests {
                     .unwrap()
             ),
             [GatewayAction::Closed { status_code: 0 }]
+        );
+    }
+
+    #[test]
+    fn a_close_from_the_gateway_that_crosses_the_clients_ends_the_channel() {
+        let mut machine = open_machine();
+        machine.close();
+        let close = Packet::CloseChannel {
+            status_code: 0x8007_59D8,
+        };
+        assert_eq!(
+            machine.receive(&close.encode().unwrap()),
+            [
+                write(
+                    &Packet::CloseChannelResponse { status_code: 0 }
+                        .encode()
+                        .unwrap()
+                ),
+                GatewayAction::Closed {
+                    status_code: 0x8007_59D8
+                },
+            ]
         );
     }
 
@@ -1913,13 +2029,14 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(2048))]
 
         /// The machine never panics, never holds more than one packet's worth of bytes, and
-        /// says nothing after it failed or closed. A cookie answer and a consent answer are given
-        /// after every read, asked for or not.
+        /// says nothing after it failed or closed, and hands on no data after the client's close. A
+        /// cookie answer and a consent answer are given after every read, asked for or not.
         #[test]
         fn receive_never_panics_and_never_buffers_past_the_limit(
             reads in gateway_reads(),
             cookie_given in proptest::bool::weighted(0.9),
             by_cookie in any::<bool>(),
+            closes_at in 0..24usize,
         ) {
             let mut machine = if by_cookie {
                 GatewayStateMachine::new(config())
@@ -1929,8 +2046,13 @@ mod tests {
             .unwrap();
             machine.start();
             let mut finished = false;
-            for read in reads {
+            let mut closing = false;
+            for (index, read) in reads.into_iter().enumerate() {
                 let mut actions = machine.receive(&read);
+                let has_data = actions
+                    .iter()
+                    .any(|action| matches!(action, GatewayAction::Data(_)));
+                prop_assert!(!closing || !has_data);
                 prop_assert!(machine.inbox.len() < MAX_PACKET_LEN);
                 let cookie_asked = actions.contains(&GatewayAction::CookieRequested);
                 prop_assert!(by_cookie || !cookie_asked);
@@ -1951,6 +2073,7 @@ mod tests {
                 prop_assert!(asked || answer.is_empty());
                 actions.extend(cookie_answer);
                 actions.extend(answer);
+                actions.extend(machine.keep_alive());
                 if finished {
                     prop_assert!(actions.is_empty());
                 }
@@ -1958,6 +2081,10 @@ mod tests {
                     matches!(action, GatewayAction::FailWith(_) | GatewayAction::Closed { .. })
                 });
                 let _ = machine.send(&read);
+                if index == closes_at {
+                    closing = !machine.close().is_empty();
+                    prop_assert!(!finished || !closing);
+                }
             }
         }
     }

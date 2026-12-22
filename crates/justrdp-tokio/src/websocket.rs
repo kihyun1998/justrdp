@@ -108,12 +108,14 @@ pub enum UpgradeAuth<'a> {
 /// `auth` adds.
 /// `host` is the `Host` header's value, `key` the `Sec-WebSocket-Key`, and `connection_id` the
 /// GUID of `RDG-Connection-Id`, without braces. `correlation_id`, a GUID without braces, adds
-/// `RDG-Correlation-Id` (MS-TSGU 2.2.3.2.2) after `RDG-Connection-Id`.
+/// `RDG-Correlation-Id` (MS-TSGU 2.2.3.2.2) after `RDG-Connection-Id`, and `user_id`, a user's
+/// name, adds `RDG-User-Id` (MS-TSGU 2.2.3.2.3) after that.
 pub fn upgrade_request(
     host: &str,
     key: &str,
     connection_id: &str,
     correlation_id: Option<&str>,
+    user_id: Option<&str>,
     auth: UpgradeAuth<'_>,
 ) -> Vec<u8> {
     let auth = match auth {
@@ -123,6 +125,12 @@ pub fn upgrade_request(
     };
     let correlation = correlation_id
         .map(|id| format!("RDG-Correlation-Id: {{{id}}}\r\n"))
+        .unwrap_or_default();
+    let user = user_id
+        .map(|name| {
+            let name: Vec<u8> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            format!("RDG-User-Id: {}\r\n", base64(&name))
+        })
         .unwrap_or_default();
     format!(
         "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
@@ -136,6 +144,7 @@ pub fn upgrade_request(
          Sec-WebSocket-Key: {key}\r\n\
          RDG-Connection-Id: {{{connection_id}}}\r\n\
          {correlation}\
+         {user}\
          {auth}\
          \r\n"
     )
@@ -663,6 +672,7 @@ mod tests {
             "dGhlIHNhbXBsZSBub25jZQ==",
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             None,
+            None,
             UpgradeAuth::Paa,
         );
         assert_eq!(
@@ -691,6 +701,7 @@ mod tests {
             "dGhlIHNhbXBsZSBub25jZQ==",
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"),
+            None,
             UpgradeAuth::Paa,
         );
         assert_eq!(
@@ -716,7 +727,7 @@ mod tests {
     #[test]
     fn a_request_that_signs_in_carries_authorization_and_no_paa_scheme() {
         let request = |auth| {
-            let bytes = upgrade_request("gw.example", "a2V5", "id", None, auth);
+            let bytes = upgrade_request("gw.example", "a2V5", "id", None, None, auth);
             String::from_utf8(bytes).unwrap()
         };
         let common = "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
