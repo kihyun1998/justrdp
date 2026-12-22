@@ -726,8 +726,8 @@ reference behaviour as data rather than as citations.
   `pointer` is why "there is a length check above it" was the wrong sorting question**: it
   bounds the request by the 32x amplification of 1-bpp, not by the allocator. None was
   wire-reachable — `apply_bitmap` bounds a slow-path rectangle to the negotiated desktop
-  and `decode_fastpath` caps a pointer at 96 pixels — so all of them sat at the priority
-  ADR-0012 §1 gives that class, and at its contract, which is why they were fixed rather
+  and `decode_fastpath` caps a pointer at `MAX_LARGE_POINTER_DIMENSION` — so all of them sat at
+  the priority ADR-0012 §1 gives that class, and at its contract, which is why they were fixed rather
   than filed. All now narrow through `justrdp_codecs::allocatable`; `planar::decompress`
   carried the same threshold behind preconditions that outrun a 32-bit address space and
   is closed on the contract rather than on a reproduction. The adjudication per site, and

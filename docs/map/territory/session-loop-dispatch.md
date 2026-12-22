@@ -212,8 +212,8 @@ one of its outputs. Neither says what the loop dispatches or in what order.
 - **Work that paints nothing is charged to the call as painted bytes are** (#507, the
   maintainer's call, 2026-10-20). Only to the call's pause, never to an update's budget:
   - **What is charged:** a fast-path section's or a Share Data PDU's decompressed bytes, when it
-    was sent compressed; a pointer's RGBA bytes, decoded from a Color or New Pointer or re-emitted
-    from the cursor cache by a Cached Pointer;
+    was sent compressed; a pointer's RGBA bytes, decoded from a Color, New or Large Pointer or
+    re-emitted from the cursor cache by a Cached Pointer;
   - **Why it never skips:** decompression keeps the bulk history the server's compressor mirrors,
     so a skipped section would desynchronise it;
   - **What it costs legitimate traffic:** a compressed bitmap update is charged its decompressed
@@ -229,10 +229,13 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   - **MPPC 64K sections of about 7 bytes that each decompress to the 64 KB history**,
     Synchronize updates otherwise: 241 to 273 ms a 32 KB PDU, and 367 to 380 ms for the 49 KB a
     call can be handed;
-  - **pointers:** 96 × 96 is the largest pointer accepted. A Large Pointer is never advertised,
-    and one sent anyway is skipped. 1,213 compressed 96 × 96 New Pointers in 32 KB took 104 to 109 ms. 6,552
+  - **pointers:** 1,213 compressed 96 × 96 New Pointers in 32 KB took 104 to 109 ms. 6,552
     uncompressed Cached Pointers of a 96 × 96 shape took 70 to 77 ms, and that one call's
-    outputs held 236 MB of cursor images;
+    outputs held 236 MB of cursor images. The 384 × 384 shapes of #767 are charged by the same
+    rule, so a call at 1280 × 800 hands out at most 56: that many Cached Pointers took 7 to 19 ms
+    over four runs. Compressed Large Pointers are charged their decompressed bytes too, so with
+    all-zero masks a call hands out 53, 44, 36, 31 and 27 at 1, 8, 16, 24 and 32 bpp, in 34 to
+    112 ms. Random masks were not measured;
   - **slow path:** 840 Share Data PDUs that each decompress to 64 KB took 68 to 70 ms.
 
   Charged, at 1280 × 800, the worst call over three runs was 83 ms for the MPPC sections,

@@ -13,12 +13,12 @@ use libfuzzer_sys::fuzz_target;
 ///
 /// **The bound used to be justified as *"come from fixed u16 `TS_*POINTERATTRIBUTE` header
 /// fields"*, and that is a stream field like every other (#263).** What genuinely bounds the
-/// *live path* is a different fact worth naming instead: `decode_fastpath` caps a pointer at 96
-/// pixels. `decode_pointer`'s own signature admits `u16`, and at 1 bpp its output is 32x the
-/// mask — `decode_pointer(65535, 8500, 1, &[0u8; 69_632_000], &[], ..)` requests
-/// 2_228_190_000 bytes and panics on `i686-pc-windows-msvc`, which the exact mask-length gate
-/// does not prevent. That is a contract question for the function, not something this target
-/// can observe.
+/// *live path* is a different fact worth naming instead: `decode_fastpath` caps a pointer at
+/// `justrdp_pdu::pointer::MAX_LARGE_POINTER_DIMENSION`. `decode_pointer`'s own signature admits
+/// `u16`, and at 1 bpp its output is 32x the mask —
+/// `decode_pointer(65535, 8500, 1, &[0u8; 69_632_000], &[], ..)` requests 2_228_190_000 bytes and
+/// panics on `i686-pc-windows-msvc`, which the exact mask-length gate does not prevent. That is a
+/// contract question for the function, not something this target can observe.
 ///
 /// **The generators are deliberately NOT widened here, and the reason is the lane.** This
 /// target runs on `ubuntu-latest` (`fuzz.yml`), i.e. 64-bit, where every one of these

@@ -325,7 +325,7 @@ functions assumed about themselves until this was measured.
 
 None of the four was reachable through `justrdp`'s own wire paths: `session`'s
 `apply_bitmap` bounds a slow-path rectangle to the negotiated desktop, and
-`decode_fastpath` caps a pointer at 96 pixels. That is reachability, which
+`decode_fastpath` caps a pointer at `MAX_LARGE_POINTER_DIMENSION`. That is reachability, which
 [ADR-0012](../../adr/0012-consumption-site-totality.md) §1 says governs priority and
 never the contract — and each of these is a `pub fn` whose own signature admits the
 value.

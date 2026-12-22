@@ -49,7 +49,8 @@ pub enum PointerError {
     /// 32x the mask, so 66 MB of `xorMaskData` is enough. Worth stating loudly here because
     /// this function's dimensions are `u16` — the shape
     /// [ADR-0012] §1 is written about,
-    /// where the wire cannot reach the value (`decode_fastpath` caps a pointer at 96 pixels)
+    /// where the wire cannot reach the value (`decode_fastpath` caps a pointer at
+    /// `justrdp_pdu::pointer::MAX_LARGE_POINTER_DIMENSION`)
     /// and the signature admits it anyway. `out_len` now narrows through
     /// `crate::allocatable`, the family's one answer to that threshold. See
     /// [the invariant].
@@ -229,7 +230,8 @@ mod tests {
         // — "they arrive from fixed u16 `TS_*POINTERATTRIBUTE` header fields" — is retracted
         // (#263, ADR-0008 amendment 2026-08-31): a header field is the stream, and the real range
         // of a `u16` is 0..=65535. The bound that is genuinely live-path is a different one and
-        // worth naming instead — `decode_fastpath` caps a pointer at 96 pixels. What the narrow
+        // worth naming instead — `decode_fastpath` caps a pointer at
+        // `justrdp_pdu::pointer::MAX_LARGE_POINTER_DIMENSION`. What the narrow
         // generator cannot reach is recorded on `DimensionsOverflow`: at 1 bpp the output is 32x
         // the mask, so the exact mask-length gate still admits an over-`isize::MAX` reservation.
         // xor_bpp is biased toward the five real depths so

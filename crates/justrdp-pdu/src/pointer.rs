@@ -1,7 +1,8 @@
 //! Pointer update PDUs (MS-RDPBCGR 2.2.9.1.1.4 slow-path `TS_POINTER_PDU` and the fast-path
-//! pointer `updateCode`s) — the five cursor messages a server sends: System (hidden/default),
-//! Position, Color (24-bpp shape), New (variable-bpp shape) and Cached (cache index). These flow
-//! server → client: the client decodes all five, and a host's test server encodes the New pointer
+//! pointer `updateCode`s) — the six cursor messages a server sends: System (hidden/default),
+//! Position, Color (24-bpp shape), New (variable-bpp shape), Large (a New shape past 96×96, on the
+//! fast path alone) and Cached (cache index). These flow
+//! server → client: the client decodes all six, and a host's test server encodes the New pointer
 //! ([`encode_pointer_attribute`]); the hidden and default pointers have no body. Shape decoding to
 //! RGBA lives in `justrdp-codecs`; this module only separates the wire fields.
 
@@ -28,8 +29,13 @@ pub const SYSPTR_DEFAULT: u32 = 0x0000_7F00;
 /// The MS-RDPBCGR cap on color/new pointer dimensions (2.2.9.1.1.4.4): shapes are at most
 /// 96×96. Enforced before any decoder allocates from the wire-declared size
 /// (`docs/map/invariant/untrusted-decode-never-panics.md` — the same hostile-dimensions guard as
-/// bitmap rectangles). LargePointer (384×384) is a separate, opt-in capability this client does not advertise.
+/// bitmap rectangles). A shape past it arrives as [`PointerUpdate::Large`], up to
+/// [`MAX_LARGE_POINTER_DIMENSION`].
 pub const MAX_POINTER_DIMENSION: u16 = 96;
+
+/// The most pixels a side a Fast-Path Large Pointer Update's shape has (2.2.9.1.2.1.11), held
+/// before anything is allocated from it.
+pub const MAX_LARGE_POINTER_DIMENSION: u16 = 384;
 
 /// TS_COLORPOINTERATTRIBUTE (2.2.9.1.1.4.4): one pointer shape as XOR color data plus a 1-bpp
 /// AND mask, both stored bottom-up with scan lines padded to 2 bytes. Note the famous field
@@ -40,9 +46,10 @@ pub struct ColorPointerAttribute {
     pub cache_index: u16,
     /// `hotSpot` as (x, y).
     pub hot_spot: (u16, u16),
-    /// `width` in pixels (≤ [`MAX_POINTER_DIMENSION`]).
+    /// `width` in pixels (≤ [`MAX_POINTER_DIMENSION`], or ≤ [`MAX_LARGE_POINTER_DIMENSION`] in a
+    /// [`PointerUpdate::Large`]).
     pub width: u16,
-    /// `height` in pixels (≤ [`MAX_POINTER_DIMENSION`]).
+    /// `height` in pixels, bounded as `width` is.
     pub height: u16,
     /// `xorMaskData` — bottom-up scan lines, 2-byte aligned.
     pub xor_mask: Vec<u8>,
@@ -57,17 +64,40 @@ fn dimension_refusal(width: u16, height: u16) -> Option<(&'static str, &'static 
     ))
 }
 
+fn large_dimension_refusal(width: u16, height: u16) -> Option<(&'static str, &'static str)> {
+    (width > MAX_LARGE_POINTER_DIMENSION || height > MAX_LARGE_POINTER_DIMENSION).then_some((
+        "TS_FP_LARGEPOINTERATTRIBUTE",
+        "pointer dimensions exceed the 384-pixel cap",
+    ))
+}
+
 impl ColorPointerAttribute {
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Self::decode_fields(cur, dimension_refusal, |cur| {
+            cur.read_u16_le().map(usize::from)
+        })
+    }
+
+    fn decode_large(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Self::decode_fields(cur, large_dimension_refusal, |cur| {
+            cur.read_u32_le().map(|length| length as usize)
+        })
+    }
+
+    fn decode_fields(
+        cur: &mut ReadCursor<'_>,
+        refusal: fn(u16, u16) -> Option<(&'static str, &'static str)>,
+        read_mask_length: fn(&mut ReadCursor<'_>) -> Result<usize, DecodeError>,
+    ) -> Result<Self, DecodeError> {
         let cache_index = cur.read_u16_le()?;
         let hot_spot = (cur.read_u16_le()?, cur.read_u16_le()?);
         let width = cur.read_u16_le()?;
         let height = cur.read_u16_le()?;
-        if let Some((field, reason)) = dimension_refusal(width, height) {
+        if let Some((field, reason)) = refusal(width, height) {
             return Err(DecodeError::InvalidField { field, reason });
         }
-        let length_and_mask = cur.read_u16_le()? as usize;
-        let length_xor_mask = cur.read_u16_le()? as usize;
+        let length_and_mask = read_mask_length(cur)?;
+        let length_xor_mask = read_mask_length(cur)?;
         let xor_mask = cur.read_slice(length_xor_mask)?.to_vec();
         let and_mask = cur.read_slice(length_and_mask)?.to_vec();
         Ok(Self {
@@ -172,6 +202,14 @@ pub enum PointerUpdate {
         /// The shape fields (shared with the Color message).
         color: ColorPointerAttribute,
     },
+    /// A shape past 96×96 (`TS_FP_LARGEPOINTERATTRIBUTE`, 2.2.9.1.2.1.11), up to
+    /// [`MAX_LARGE_POINTER_DIMENSION`]; the fast path alone carries it.
+    Large {
+        /// `xorBpp`: 1, 8, 16, 24 or 32.
+        xor_bpp: u16,
+        /// The shape fields, whose two length fields are 32 bits wide on the wire here.
+        color: ColorPointerAttribute,
+    },
     /// Re-select the cached shape at `cacheIndex`.
     Cached {
         /// `cacheIndex` into the pointer cache.
@@ -230,6 +268,10 @@ impl PointerUpdate {
             crate::fastpath::FP_UPDATE_NEW_POINTER => Ok(PointerUpdate::New {
                 xor_bpp: cur.read_u16_le()?,
                 color: ColorPointerAttribute::decode(cur)?,
+            }),
+            crate::fastpath::FP_UPDATE_LARGE_POINTER => Ok(PointerUpdate::Large {
+                xor_bpp: cur.read_u16_le()?,
+                color: ColorPointerAttribute::decode_large(cur)?,
             }),
             crate::fastpath::FP_UPDATE_CACHED_POINTER => Ok(PointerUpdate::Cached {
                 cache_index: cur.read_u16_le()?,
@@ -298,17 +340,18 @@ mod tests {
         ]
     }
 
-    /// The six `updateCode`s the session loop dispatches into this module
+    /// The seven `updateCode`s the session loop dispatches into this module
     /// (`SessionStateMachine::on_fastpath_pdu`), weighted against arbitrary bytes.
     fn pointer_update_code() -> impl Strategy<Value = u8> {
         prop_oneof![
-            6 => proptest::sample::select(vec![
+            7 => proptest::sample::select(vec![
                 crate::fastpath::FP_UPDATE_PTR_NULL,
                 crate::fastpath::FP_UPDATE_PTR_DEFAULT,
                 crate::fastpath::FP_UPDATE_PTR_POSITION,
                 crate::fastpath::FP_UPDATE_COLOR_POINTER,
                 crate::fastpath::FP_UPDATE_CACHED_POINTER,
                 crate::fastpath::FP_UPDATE_NEW_POINTER,
+                crate::fastpath::FP_UPDATE_LARGE_POINTER,
             ]),
             1 => any::<u8>(),
         ]
@@ -370,13 +413,36 @@ mod tests {
             })
     }
 
-    /// A message body for either entry point: unstructured bytes, a shape attribute, or a `u16`
-    /// `xorBpp` in front of one (the New-pointer layout, whose extra field would otherwise shift
+    fn large_pointer_attribute_bytes() -> impl Strategy<Value = Vec<u8>> {
+        let side = || prop_oneof![4 => 0..=MAX_LARGE_POINTER_DIMENSION, 1 => any::<u16>()];
+        let length = || prop_oneof![1 => 0u32..=600, 1 => any::<u32>()];
+        (
+            (any::<u16>(), any::<u16>()),
+            (any::<u16>(), any::<u16>()),
+            (side(), side()),
+            (length(), length()),
+            proptest::collection::vec(any::<u8>(), 0..=512),
+        )
+            .prop_map(|((bpp, cache_index), hot, size, lengths, masks)| {
+                let mut out = Vec::with_capacity(20 + masks.len());
+                for v in [bpp, cache_index, hot.0, hot.1, size.0, size.1] {
+                    out.extend_from_slice(&v.to_le_bytes());
+                }
+                out.extend_from_slice(&lengths.0.to_le_bytes());
+                out.extend_from_slice(&lengths.1.to_le_bytes());
+                out.extend_from_slice(&masks);
+                out
+            })
+    }
+
+    /// A message body for either entry point: unstructured bytes, a shape attribute, a large
+    /// shape's body, or a `u16` `xorBpp` in front of a shape attribute (the New-pointer layout, whose extra field would otherwise shift
     /// every attribute field by two bytes and put the cap back out of reach).
     fn pointer_message_body() -> impl Strategy<Value = Vec<u8>> {
         prop_oneof![
             2 => proptest::collection::vec(any::<u8>(), 0..=512),
             3 => color_pointer_attribute_bytes(),
+            3 => large_pointer_attribute_bytes(),
             3 => (any::<u16>(), color_pointer_attribute_bytes()).prop_map(|(bpp, attr)| {
                 let mut out = bpp.to_le_bytes().to_vec();
                 out.extend_from_slice(&attr);
@@ -694,6 +760,106 @@ mod tests {
                 .unwrap(),
             PointerUpdate::New { xor_bpp: 16, .. }
         ));
+    }
+
+    fn large_pointer_bytes(width: u16, height: u16, xor: &[u8], and: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for v in [32u16, 7, 3, 2, width, height] {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+        out.extend_from_slice(&(and.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(xor.len() as u32).to_le_bytes());
+        out.extend_from_slice(xor);
+        out.extend_from_slice(and);
+        out
+    }
+
+    fn decode_large(body: &[u8]) -> Result<PointerUpdate, DecodeError> {
+        PointerUpdate::decode_fastpath(
+            crate::fastpath::FP_UPDATE_LARGE_POINTER,
+            &mut ReadCursor::new(body, "test"),
+        )
+    }
+
+    /// Issue #767, 2.2.9.1.2.1.11: 384×384 at 32 bpp has an XOR mask past what a `u16` length
+    /// carries.
+    #[test]
+    fn a_large_pointer_decodes_with_its_32_bit_mask_lengths() {
+        let xor = vec![0xAA; 384 * 4 * 384];
+        let and = vec![0xBB; 48 * 384];
+        let body = large_pointer_bytes(384, 384, &xor, &and);
+        assert_eq!(body.len(), 608_276);
+        assert_eq!(
+            decode_large(&body).unwrap(),
+            PointerUpdate::Large {
+                xor_bpp: 32,
+                color: ColorPointerAttribute {
+                    cache_index: 7,
+                    hot_spot: (3, 2),
+                    width: 384,
+                    height: 384,
+                    xor_mask: xor,
+                    and_mask: and,
+                },
+            }
+        );
+    }
+
+    #[test]
+    fn a_malformed_large_pointer_is_a_typed_error() {
+        for (width, height) in [(385, 1), (1, 385)] {
+            assert!(
+                matches!(
+                    decode_large(&large_pointer_bytes(width, height, &[], &[])),
+                    Err(DecodeError::InvalidField {
+                        field: "TS_FP_LARGEPOINTERATTRIBUTE",
+                        ..
+                    })
+                ),
+                "{width}x{height}"
+            );
+        }
+        let whole = large_pointer_bytes(2, 2, &[0xAA; 16], &[0xBB; 4]);
+        assert!(decode_large(&whole).is_ok());
+        for cut in [1, 5, 21, 25, 35] {
+            assert!(
+                matches!(
+                    decode_large(&whole[..whole.len() - cut]),
+                    Err(DecodeError::NotEnoughBytes { .. })
+                ),
+                "cut {cut}"
+            );
+        }
+        let mut lying = whole;
+        lying[16..20].copy_from_slice(&u32::MAX.to_le_bytes());
+        assert!(matches!(
+            decode_large(&lying),
+            Err(DecodeError::NotEnoughBytes { .. })
+        ));
+    }
+
+    /// Issue #767: 384 is the Large Pointer's bound alone.
+    #[test]
+    fn a_color_or_new_pointer_past_96_is_still_refused() {
+        let color = color_pointer_bytes(&[], &[]);
+        for (at, side) in [(6, 97u16), (8, 97)] {
+            let mut attribute = color.clone();
+            attribute[at..at + 2].copy_from_slice(&side.to_le_bytes());
+            let mut new = 32u16.to_le_bytes().to_vec();
+            new.extend_from_slice(&attribute);
+            for (code, body) in [
+                (crate::fastpath::FP_UPDATE_COLOR_POINTER, &attribute),
+                (crate::fastpath::FP_UPDATE_NEW_POINTER, &new),
+            ] {
+                assert!(matches!(
+                    PointerUpdate::decode_fastpath(code, &mut ReadCursor::new(body, "test")),
+                    Err(DecodeError::InvalidField {
+                        field: "TS_COLORPOINTERATTRIBUTE",
+                        ..
+                    })
+                ));
+            }
+        }
     }
 
     #[test]

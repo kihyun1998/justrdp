@@ -1,6 +1,6 @@
 //! Host-facing cursor events (issue #41) — the pointer half of the session's output, next to
-//! [`crate::framebuffer::FrameUpdate`]. The session machine decodes the five pointer update
-//! messages (MS-RDPBCGR 2.2.9.1.1.4) into these; how a cursor is actually shown (an OS cursor,
+//! [`crate::framebuffer::FrameUpdate`]. The session machine decodes the six pointer update
+//! messages (MS-RDPBCGR 2.2.9.1.1.4, 2.2.9.1.2.1.11) into these; how a cursor is actually shown (an OS cursor,
 //! a software-composited sprite, …) is the host's business.
 
 /// One decoded cursor shape, ready to install: straight-alpha RGBA with its hotspot. Inverted

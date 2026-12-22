@@ -139,6 +139,8 @@ pub struct SessionConfig {
 /// How many desktops' worth of decoded pixels one graphics update may buy (#367, #494).
 pub(crate) const PAINT_BUDGET_FRAMEBUFFERS: usize = 8;
 
+const UNFLAGGED_POINTER_DIMENSION: u16 = 32;
+
 /// What one bitmap rectangle or surface-bits command did.
 enum Painted {
     /// Decoded, with the dirty rectangle it left, if any.
@@ -663,7 +665,7 @@ pub struct SessionStateMachine {
     /// The connection's server-to-client bulk decompression context ([`crate::bulk`]).
     bulk: crate::bulk::Bulk,
     /// The pointer cache (issue #41), sized from the Pointer capability set the caller
-    /// advertised — Color/New shapes store into it, Cached re-selects from it. It survives
+    /// advertised — Color, New and Large shapes store into it, Cached re-selects from it. It survives
     /// deactivation–reactivation (the cache belongs to the connection, not the share).
     cursor_cache: Vec<Option<CursorImage>>,
     /// The server's latest Set Error Info attribution (issue #42); `ERRINFO_NONE` clears it.
@@ -686,6 +688,7 @@ pub struct SessionStateMachine {
     /// Whether the Confirm Active advertised NSCodec, so Set Surface Bits may carry
     /// [`capability::CODEC_ID_NSCODEC`].
     nscodec_advertised: bool,
+    large_pointer_flags: u16,
     /// The last Suppress Output this machine sent was `SUPPRESS_DISPLAY_UPDATES`.
     output_suppressed: bool,
     /// The drawing-order history and the bitmap caches (#460).
@@ -743,6 +746,14 @@ impl SessionStateMachine {
                 if c.codecs.iter().any(|codec| codec.guid == capability::CODEC_GUID_NSCODEC
                     && codec.id == capability::CODEC_ID_NSCODEC))
         });
+        let large_pointer_flags = config
+            .capabilities
+            .iter()
+            .find_map(|set| match set {
+                CapabilitySet::LargePointer(l) => Some(l.large_pointer_support_flags),
+                _ => None,
+            })
+            .unwrap_or(0);
         crate::advertise::check_confirm_active(
             &config.capabilities,
             justrdp_security::standard::SLOW_PATH_HEADER_LEN,
@@ -795,6 +806,7 @@ impl SessionStateMachine {
             held_bytes: 0,
             surface_commands,
             nscodec_advertised,
+            large_pointer_flags,
             orders,
         })
     }
@@ -1114,7 +1126,8 @@ impl SessionStateMachine {
                 | fastpath::FP_UPDATE_PTR_POSITION
                 | fastpath::FP_UPDATE_COLOR_POINTER
                 | fastpath::FP_UPDATE_CACHED_POINTER
-                | fastpath::FP_UPDATE_NEW_POINTER => {
+                | fastpath::FP_UPDATE_NEW_POINTER
+                | fastpath::FP_UPDATE_LARGE_POINTER => {
                     let update = PointerUpdate::decode_fastpath(code, &mut cur)
                         .map_err(SessionError::Decode)?;
                     self.on_pointer(update, outputs)?;
@@ -1152,7 +1165,6 @@ impl SessionStateMachine {
                         return Ok(false);
                     }
                 }
-                // Synchronize, large pointers (capability never advertised): skipped.
                 _ => {}
             }
         }
@@ -1166,6 +1178,7 @@ impl SessionStateMachine {
         update: PointerUpdate,
         outputs: &mut Vec<SessionOutput>,
     ) -> Result<(), SessionError> {
+        self.note_unadvertised_pointer(&update);
         match update {
             PointerUpdate::System { pointer_type } => {
                 // SYSPTR_NULL hides; anything else (SYSPTR_DEFAULT being the only other
@@ -1182,7 +1195,7 @@ impl SessionStateMachine {
             }
             // The Color message is implicitly 24-bpp; New carries its own depth.
             PointerUpdate::Color(attr) => self.set_cursor_shape(24, attr, outputs)?,
-            PointerUpdate::New { xor_bpp, color } => {
+            PointerUpdate::New { xor_bpp, color } | PointerUpdate::Large { xor_bpp, color } => {
                 self.set_cursor_shape(xor_bpp, color, outputs)?;
             }
             PointerUpdate::Cached { cache_index } => {
@@ -1203,7 +1216,30 @@ impl SessionStateMachine {
         Ok(())
     }
 
-    /// Decode a Color/New shape, store it in its cache slot, and surface it.
+    fn note_unadvertised_pointer(&self, update: &PointerUpdate) {
+        let (shape, advertised) = match update {
+            PointerUpdate::Large { color, .. } => (
+                color,
+                self.large_pointer_flags & capability::LARGE_POINTER_FLAG_384X384 != 0,
+            ),
+            PointerUpdate::Color(shape) | PointerUpdate::New { color: shape, .. } => (
+                shape,
+                self.large_pointer_flags != 0
+                    || shape.width.max(shape.height) <= UNFLAGGED_POINTER_DIMENSION,
+            ),
+            _ => return,
+        };
+        if !advertised {
+            tracing::debug!(
+                target: "rdp_pointer",
+                width = shape.width,
+                height = shape.height,
+                "pointer shape the Confirm Active did not advertise"
+            );
+        }
+    }
+
+    /// Decode a Color, New or Large shape, store it in its cache slot, and surface it.
     fn set_cursor_shape(
         &mut self,
         xor_bpp: u16,
@@ -1233,7 +1269,7 @@ impl SessionStateMachine {
             .get_mut(usize::from(attr.cache_index))
             .ok_or(SessionError::Decode(
                 justrdp_pdu::DecodeError::InvalidField {
-                    field: "TS_COLORPOINTERATTRIBUTE.cacheIndex",
+                    field: "cacheIndex",
                     reason: "cache index beyond the advertised pointer cache",
                 },
             ))?;
@@ -2609,18 +2645,13 @@ mod tests {
 
     /// One fast-path Surface Commands Update carrying `body`.
     fn surface_commands_pdu(body: &[u8]) -> Vec<u8> {
-        fastpath::encode_pdu(&[(
-            fastpath::FP_UPDATE_SURFCMDS,
-            fastpath::FP_FRAGMENT_SINGLE,
-            body,
-        )])
-        .unwrap()
+        fastpath_pdu(fastpath::FP_UPDATE_SURFCMDS, body)
     }
 
-    fn surface_commands_fragments(body: &[u8]) -> Vec<Vec<u8>> {
+    fn fastpath_fragments(code: u8, body: &[u8]) -> Vec<Vec<u8>> {
         let chunks: Vec<&[u8]> = body.chunks(0x7FFF - 6).collect();
         if chunks.len() <= 1 {
-            return vec![surface_commands_pdu(body)];
+            return vec![fastpath_pdu(code, body)];
         }
         let last = chunks.len() - 1;
         chunks
@@ -2632,8 +2663,7 @@ mod tests {
                     i if i == last => fastpath::FP_FRAGMENT_LAST,
                     _ => fastpath::FP_FRAGMENT_NEXT,
                 };
-                fastpath::encode_pdu(&[(fastpath::FP_UPDATE_SURFCMDS, fragmentation, chunk)])
-                    .unwrap()
+                fastpath::encode_pdu(&[(code, fragmentation, chunk)]).unwrap()
             })
             .collect()
     }
@@ -2953,7 +2983,7 @@ mod tests {
             let mut cfg = config();
             cfg.desktop_size = (64, 48);
             let mut sm = SessionStateMachine::new(cfg, Vec::new()).unwrap();
-            for pdu in surface_commands_fragments(&commands.concat()) {
+            for pdu in fastpath_fragments(fastpath::FP_UPDATE_SURFCMDS, &commands.concat()) {
                 let _ = sm.process_bytes(&pdu);
             }
         }
@@ -4875,7 +4905,7 @@ mod tests {
         body
     }
 
-    fn fastpath_pointer_pdu(code: u8, body: &[u8]) -> Vec<u8> {
+    fn fastpath_pdu(code: u8, body: &[u8]) -> Vec<u8> {
         fastpath::encode_pdu(&[(code, fastpath::FP_FRAGMENT_SINGLE, body)]).unwrap()
     }
 
@@ -4886,10 +4916,7 @@ mod tests {
 
         let body = new_pointer_body(3, [10, 20, 30, 200], (5, 4));
         let outputs = sm
-            .process_bytes(&fastpath_pointer_pdu(
-                fastpath::FP_UPDATE_NEW_POINTER,
-                &body,
-            ))
+            .process_bytes(&fastpath_pdu(fastpath::FP_UPDATE_NEW_POINTER, &body))
             .unwrap();
         let [SessionOutput::Cursor(CursorEvent::Set(image))] = outputs.as_slice() else {
             panic!("expected one SetCursor, got {outputs:?}");
@@ -4901,7 +4928,7 @@ mod tests {
 
         // A Cached re-select of the same slot re-emits the stored shape.
         let outputs = sm
-            .process_bytes(&fastpath_pointer_pdu(
+            .process_bytes(&fastpath_pdu(
                 fastpath::FP_UPDATE_CACHED_POINTER,
                 &3u16.to_le_bytes(),
             ))
@@ -4911,6 +4938,190 @@ mod tests {
         };
         assert_eq!(cached.rgba, [30, 20, 10, 200]);
         assert_eq!((cached.hotspot_x, cached.hotspot_y), (5, 4));
+    }
+
+    fn large_pointer_body(cache_index: u16, side: u16, bgra: [u8; 4]) -> Vec<u8> {
+        let pixels = usize::from(side);
+        let and_len = pixels.div_ceil(16) * 2 * pixels;
+        let mut body = Vec::new();
+        for v in [32, cache_index, 5, 4, side, side] {
+            body.extend_from_slice(&u16::to_le_bytes(v));
+        }
+        body.extend_from_slice(&(and_len as u32).to_le_bytes());
+        body.extend_from_slice(&((pixels * pixels * 4) as u32).to_le_bytes());
+        let top_row = body.len() + (pixels - 1) * pixels * 4;
+        body.resize(body.len() + pixels * pixels * 4 + and_len, 0);
+        body[top_row..top_row + 4].copy_from_slice(&bgra);
+        body
+    }
+
+    fn large_pointer_config(flags: u16) -> SessionConfig {
+        let mut config = config();
+        config.capabilities.push(CapabilitySet::LargePointer(
+            capability::LargePointerCapabilitySet {
+                large_pointer_support_flags: flags,
+            },
+        ));
+        config
+    }
+
+    fn the_one_shape(outputs: &[SessionOutput]) -> &CursorImage {
+        let [SessionOutput::Cursor(CursorEvent::Set(image))] = outputs else {
+            panic!("expected one SetCursor, got {outputs:?}");
+        };
+        image
+    }
+
+    /// Issue #767: a 384×384 shape comes in fragments, fills its cache slot, and is re-selected
+    /// from it.
+    #[test]
+    fn a_fragmented_large_pointer_emits_set_cursor_and_caches_the_shape() {
+        let mut sm = SessionStateMachine::new(large_pointer_config(3), Vec::new()).unwrap();
+        let body = large_pointer_body(19, 384, [10, 20, 30, 200]);
+        let mut fragments = fastpath_fragments(fastpath::FP_UPDATE_LARGE_POINTER, &body);
+        assert!(fragments.len() > 2, "{} fragments", fragments.len());
+        let last = fragments.pop().unwrap();
+        for fragment in &fragments {
+            assert!(sm.process_bytes(fragment).unwrap().is_empty());
+        }
+        let outputs = sm.process_bytes(&last).unwrap();
+        let image = the_one_shape(&outputs);
+        assert_eq!((image.width, image.height), (384, 384));
+        assert_eq!((image.hotspot_x, image.hotspot_y), (5, 4));
+        assert_eq!(image.rgba.len(), 384 * 384 * 4);
+        assert_eq!(image.rgba[..4], [30, 20, 10, 200]);
+
+        let cached = sm
+            .process_bytes(&fastpath_pdu(
+                fastpath::FP_UPDATE_CACHED_POINTER,
+                &19u16.to_le_bytes(),
+            ))
+            .unwrap();
+        assert_eq!(the_one_shape(&cached), image);
+    }
+
+    /// Issue #767, ADR-0009 §2: a large pointer the Confirm Active did not ask for is decoded and
+    /// logged, so a Cached Pointer that re-selects its slot finds the shape.
+    #[test]
+    #[tracing_test::traced_test]
+    fn an_unadvertised_large_pointer_is_decoded_and_logged() {
+        let both = capability::LARGE_POINTER_FLAG_96X96 | capability::LARGE_POINTER_FLAG_384X384;
+        for (config, logged) in [
+            (large_pointer_config(both), 0),
+            (
+                large_pointer_config(capability::LARGE_POINTER_FLAG_384X384),
+                0,
+            ),
+            (
+                large_pointer_config(capability::LARGE_POINTER_FLAG_96X96),
+                1,
+            ),
+            (config(), 2),
+        ] {
+            let mut sm = SessionStateMachine::new(config, Vec::new()).unwrap();
+            for (code, body) in [
+                (
+                    fastpath::FP_UPDATE_LARGE_POINTER,
+                    large_pointer_body(2, 16, [1, 2, 3, 4]),
+                ),
+                (
+                    fastpath::FP_UPDATE_CACHED_POINTER,
+                    2u16.to_le_bytes().to_vec(),
+                ),
+            ] {
+                let outputs = sm.process_bytes(&fastpath_pdu(code, &body)).unwrap();
+                assert_eq!(the_one_shape(&outputs).rgba[..4], [3, 2, 1, 4]);
+            }
+            logs_assert(|lines| {
+                let count = lines
+                    .iter()
+                    .filter(|line| {
+                        line.contains("pointer shape the Confirm Active did not advertise")
+                    })
+                    .count();
+                (count == logged)
+                    .then_some(())
+                    .ok_or(format!("{count} records, expected {logged}"))
+            });
+        }
+    }
+
+    /// Issue #767, ADR-0009 §3(b): 2.2.9.1.1.4.4 holds a shape to 32×32 where no Large Pointer
+    /// flag was sent.
+    #[test]
+    #[tracing_test::traced_test]
+    fn an_unadvertised_color_or_new_pointer_past_32_is_decoded_and_logged() {
+        let mut logged = 0;
+        for (config, width, height, records) in [
+            (config(), 32u16, 32u16, 0),
+            (config(), 33, 1, 1),
+            (config(), 1, 33, 1),
+            (
+                large_pointer_config(capability::LARGE_POINTER_FLAG_96X96),
+                96,
+                96,
+                0,
+            ),
+            (
+                large_pointer_config(capability::LARGE_POINTER_FLAG_384X384),
+                96,
+                96,
+                0,
+            ),
+        ] {
+            let mut sm = SessionStateMachine::new(config, Vec::new()).unwrap();
+            for (code, xor_bpp) in [
+                (fastpath::FP_UPDATE_COLOR_POINTER, 24u16),
+                (fastpath::FP_UPDATE_NEW_POINTER, 32),
+            ] {
+                let xor_len = (width * xor_bpp).div_ceil(16) * 2 * height;
+                let mut body = Vec::new();
+                if code == fastpath::FP_UPDATE_NEW_POINTER {
+                    body.extend_from_slice(&xor_bpp.to_le_bytes());
+                }
+                for v in [0, 0, 0, width, height, 0, xor_len] {
+                    body.extend_from_slice(&v.to_le_bytes());
+                }
+                body.resize(body.len() + usize::from(xor_len), 0);
+                let outputs = sm
+                    .process_bytes(&fastpath_fragments(code, &body).concat())
+                    .unwrap();
+                let image = the_one_shape(&outputs);
+                assert_eq!((image.width, image.height), (width, height));
+                logged += records;
+                logs_assert(|lines| {
+                    let count = lines
+                        .iter()
+                        .filter(|line| {
+                            line.contains("pointer shape the Confirm Active did not advertise")
+                        })
+                        .count();
+                    (count == logged).then_some(()).ok_or(format!(
+                        "{count} records, expected {logged}: {width}x{height}, {xor_bpp} bpp"
+                    ))
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_large_pointer_whose_masks_do_not_fit_its_shape_is_a_typed_error() {
+        let body = large_pointer_body(0, 16, [0; 4]);
+        for (length_at, short, mask) in [(12, 2, "andMaskData"), (16, 4, "xorMaskData")] {
+            let mut body = body.clone();
+            let length = u32::from_le_bytes(body[length_at..length_at + 4].try_into().unwrap());
+            body[length_at..length_at + 4].copy_from_slice(&(length - short).to_le_bytes());
+            let mut sm = SessionStateMachine::new(large_pointer_config(3), Vec::new()).unwrap();
+            let outcome = sm.process_bytes(&fastpath_pdu(fastpath::FP_UPDATE_LARGE_POINTER, &body));
+            let Err(SessionError::Pointer(pointer_codec::PointerError::BadMaskSize {
+                mask: got,
+                ..
+            })) = outcome
+            else {
+                panic!("expected a refused mask, got {outcome:?}");
+            };
+            assert_eq!(got, mask);
+        }
     }
 
     #[test]
@@ -5232,12 +5443,12 @@ mod tests {
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
 
         let outputs = sm
-            .process_bytes(&fastpath_pointer_pdu(fastpath::FP_UPDATE_PTR_NULL, &[]))
+            .process_bytes(&fastpath_pdu(fastpath::FP_UPDATE_PTR_NULL, &[]))
             .unwrap();
         assert_eq!(outputs, vec![SessionOutput::Cursor(CursorEvent::Hidden)]);
 
         let outputs = sm
-            .process_bytes(&fastpath_pointer_pdu(fastpath::FP_UPDATE_PTR_DEFAULT, &[]))
+            .process_bytes(&fastpath_pdu(fastpath::FP_UPDATE_PTR_DEFAULT, &[]))
             .unwrap();
         assert_eq!(outputs, vec![SessionOutput::Cursor(CursorEvent::Default)]);
     }
@@ -5298,7 +5509,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         assert!(matches!(
-            sm.process_bytes(&fastpath_pointer_pdu(
+            sm.process_bytes(&fastpath_pdu(
                 fastpath::FP_UPDATE_CACHED_POINTER,
                 &20u16.to_le_bytes(),
             )),
@@ -5309,7 +5520,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         assert!(matches!(
-            sm.process_bytes(&fastpath_pointer_pdu(
+            sm.process_bytes(&fastpath_pdu(
                 fastpath::FP_UPDATE_CACHED_POINTER,
                 &0u16.to_le_bytes(),
             )),

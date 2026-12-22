@@ -19,8 +19,8 @@
 //! `decode_pointer` (from `on_fastpath_pdu` and `on_data_pdu`), so that composition is the live
 //! path and this target drives it whole. It is not redundant with `pointer.rs`: that target
 //! generates `width`/`height` as `u8`, while this one reaches the codec only through the
-//! parser's own 96-pixel cap and its two `u16` mask lengths — a different slice of
-//! `decode_pointer`'s input space, and the one a server can actually produce.
+//! parser's own cap (96 pixels, or 384 for a large pointer) and its two mask lengths — a different
+//! slice of `decode_pointer`'s input space, and the one a server can actually produce.
 //!
 //! ## Why no `Entry` selector
 //!
@@ -47,7 +47,7 @@ use libfuzzer_sys::fuzz_target;
 
 #[derive(Arbitrary, Debug)]
 struct Input<'a> {
-    /// The fast-path `updateCode`. Left fully arbitrary: six values reach a parsing arm and the
+    /// The fast-path `updateCode`. Left fully arbitrary: seven values reach a parsing arm and the
     /// rest drive the reject arm, which is a `pub fn`'s behaviour on a byte a server chose.
     code: u8,
     data: &'a [u8],
@@ -66,7 +66,9 @@ fn blit(update: PointerUpdate) {
     let (xor_bpp, attr) = match update {
         // The Color message is implicitly 24-bpp; New carries its own depth.
         PointerUpdate::Color(attr) => (24, attr),
-        PointerUpdate::New { xor_bpp, color } => (xor_bpp, color),
+        PointerUpdate::New { xor_bpp, color } | PointerUpdate::Large { xor_bpp, color } => {
+            (xor_bpp, color)
+        }
         _ => return,
     };
     let _ = justrdp_codecs::pointer::decode_pointer(

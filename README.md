@@ -74,7 +74,8 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 - Slow-path and fast-path bitmap updates (interleaved RLE, Planar)
 - The Graphics Pipeline (EGFX) over a dynamic virtual channel: surfaces, cache and blits, with
   RemoteFX, RemoteFX Progressive, ClearCodec and NSCodec, compressed with zgfx
-- Pointer shapes and the pointer cache
+- Pointer shapes and the pointer cache; shapes up to 384×384 when the host adds the Large Pointer
+  capability set
 - Output as a `FrameUpdate`: a dirty rectangle plus RGBA8888 pixels
 - Asking the server to redraw a region or to pause and resume graphics (Refresh Rect, Suppress
   Output)

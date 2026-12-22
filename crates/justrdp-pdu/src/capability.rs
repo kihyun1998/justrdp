@@ -3,8 +3,9 @@
 //!
 //! Typed structs cover the sets the connect sequence and the differential criteria actually
 //! consume (General, Bitmap, Order, Bitmap Cache revisions 1 and 2, Pointer, Input, Brush, Glyph
-//! Cache, Offscreen Cache, Virtual Channel, Sound, Multifragment Update, Surface Commands, Bitmap Codecs);
-//! everything else round-trips as [`CapabilitySet::Unknown`] raw bytes and is never refused.
+//! Cache, Offscreen Cache, Virtual Channel, Sound, Multifragment Update, Large Pointer, Surface
+//! Commands, Bitmap Codecs); everything else round-trips as [`CapabilitySet::Unknown`] raw bytes
+//! and is never refused.
 
 use crate::cursor::ReadCursor;
 use crate::error::u16_length;
@@ -38,6 +39,8 @@ pub const CAPSET_BITMAP_CACHE_HOST_SUPPORT: u16 = 0x0012;
 pub const CAPSET_VIRTUAL_CHANNEL: u16 = 0x0014;
 /// `capabilitySetType`: Multifragment Update.
 pub const CAPSET_MULTIFRAGMENT_UPDATE: u16 = 0x001A;
+/// `capabilitySetType`: Large Pointer.
+pub const CAPSET_LARGE_POINTER: u16 = 0x001B;
 /// `capabilitySetType`: Surface Commands.
 pub const CAPSET_SURFACE_COMMANDS: u16 = 0x001C;
 /// `capabilitySetType`: Bitmap Codecs.
@@ -82,6 +85,12 @@ pub const INPUT_FLAG_FASTPATH_INPUT: u16 = 0x0008;
 pub const INPUT_FLAG_FASTPATH_INPUT2: u16 = 0x0020;
 /// `inputFlags`: horizontal mouse wheel events (`TS_INPUT_FLAG_MOUSE_HWHEEL`).
 pub const INPUT_FLAG_MOUSE_HWHEEL: u16 = 0x0100;
+
+/// `largePointerSupportFlags`: pointer shapes up to 96×96 (`LARGE_POINTER_FLAG_96x96`, 2.2.7.2.7).
+pub const LARGE_POINTER_FLAG_96X96: u16 = 0x0001;
+/// `largePointerSupportFlags`: pointer shapes up to 384×384, and the Fast-Path Large Pointer
+/// Update that carries the ones past 96×96 (`LARGE_POINTER_FLAG_384x384`, 2.2.7.2.7).
+pub const LARGE_POINTER_FLAG_384X384: u16 = 0x0002;
 
 /// `cmdFlags`: Set Surface Bits is supported (`SURFCMDS_SET_SURFACE_BITS`, 2.2.7.2.9).
 pub const SURFCMDS_SET_SURFACE_BITS: u32 = 0x0000_0002;
@@ -663,6 +672,35 @@ impl MultifragmentUpdateCapabilitySet {
     }
 }
 
+/// Large Pointer Capability Set (TS_LARGE_POINTER_CAPABILITYSET, 2.2.7.2.7).
+///
+/// Off by default: a host adds the set to its capabilities. Without it, Windows Server 2019 hides a
+/// cursor past 32×32 instead of shrinking it. With it, the ordinary arrow arrives as a shape as
+/// well, not as the default system pointer.
+///
+/// The set needs a [`MultifragmentUpdateCapabilitySet`] beside it, whose `max_request_size` is at
+/// least 38,055 for [`LARGE_POINTER_FLAG_96X96`] and 608,299 for [`LARGE_POINTER_FLAG_384X384`]. A
+/// 384×384 shape is 589,824 bytes of RGBA, and the session keeps one for each slot of
+/// [`PointerCapabilitySet::pointer_cache_size`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LargePointerCapabilitySet {
+    /// `largePointerSupportFlags` ([`LARGE_POINTER_FLAG_96X96`], [`LARGE_POINTER_FLAG_384X384`]).
+    /// Bits the spec does not define are kept.
+    pub large_pointer_support_flags: u16,
+}
+
+impl LargePointerCapabilitySet {
+    fn encode_body(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.large_pointer_support_flags.to_le_bytes());
+    }
+
+    fn decode_body(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            large_pointer_support_flags: cur.read_u16_le()?,
+        })
+    }
+}
+
 /// Surface Commands Capability Set (TS_SURFCMDS_CAPABILITYSET, 2.2.7.2.9).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SurfaceCommandsCapabilitySet {
@@ -830,6 +868,8 @@ pub enum CapabilitySet {
     Sound(SoundCapabilitySet),
     /// TS_MULTIFRAGMENTUPDATE_CAPABILITYSET.
     MultifragmentUpdate(MultifragmentUpdateCapabilitySet),
+    /// TS_LARGE_POINTER_CAPABILITYSET.
+    LargePointer(LargePointerCapabilitySet),
     /// TS_SURFCMDS_CAPABILITYSET.
     SurfaceCommands(SurfaceCommandsCapabilitySet),
     /// TS_BITMAPCODECS_CAPABILITYSET.
@@ -914,6 +954,10 @@ impl CapabilitySet {
                 c.encode_body(&mut body);
                 CAPSET_MULTIFRAGMENT_UPDATE
             }
+            CapabilitySet::LargePointer(c) => {
+                c.encode_body(&mut body);
+                CAPSET_LARGE_POINTER
+            }
             CapabilitySet::SurfaceCommands(c) => {
                 c.encode_body(&mut body);
                 CAPSET_SURFACE_COMMANDS
@@ -975,6 +1019,9 @@ impl CapabilitySet {
             CAPSET_MULTIFRAGMENT_UPDATE => CapabilitySet::MultifragmentUpdate(
                 MultifragmentUpdateCapabilitySet::decode_body(&mut body_cur)?,
             ),
+            CAPSET_LARGE_POINTER => {
+                CapabilitySet::LargePointer(LargePointerCapabilitySet::decode_body(&mut body_cur)?)
+            }
             CAPSET_SURFACE_COMMANDS => CapabilitySet::SurfaceCommands(
                 SurfaceCommandsCapabilitySet::decode_body(&mut body_cur)?,
             ),
@@ -2036,6 +2083,34 @@ mod tests {
         // The reserved field is part of the set: a body without it is truncated.
         let truncated = [0x1C, 0x00, 0x08, 0x00, 0x52, 0x00, 0x00, 0x00];
         assert!(CapabilitySet::decode(&mut ReadCursor::new(&truncated, "test")).is_err());
+    }
+
+    /// Issue #767: the Large Pointer set carries its wire layout, decodes typed, and is truncated
+    /// without its flags.
+    #[test]
+    fn the_large_pointer_set_pins_its_wire_layout() {
+        let set = CapabilitySet::LargePointer(LargePointerCapabilitySet {
+            large_pointer_support_flags: LARGE_POINTER_FLAG_96X96 | LARGE_POINTER_FLAG_384X384,
+        });
+        let wire = [0x1B, 0x00, 0x06, 0x00, 0x03, 0x00];
+        let mut out = Vec::new();
+        set.encode(&mut out).unwrap();
+        assert_eq!(out, wire);
+        let mut cur = ReadCursor::new(&wire, "test");
+        assert_eq!(CapabilitySet::decode(&mut cur).unwrap(), set);
+        assert_eq!(cur.remaining(), 0);
+        let truncated = [0x1B, 0x00, 0x05, 0x00, 0x03];
+        assert!(CapabilitySet::decode(&mut ReadCursor::new(&truncated, "test")).is_err());
+    }
+
+    /// Issue #767: large pointers are the host's to turn on.
+    #[test]
+    fn the_defaults_advertise_no_large_pointers() {
+        assert!(
+            !default_client_capabilities(&sample_core())
+                .iter()
+                .any(|s| matches!(s, CapabilitySet::LargePointer(_)))
+        );
     }
 
     /// Issue #150: the defaults advertise NSCodec at the codec ID 2.2.7.2.10.1.1 fixes, with

@@ -101,7 +101,8 @@ Deactivation–Reactivation, which is how a resize actually happens.
   | Multifragment Update (2.2.7.2.6) | `MaxRequestSize` up to `HONOURED_MAX_REQUEST_SIZE`, the session's fast-path reassembly cap at its floor (#150) | a larger one: the server may then send a reassembled update the session refuses |
   | Surface Commands (2.2.7.2.9) | `SETSURFACEBITS`, with `FASTPATH_OUTPUT` in the General set (#150) | `FRAMEMARKER` (the session drops Frame Markers); `STREAMSURFACEBITS` (2.2.9.2.2 makes its destination bounds meaningful where 2.2.9.2.1 says to ignore them, the session reads neither, and no capture holds one); any other bit; any command flag without `FASTPATH_OUTPUT`, which 2.2.7.2.9 makes a MUST |
   | Bitmap Codecs (2.2.7.2.10) | no codecs, or NSCodec at codec ID 1 with properties `TS_NSCODEC_CAPABILITYSET` allows (#150) | any other codec (Set Surface Bits decodes NSCodec alone); NSCodec at another ID, which 2.2.7.2.10.1.1 forbids |
-  | Any other set | — | refused unread: it cannot be judged. Large Pointer, Frame Acknowledge, Control, Share, Font and the rest wait for a reader |
+  | Large Pointer (2.2.7.2.7) | `LARGE_POINTER_FLAG_96x96` and `_384x384`, with a Multifragment Update set of at least 38,055 and 608,299 bytes (#767, [pointer & cursor](pointer-cursor.md)) | an undefined flag; a missing or smaller Multifragment Update set, which 2.2.7.2.7 makes a MUST |
+  | Any other set | — | refused unread: it cannot be judged. Frame Acknowledge, Control, Share, Font and the rest wait for a reader |
 
   #352 had listed `RELATIVE_MOUSE` among the refused bits. The spec gives it no
   server-to-client traffic (2.2.1.3.2 points only at client input events), so it is honoured.
@@ -246,13 +247,14 @@ Deactivation–Reactivation, which is how a resize actually happens.
   `SoundCapabilitySet` (`SOUND_FLAG_BEEPS`, #354), `BitmapCodec`, `BitmapCodecsCapabilitySet`,
   `BitmapCacheCapabilitySet`, `BrushCapabilitySet`, `GlyphCacheCapabilitySet`,
   `OffscreenCacheCapabilitySet` (#357), `MultifragmentUpdateCapabilitySet`,
-  `SurfaceCommandsCapabilitySet`, `NsCodecProperties`, `CODEC_GUID_NSCODEC`, `CODEC_ID_NSCODEC`
-  (#150), `MAX_BITMAP_CODECS` (#674, refused by the encoder since #704), `encode_confirm_active`,
+  `LargePointerCapabilitySet` (#767), `SurfaceCommandsCapabilitySet`, `NsCodecProperties`,
+  `CODEC_GUID_NSCODEC`, `CODEC_ID_NSCODEC` (#150), `MAX_BITMAP_CODECS` (#674, refused by the encoder since #704), `encode_confirm_active`,
   `confirm_active_len` (#702), `DemandActive::encode`, `ConfirmActive` (#687)
 - `justrdp/src/advertise.rs` — `check`, `ConnectConfigError`, `HONOURED_EARLY_CAPABILITY_FLAGS`,
   `HONOURED_CLIENT_INFO_FLAGS`, `HONOURED_CHANNEL_OPTIONS`, `HONOURED_GENERAL_EXTRA_FLAGS`,
   `HONOURED_DRAWING_FLAGS`, `HONOURED_VIRTUAL_CHANNEL_FLAGS`, `HONOURED_SOUND_FLAGS`,
-  `HONOURED_SURFACE_COMMANDS`, `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
+  `HONOURED_SURFACE_COMMANDS`, `HONOURED_LARGE_POINTER_FLAGS` (#767),
+  `HONOURED_MAX_REQUEST_SIZE`, `HONOURED_HIGH_COLOR_DEPTHS`,
   `HONOURED_POST_BETA2_COLOR_DEPTHS`, `HONOURED_SUPPORTED_COLOR_DEPTHS`,
   `HONOURED_BITS_PER_PIXEL`, `check_color_depths`, `check_bitmap_codec`, `check_lengths`,
   `MAX_CLIENT_INFO_STRING_UNITS`, `MAX_CLIENT_ADDRESS_UNITS`, `MAX_CLIENT_NAME_UNITS` (#671),
@@ -277,9 +279,9 @@ Deactivation–Reactivation, which is how a resize actually happens.
 `vm_advertised_bitmap_codecs_and_surface_commands`). Typed: General, Bitmap, Order, Pointer,
 Input, Virtual Channel, Multifragment Update, Surface Commands, Bitmap Codecs (NSCodec, RemoteFX,
 Image RemoteFX and `CODEC_GUID_IGNORE`). Unread: `0x0009` Share, `0x000A` Color Cache, `0x000E`
-Font, `0x0012` Bitmap Cache Host Support, `0x0017` Rail, `0x0018` Window List, `0x001B` Large
-Pointer, `0x001E` Frame Acknowledge. So the stricter decode of Bitmap Cache, Brush, Glyph Cache
-and Offscreen Cache does not reach this server's receive path.
+Font, `0x0012` Bitmap Cache Host Support, `0x0017` Rail, `0x0018` Window List, `0x001E` Frame
+Acknowledge; `0x001B` Large Pointer, unread then, is typed since #767. So the stricter decode of
+Bitmap Cache, Brush, Glyph Cache and Offscreen Cache does not reach this server's receive path.
 
 **Advertising a codec is not sending it** (#150, 2026-10-01). The same Demand Active offered
 Surface Commands and NSCodec in July, which read as a proof path; the server still sent no

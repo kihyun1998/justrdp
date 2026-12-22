@@ -34,12 +34,8 @@ pub const FP_UPDATE_COLOR_POINTER: u8 = 0x9;
 pub const FP_UPDATE_CACHED_POINTER: u8 = 0xA;
 /// `updateCode`: variable-bpp pointer shape (`TS_FP_POINTERATTRIBUTE`).
 pub const FP_UPDATE_NEW_POINTER: u8 = 0xB;
-/// `updateCode`: large pointer shape (≤384×384; only sent if the client advertises the
-/// Large Pointer capability, which this client does not. **Named, not handled** — this
-/// constant has no reference site, so a server that sent one would fall to the dispatch's
-/// catch-all with its cursor unread. The doc said "decoded-and-skipped" until #252, which
-/// was wrong twice over; `FP_UPDATE_ORDERS` is the same shape and says nothing, which is the
-/// honest form.
+/// `updateCode`: pointer shape past 96×96, up to 384×384 (`TS_FP_LARGEPOINTERATTRIBUTE`), for a
+/// client whose [`crate::capability::LargePointerCapabilitySet`] asks for it.
 pub const FP_UPDATE_LARGE_POINTER: u8 = 0xC;
 
 /// `fragmentation`: a complete update in one PDU.

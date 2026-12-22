@@ -15187,7 +15187,26 @@ mod tests {
         ) -> Vec<String> {
             probe_session(outcome, capabilities, resize, probe, what, pick)
                 .await
-                .0
+                .readings
+        }
+
+        /// PowerShell input that defines `d`, which shows a full-screen window under the pointer with
+        /// a 96×96 cursor and then a 384×384 one, blue in the top-left quarter and red elsewhere, its
+        /// hotspot at the centre, and then copies `pointers=shown` (#767).
+        pub(super) const LARGE_POINTER_PROBE: &str = "function d{\
+            Add-Type -AssemblyName System.Windows.Forms,System.Drawing;\
+            foreach($n in 96,384){$b=[Drawing.Bitmap]::new($n,$n);\
+            $g=[Drawing.Graphics]::FromImage($b);$g.Clear('Red');\
+            $g.FillRectangle([Drawing.Brushes]::Blue,0,0,$n/2,$n/2);\
+            $f=[Windows.Forms.Form]::new();$f.FormBorderStyle='None';$f.WindowState='Maximized';\
+            $f.TopMost=$true;$f.Cursor=[Windows.Forms.Cursor]::new($b.GetHicon());$f.Show();\
+            foreach($k in 1..15){[Windows.Forms.Application]::DoEvents();\
+            [Windows.Forms.Cursor]::Position=[Drawing.Point]::new(400+$k,300);Start-Sleep -m 100};\
+            $f.Close()};Set-Clipboard 'pointers=shown'}";
+
+        pub(super) fn pointers_of(text: String) -> Option<String> {
+            text.strip_prefix("pointers=")
+                .map(|said| said.trim().to_string())
         }
 
         /// A server's layout as [`screens_of`] gives a `screens=` reading, which measures from the
@@ -15211,7 +15230,13 @@ mod tests {
             screens.join(";")
         }
 
-        /// [`probe_readings`], and the Monitor Layouts the session handed the host, in order.
+        pub(super) struct ProbedSession {
+            pub(super) readings: Vec<String>,
+            pub(super) layouts: Vec<justrdp::ServerMonitorLayout>,
+            pub(super) shapes: Vec<justrdp::CursorImage>,
+        }
+
+        /// [`probe_readings`], and what else the session handed the host.
         pub(super) async fn probe_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
@@ -15219,7 +15244,7 @@ mod tests {
             probe: &'static str,
             what: &'static str,
             pick: fn(String) -> Option<String>,
-        ) -> (Vec<String>, Vec<justrdp::ServerMonitorLayout>) {
+        ) -> ProbedSession {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
             use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
             use std::sync::Mutex;
@@ -15344,6 +15369,7 @@ mod tests {
             let resized_in_sink = resized.clone();
             let mut reader = ClipboardReader::new(CF_UNICODETEXT);
             let mut layouts = Vec::new();
+            let mut shapes = Vec::new();
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -15355,7 +15381,11 @@ mod tests {
                             resized_in_sink.store(true, Ordering::SeqCst);
                         }
                     },
-                    |_| {},
+                    |event| {
+                        if let justrdp::CursorEvent::Set(shape) = event {
+                            shapes.push(shape.clone());
+                        }
+                    },
                     |event| match event {
                         SessionEvent::DisplayControlReady => {
                             display_ready.store(true, Ordering::SeqCst);
@@ -15405,7 +15435,11 @@ mod tests {
             ended
                 .expect("the session ended within 240 s")
                 .expect("the session ran without a protocol failure");
-            (driven.expect("the desktop was driven"), layouts)
+            ProbedSession {
+                readings: driven.expect("the desktop was driven"),
+                layouts,
+                shapes,
+            }
         }
 
         /// Run `body` against the test VM under the suite lock, then **always** return the
@@ -21115,6 +21149,60 @@ mod tests {
         .await
     }
 
+    /// Real-VM acceptance for #767: a connect with the Large Pointer set receives a 96×96 cursor and a
+    /// 384×384 one as the server's session draws them ([`vm::LARGE_POINTER_PROBE`]). It drives the
+    /// Windows 11 VM: Windows Server 2019 sends no shape past 96×96.
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01) and JUSTRDP_TEST_* env vars"]
+    async fn large_pointers_reach_the_host_on_the_real_vm() {
+        use justrdp::cliprdr;
+        use justrdp_pdu::capability::{self, CapabilitySet, LargePointerCapabilitySet};
+
+        vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![cliprdr::channel_def()];
+            config
+                .capabilities
+                .push(CapabilitySet::LargePointer(LargePointerCapabilitySet {
+                    large_pointer_support_flags: capability::LARGE_POINTER_FLAG_96X96
+                        | capability::LARGE_POINTER_FLAG_384X384,
+                }));
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let probed = vm::probe_session(
+                outcome,
+                capabilities,
+                None,
+                vm::LARGE_POINTER_PROBE,
+                "end of the large pointer probe",
+                vm::pointers_of,
+            )
+            .await;
+            assert_eq!(probed.readings, ["shown"]);
+            let sizes: Vec<_> = probed.shapes.iter().map(|s| (s.width, s.height)).collect();
+            for side in [96u16, 384] {
+                let shape = probed
+                    .shapes
+                    .iter()
+                    .find(|s| (s.width, s.height) == (side, side))
+                    .unwrap_or_else(|| panic!("no {side}x{side} shape among {sizes:?}"));
+                assert_eq!((shape.hotspot_x, shape.hotspot_y), (side / 2, side / 2));
+                let half = usize::from(side / 2);
+                for (at, pixel) in shape.rgba.as_chunks::<4>().0.iter().enumerate() {
+                    let (x, y) = (at % usize::from(side), at / usize::from(side));
+                    let want = if x < half && y < half {
+                        [0, 0, 255, 255]
+                    } else {
+                        [255, 0, 0, 255]
+                    };
+                    assert_eq!(*pixel, want, "({x}, {y}) of the {side}x{side} shape");
+                }
+            }
+        })
+        .await
+    }
+
     /// Real-VM acceptance for #738: a connect whose Client Core Data carries a 150 percent
     /// desktop scale starts the session at 150 percent. The connect joins no `drdynvc`, so no
     /// Display Control resize can be sent; the effective DPI is read by [`vm::dpi_readings`].
@@ -21279,7 +21367,11 @@ mod tests {
                 Monitor::new(-800, 200, 800, 600),
                 Monitor::new(0, 0, 1280, 1024).as_primary(),
             ]);
-            let (screens, layouts) = vm::probe_session(
+            let vm::ProbedSession {
+                readings: screens,
+                layouts,
+                ..
+            } = vm::probe_session(
                 outcome,
                 capabilities,
                 Some((resize, (2080, 1024))),

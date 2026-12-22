@@ -68,6 +68,8 @@ about what we owe; both start at the same bytes.
   (#321): a format announced is a Format Data Request the server may send.
 - [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md) — the early capability
   flags, where advertising `SUPPORT_DYN_VC_GFX_PROTOCOL` is what makes EGFX exist at all.
+- [Pointer & cursor](../territory/pointer-cursor.md) — the Large Pointer set's 384×384 flag invites
+  the Fast-Path Large Pointer Update (#767).
 - [Drawing orders](../territory/drawing-orders.md) — a Revision 2 bitmap cache obliges MemBlt
   and Mem3Blt both (#460).
 - [RD Gateway](../territory/rd-gateway.md) — the tunnel create's `capsFlags` is consent

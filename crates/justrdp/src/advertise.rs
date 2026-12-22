@@ -116,6 +116,13 @@ pub const HONOURED_SOUND_FLAGS: u16 = capability::SOUND_FLAG_BEEPS;
 /// The Surface Commands set's `cmdFlags` the core honours.
 pub const HONOURED_SURFACE_COMMANDS: u32 = capability::SURFCMDS_SET_SURFACE_BITS;
 
+/// The Large Pointer set's `largePointerSupportFlags` the core honours.
+pub const HONOURED_LARGE_POINTER_FLAGS: u16 =
+    capability::LARGE_POINTER_FLAG_96X96 | capability::LARGE_POINTER_FLAG_384X384;
+
+const LEAST_MAX_REQUEST_SIZE_96X96: u32 = 38_055;
+const LEAST_MAX_REQUEST_SIZE_384X384: u32 = 608_299;
+
 /// The `orderSupport` entries the session paints: DstBlt, PatBlt with OpaqueRect (one index),
 /// MultiOpaqueRect, Polyline, ScrBlt, MemBlt, Mem3Blt and GlyphIndex (`crate::orders`).
 pub const HONOURED_ORDERS: [usize; 8] = [
@@ -500,6 +507,7 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             "surface commands require FASTPATH_OUTPUT_SUPPORTED in the General set (2.2.7.2.9)",
         );
     }
+    check_large_pointers(&config.capabilities)?;
     check_orders(&config.capabilities)?;
     check_lengths(config)
 }
@@ -680,6 +688,34 @@ fn check_color_depths(core: &crate::ClientCoreConfig) -> Result<(), ConnectConfi
     Ok(())
 }
 
+fn check_large_pointers(sets: &[CapabilitySet]) -> Result<(), ConnectConfigError> {
+    let flags = sets.iter().fold(0, |flags, set| match set {
+        CapabilitySet::LargePointer(l) => flags | l.large_pointer_support_flags,
+        _ => flags,
+    });
+    let least = if flags & capability::LARGE_POINTER_FLAG_384X384 != 0 {
+        LEAST_MAX_REQUEST_SIZE_384X384
+    } else if flags & capability::LARGE_POINTER_FLAG_96X96 != 0 {
+        LEAST_MAX_REQUEST_SIZE_96X96
+    } else {
+        return Ok(());
+    };
+    let max_request_size = sets
+        .iter()
+        .filter_map(|set| match set {
+            CapabilitySet::MultifragmentUpdate(m) => Some(m.max_request_size),
+            _ => None,
+        })
+        .min();
+    if max_request_size.is_none_or(|size| size < least) {
+        return refuse(
+            capability::CAPSET_LARGE_POINTER,
+            "MaxRequestSize must be at least 38055 for 96x96 pointers and 608299 for 384x384 (2.2.7.2.7)",
+        );
+    }
+    Ok(())
+}
+
 /// The rules between the drawing-order sets: what one set promises another must back.
 fn check_orders(sets: &[CapabilitySet]) -> Result<(), ConnectConfigError> {
     let support = sets.iter().find_map(|set| match set {
@@ -842,6 +878,14 @@ fn check_capability_set(set: &CapabilitySet) -> Result<(), ConnectConfigError> {
             refuse(
                 capability::CAPSET_MULTIFRAGMENT_UPDATE,
                 "MaxRequestSize above the session's fast-path reassembly cap",
+            )
+        }
+        CapabilitySet::LargePointer(l)
+            if l.large_pointer_support_flags & !HONOURED_LARGE_POINTER_FLAGS != 0 =>
+        {
+            refuse(
+                capability::CAPSET_LARGE_POINTER,
+                "largePointerSupportFlags outside the honoured set",
             )
         }
         CapabilitySet::BitmapCodecs(c) => c.codecs.iter().try_for_each(check_bitmap_codec),
@@ -2248,7 +2292,7 @@ mod tests {
     /// A set the core cannot read cannot be judged, so it is refused.
     #[test]
     fn an_unreadable_capability_set_is_refused() {
-        for set_type in [0x0005, 0x001B, 0x0012, 0x001E] {
+        for set_type in [0x0005, 0x0012, 0x001E] {
             assert_eq!(
                 with_set(CapabilitySet::Unknown {
                     set_type,
@@ -2334,6 +2378,64 @@ mod tests {
                 refused_type(with_set(set.clone())),
                 Some(set_type),
                 "{set:?}"
+            );
+        }
+    }
+
+    fn large_pointers(flags: u16, max_request_sizes: &[u32]) -> Result<(), ConnectConfigError> {
+        let mut config = config();
+        config
+            .capabilities
+            .retain(|set| !matches!(set, CapabilitySet::MultifragmentUpdate(_)));
+        for &max_request_size in max_request_sizes {
+            config.capabilities.push(CapabilitySet::MultifragmentUpdate(
+                capability::MultifragmentUpdateCapabilitySet { max_request_size },
+            ));
+        }
+        config.capabilities.push(CapabilitySet::LargePointer(
+            capability::LargePointerCapabilitySet {
+                large_pointer_support_flags: flags,
+            },
+        ));
+        check(&config)
+    }
+
+    /// Issue #767: each `MaxRequestSize` is the least 2.2.7.2.7 allows its flags.
+    #[test]
+    fn large_pointers_pass_at_their_edges() {
+        for (flags, max_request_sizes) in [
+            (0, &[][..]),
+            (1, &[38_055]),
+            (2, &[608_299]),
+            (3, &[608_299]),
+            (3, &[HONOURED_MAX_REQUEST_SIZE]),
+            (1, &[38_055, 608_299]),
+        ] {
+            assert_eq!(
+                large_pointers(flags, max_request_sizes),
+                Ok(()),
+                "flags {flags:#x}, MaxRequestSize {max_request_sizes:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn large_pointers_are_refused_past_their_edges() {
+        for (flags, max_request_sizes) in [
+            (4, &[HONOURED_MAX_REQUEST_SIZE][..]),
+            (0x8003, &[HONOURED_MAX_REQUEST_SIZE]),
+            (1, &[38_054]),
+            (2, &[608_298]),
+            (3, &[608_298]),
+            (3, &[38_055]),
+            (3, &[38_055, 608_299]),
+            (1, &[]),
+            (2, &[]),
+        ] {
+            assert_eq!(
+                refused_type(large_pointers(flags, max_request_sizes)),
+                Some(capability::CAPSET_LARGE_POINTER),
+                "flags {flags:#x}, MaxRequestSize {max_request_sizes:?}"
             );
         }
     }
