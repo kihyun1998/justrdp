@@ -201,8 +201,8 @@ pub enum ConnectConfigError {
         /// `capabilitySetType`.
         set_type: u16,
     },
-    /// A [`ConnectConfig::monitor_layout`] the server would refuse, or one with no single
-    /// meaning.
+    /// A [`ConnectConfig::monitor_layout`] the server would refuse, one with no single meaning, or
+    /// one of several monitors whose Virtual Desktop the session's framebuffer could not hold.
     MonitorLayout(crate::MonitorLayoutError),
     /// A `correlationId` whose first byte is 0x00 or 0xF4, or with a 0x0D byte
     /// (`[MS-RDPBCGR]` 2.2.1.1.2).
@@ -403,9 +403,10 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// as the string's end ([`ConnectConfigError::Nul`]); and a Monitor Layout with no primary or
 /// more than one, more than [`gcc::MAX_MONITORS`] monitors, a monitor with no width or height, a
 /// desktop scale factor the server would ignore, or a Virtual Desktop past the Client Core Data's
-/// 65535 pixels a side, or for more than one monitor outside the 200–32,766 pixels a side
-/// `[MS-RDPBCGR]` 2.2.1.3.6 allows ([`ConnectConfigError::MonitorLayout`]); and Client Cluster
-/// Data `Flags` outside [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
+/// 65535 pixels a side, or for more than one monitor under the 200 pixels a side `[MS-RDPBCGR]`
+/// 2.2.1.3.6 allows or past the [`crate::framebuffer::MAX_DESKTOP_DIM`] the session's framebuffer
+/// holds ([`ConnectConfigError::MonitorLayout`]); and Client Cluster Data `Flags` outside
+/// [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     if let Some(id) = config.correlation_id {
@@ -1234,11 +1235,8 @@ mod tests {
         );
     }
 
-    /// A Monitor Layout the server would refuse, or with no single meaning, is refused before
-    /// anything is sent (#764): the limits are `[MS-RDPBCGR]` 2.2.1.3.6's and the Client Core
-    /// Data's, each tried at its edge.
     #[test]
-    fn a_monitor_layout_the_server_would_refuse_is_refused() {
+    fn a_monitor_layout_that_cannot_be_sent_is_refused() {
         use crate::{Monitor, MonitorLayout, MonitorLayoutError as E};
         let with = |monitors: Vec<Monitor>| {
             check(&ConnectConfig {
@@ -1304,21 +1302,21 @@ mod tests {
                 Monitor::new((width / 2) as i32, 0, width - width / 2, height),
             ]
         };
-        assert_eq!(with(pair(32_766, 32_766)), Ok(()));
+        assert_eq!(with(pair(16_384, 16_384)), Ok(()));
         assert_eq!(
-            with(pair(32_767, 1000)),
+            with(pair(16_385, 1000)),
             refused(E::VirtualDesktopTooLarge {
-                width: 32_767,
+                width: 16_385,
                 height: 1000,
-                maximum: 32_766,
+                maximum: 16_384,
             })
         );
         assert_eq!(
-            with(pair(1000, 32_767)),
+            with(pair(1000, 16_385)),
             refused(E::VirtualDesktopTooLarge {
                 width: 1000,
-                height: 32_767,
-                maximum: 32_766,
+                height: 16_385,
+                maximum: 16_384,
             })
         );
         assert_eq!(with(pair(200, 200)), Ok(()));
@@ -1337,15 +1335,15 @@ mod tests {
             })
         );
         assert_eq!(
-            with(vec![primary, Monitor::new(-31_486, 0, 1000, 800)]),
+            with(vec![primary, Monitor::new(-15_104, 0, 1000, 800)]),
             Ok(())
         );
         assert_eq!(
-            with(vec![primary, Monitor::new(-31_487, 0, 1000, 800)]),
+            with(vec![primary, Monitor::new(-15_105, 0, 1000, 800)]),
             refused(E::VirtualDesktopTooLarge {
-                width: 32_767,
+                width: 16_385,
                 height: 800,
-                maximum: 32_766,
+                maximum: 16_384,
             })
         );
 
@@ -1385,6 +1383,29 @@ mod tests {
             crate::ConnectStateMachine::new(config).err(),
             Some(ConnectConfigError::MonitorLayout(
                 MonitorLayoutError::SeveralPrimaries
+            ))
+        );
+    }
+
+    #[test]
+    fn the_machine_refuses_several_monitors_wider_than_the_framebuffer() {
+        use crate::{Monitor, MonitorLayout, MonitorLayoutError};
+        let mut monitors: Vec<Monitor> = (0..5)
+            .map(|i| Monitor::new(i * 3840, 0, 3840, 2160))
+            .collect();
+        monitors[0].primary = true;
+        let config = ConnectConfig {
+            monitor_layout: MonitorLayout::new(monitors),
+            ..config()
+        };
+        assert_eq!(
+            crate::ConnectStateMachine::new(config).err(),
+            Some(ConnectConfigError::MonitorLayout(
+                MonitorLayoutError::VirtualDesktopTooLarge {
+                    width: 19_200,
+                    height: 2160,
+                    maximum: 16_384,
+                }
             ))
         );
     }

@@ -72,8 +72,11 @@ glossary, which is vocabulary rather than a decision.
   host's order. `MonitorLayout::single(w, h)` writes the frame a resize wrote before
   (`a_one_monitor_resize_writes_the_bytes_it_wrote_before`). The primary is moved to the origin
   and a layout with no single meaning is refused by the connect's rules
-  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)), as `ResizeError::MonitorLayout`. A
-  resize refuses more than the connect, and sends nothing on any refusal:
+  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)), as `ResizeError::MonitorLayout`. So is a
+  Virtual Desktop past `MAX_DESKTOP_DIM` (16384) a side
+  (`MonitorLayoutError::VirtualDesktopTooLarge`), which the connect refuses for several monitors
+  too (#775): the framebuffer refuses that size when the server answers with it, which ends the
+  session. A resize refuses more than the connect, and sends nothing on any refusal:
   - `MonitorSize`: a monitor outside 200–8192 a side (`[MS-RDPEDISP]` 2.2.2.2.1), judged after an
     odd width is rounded down to even.
   - `MonitorsOverlap`, `MonitorApart` and `RoundedApart`: 3.1.5.2 has the server apply a layout
@@ -92,9 +95,6 @@ glossary, which is vocabulary rather than a decision.
     Each monitor is asked for one neighbour, as 3.1.5.2 asks, not that all of them connect.
   - `TooManyMonitors` and `AreaTooLarge`: past the server's Caps, `MaxNumMonitors` or the
     product of all three (2.2.2.1). Refused rather than cut to fit (#27, Q9).
-  - A Virtual Desktop past `MAX_DESKTOP_DIM` (16384) a side, as
-    `MonitorLayoutError::VirtualDesktopTooLarge`: the framebuffer refuses that size when the
-    server answers with it, which ends the session.
 - **A resize carries the host's scale factors, orientation and physical size** (#356, #765,
   [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) Decision 2).
   `[MS-RDPEDISP]` 2.2.2.2.1 has the server *ignore* a value outside its set, and both scale

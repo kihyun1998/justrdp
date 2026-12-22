@@ -140,7 +140,8 @@ to sixteen monitors**, while a single monitor's legal maximum is 8192 — which 
 (`justrdp-pdu/src/egfx.rs` decodes width and height and skips the rest), so it cannot tell a
 one-monitor 32766-wide output from a four-monitor one. Multi-monitor is epic #27, unbuilt. *(Since
 #764, 2026-12-21, a connect with several monitors is built, and since #765, 2026-12-22, a resize to
-several, its Virtual Desktop held to `MAX_DESKTOP_DIM`. Since #766, 2026-12-22, the monitors are
+several, its Virtual Desktop held to `MAX_DESKTOP_DIM`, as the connect's with several monitors is
+since #775, 2026-12-22. Since #766, 2026-12-22, the monitors are
 decoded and reach the host; the cap still reads width and height alone.)*
 
 ### What the references do, each re-opened at source
@@ -178,7 +179,10 @@ ours**, and the spec asks for it neither way. Two measurements decide it against
 
 - **No server has ever sent a dimension above 16384.** The one VM is 1280x800, and per the
   2026-09-04 amendment a conforming server *structurally cannot* exercise a refusal guard. There
-  is therefore no further evidence to gather here; the choice is made on what exists.
+  is therefore no further evidence to gather here; the choice is made on what exists. *(Since #765,
+  2026-12-22, one has: WS2019 answered a connect of three monitors spanning 17280x800 with that size
+  in its Demand Active, and the framebuffer refused it. Since #775, 2026-12-22, the connect refuses
+  such a layout before sending it. The maintainer kept 16384, on the ground below.)*
 - **Raising it is not a constant change.** At 16384 the product is exactly 1 GiB and fits a
   32-bit `usize` by construction. At 32766 it is 4_294_443_024 — which clears `u32::MAX` by
   524_271 bytes and then overflows on the very addition that checks it against

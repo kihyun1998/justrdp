@@ -99,7 +99,10 @@ from it, so the Monitor Layout is the only source of the three.
 A layout with one meaning is corrected rather than refused: a primary monitor away from the origin
 moves every monitor so it is at (0, 0), as `[MS-RDPBCGR]` 2.2.1.3.6.1 measures them and FreeRDP
 writes them. A layout with no single meaning, or one the server would refuse, is refused before
-anything is sent, as Decision 3 refuses a flag it cannot honour.
+anything is sent, as Decision 3 refuses a flag it cannot honour. *(Since #775, 2026-12-22, so is a
+layout of several monitors whose Virtual Desktop is past the session's `MAX_DESKTOP_DIM`, by the
+maintainer's decision: WS2019 answered such a connect with that size, which the session could not
+hold.)*
 
 The maintainer decided this amendment, that the three fields leave the host's configuration
 rather than be overwritten in it, and that the monitor blocks go only to a server whose

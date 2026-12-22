@@ -110,6 +110,10 @@ show it.
   [ADR-0009](../../adr/0009-tolerant-negotiation-posture.md)'s 2026-09-16 amendment. **The
   restatement test below catches this one too** — *"our constant is 16384 and no server has
   ever sent more"* survives without naming ironrdp, and that is what the decision rests on.
+  *(2026-12-22: the second half no longer holds. WS2019 answered a connect of three monitors spanning
+  17280x800 with that size (#765,
+  [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md)); the cap stays on ADR-0009's
+  other ground, the 32-bit `usize` product.)*
 
 ## Where it will recur
 

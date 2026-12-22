@@ -78,7 +78,9 @@ the exact shape the map's *reference behaviour* section exists to make visible.
   8192, which `SessionStateMachine::request_resize` already enforces outbound. So 32766 describes
   a multi-monitor span. A connect with several monitors (#764) and a resize to several (#765) are built and this one buffer holds their Virtual
   Desktop; the Known hole below says what it does not cover. A resize past `MAX_DESKTOP_DIM` a side
-  is refused before it is sent, a connect past it is not. Microsoft's
+  is refused before it is sent, and so is a connect with several monitors (#775); one monitor past it
+  is sent, since the server clamps it
+  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)). Microsoft's
   conformance suite exercises 32766 on one axis in two positive tests; justrdp fails both, at the
   `ResetGraphics`. Kept rather than raised, as a judgement, in
   [ADR-0009](../../adr/0009-tolerant-negotiation-posture.md)'s 2026-09-16 amendment.
@@ -104,6 +106,9 @@ the exact shape the map's *reference behaviour* section exists to make visible.
   removed.
 - [Capability exchange & activation](capability-exchange-activation.md) — supplies
   the size, and re-supplies it on reactivation.
+- [MCS / GCC channel setup](mcs-gcc-channel-setup.md) and [virtual channels](virtual-channels.md) —
+  `MAX_DESKTOP_DIM` is also the largest Virtual Desktop the connect with several monitors and a
+  resize send.
 - [Adapter drive loop](adapter-drive-loop.md) — the frame sink is called from there,
   synchronously, which is what bounds the borrow.
 

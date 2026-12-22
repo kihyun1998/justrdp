@@ -7,7 +7,8 @@
 //! of more than one monitor also gives the Client Monitor Data and Client Monitor Extended Data
 //! (2.2.1.3.6, 2.2.1.3.10). A layout whose primary is not at the origin is moved so it is, every
 //! monitor by the same offset, as 2.2.1.3.6.1 requires and FreeRDP's
-//! `gcc_write_client_monitor_data` does; a layout that cannot be given one meaning is refused
+//! `gcc_write_client_monitor_data` does; a layout that cannot be given one meaning, or one of
+//! several monitors whose Virtual Desktop the session's framebuffer could not hold, is refused
 //! with a [`MonitorLayoutError`] before anything is sent.
 //!
 //! A resize ([`crate::SessionStateMachine::request_resize`]) sends every monitor in one Display
@@ -253,16 +254,13 @@ fn span(first: i32, last: i32, origin: i32, size: u16) -> Option<(u16, u16)> {
     (start < end && end <= i64::from(size)).then_some((start as u16, (end - start) as u16))
 }
 
-/// The largest Virtual Desktop width or height a layout of more than one monitor may span
-/// (`[MS-RDPBCGR]` 2.2.1.3.6).
-pub const MAX_VIRTUAL_DESKTOP_DIM: u32 = 32_766;
-
 /// The smallest Virtual Desktop width and height a layout of more than one monitor may span
 /// (`[MS-RDPBCGR]` 2.2.1.3.6).
 pub const MIN_VIRTUAL_DESKTOP_DIM: u32 = 200;
 
-/// Why a [`MonitorLayout`] cannot be sent: each is a layout the server would refuse, or one
-/// with no single meaning.
+/// Why a [`MonitorLayout`] cannot be sent: each is a layout the server would refuse, one with no
+/// single meaning, or one of several monitors whose Virtual Desktop the session's framebuffer could
+/// not hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MonitorLayoutError {
     /// No monitor is primary, or the layout is empty.
@@ -287,9 +285,10 @@ pub enum MonitorLayoutError {
         /// The refused factor.
         value: u32,
     },
-    /// The Virtual Desktop is wider or taller than `maximum`. At the connect that is 65535 for one
-    /// monitor, the most the Client Core Data carries, or [`MAX_VIRTUAL_DESKTOP_DIM`] for more; at
-    /// a resize it is [`MAX_DESKTOP_DIM`].
+    /// The Virtual Desktop is wider or taller than `maximum`: [`MAX_DESKTOP_DIM`], the most the
+    /// session's framebuffer holds. For one monitor at the connect it is 65535 instead, the most
+    /// the Client Core Data carries, since a server clamps that size to its own maximum
+    /// (`[MS-RDPBCGR]` 3.3.5.3.3).
     VirtualDesktopTooLarge {
         /// Its width.
         width: u64,
@@ -550,7 +549,7 @@ impl MonitorLayout {
 
     fn connect_maximum(&self) -> u32 {
         if self.monitors.len() > 1 {
-            MAX_VIRTUAL_DESKTOP_DIM
+            u32::from(MAX_DESKTOP_DIM)
         } else {
             u32::from(u16::MAX)
         }

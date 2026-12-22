@@ -91,15 +91,20 @@ places the sequence in a state machine.
     the primary's left and top, as FreeRDP 3.32.1 does (`gcc_write_client_monitor_data`'s
     `baseX`/`baseY`), since 2.2.1.3.6.1 measures each monitor from the primary at (0, 0).
     `right` and `bottom` are inclusive: `left + width - 1`.
-  - **A layout with no single meaning, or one the server would refuse, is refused** by
-    `advertise::check` (`ConnectConfigError::MonitorLayout`): no primary or more than one (2.2.1.3.6.1
-    has exactly one `TS_MONITOR_PRIMARY`), more than 16 monitors (2.2.1.3.6 `monitorCount`; FreeRDP
+  - **A layout with no single meaning, one the server would refuse, or one of several monitors the
+    session's framebuffer could not hold, is refused** by `advertise::check`
+    (`ConnectConfigError::MonitorLayout`): no primary or more than one (2.2.1.3.6.1 has exactly one `TS_MONITOR_PRIMARY`), more than 16 monitors (2.2.1.3.6 `monitorCount`; FreeRDP
     3.32.1 and `ironrdp-pdu` 0.11.1 refuse 17 on decode), a monitor with no width or height (which
     no inclusive `TS_MONITOR_DEF` can express), a desktop scale factor outside 100–500 (2.2.1.3.10.1),
-    and a Virtual Desktop past 32,766 pixels a side or under 200 (2.2.1.3.6). One monitor is held to
+    a Virtual Desktop under 200 pixels a side (2.2.1.3.6), and one past `MAX_DESKTOP_DIM` (16384) a
+    side. The last is the core's limit, below the 32,766 of 2.2.1.3.6: WS2019 answers with the
+    size asked for (Reference behaviour), and `SessionStateMachine::new` then refuses it, so the
+    connect refuses it before sending anything (#775, the maintainer's call, 2026-12-22, over documenting the limit, shown
+    that a host that uses the connect without the session loses such layouts). One monitor is held to
     65,535 a side instead, the `u16` the Core Data carries, and to no minimum: it sends no monitor
     block, the bytes were sent before #764, and 3.3.5.3.3 has the server clamp a desktop size past
-    its maximum rather than refuse it. Overlapping monitors and gaps are not refused here, where a
+    its maximum rather than refuse it, which WS2019 does (Reference behaviour), so such a connect
+    opens a session. Overlapping monitors and gaps are not refused here, where a
     resize refuses them (#765, [virtual channels](virtual-channels.md)); what WS2019 makes of them
     is in Reference behaviour.
   - **The two blocks are sent only to a server whose `RDP_NEG_RSP` sets
@@ -336,8 +341,13 @@ run each, temporary probes). With a 1280x800 primary at the origin, a second mon
 Virtual Desktop as a single monitor. A resize to the same layouts is ignored
 ([virtual channels](virtual-channels.md)). A connect with a Virtual Desktop of 17280x800 (monitors
 1280, 8000 and 8000 wide) reached its Demand Active at 17280x800, and `SessionStateMachine::new`
-then refused it as `FramebufferError::DesktopTooLarge`, past `MAX_DESKTOP_DIM`. Windows 11 was not
-measured.
+then refused it as `FramebufferError::DesktopTooLarge`, past `MAX_DESKTOP_DIM`; since #775 the
+connect refuses that layout itself. Windows 11 was not measured.
+
+**WS2019 clamps one monitor past its maximum** (#775, 2026-12-22, .136, one run, a temporary probe).
+A connect with one monitor of 17280x800 reached its Demand Active at 8192x800,
+`SessionStateMachine::new` took it, the desktop painted, and `Screen.AllScreens` on the server read
+one primary screen of `0,0,8192,800`.
 
 **Neither VM sends an RTT request without the Multitransport block, and with it both do on a connect
 with EGFX** (#770, 2026-12-22; WS2019 at 192.168.136.131, Windows 11 evaluation at 192.168.136.163). justrdp, the

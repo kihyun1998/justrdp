@@ -162,7 +162,8 @@ pub struct ConnectConfig {
     /// Monitor Extended Data (`[MS-RDPBCGR]` 2.2.1.3.6, 2.2.1.3.10), and fails with
     /// [`ConnectError::ExtendedClientDataUnsupported`] when the server's `RDP_NEG_RSP` does not
     /// take them; whether to connect again with one monitor is the host's. A layout whose primary
-    /// is not at the origin is moved so it is; one the server would refuse is refused by
+    /// is not at the origin is moved so it is; one the server would refuse, or one of several
+    /// monitors past [`crate::framebuffer::MAX_DESKTOP_DIM`] a side, is refused by
     /// [`crate::advertise`] ([`crate::MonitorLayoutError`]).
     pub monitor_layout: crate::MonitorLayout,
     /// The Client Security Data: all-zero with TLS transport security, the methods to offer under
