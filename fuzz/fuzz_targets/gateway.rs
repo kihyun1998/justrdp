@@ -5,9 +5,9 @@
 //! `GatewayStateMachine::receive` frames the gateway's bytes into packets by `packetLength`,
 //! decodes each with `tsgu::Packet::decode_with_unread` and acts on it by stage. The first input byte picks
 //! what arrives first, so the arms behind it are reached: the four responses of the sequence
-//! (the open channel), or a handshake response and a tunnel response with a consent message
-//! (the pending answer). It also picks how the rest is split across reads. A consent answer
-//! follows every read.
+//! (the open channel), a handshake response and a tunnel response with a consent message (the
+//! pending consent answer), or a handshake response alone (the pending cookie). It also picks how
+//! the rest is split across reads. A cookie answer and a consent answer follow every read.
 
 use justrdp::gateway::{GatewayConfig, GatewayStateMachine, PaaCookie};
 use justrdp_pdu::tsgu::{
@@ -15,15 +15,20 @@ use justrdp_pdu::tsgu::{
 };
 use libfuzzer_sys::fuzz_target;
 
+fn handshake_response() -> Vec<u8> {
+    Packet::HandshakeResponse(HandshakeResponse {
+        error_code: 0,
+        ver_major: 1,
+        ver_minor: 0,
+        server_version: 0,
+        extended_auth: 2,
+    })
+    .encode()
+    .expect("a fixed-size response encodes")
+}
+
 fn opening_responses() -> Vec<u8> {
     let packets = [
-        Packet::HandshakeResponse(HandshakeResponse {
-            error_code: 0,
-            ver_major: 1,
-            ver_minor: 0,
-            server_version: 0,
-            extended_auth: 2,
-        }),
         Packet::TunnelResponse(TunnelResponse {
             server_version: 0,
             status_code: 0,
@@ -51,28 +56,21 @@ fn opening_responses() -> Vec<u8> {
         .collect()
 }
 
-fn consent_responses() -> Vec<u8> {
-    let packets = [
-        Packet::HandshakeResponse(HandshakeResponse {
-            error_code: 0,
-            ver_major: 1,
-            ver_minor: 0,
-            server_version: 0,
-            extended_auth: 2,
-        }),
-        Packet::TunnelResponse(TunnelResponse {
-            server_version: 0,
-            status_code: 0,
-            tunnel_id: Some(1),
-            caps_flags: Some(4),
-            soh_request: None,
-            consent_msg: Some(UnicodeString::from_str_nul("consent").unwrap()),
-        }),
-    ];
-    packets
-        .iter()
-        .flat_map(|packet| packet.encode().expect("short responses encode"))
-        .collect()
+fn consent_response() -> Vec<u8> {
+    Packet::TunnelResponse(TunnelResponse {
+        server_version: 0,
+        status_code: 0,
+        tunnel_id: Some(1),
+        caps_flags: Some(4),
+        soh_request: None,
+        consent_msg: Some(UnicodeString::from_str_nul("consent").unwrap()),
+    })
+    .encode()
+    .expect("a short response encodes")
+}
+
+fn cookie() -> PaaCookie {
+    PaaCookie::from_token("cookie").unwrap()
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -80,20 +78,34 @@ fuzz_target!(|data: &[u8]| {
         return;
     };
     let mut machine = GatewayStateMachine::new(GatewayConfig {
-        paa_cookie: PaaCookie::from_token("cookie").unwrap(),
         target_host: "target".to_string(),
         target_port: 3389,
         client_name: "client".to_string(),
     })
     .expect("a short config encodes");
     machine.start();
+    if shape & 3 != 0 {
+        let _ = machine.receive(&handshake_response());
+    }
     match shape & 3 {
-        1 => drop(machine.receive(&opening_responses())),
-        2 => drop(machine.receive(&consent_responses())),
+        1 => {
+            let _ = machine.supply_cookie(cookie());
+            let _ = machine.receive(&opening_responses());
+            assert!(machine.is_open());
+        }
+        2 => {
+            let _ = machine.supply_cookie(cookie());
+            let _ = machine.receive(&consent_response());
+        }
         _ => {}
     }
     for read in rest.chunks(usize::from(shape >> 2) + 1) {
         let _ = machine.receive(read);
+        let _ = if read[0] % 8 != 0 {
+            machine.supply_cookie(cookie())
+        } else {
+            machine.decline_cookie()
+        };
         let _ = if read.len() % 2 == 0 {
             machine.accept_consent()
         } else {

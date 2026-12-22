@@ -49,6 +49,7 @@ mod websocket;
 pub use gateway::{
     GatewayClosed, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewayStream,
     STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway,
+    open_gateway_over,
 };
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
@@ -695,16 +696,15 @@ pub async fn connect_with_options(
     connect_inner(server, dial, config, credentials, on_stage, options).await
 }
 
-/// Run the connect sequence to `server` over `tunnel`, a Gateway Channel [`open_gateway`] opened
-/// to it: the X.224 negotiation, the server's TLS and NLA all travel inside the tunnel, end to
-/// end with the server.
+/// Run the connect sequence to `server` over `tunnel`, a Gateway Channel [`open_gateway`] or
+/// [`open_gateway_over`] opened to it: the X.224 negotiation, the server's TLS and NLA all travel
+/// inside the tunnel, end to end with the server.
 ///
 /// `server` names the target for TLS SNI, the CredSSP SPN and `options.trust`, as in
 /// [`connect`]; its port is not dialed, since the gateway already reached the target named in
 /// the tunnel's [`justrdp::gateway::GatewayConfig`]. `options.trust` and
-/// `options.crypto_provider` are the target's: the gateway's own were applied by
-/// [`open_gateway`]. The `tcp-connect` stage is still announced and
-/// completes at once.
+/// `options.crypto_provider` are the target's: the gateway's own were applied when the tunnel was
+/// opened. The `tcp-connect` stage is still announced and completes at once.
 pub async fn connect_over_gateway(
     tunnel: GatewayStream,
     server: impl Into<ServerAddr>,
@@ -2113,6 +2113,7 @@ async fn read_ts_request(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gateway::tests::{cookie_never_asked, gives};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use tokio::net::TcpListener;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -3061,6 +3062,7 @@ mod tests {
             gateway,
             gateway_config(target),
             |_| {},
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::Decider(accept.clone()),
@@ -3092,6 +3094,7 @@ mod tests {
             gateway,
             gateway_config(target),
             |_| {},
+            cookie_never_asked,
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::Decider(refuse.clone()),
@@ -3118,6 +3121,7 @@ mod tests {
             relay_gateway().await,
             gateway_config(target),
             |_| {},
+            cookie_never_asked,
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4651,11 +4655,9 @@ mod tests {
             });
             let failure = open_gateway(
                 addr,
-                justrdp::gateway::GatewayConfig {
-                    paa_cookie: justrdp::gateway::PaaCookie::from_token("paa-cookie-666").unwrap(),
-                    ..gateway_config(addr)
-                },
+                gateway_config(addr),
                 |_| {},
+                gives("paa-cookie-666"),
                 async |_: &str| false,
                 GatewayOptions {
                     trust: TrustPolicy::DangerAcceptAny,
@@ -4682,7 +4684,6 @@ mod tests {
 
     fn gateway_config(target: SocketAddr) -> justrdp::gateway::GatewayConfig {
         justrdp::gateway::GatewayConfig {
-            paa_cookie: justrdp::gateway::PaaCookie::from_token("tok").unwrap(),
             target_host: target.ip().to_string(),
             target_port: target.port(),
             client_name: "pc".to_string(),
@@ -4702,6 +4703,7 @@ mod tests {
             gateway,
             gateway_config(target),
             |s| gateway_stages.push(s.to_string()),
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -4759,6 +4761,40 @@ mod tests {
         assert_eq!(delegated, "test");
     }
 
+    #[tokio::test]
+    async fn open_gateway_over_opens_a_tunnel_on_the_hosts_connection_from_the_tls_handshake_on() {
+        let (target, _) = mock_credssp_server("test", "test", Duration::ZERO).await;
+        let gateway = relay_gateway().await;
+        let mut stages = Vec::new();
+        let tunnel = open_gateway_over(
+            TcpStream::connect(gateway).await.unwrap(),
+            gateway,
+            gateway_config(target),
+            |s| stages.push(s.to_string()),
+            gives("tok"),
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert!(tunnel.tls_key_exchange_group().is_some());
+        assert_eq!(
+            stages,
+            [
+                "gateway-tls-handshake",
+                "gateway-websocket-upgrade",
+                "gateway-handshake",
+                "gateway-tunnel-create",
+                "gateway-tunnel-auth",
+                "gateway-channel-create",
+                "gateway-channel-open",
+            ]
+        );
+    }
+
     /// ADR-0005: the gateway's certificate is checked under the gateway's own policy, whose
     /// default refuses a certificate no trust store holds, before any request is sent.
     #[tokio::test]
@@ -4769,6 +4805,7 @@ mod tests {
             ServerAddr::new("localhost", gateway.port()),
             gateway_config(target),
             |_| {},
+            cookie_never_asked,
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4804,6 +4841,7 @@ mod tests {
                 gateway,
                 gateway_config(target),
                 |_| {},
+                gives("tok"),
                 async |_: &str| false,
                 GatewayOptions {
                     trust: TrustPolicy::DangerAcceptAny,
@@ -4852,6 +4890,7 @@ mod tests {
             gateway,
             gateway_config(target),
             |_| {},
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -4897,6 +4936,7 @@ mod tests {
             addr,
             gateway_config(addr),
             |_| {},
+            cookie_never_asked,
             async |_: &str| false,
             GatewayOptions::default(),
         )
@@ -4949,13 +4989,18 @@ mod tests {
         let tunnel = open_gateway(
             gateway,
             justrdp::gateway::GatewayConfig {
-                paa_cookie: justrdp::gateway::PaaCookie::from_token(&cookie)
-                    .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
                 target_host: target.host.clone(),
                 target_port: target.port,
                 client_name: "justrdp".to_string(),
             },
             |stage| eprintln!("gateway stage: {stage}"),
+            async || {
+                eprintln!("gateway asks for the PAA cookie");
+                Some(
+                    justrdp::gateway::PaaCookie::from_token(&cookie)
+                        .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
+                )
+            },
             async |message: &str| {
                 eprintln!("gateway consent message, accepted: {message:?}");
                 true
@@ -16404,6 +16449,7 @@ mod tests {
             relay_gateway().await,
             gateway_config(target),
             |_| {},
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -16735,6 +16781,7 @@ mod tests {
             relay_gateway_closing(close.clone(), 0x8007_59F8).await,
             gateway_config(target),
             |_| {},
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -16791,6 +16838,7 @@ mod tests {
             relay_gateway_closing_with_next_data(close.clone(), 0x8007_59F8).await,
             gateway_config(target),
             |_| {},
+            gives("tok"),
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -22355,6 +22403,7 @@ mod tests {
                 relay_gateway().await,
                 gateway_config(target_addr),
                 |_| {},
+                gives("tok"),
                 async |_: &str| false,
                 GatewayOptions {
                     trust: TrustPolicy::DangerAcceptAny,

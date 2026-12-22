@@ -1,13 +1,13 @@
 //! The RD Gateway client sequence over the HTTP transport (MS-TSGU 3.7.5.2 to 3.7.5.4), as a
-//! sans-IO state machine: handshake, tunnel create with a PAA cookie, the host's answer to a
-//! consent message when the gateway sends one, tunnel authorize, channel create, then the
-//! target's bytes inside data packets.
+//! sans-IO state machine: handshake, the PAA cookie asked of the host, tunnel create with it, the
+//! host's answer to a consent message when the gateway sends one, tunnel authorize, channel
+//! create, then the target's bytes inside data packets.
 //!
 //! [`GatewayStateMachine::receive`] takes the bytes the gateway sent, in any split, and frames
 //! them into packets by `packetLength`. [`GatewayStateMachine::send`] wraps bytes for the target.
 //! The transport under it (TLS, the WebSocket upgrade and framing) is the adapter's.
 
-use justrdp_pdu::error::DecodeError;
+use justrdp_pdu::error::{DecodeError, EncodeError};
 use justrdp_pdu::tsgu::{
     self, ChannelCreate, HandshakeRequest, Packet, PacketHeader, TunnelAuth, TunnelCreate,
     UnicodeString,
@@ -35,7 +35,7 @@ pub const MAX_DATA_LEN: usize = 65_535;
 
 /// The stage label while the handshake response is awaited.
 pub const STAGE_HANDSHAKE: &str = "gateway-handshake";
-/// The stage label while the tunnel response is awaited.
+/// The stage label while the host's PAA cookie, then the tunnel response, is awaited.
 pub const STAGE_TUNNEL_CREATE: &str = "gateway-tunnel-create";
 /// The stage label while the tunnel authorization response is awaited.
 pub const STAGE_TUNNEL_AUTH: &str = "gateway-tunnel-auth";
@@ -44,12 +44,10 @@ pub const STAGE_CHANNEL_CREATE: &str = "gateway-channel-create";
 /// The stage label once the Gateway Channel is open.
 pub const STAGE_CHANNEL_OPEN: &str = "gateway-channel-open";
 
-/// What the gateway sequence needs from the host. Its `Debug` prints the cookie's length and
-/// never its bytes.
+/// What the gateway sequence needs from the host before it starts. The PAA cookie is not in it:
+/// the sequence asks for it with [`GatewayAction::CookieRequested`].
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
-    /// The PAA cookie the host obtained for this gateway.
-    pub paa_cookie: PaaCookie,
     /// The target server's name, as the gateway resolves it. [`GatewayStateMachine::new`] refuses
     /// one holding U+0000.
     pub target_host: String,
@@ -139,6 +137,10 @@ pub enum GatewayErrorKind {
     /// The host declined the gateway's consent message
     /// ([`GatewayStateMachine::decline_consent`]).
     ConsentDeclined,
+    /// The host gave no PAA cookie ([`GatewayStateMachine::decline_cookie`]).
+    CookieDeclined,
+    /// The PAA cookie the host gave does not fit its length prefix, so it was not sent.
+    Cookie(EncodeError),
     /// The handshake response named a version other than 1.0, the one this client sends.
     VersionMismatch {
         /// `verMajor` of the handshake response.
@@ -178,6 +180,8 @@ impl core::fmt::Display for GatewayErrorKind {
             GatewayErrorKind::ConsentDeclined => {
                 f.write_str("the gateway's consent message was declined")
             }
+            GatewayErrorKind::CookieDeclined => f.write_str("the host gave no PAA cookie"),
+            GatewayErrorKind::Cookie(e) => write!(f, "the PAA cookie cannot be sent: {e}"),
             GatewayErrorKind::VersionMismatch { major, minor } => write!(
                 f,
                 "the gateway answered version {major}.{minor}, not {}.{}",
@@ -199,6 +203,10 @@ impl core::error::Error for GatewayError {}
 pub enum GatewayAction {
     /// Send these packets to the gateway.
     WriteBytes(Vec<u8>),
+    /// The gateway offered PAA and the tunnel create needs the cookie. The sequence waits until
+    /// the host answers with [`GatewayStateMachine::supply_cookie`] or
+    /// [`GatewayStateMachine::decline_cookie`].
+    CookieRequested,
     /// The gateway's tunnel response carried a consent message (MS-TSGU 2.2.10.21). The
     /// sequence waits until the host answers with [`GatewayStateMachine::accept_consent`] or
     /// [`GatewayStateMachine::decline_consent`].
@@ -229,6 +237,7 @@ impl core::fmt::Debug for GatewayAction {
                 .debug_struct("WriteBytes")
                 .field("len", &bytes.len())
                 .finish(),
+            GatewayAction::CookieRequested => f.write_str("CookieRequested"),
             GatewayAction::ConsentRequested { message } => f
                 .debug_struct("ConsentRequested")
                 .field("len", &message.len())
@@ -251,6 +260,7 @@ impl core::fmt::Debug for GatewayAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum State {
     Handshake,
+    Cookie,
     TunnelCreate,
     /// The tunnel response carried a consent message and the host has not answered it.
     Consent,
@@ -263,12 +273,10 @@ enum State {
     Failed,
 }
 
-/// The RD Gateway client sequence. Its `Debug` prints the stage only, since the requests it
-/// holds carry the cookie.
+/// The RD Gateway client sequence. Its `Debug` prints the stage only.
 pub struct GatewayStateMachine {
     state: State,
     stage: &'static str,
-    tunnel_create: Vec<u8>,
     tunnel_auth: Vec<u8>,
     channel_create: Vec<u8>,
     /// Received bytes that do not yet make a whole packet.
@@ -297,13 +305,6 @@ impl GatewayStateMachine {
                 return Err(GatewayConfigError::Nul { field });
             }
         }
-        let tunnel_create = Packet::TunnelCreate(TunnelCreate {
-            caps_flags: ADVERTISED_CAPS,
-            reauth_tunnel_context: None,
-            paa_cookie: Some(config.paa_cookie),
-        })
-        .encode()
-        .map_err(GatewayConfigError::Encode)?;
         let tunnel_auth = Packet::TunnelAuth(TunnelAuth {
             client_name: UnicodeString::from_str_nul(&config.client_name).expect(
                 "GatewayStateMachine::new refused U+0000 in client_name and target_host above",
@@ -325,7 +326,6 @@ impl GatewayStateMachine {
         Ok(Self {
             state: State::Handshake,
             stage: STAGE_HANDSHAKE,
-            tunnel_create,
             tunnel_auth,
             channel_create,
             inbox: Vec::new(),
@@ -440,6 +440,43 @@ impl GatewayStateMachine {
         ))]
     }
 
+    /// The host gives the PAA cookie [`GatewayAction::CookieRequested`] asked for: the tunnel
+    /// create that carries it (MS-TSGU 3.7.5.2 step 1), or nothing when no cookie is awaited. A
+    /// cookie that does not fit its length prefix fails the tunnel create stage with
+    /// [`GatewayErrorKind::Cookie`].
+    pub fn supply_cookie(&mut self, cookie: PaaCookie) -> Vec<GatewayAction> {
+        let mut actions = Vec::new();
+        if self.state != State::Cookie {
+            return actions;
+        }
+        let tunnel_create = Packet::TunnelCreate(TunnelCreate {
+            caps_flags: ADVERTISED_CAPS,
+            reauth_tunnel_context: None,
+            paa_cookie: Some(cookie),
+        })
+        .encode();
+        match tunnel_create {
+            Ok(request) => {
+                self.state = State::TunnelCreate;
+                actions.push(GatewayAction::WriteBytes(request));
+            }
+            Err(e) => self.fail(GatewayErrorKind::Cookie(e), &mut actions),
+        }
+        actions
+    }
+
+    /// The host gives no PAA cookie for [`GatewayAction::CookieRequested`]: the sequence fails in
+    /// the tunnel create stage with [`GatewayErrorKind::CookieDeclined`], or nothing happens when
+    /// no cookie is awaited. No packet is sent; the adapter closes the connection (MS-TSGU
+    /// 3.7.5.4).
+    pub fn decline_cookie(&mut self) -> Vec<GatewayAction> {
+        let mut actions = Vec::new();
+        if self.state == State::Cookie {
+            self.fail(GatewayErrorKind::CookieDeclined, &mut actions);
+        }
+        actions
+    }
+
     /// The host accepts the consent message [`GatewayAction::ConsentRequested`] handed it: the
     /// tunnel authorization to send (MS-TSGU 3.7.5.2 step 6), or nothing when no consent
     /// message awaits an answer.
@@ -518,10 +555,8 @@ impl GatewayStateMachine {
                         "accepting a handshake response with a non-zero serverVersion"
                     );
                 }
-                self.enter(State::TunnelCreate, STAGE_TUNNEL_CREATE);
-                actions.push(GatewayAction::WriteBytes(core::mem::take(
-                    &mut self.tunnel_create,
-                )));
+                self.enter(State::Cookie, STAGE_TUNNEL_CREATE);
+                actions.push(GatewayAction::CookieRequested);
             }
             (State::TunnelCreate, Packet::TunnelResponse(response)) => {
                 if response.status_code != 0 {
@@ -625,10 +660,29 @@ mod tests {
 
     fn config() -> GatewayConfig {
         GatewayConfig {
-            paa_cookie: PaaCookie::from_token(COOKIE).unwrap(),
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
+        }
+    }
+
+    #[test]
+    fn a_config_name_longer_than_its_length_prefix_is_refused() {
+        let long = "x".repeat(40_000);
+        let mut with_client = config();
+        with_client.client_name = long.clone();
+        let mut with_target = config();
+        with_target.target_host = long;
+        for (config, field) in [(with_client, "clientName"), (with_target, "pResource")] {
+            let error = GatewayStateMachine::new(config).unwrap_err();
+            assert!(matches!(error, GatewayConfigError::Encode(_)), "{error}");
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the gateway config cannot be sent: {field} is 80002 long, and its field \
+                     admits 65535"
+                )
+            );
         }
     }
 
@@ -782,11 +836,97 @@ mod tests {
         }
     }
 
-    /// A machine driven to an open Gateway Channel.
-    fn open_machine() -> GatewayStateMachine {
+    fn cookie() -> PaaCookie {
+        PaaCookie::from_token(COOKIE).unwrap()
+    }
+
+    fn machine_awaiting_cookie() -> GatewayStateMachine {
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
-        machine.receive(&handshake_response(0));
+        assert_eq!(
+            machine.receive(&handshake_response(0)),
+            [GatewayAction::CookieRequested]
+        );
+        machine
+    }
+
+    fn machine_awaiting_tunnel_response() -> GatewayStateMachine {
+        let mut machine = machine_awaiting_cookie();
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
+        machine
+    }
+
+    #[test]
+    fn the_sequence_waits_for_the_cookie_and_sends_it_once() {
+        let mut machine = machine_awaiting_cookie();
+        assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
+        assert_eq!(machine.receive(&[]), [], "nothing is sent while it waits");
+
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
+        assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
+        assert_eq!(machine.supply_cookie(cookie()), [], "it is taken once");
+        assert_eq!(machine.decline_cookie(), []);
+        assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
+    }
+
+    #[test]
+    fn declining_the_cookie_fails_the_tunnel_create_and_sends_nothing() {
+        let mut machine = machine_awaiting_cookie();
+        let failed = machine.decline_cookie();
+        assert_eq!(
+            failed,
+            [GatewayAction::FailWith(GatewayError {
+                stage: STAGE_TUNNEL_CREATE,
+                kind: GatewayErrorKind::CookieDeclined,
+            })]
+        );
+        assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
+        assert_eq!(machine.supply_cookie(cookie()), [], "it stays ended");
+        assert_eq!(machine.decline_cookie(), []);
+        assert_eq!(machine.receive(&tunnel_response(0)), []);
+    }
+
+    #[test]
+    fn a_cookie_nothing_asked_for_is_ignored() {
+        let mut machine = GatewayStateMachine::new(config()).unwrap();
+        machine.start();
+        assert_eq!(machine.supply_cookie(cookie()), []);
+        assert_eq!(machine.decline_cookie(), []);
+        assert_eq!(machine.stage(), STAGE_HANDSHAKE);
+        assert_eq!(
+            machine.receive(&handshake_response(0)),
+            [GatewayAction::CookieRequested],
+            "the sequence carries on"
+        );
+
+        for mut machine in [machine_awaiting_consent(), open_machine()] {
+            let stage = machine.stage();
+            assert_eq!(machine.supply_cookie(cookie()), []);
+            assert_eq!(machine.decline_cookie(), []);
+            assert_eq!(machine.stage(), stage);
+        }
+    }
+
+    #[test]
+    fn a_keep_alive_is_answered_while_the_cookie_is_awaited_and_a_response_is_not_admitted() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        let mut machine = machine_awaiting_cookie();
+        assert_eq!(machine.receive(&keep_alive), [write(&keep_alive)]);
+        assert_eq!(
+            machine.receive(&tunnel_response(0)),
+            [GatewayAction::FailWith(GatewayError {
+                stage: STAGE_TUNNEL_CREATE,
+                kind: GatewayErrorKind::UnexpectedPacket {
+                    packet_type: tsgu::PKT_TYPE_TUNNEL_RESPONSE,
+                },
+            })]
+        );
+        assert_eq!(machine.supply_cookie(cookie()), []);
+    }
+
+    /// A machine driven to an open Gateway Channel.
+    fn open_machine() -> GatewayStateMachine {
+        let mut machine = machine_awaiting_tunnel_response();
         machine.receive(&tunnel_response(0));
         machine.receive(&tunnel_auth_response(0));
         let actions = machine.receive(&channel_response(0));
@@ -802,9 +942,10 @@ mod tests {
 
         assert_eq!(
             machine.receive(&handshake_response(0)),
-            [write(&TUNNEL_CREATE)]
+            [GatewayAction::CookieRequested]
         );
         assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
 
         assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
         assert_eq!(machine.stage(), STAGE_TUNNEL_AUTH);
@@ -849,9 +990,7 @@ mod tests {
             .unwrap()
         };
         let after_tunnel = |caps_flags| {
-            let mut machine = GatewayStateMachine::new(config()).unwrap();
-            machine.start();
-            machine.receive(&handshake_response(0));
+            let mut machine = machine_awaiting_tunnel_response();
             assert_eq!(
                 machine.receive(&response(caps_flags)),
                 [write(&TUNNEL_AUTH)]
@@ -897,9 +1036,7 @@ mod tests {
 
     /// A machine that received a consent message and awaits the host's answer.
     fn machine_awaiting_consent() -> GatewayStateMachine {
-        let mut machine = GatewayStateMachine::new(config()).unwrap();
-        machine.start();
-        machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_tunnel_response();
         assert_eq!(
             machine.receive(&tunnel_response_with_consent("Agree?")),
             [GatewayAction::ConsentRequested {
@@ -968,7 +1105,7 @@ mod tests {
         assert_eq!(machine.stage(), STAGE_HANDSHAKE);
         assert_eq!(
             machine.receive(&handshake_response(0)),
-            [write(&TUNNEL_CREATE)],
+            [GatewayAction::CookieRequested],
             "the sequence carries on"
         );
 
@@ -998,9 +1135,7 @@ mod tests {
     /// A consent message that is present and empty is still the host's to answer.
     #[test]
     fn an_empty_consent_message_is_still_handed_to_the_host() {
-        let mut machine = GatewayStateMachine::new(config()).unwrap();
-        machine.start();
-        machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_tunnel_response();
         let empty = Packet::TunnelResponse(TunnelResponse {
             server_version: 0,
             status_code: 0,
@@ -1022,9 +1157,7 @@ mod tests {
     /// A refused tunnel create has no consent message to answer, whatever its fields say.
     #[test]
     fn a_refused_tunnel_response_asks_for_no_consent() {
-        let mut machine = GatewayStateMachine::new(config()).unwrap();
-        machine.start();
-        machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_tunnel_response();
         let refused = Packet::TunnelResponse(TunnelResponse {
             server_version: 0,
             status_code: 0x8007_59E9,
@@ -1045,14 +1178,19 @@ mod tests {
     }
 
     /// What the RD Gateway role of Windows Server 2019 sent a client whose tunnel create
-    /// advertised no capability (#613): a handshake response with `ExtendedAuth` 0x7, then a
-    /// tunnel response with `statusCode` `E_PROXY_CAPABILITYMISMATCH` and no optional field.
-    const WS2019_REFUSAL_OF_NO_CAPABILITY: [u8; 36] = [
+    /// advertised no capability (#613): this handshake response with `ExtendedAuth` 0x7, then
+    /// `WS2019_REFUSAL_OF_NO_CAPABILITY`.
+    const WS2019_HANDSHAKE_RESPONSE: [u8; 18] = [
         0x02, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00,
         0x00, // PKT_TYPE_HANDSHAKE_RESPONSE, 18 bytes
         0x00, 0x00, 0x00, 0x00, // errorCode
         0x01, 0x00, 0x00, 0x00, // version 1.0, serverVersion 0
         0x07, 0x00, // ExtendedAuth
+    ];
+
+    /// The tunnel response after `WS2019_HANDSHAKE_RESPONSE`: `statusCode`
+    /// `E_PROXY_CAPABILITYMISMATCH` and no optional field.
+    const WS2019_REFUSAL_OF_NO_CAPABILITY: [u8; 18] = [
         0x05, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, // PKT_TYPE_TUNNEL_RESPONSE, 18 bytes
         0x00, 0x00, // serverVersion
         0xE9, 0x59, 0x07, 0x80, // statusCode 0x800759E9
@@ -1063,9 +1201,8 @@ mod tests {
     /// Each packet of the Windows Server 2019 refusal fills its `packetLength` exactly.
     #[test]
     fn the_windows_gateway_packets_leave_no_body_byte_unread() {
-        let (handshake, tunnel) = WS2019_REFUSAL_OF_NO_CAPABILITY.split_at(18);
-        for packet in [handshake, tunnel] {
-            assert_eq!(Packet::decode_with_unread(packet).unwrap().1, 0);
+        for packet in [WS2019_HANDSHAKE_RESPONSE, WS2019_REFUSAL_OF_NO_CAPABILITY] {
+            assert_eq!(Packet::decode_with_unread(&packet).unwrap().1, 0);
         }
     }
 
@@ -1083,6 +1220,8 @@ mod tests {
         };
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
+        machine.receive(&WS2019_HANDSHAKE_RESPONSE);
+        machine.supply_cookie(cookie());
         machine.receive(&WS2019_REFUSAL_OF_NO_CAPABILITY);
         let mut machine = open_machine();
         assert_eq!(
@@ -1095,7 +1234,7 @@ mod tests {
         machine.start();
         assert_eq!(
             machine.receive(&padded(&handshake_response(0), 3)),
-            [write(&TUNNEL_CREATE)]
+            [GatewayAction::CookieRequested]
         );
         assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
         let mut machine = open_machine();
@@ -1128,14 +1267,16 @@ mod tests {
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
         assert_eq!(
+            machine.receive(&WS2019_HANDSHAKE_RESPONSE),
+            [GatewayAction::CookieRequested]
+        );
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
+        assert_eq!(
             machine.receive(&WS2019_REFUSAL_OF_NO_CAPABILITY),
-            [
-                write(&TUNNEL_CREATE),
-                GatewayAction::FailWith(GatewayError {
-                    stage: STAGE_TUNNEL_CREATE,
-                    kind: GatewayErrorKind::Refused { code: 0x8007_59E9 },
-                }),
-            ]
+            [GatewayAction::FailWith(GatewayError {
+                stage: STAGE_TUNNEL_CREATE,
+                kind: GatewayErrorKind::Refused { code: 0x8007_59E9 },
+            })]
         );
     }
 
@@ -1229,12 +1370,18 @@ mod tests {
         };
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
-        assert_eq!(machine.receive(&response(0)), [write(&TUNNEL_CREATE)]);
+        assert_eq!(
+            machine.receive(&response(0)),
+            [GatewayAction::CookieRequested]
+        );
         assert!(!logs_contain("server_version="));
 
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
-        assert_eq!(machine.receive(&response(0x0102)), [write(&TUNNEL_CREATE)]);
+        assert_eq!(
+            machine.receive(&response(0x0102)),
+            [GatewayAction::CookieRequested]
+        );
         assert_eq!(machine.stage(), STAGE_TUNNEL_CREATE);
         logs_assert(|lines: &[&str]| {
             match lines
@@ -1250,12 +1397,12 @@ mod tests {
 
     /// PAA among other offers is a match: the Windows gateway of #613 answered 0x7.
     #[test]
-    fn a_handshake_response_offering_paa_among_others_sends_the_cookie() {
+    fn a_handshake_response_offering_paa_among_others_asks_for_the_cookie() {
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
         assert_eq!(
             machine.receive(&handshake_response_answering(1, 0, 0x7)),
-            [write(&TUNNEL_CREATE)]
+            [GatewayAction::CookieRequested]
         );
     }
 
@@ -1282,7 +1429,6 @@ mod tests {
     #[test]
     fn responses_split_at_every_byte_drive_the_same_sequence() {
         let mut stream = Vec::new();
-        stream.extend(handshake_response(0));
         stream.extend(tunnel_response(0));
         stream.extend(tunnel_auth_response(0));
         stream.extend(channel_response(0));
@@ -1291,13 +1437,24 @@ mod tests {
         let mut machine = GatewayStateMachine::new(config()).unwrap();
         machine.start();
         let mut actions = Vec::new();
+        for byte in handshake_response(0) {
+            actions.extend(machine.receive(&[byte]));
+        }
+        assert_eq!(actions, [GatewayAction::CookieRequested]);
+        actions.extend(machine.supply_cookie(cookie()));
         for byte in stream {
             actions.extend(machine.receive(&[byte]));
         }
-        assert_eq!(actions.len(), 5);
-        assert_eq!(actions[2], write(&CHANNEL_CREATE));
-        assert_eq!(actions[3], GatewayAction::ChannelOpen(granted()));
-        assert_eq!(actions[4], GatewayAction::Data(b"hello".to_vec()));
+        assert_eq!(
+            actions[1..],
+            [
+                write(&TUNNEL_CREATE),
+                write(&TUNNEL_AUTH),
+                write(&CHANNEL_CREATE),
+                GatewayAction::ChannelOpen(granted()),
+                GatewayAction::Data(b"hello".to_vec()),
+            ]
+        );
     }
 
     #[test]
@@ -1334,6 +1491,7 @@ mod tests {
             machine.start();
             for (step, _) in &steps[..refused_at] {
                 machine.receive(&step(0));
+                machine.supply_cookie(cookie());
             }
             let (step, stage) = steps[refused_at];
             assert_eq!(
@@ -1398,9 +1556,7 @@ mod tests {
         .unwrap();
         assert_eq!(longest.len(), MAX_PACKET_LEN);
 
-        let mut machine = GatewayStateMachine::new(config()).unwrap();
-        machine.start();
-        machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_tunnel_response();
         assert_eq!(
             machine.receive(&longest),
             [GatewayAction::ConsentRequested {
@@ -1534,9 +1690,7 @@ mod tests {
 
     #[test]
     fn the_idle_timeout_is_reported_only_when_the_gateway_negotiated_it() {
-        let mut machine = GatewayStateMachine::new(config()).unwrap();
-        machine.start();
-        machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_tunnel_response();
         let without_idle = Packet::TunnelResponse(TunnelResponse {
             server_version: 0,
             status_code: 0,
@@ -1561,16 +1715,18 @@ mod tests {
     }
 
     #[test]
-    fn a_cookie_longer_than_its_length_prefix_is_refused_before_anything_is_sent() {
-        let error = GatewayStateMachine::new(GatewayConfig {
-            paa_cookie: PaaCookie::from_bytes(vec![0; 65_536]),
-            ..config()
-        })
-        .unwrap_err();
+    fn a_cookie_longer_than_its_length_prefix_fails_the_tunnel_create_and_is_not_sent() {
+        let mut machine = machine_awaiting_cookie();
+        let actions = machine.supply_cookie(PaaCookie::from_bytes(vec![0; 65_536]));
+        let [GatewayAction::FailWith(error)] = actions.as_slice() else {
+            panic!("a failure and nothing to write: {actions:?}");
+        };
         assert_eq!(
             error.to_string(),
-            "the gateway config cannot be sent: PAACookie is 65536 long, and its field admits 65535"
+            "gateway-tunnel-create: the PAA cookie cannot be sent: PAACookie is 65536 long, and \
+             its field admits 65535"
         );
+        assert_eq!(machine.supply_cookie(cookie()), [], "it stays ended");
     }
 
     /// The cookie's text and its UTF-16LE bytes, in the forms `Debug` could print them.
@@ -1581,21 +1737,19 @@ mod tests {
 
     #[test]
     fn the_cookie_is_in_no_debug_output() {
-        let config = GatewayConfig {
-            paa_cookie: PaaCookie::from_token("secret-cookie").unwrap(),
-            ..config()
-        };
-        assert_cookie_absent(&format!("{config:?}"));
-        let mut machine = GatewayStateMachine::new(config.clone()).unwrap();
-        machine.start();
+        let mut machine = machine_awaiting_cookie();
+        let secret = PaaCookie::from_token("secret-cookie").unwrap();
+        let tunnel_create = machine.supply_cookie(secret);
         assert_cookie_absent(&format!("{machine:?}"));
-        let failed = machine.receive(&handshake_response(5));
+        let failed = machine.receive(&tunnel_response(5));
         assert_cookie_absent(&format!("{failed:?} {machine:?}"));
 
-        // The action that carries the tunnel create, cookie included.
-        let mut machine = GatewayStateMachine::new(config).unwrap();
-        machine.start();
-        let tunnel_create = machine.receive(&handshake_response(0));
+        let mut machine = machine_awaiting_cookie();
+        let too_long = "secret-cookie".repeat(5000);
+        let refused = machine.supply_cookie(PaaCookie::from_token(&too_long).unwrap());
+        assert!(matches!(refused[..], [GatewayAction::FailWith(_)]));
+        assert_cookie_absent(&format!("{refused:?} {machine:?}"));
+
         assert_eq!(
             format!("{tunnel_create:?}"),
             "[WriteBytes { len: 46 }]",
@@ -1683,16 +1837,26 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(2048))]
 
         /// The machine never panics, never holds more than one packet's worth of bytes, and
-        /// says nothing after it failed or closed. A consent answer is given after every read,
-        /// asked for or not.
+        /// says nothing after it failed or closed. A cookie answer and a consent answer are given
+        /// after every read, asked for or not.
         #[test]
-        fn receive_never_panics_and_never_buffers_past_the_limit(reads in gateway_reads()) {
+        fn receive_never_panics_and_never_buffers_past_the_limit(
+            reads in gateway_reads(),
+            cookie_given in proptest::bool::weighted(0.9),
+        ) {
             let mut machine = GatewayStateMachine::new(config()).unwrap();
             machine.start();
             let mut finished = false;
             for read in reads {
                 let mut actions = machine.receive(&read);
                 prop_assert!(machine.inbox.len() < MAX_PACKET_LEN);
+                let cookie_asked = actions.contains(&GatewayAction::CookieRequested);
+                let cookie_answer = if cookie_given {
+                    machine.supply_cookie(cookie())
+                } else {
+                    machine.decline_cookie()
+                };
+                prop_assert!(cookie_asked || cookie_answer.is_empty());
                 let asked = actions
                     .iter()
                     .any(|action| matches!(action, GatewayAction::ConsentRequested { .. }));
@@ -1702,6 +1866,7 @@ mod tests {
                     machine.decline_consent()
                 };
                 prop_assert!(asked || answer.is_empty());
+                actions.extend(cookie_answer);
                 actions.extend(answer);
                 if finished {
                     prop_assert!(actions.is_empty());

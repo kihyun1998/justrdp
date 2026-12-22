@@ -54,8 +54,8 @@ growing a third of its size.
   for it, because the package's stream boxes the wire ([NLA / CredSSP](nla-credssp.md)).
 
 - **Policy is injected, never decided here either** — the host supplies credentials,
-  the trust policy, the frame sink, the cursor sink and the answer to an RD Gateway's consent
-  message; the adapter wires them.
+  the trust policy, the frame sink, the cursor sink, an RD Gateway's PAA cookie and the answer to
+  its consent message; the adapter wires them.
 - **One timeout seam.** Every stage's I/O goes through `with_stage_timeout`, so the
   timeout/error policy exists once and a failure is reported *with its stage name*. In the
   X.224, CredSSP and MCS stages the bound is per read, not per stage as a whole: each X.224/MCS
@@ -65,13 +65,14 @@ growing a third of its size.
   time, and would not match what `ConnectTimeouts` promises. Writes in those stages are not
   bounded. The TLS handshake and each gateway-opening stage are bounded as a whole, their writes
   included. No bound covers the whole connect; a host that wants one wraps the `connect` future. Opening an
-  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. Two waits
-  are under no timeout: the host's answer to a gateway's consent message
-  ([RD Gateway](rd-gateway.md)), and a `TrustDecider`'s decision on a certificate
+  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. Three
+  waits are under no timeout: the host's PAA cookie for a gateway and its answer to the gateway's
+  consent message ([RD Gateway](rd-gateway.md)), and a `TrustDecider`'s decision on a certificate
   ([TLS transport security](tls-transport-security.md), #682).
 - **Three entry points, increasing in capability**: `connect`,
-  `connect_with_timeouts`, `connect_with_options`; `open_gateway` and `connect_over_gateway`
-  for a server behind an RD Gateway; `run_credssp` for a host that needs only
+  `connect_with_timeouts`, `connect_with_options`; `open_gateway` (or
+  `open_gateway_over`, on a connection the host dialled) and `connect_over_gateway` for a server
+  behind an RD Gateway; `run_credssp` for a host that needs only
   the CredSSP leg; and three session runners:
   `run_session`, `run_session_with_input`, `run_session_with_commands`.
 - **Cancellation is a token, not a drop** — `tokio-util`'s `CancellationToken` lets

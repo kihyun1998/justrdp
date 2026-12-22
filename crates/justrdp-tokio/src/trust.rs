@@ -61,8 +61,8 @@ pub enum TrustPolicy {
     /// No stage timeout runs while the decider is deciding, and the library sets no timer of its
     /// own on it: a host cancels by dropping the connect future. Through an RD Gateway nothing
     /// is read from the tunnel while the target's decider decides, so a keep-alive or a WebSocket
-    /// ping the gateway sends meanwhile goes unanswered, as while `open_gateway` awaits a consent
-    /// answer. A refusal fails the
+    /// ping the gateway sends meanwhile goes unanswered, as while `open_gateway` awaits the PAA
+    /// cookie or a consent answer. A refusal fails the
     /// `tls-handshake` stage with `ConnectFailure::TlsHandshake` whose `refused_by_host` is
     /// `true` (`gateway-tls-handshake` with `GatewayFailureKind::Tls` for an RD Gateway's own
     /// certificate), or, under Standard RDP Security,

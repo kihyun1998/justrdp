@@ -10,8 +10,8 @@ before the tunnel is authorized. After
 that the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
 CredSSP) runs end to end with the target inside data packets.
 
-One combination is built: the WebSocket transport, authenticated by a PAA cookie the host
-already holds. See `## Known holes / open` for the rest.
+One combination is built: the WebSocket transport, authenticated by a PAA cookie the host gives
+when it is asked, right before the tunnel create. See `## Known holes / open` for the rest.
 
 ## Governing decisions
 
@@ -111,6 +111,25 @@ already holds. See `## Known holes / open` for the rest.
   negotiated value as FreeRDP does and over no record with this note alone. It does not cover
   the `idleTimeout` filter, which drops an `idleTimeout` without the capability negotiated and
   stays silent.
+- **The sequence asks the host for the PAA cookie, and waits** (#736). On a handshake response
+  that offers PAA the core emits `GatewayAction::CookieRequested`, in the stage
+  `gateway-tunnel-create`, and sends nothing; `supply_cookie` sends the tunnel create and
+  `decline_cookie` fails that stage with `CookieDeclined`. `GatewayConfig` holds no cookie, so a
+  host that keeps it encrypted decrypts it only for an attempt that got this far: any failure
+  before it, the TLS handshake and the trust policy's refusal included, never asks.
+  - `open_gateway` and `open_gateway_over` take the answer as `on_cookie`, an async callback
+    returning `Option<PaaCookie>`. That it is the one way to give the cookie, with no config
+    field beside it, and that it is asked here rather than right after TLS, are **the
+    maintainer's judgements** (#736).
+  - A tunnel response in the same read as the handshake response fails the stage as an unexpected
+    packet, and the host is not asked: the tunnel create it would answer has not been sent. Before
+    #736 it was accepted, since that read already queued the tunnel create. One that arrives in a
+    later read is accepted: nothing is read while the cookie is awaited, so it is read after the
+    tunnel create went out. No gateway has been seen to send either.
+  - A cookie over 65,535 bytes fails the stage with `GatewayErrorKind::Cookie` and is not sent.
+    It was a config refusal before the dial while the config held the cookie.
+  - A refusal, or a cookie that cannot be sent, ends as a declined consent does: the WebSocket
+    close frame, then the connection's shutdown.
 - **A consent message stops the sequence until the host answers.** `[MS-TSGU]` 3.7.5.2 step 5
   has the client "pass the consentMsg to the higher layer if it is present" in the tunnel
   response (`fieldsPresent` 0x10, 2.2.10.21). The core emits
@@ -126,15 +145,17 @@ already holds. See `## Known holes / open` for the rest.
     callback is optional and its absence accepts (`rdg.c`, `IFCALLRESULT(TRUE, ...
     PresentGatewayMessage ...)`); the `ironrdp-mstsgu` source read for this change accepts
     when no callback is given (`evaluate_consent_message`, `ConsentFallback::Accept`).
-  - The answer is not under the stage timeout, since a person may be reading the message. The
-    gateway is not read while it is awaited, so a keep-alive or a WebSocket ping it sends then
-    goes unanswered until the answer. A gateway that gives up meanwhile shows as a failure of
-    `gateway-tunnel-auth` after an accept. How long a Windows gateway waits is not measured.
-  - The host is asked once the requests before it are written and only while the gateway is
-    still there. A gateway may answer ahead of the requests (the responses can share a read
-    with the 101), and asking first would send the tunnel create, cookie included, after a
-    decline. A gateway that closes in the read that carried the message fails
-    `gateway-tunnel-create` as closed, unasked.
+  - Neither this answer nor the cookie's is under the stage timeout, since a person may be reading
+    the message or unlocking the cookie. The gateway is not read while one is awaited, so a
+    keep-alive or a WebSocket ping it sends then goes unanswered until the answer. A gateway that
+    gives up meanwhile shows as a failure of `gateway-tunnel-auth` after an accept, and of
+    `gateway-tunnel-create` after a cookie. How long a Windows gateway waits is not measured.
+  - Either question is put to the host once the stage it belongs to is announced, the requests
+    before it are written, and only while the gateway is still there. A gateway may answer ahead
+    of a request (the handshake response can share a read with the 101), and asking first would
+    send that request after a refusal. A gateway that closes in the read that carried the
+    handshake response or the message fails `gateway-tunnel-create` as closed, unasked. One that
+    closes later is not noticed until the host has answered.
   - The message is what the gateway sent, unchecked: control characters reach the host, whose
     display it is.
   - The message is the text up to its first NUL. One that is present and empty is still
@@ -148,8 +169,8 @@ already holds. See `## Known holes / open` for the rest.
   it carries on past a positive non-zero code there; its tunnel authorization admits `S_OK` and
   `E_PROXY_QUARANTINE_ACCESSDENIED`. No server has been seen to send a positive code.
 - **The handshake response has to answer version 1.0 and offer PAA, or the cookie is not
-  sent.** `[MS-TSGU]` 3.7.3: "The RDG client MUST match the version and capabilities of the RDG
-  server. If no match can be made, the RDG client SHOULD stop further progress on the protocol
+  asked for.** `[MS-TSGU]` 3.7.3: "The RDG client MUST match the version and capabilities of the
+  RDG server. If no match can be made, the RDG client SHOULD stop further progress on the protocol
   connection." The client sends 1.0 and asks for PAA alone, so a response with another
   `verMajor`.`verMinor` fails `gateway-handshake` with `VersionMismatch`, and one whose
   `ExtendedAuth` lacks `HTTP_EXTENDED_AUTH_PAA` fails it with `PaaNotOffered`. Both fail before
@@ -254,8 +275,9 @@ already holds. See `## Known holes / open` for the rest.
   FreeRDP's client sends no `RDP_NEG_CORRELATION_INFO`, so it does not settle it either (`nego.c`
   reads one in `nego_process_negotiation_request`, server side, and writes none). Pinned by
   `the_correlation_header_names_the_bytes_the_connection_request_carries`.
-- **An id the Connection Request would refuse is refused before the gateway is dialed** (#666).
-  `open_gateway` holds it to `justrdp::advertise::check_correlation_id`, the rule
+- **An id the Connection Request would refuse is refused before the gateway is dialed** (#666),
+  or, for `open_gateway_over`, before anything is written. `prepared` holds it to
+  `justrdp::advertise::check_correlation_id`, the rule
   `advertise::check` applies to `ConnectConfig::correlation_id`, and fails in
   `gateway-tcp-connect` with `GatewayFailureKind::CorrelationId` before any stage is announced:
   the header is sent before the connect config is checked, so a later refusal would come after
@@ -268,7 +290,7 @@ already holds. See `## Known holes / open` for the rest.
 - **`connect_over_gateway` announces `tcp-connect`**, which completes at once: the core's
   `Action::Connect` says "open the stream", and the tunnel is that stream. The core connect
   machine is unchanged.
-- **The cookie is written to the gateway and to nothing else.** `PaaCookie`, `GatewayConfig`,
+- **The cookie is written to the gateway and to nothing else.** `PaaCookie`,
   `GatewayStateMachine`, `GatewayAction` and `GatewayStream` print no cookie byte in `Debug`:
   an action prints the length of the bytes or the consent text it carries. No log line and no
   error carries a packet's bytes. The cookie's memory is not zeroed when it is dropped.
@@ -280,6 +302,14 @@ already holds. See `## Known holes / open` for the rest.
 - **A failure names the stage the machine was in when it failed.** One read can carry several
   responses, so `open_over` asks the machine after each step, and announces every stage a step
   passed through before it reports the outcome.
+- **A host can hand over its own connection to the gateway** (`open_gateway_over`, #736). A relay
+  host that checks who owns the far end of its connection before the PAA cookie goes out has to
+  dial that connection itself. Everything from the TLS handshake on is the same code
+  (`over_transport`). A refused config or correlation id still names `gateway-tcp-connect`, as in
+  `open_gateway`, but that stage is never announced and `timeouts.tcp_connect` is not used.
+  `TCP_NODELAY`, which `open_gateway` sets on its own socket, is the host's to set. The
+  gateway's name and port come from the address given, for the certificate check and the `Host`
+  header.
 
 ## Code
 
@@ -290,8 +320,9 @@ already holds. See `## Known holes / open` for the rest.
   #670)
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayConfigError` (#708), `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
-  `MAX_DATA_LEN`, `accept_consent`, `decline_consent`
-- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_over`, `act`, `host_header`, `guid_text`,
+  `MAX_DATA_LEN`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
+- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
+  `prepared`, `over_transport`, `open_over`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
   `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
   `GATEWAY_CAPTURE_FILE`
@@ -379,6 +410,12 @@ its Messaging properties to a file holding `justrdp consent test`). The tunnel r
 with `fieldsPresent` 0x13 (tunnel id, caps, consent message), and the message as 42 bytes:
 UTF-16LE with a terminating NUL, the length counting the NUL. The test accepted it and the
 connect reached session-active.
+
+**The cookie given when it is asked for, on the same gateway** (#736, 2026-12-22). The test's host
+was asked once `gateway-tunnel-create` was announced, the gateway took the cookie, and the
+connect reached session-active, desktop 1280×800. The test ends there without signing out, which
+leaves the session disconnected on the target; a harness test run against it next
+(`JUSTRDP_TEST_SERVER=ws2019-131`) signs it out.
 
 **A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
 measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on

@@ -3,7 +3,7 @@
 //!
 //! [`open_gateway`] drives [`justrdp::gateway::GatewayStateMachine`] to an open Gateway Channel
 //! and returns a [`GatewayStream`], which [`crate::connect_over_gateway`] runs the connection
-//! over.
+//! over. [`open_gateway_over`] does the same on a connection the host dialled.
 
 use std::future::poll_fn;
 use std::io;
@@ -17,8 +17,8 @@ use justrdp::ConnectConfigError;
 use justrdp::advertise::check_correlation_id;
 use justrdp::gateway::{
     GatewayAction, GatewayChannel, GatewayConfig, GatewayConfigError, GatewayErrorKind,
-    GatewayStateMachine, MAX_DATA_LEN, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN, STAGE_HANDSHAKE,
-    STAGE_TUNNEL_AUTH, STAGE_TUNNEL_CREATE,
+    GatewayStateMachine, MAX_DATA_LEN, PaaCookie, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN,
+    STAGE_HANDSHAKE, STAGE_TUNNEL_AUTH, STAGE_TUNNEL_CREATE,
 };
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
@@ -49,16 +49,17 @@ const GATEWAY_CAPTURE_FILE: &str = "JUSTRDP_GATEWAY_CAPTURE_FILE";
 /// The WebSocket status code of a normal closure (RFC 6455 section 7.4.1).
 const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 
-/// The adapter-level knobs of [`open_gateway`]. The trust policy and the crypto provider are the
-/// gateway's own: they are separate from the ones the target's handshake uses (ADR-0005).
+/// The adapter-level knobs of [`open_gateway`] and [`open_gateway_over`]. The trust policy and
+/// the crypto provider are the gateway's own: they are separate from the ones the target's
+/// handshake uses (ADR-0005).
 ///
 /// `Default` validates the gateway's certificate against the OS trust store and takes the
 /// post-quantum default provider.
 #[derive(Debug, Clone)]
 pub struct GatewayOptions {
-    /// The TCP dial timeout, and the timeout of each stage after it. The host's answer to a
-    /// consent message, and a [`TrustPolicy::Decider`] answer on the gateway's certificate, are
-    /// under neither.
+    /// The TCP dial timeout, and the timeout of each stage after it. The host's PAA cookie, its
+    /// answer to a consent message, and a [`TrustPolicy::Decider`] answer on the gateway's
+    /// certificate are under neither.
     pub timeouts: ConnectTimeouts,
     /// How to decide whether the gateway's TLS certificate is trusted.
     pub trust: TrustPolicy,
@@ -66,7 +67,8 @@ pub struct GatewayOptions {
     /// [`ConnectOptions::crypto_provider`](crate::ConnectOptions::crypto_provider) is for the
     /// target's, under each [`TrustPolicy`] as that field describes. A provider that shares no
     /// group, cipher suite or signature scheme with the gateway, or that has none, fails
-    /// [`open_gateway`] with [`GatewayFailureKind::Tls`] in [`STAGE_TLS_HANDSHAKE`].
+    /// [`open_gateway`] and [`open_gateway_over`] with [`GatewayFailureKind::Tls`] in
+    /// [`STAGE_TLS_HANDSHAKE`].
     ///
     /// The default is the same aws-lc-rs provider as the target's, which offers
     /// `X25519MLKEM768` first (ADR-0022).
@@ -82,7 +84,8 @@ pub struct GatewayOptions {
     /// `[MS-RDPEUDP]` 2.2.2.8 sends for the same id.
     ///
     /// An id [`justrdp::advertise::check_correlation_id`] refuses fails [`open_gateway`] with
-    /// [`GatewayFailureKind::CorrelationId`] before anything is dialed.
+    /// [`GatewayFailureKind::CorrelationId`] before anything is dialed, and [`open_gateway_over`]
+    /// before anything is written.
     pub correlation_id: Option<[u8; 16]>,
 }
 
@@ -110,10 +113,10 @@ pub struct GatewayFailure {
 /// What went wrong in a gateway stage.
 #[derive(Debug)]
 pub enum GatewayFailureKind {
-    /// The config cannot be sent; nothing was dialed.
+    /// The config cannot be sent; nothing was dialed or written.
     Config(GatewayConfigError),
     /// [`GatewayOptions::correlation_id`] holds this id, which the Connection Request would
-    /// refuse (`[MS-RDPBCGR]` 2.2.1.1.2); nothing was dialed.
+    /// refuse (`[MS-RDPBCGR]` 2.2.1.1.2); nothing was dialed or written.
     CorrelationId([u8; 16]),
     /// A socket-level error, including the gateway ending the connection.
     Io(io::Error),
@@ -177,6 +180,11 @@ impl std::error::Error for GatewayFailure {}
 trait GatewayIo: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> GatewayIo for T {}
 
+enum Question {
+    Cookie,
+    Consent(String),
+}
+
 /// How the stream's read side ended.
 #[derive(Debug)]
 enum Ended {
@@ -207,8 +215,7 @@ pub struct GatewayStream {
     out_pos: usize,
     /// The read buffer, kept between reads.
     chunk: Vec<u8>,
-    /// A consent message the gateway sent and the host has not answered.
-    consent: Option<String>,
+    question: Option<Question>,
     /// The `statusCode` of the gateway's close packet.
     closed: Option<u32>,
     /// The gateway sent a WebSocket close frame, or the connection ended.
@@ -277,8 +284,9 @@ impl GatewayStream {
 
     /// The key-exchange group the TLS handshake with the RD Gateway negotiated, such as
     /// `X25519MLKEM768` for a hybrid post-quantum exchange. It is never `None` on a stream
-    /// [`open_gateway`] returned: that handshake ran in full, on a client configuration of its
-    /// own, so it was not resumed. This hop only: the target's handshake inside the tunnel is
+    /// [`open_gateway`] or [`open_gateway_over`] returned: that handshake ran in full, on a
+    /// client configuration of its own, so it was not resumed. This hop only: the target's
+    /// handshake inside the tunnel is
     /// [`ConnectOutcome::tls_key_exchange_group`](crate::ConnectOutcome::tls_key_exchange_group).
     pub fn tls_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
         self.tls_key_exchange_group
@@ -336,7 +344,10 @@ impl GatewayStream {
         for action in actions {
             match action {
                 GatewayAction::WriteBytes(packets) => self.queue_frame(OPCODE_BINARY, &packets)?,
-                GatewayAction::ConsentRequested { message } => self.consent = Some(message),
+                GatewayAction::CookieRequested => self.question = Some(Question::Cookie),
+                GatewayAction::ConsentRequested { message } => {
+                    self.question = Some(Question::Consent(message));
+                }
                 GatewayAction::Data(bytes) => self.readable.extend_from_slice(&bytes),
                 GatewayAction::ChannelOpen(channel) => self.channel = channel,
                 GatewayAction::Closed { status_code } => self.closed = Some(status_code),
@@ -393,8 +404,8 @@ impl GatewayStream {
         result
     }
 
-    /// Drive the sequence until it leaves `stage`, or until a consent message awaits the host
-    /// with every request written and the gateway still there.
+    /// Drive the sequence until it leaves `stage`, or until a question awaits the host with every
+    /// request written and the gateway still there.
     fn poll_leave_stage(
         &mut self,
         cx: &mut Context<'_>,
@@ -414,7 +425,7 @@ impl GatewayStream {
                     status_code => GatewayFailureKind::Closed { status_code },
                 }));
             }
-            if self.consent.is_some() {
+            if self.question.is_some() {
                 return Poll::Ready(Ok(()));
             }
             ready!(self.poll_fill(cx))?;
@@ -576,32 +587,91 @@ impl AsyncWrite for GatewayStream {
 }
 
 /// Open a tunnel to `config`'s target through the RD Gateway at `gateway`, authenticating with
-/// the config's PAA cookie: TCP, TLS on `options.crypto_provider` under `options.trust`, the
-/// WebSocket upgrade, then the MS-TSGU handshake, tunnel create, tunnel authorize and channel
-/// create.
+/// the PAA cookie `on_cookie` gives: TCP, TLS on `options.crypto_provider` under
+/// `options.trust`, the WebSocket upgrade, then the MS-TSGU handshake, tunnel create, tunnel
+/// authorize and channel create.
 ///
 /// `on_stage` is called with each stage label as it is entered, ending with
-/// [`justrdp::gateway::STAGE_CHANNEL_OPEN`]. A failure carries the stage it happened in. The
-/// cookie is written to the gateway and to nothing else.
+/// [`justrdp::gateway::STAGE_CHANNEL_OPEN`]. A failure carries the stage it happened in.
+///
+/// `on_cookie` is asked for the PAA cookie right before the tunnel create that carries it, in
+/// [`justrdp::gateway::STAGE_TUNNEL_CREATE`]: once at most, and only after the TLS handshake, the
+/// WebSocket upgrade and a handshake response that offers PAA. An attempt that fails before that
+/// never asks. The cookie is written to the gateway and to nothing else. Returning `None` gives no
+/// cookie: the tunnel create is not sent, the connection to the gateway is closed and the failure
+/// is [`justrdp::gateway::GatewayErrorKind::CookieDeclined`] in that stage. A cookie too long to
+/// send fails the same way with [`justrdp::gateway::GatewayErrorKind::Cookie`].
 ///
 /// `on_consent` is called with the consent message of the gateway's tunnel response, when it
 /// carries one: the text its administrator set, which may be empty. It is what the gateway sent,
 /// unchecked, so it may hold control characters. Returning `true` accepts it
 /// and the sequence carries on. Returning `false` declines it: the connection to the gateway is
 /// closed and the failure is [`justrdp::gateway::GatewayErrorKind::ConsentDeclined`] in
-/// [`justrdp::gateway::STAGE_TUNNEL_CREATE`]. No timeout bounds the answer, and nothing is read
-/// from or written to the gateway while it is awaited.
+/// [`justrdp::gateway::STAGE_TUNNEL_CREATE`].
+///
+/// No timeout bounds either answer, and nothing is read from or written to the gateway while one
+/// is awaited.
 ///
 /// Run the connection over the returned stream with [`crate::connect_over_gateway`].
 pub async fn open_gateway(
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     mut on_stage: impl FnMut(&str),
+    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
     on_consent: impl AsyncFnMut(&str) -> bool,
     options: GatewayOptions,
 ) -> Result<GatewayStream, GatewayFailure> {
     let gateway = gateway.into();
-    let timeouts = options.timeouts;
+    let machine = prepared(config, &options)?;
+
+    on_stage(STAGE_TCP_CONNECT);
+    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
+    let tcp = in_stage(STAGE_TCP_CONNECT, options.timeouts.tcp_connect, async {
+        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    })
+    .await?;
+    over_transport(
+        tcp, &gateway, machine, on_stage, on_cookie, on_consent, options,
+    )
+    .await
+}
+
+/// [`open_gateway`] over `transport`, a connection to the RD Gateway at `gateway` that the host
+/// made itself: everything after the TCP dial, from the TLS handshake on. `gateway` gives the name
+/// the certificate is checked for and the `Host` header.
+///
+/// `options.timeouts.tcp_connect` is not used, and `on_stage` is called from
+/// [`STAGE_TLS_HANDSHAKE`] on. A config or a correlation id that is refused fails under
+/// [`STAGE_TCP_CONNECT`], as in [`open_gateway`], with nothing written to `transport`.
+///
+/// A host that hands over a TCP socket sets `TCP_NODELAY` on it first, as [`open_gateway`] does on
+/// its own: without it the operating system may hold small writes, such as input, back.
+pub async fn open_gateway_over<T>(
+    transport: T,
+    gateway: impl Into<ServerAddr>,
+    config: GatewayConfig,
+    on_stage: impl FnMut(&str),
+    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<GatewayStream, GatewayFailure>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    let gateway = gateway.into();
+    let machine = prepared(config, &options)?;
+    over_transport(
+        transport, &gateway, machine, on_stage, on_cookie, on_consent, options,
+    )
+    .await
+}
+
+fn prepared(
+    config: GatewayConfig,
+    options: &GatewayOptions,
+) -> Result<GatewayStateMachine, GatewayFailure> {
     let machine = GatewayStateMachine::new(config).map_err(|e| GatewayFailure {
         stage: STAGE_TCP_CONNECT,
         kind: GatewayFailureKind::Config(e),
@@ -612,23 +682,28 @@ pub async fn open_gateway(
             kind: GatewayFailureKind::CorrelationId(id),
         })?;
     }
+    Ok(machine)
+}
 
-    on_stage(STAGE_TCP_CONNECT);
-    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
-    let tcp = in_stage(STAGE_TCP_CONNECT, timeouts.tcp_connect, async {
-        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
-    })
-    .await?;
-
+async fn over_transport<T>(
+    transport: T,
+    gateway: &ServerAddr,
+    machine: GatewayStateMachine,
+    mut on_stage: impl FnMut(&str),
+    on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<GatewayStream, GatewayFailure>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
     on_stage(STAGE_TLS_HANDSHAKE);
     let tls = tls_handshake(
         &options.trust,
-        &gateway,
+        gateway,
         &options.crypto_provider,
-        tcp,
-        timeouts.stage,
+        transport,
+        options.timeouts.stage,
     )
     .await
     .map_err(|failure| GatewayFailure {
@@ -645,12 +720,15 @@ pub async fn open_gateway(
     let group = crate::tls_key_exchange_group(&tls);
     let mut stream = open_over(
         tls,
-        &host_header(&gateway),
-        options.correlation_id,
+        UpgradeHeaders {
+            host: &host_header(gateway),
+            correlation_id: options.correlation_id,
+        },
         machine,
         on_stage,
+        on_cookie,
         on_consent,
-        timeouts.stage,
+        options.timeouts.stage,
     )
     .await?;
     stream.tls_key_exchange_group = group;
@@ -731,16 +809,19 @@ fn guid_text(bytes: [u8; 16]) -> String {
     )
 }
 
+struct UpgradeHeaders<'a> {
+    host: &'a str,
+    correlation_id: Option<[u8; 16]>,
+}
+
 /// The WebSocket upgrade and the MS-TSGU sequence over `io`, which already reaches the gateway.
-/// `host_header` is the `Host` header's value, and `correlation_id` the id of
-/// `RDG-Correlation-Id`, if any; `stage_timeout` bounds each stage on its own, and not the
-/// host's answer to a consent message.
+/// `stage_timeout` bounds each stage on its own, and not the host's answer to a question.
 async fn open_over<S>(
     mut io: S,
-    host_header: &str,
-    correlation_id: Option<[u8; 16]>,
+    headers: UpgradeHeaders<'_>,
     mut machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
+    mut on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
     mut on_consent: impl AsyncFnMut(&str) -> bool,
     stage_timeout: Duration,
 ) -> Result<GatewayStream, GatewayFailure>
@@ -763,9 +844,9 @@ where
             )))
         })?;
     let key = websocket::base64(&nonce);
-    let correlation_id = correlation_id.map(guid_text);
+    let correlation_id = headers.correlation_id.map(guid_text);
     let request = websocket::upgrade_request(
-        host_header,
+        headers.host,
         &key,
         &guid_text(connection_id),
         correlation_id.as_deref(),
@@ -809,7 +890,7 @@ where
         out: Vec::new(),
         out_pos: 0,
         chunk: Vec::new(),
-        consent: None,
+        question: None,
         closed: None,
         io_ended: false,
         ended: None,
@@ -848,21 +929,31 @@ where
             Ok(step) => step,
             Err(_) => Err(GatewayFailureKind::Timeout),
         };
-        if step.is_err() || stream.gateway_ended() {
+        if step.is_err() || stream.machine.stage() != stage {
             continue;
         }
-        if let Some(message) = stream.consent.take() {
-            tracing::debug!(len = message.len(), "the RD Gateway sent a consent message");
-            let answer = if on_consent(&message).await {
-                stream.machine.accept_consent()
-            } else {
-                stream.machine.decline_consent()
-            };
-            step = stream.act(answer);
-            if step.is_err() {
-                // The WebSocket close frame, then the connection's shutdown.
-                let _ = tokio::time::timeout(stage_timeout, stream.shutdown()).await;
+        let answer = match stream.question.take() {
+            Some(Question::Cookie) => {
+                tracing::debug!("asking the host for the PAA cookie");
+                match on_cookie().await {
+                    Some(cookie) => stream.machine.supply_cookie(cookie),
+                    None => stream.machine.decline_cookie(),
+                }
             }
+            Some(Question::Consent(message)) => {
+                tracing::debug!(len = message.len(), "the RD Gateway sent a consent message");
+                if on_consent(&message).await {
+                    stream.machine.accept_consent()
+                } else {
+                    stream.machine.decline_consent()
+                }
+            }
+            None => continue,
+        };
+        step = stream.act(answer);
+        if step.is_err() {
+            // The WebSocket close frame, then the connection's shutdown.
+            let _ = tokio::time::timeout(stage_timeout, stream.shutdown()).await;
         }
     }
     tracing::debug!(channel = ?stream.channel, "the RD Gateway channel is open");
@@ -872,10 +963,6 @@ where
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use justrdp::gateway::{
-        PaaCookie, STAGE_CHANNEL_CREATE, STAGE_CHANNEL_OPEN, STAGE_HANDSHAKE, STAGE_TUNNEL_AUTH,
-        STAGE_TUNNEL_CREATE,
-    };
     use justrdp_pdu::tsgu::{
         self, ChannelResponse, HandshakeResponse, Packet, TunnelAuthResponse, TunnelResponse,
     };
@@ -1034,7 +1121,7 @@ pub(crate) mod tests {
     }
 
     /// The host's answer for a test whose gateway sends no consent message.
-    async fn never_asked(_: &str) -> bool {
+    async fn consent_never_asked(_: &str) -> bool {
         panic!("the gateway sent no consent message");
     }
 
@@ -1064,17 +1151,30 @@ pub(crate) mod tests {
         Packet::Data(data).encode().unwrap()
     }
 
-    fn config(cookie: &str) -> GatewayConfig {
+    pub(crate) fn gives(token: &str) -> impl AsyncFnMut() -> Option<PaaCookie> + use<> {
+        let cookie = PaaCookie::from_token(token).unwrap();
+        async move || Some(cookie.clone())
+    }
+
+    pub(crate) async fn cookie_never_asked() -> Option<PaaCookie> {
+        panic!("the host was asked for the cookie");
+    }
+
+    const UPGRADE: UpgradeHeaders<'static> = UpgradeHeaders {
+        host: "gw.example",
+        correlation_id: None,
+    };
+
+    fn config() -> GatewayConfig {
         GatewayConfig {
-            paa_cookie: PaaCookie::from_token(cookie).unwrap(),
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
         }
     }
 
-    fn machine(cookie: &str) -> GatewayStateMachine {
-        GatewayStateMachine::new(config(cookie)).unwrap()
+    fn machine() -> GatewayStateMachine {
+        GatewayStateMachine::new(config()).unwrap()
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
@@ -1103,11 +1203,11 @@ pub(crate) mod tests {
         });
         let stream = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -1159,11 +1259,11 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         let mut stream = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |stage| stages.push(stage.to_string()),
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -1276,11 +1376,14 @@ pub(crate) mod tests {
             });
             open_over(
                 client,
-                "gw.example",
-                correlation_id,
-                machine(cookie),
+                UpgradeHeaders {
+                    correlation_id,
+                    ..UPGRADE
+                },
+                machine(),
                 |_| {},
-                never_asked,
+                gives(cookie),
+                consent_never_asked,
                 TIMEOUT,
             )
             .await
@@ -1326,9 +1429,10 @@ pub(crate) mod tests {
             let mut stages = Vec::new();
             let failure = open_gateway(
                 ServerAddr::new(addr.ip().to_string(), addr.port()),
-                config("tok"),
+                config(),
                 |stage| stages.push(stage.to_string()),
-                never_asked,
+                cookie_never_asked,
+                consent_never_asked,
                 GatewayOptions {
                     correlation_id: Some(id),
                     ..GatewayOptions::default()
@@ -1351,9 +1455,10 @@ pub(crate) mod tests {
 
         let failure = tokio::spawn(open_gateway(
             ServerAddr::new(addr.ip().to_string(), addr.port()),
-            config("tok"),
+            config(),
             |_| {},
-            never_asked,
+            cookie_never_asked,
+            consent_never_asked,
             GatewayOptions {
                 correlation_id: Some(SPEC_GUID),
                 ..GatewayOptions::default()
@@ -1396,11 +1501,11 @@ pub(crate) mod tests {
         });
         open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -1588,11 +1693,11 @@ pub(crate) mod tests {
         });
         let mut stream = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -1706,8 +1811,10 @@ pub(crate) mod tests {
         let (client, mut gateway) = pipe();
         let serve = tokio::spawn(async move {
             gateway.upgrade().await;
-            let mut all = handshake_response(0);
-            all.extend(tunnel_response());
+            gateway.read_packets().await;
+            gateway.send(&handshake_response(0)).await;
+            gateway.read_packets().await;
+            let mut all = tunnel_response();
             all.extend(tunnel_auth_response());
             all.extend(channel_response());
             gateway.send(&all).await;
@@ -1716,11 +1823,11 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |stage| stages.push(stage.to_string()),
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -1737,6 +1844,195 @@ pub(crate) mod tests {
                 STAGE_CHANNEL_OPEN,
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_cookie_is_asked_for_after_the_handshake_response_and_waited_for() {
+        const STAGE: Duration = Duration::from_secs(1);
+        let (client, mut gateway) = pipe();
+        let asked = Arc::new(AtomicBool::new(false));
+        let asked_by_then = asked.clone();
+        let (answer_tx, answer_rx) = tokio::sync::oneshot::channel::<()>();
+        let serve = tokio::spawn(async move {
+            gateway.upgrade().await;
+            gateway.read_packets().await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(!asked_by_then.load(Ordering::SeqCst), "asked too early");
+            gateway.send(&handshake_response(0)).await;
+            let early = tokio::time::timeout(3 * STAGE, gateway.io.read_u8()).await;
+            assert!(
+                early.is_err(),
+                "a request went out before the host answered"
+            );
+            assert!(asked_by_then.load(Ordering::SeqCst), "the host was asked");
+            answer_tx.send(()).unwrap();
+            let tunnel_create = gateway.read_packets().await;
+            gateway.send(&tunnel_response()).await;
+            gateway.read_packets().await;
+            gateway.send(&tunnel_auth_response()).await;
+            gateway.read_packets().await;
+            gateway.send(&channel_response()).await;
+            tunnel_create
+        });
+
+        let events = std::cell::RefCell::new(Vec::new());
+        let mut answer_rx = Some(answer_rx);
+        open_over(
+            client,
+            UPGRADE,
+            machine(),
+            |stage| events.borrow_mut().push(stage.to_string()),
+            async || {
+                events.borrow_mut().push("cookie".to_string());
+                asked.store(true, Ordering::SeqCst);
+                answer_rx.take().expect("asked once").await.unwrap();
+                Some(PaaCookie::from_token("tok").unwrap())
+            },
+            consent_never_asked,
+            STAGE,
+        )
+        .await
+        .unwrap();
+        assert_eq!(serve.await.unwrap(), TUNNEL_CREATE);
+        assert_eq!(
+            events.into_inner(),
+            [
+                STAGE_WEBSOCKET_UPGRADE,
+                STAGE_HANDSHAKE,
+                STAGE_TUNNEL_CREATE,
+                "cookie",
+                STAGE_TUNNEL_AUTH,
+                STAGE_CHANNEL_CREATE,
+                STAGE_CHANNEL_OPEN,
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn no_cookie_or_an_unsendable_one_closes_the_connection_with_no_tunnel_create() {
+        let declined = "RD Gateway failed during gateway-tunnel-create: the host gave no PAA \
+                        cookie";
+        let too_long = "RD Gateway failed during gateway-tunnel-create: the PAA cookie cannot be \
+                        sent: PAACookie is 65536 long, and its field admits 65535";
+        for (cookie, expected) in [
+            (None, declined),
+            (Some(PaaCookie::from_bytes(vec![0; 65_536])), too_long),
+        ] {
+            let (client, mut gateway) = pipe();
+            let serve = tokio::spawn(async move {
+                gateway.upgrade().await;
+                gateway.read_packets().await;
+                gateway.send(&handshake_response(0)).await;
+                let first = gateway.try_read_frame().await;
+                let second = gateway.try_read_frame().await;
+                (first, second)
+            });
+            let mut asked = 0;
+            let failure = open_over(
+                client,
+                UPGRADE,
+                machine(),
+                |_| {},
+                async || {
+                    asked += 1;
+                    cookie.clone()
+                },
+                consent_never_asked,
+                TIMEOUT,
+            )
+            .await
+            .unwrap_err();
+            let (first, second) = serve.await.unwrap();
+
+            assert_eq!(asked, 1);
+            assert_eq!(first, Some((OPCODE_CLOSE, CLOSE_NORMAL.to_vec())));
+            assert_eq!(second, None, "nothing follows the close frame");
+            assert_eq!(failure.stage, STAGE_TUNNEL_CREATE);
+            assert_eq!(failure.to_string(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_tls_handshake_never_asks_for_the_cookie() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let serve = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut gateway, _) = listener.accept().await.unwrap();
+                let mut client_hello = [0u8; 6];
+                gateway.read_exact(&mut client_hello).await.unwrap();
+                assert_eq!((client_hello[0], client_hello[5]), (0x16, 0x01));
+                gateway
+                    .write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")
+                    .await
+                    .unwrap();
+            }
+        });
+        let options = || GatewayOptions {
+            trust: TrustPolicy::DangerAcceptAny,
+            ..GatewayOptions::default()
+        };
+        let dialled = open_gateway(
+            addr,
+            config(),
+            |_| {},
+            cookie_never_asked,
+            consent_never_asked,
+            options(),
+        )
+        .await
+        .unwrap_err();
+        let handed_over = open_gateway_over(
+            TcpStream::connect(addr).await.unwrap(),
+            addr,
+            config(),
+            |_| {},
+            cookie_never_asked,
+            consent_never_asked,
+            options(),
+        )
+        .await
+        .unwrap_err();
+        serve.await.unwrap();
+        for failure in [dialled, handed_over] {
+            assert_eq!(failure.stage, STAGE_TLS_HANDSHAKE, "{failure}");
+            assert!(
+                matches!(failure.kind, GatewayFailureKind::Tls { .. }),
+                "{failure:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn open_gateway_over_refuses_a_ruled_out_correlation_id_with_nothing_written() {
+        let (client, mut gateway) = tokio::io::duplex(64 * 1024);
+        let mut id = SPEC_GUID;
+        id[0] = 0x00;
+        let mut stages = Vec::new();
+        let failure = open_gateway_over(
+            client,
+            ServerAddr::new("gw.example", 443),
+            config(),
+            |stage| stages.push(stage.to_string()),
+            cookie_never_asked,
+            consent_never_asked,
+            GatewayOptions {
+                correlation_id: Some(id),
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert!(
+            matches!(&failure.kind, GatewayFailureKind::CorrelationId(refused) if *refused == id),
+            "{failure}"
+        );
+        assert_eq!(failure.stage, STAGE_TCP_CONNECT, "{failure}");
+        assert!(stages.is_empty(), "{stages:?}");
+        let mut written = Vec::new();
+        gateway.read_to_end(&mut written).await.unwrap();
+        assert!(written.is_empty(), "{written:02x?}");
     }
 
     /// MS-TSGU 3.7.5.2 step 5: the consent message goes to the host, once, and nothing is sent
@@ -1770,10 +2066,10 @@ pub(crate) mod tests {
         let mut answer_rx = Some(answer_rx);
         let stream = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |stage| stages.push(stage.to_string()),
+            gives("tok"),
             async |message: &str| {
                 asked.push(message.to_string());
                 answer_rx.take().expect("asked once").await.unwrap()
@@ -1824,10 +2120,10 @@ pub(crate) mod tests {
         let mut asked = 0;
         let failure = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |stage| stages.push(stage.to_string()),
+            gives("tok"),
             async |_: &str| {
                 asked += 1;
                 false
@@ -1864,47 +2160,36 @@ pub(crate) mod tests {
         );
     }
 
-    /// A consent message that arrives in the same read as the response before it is still the
-    /// host's to answer, and the responses after its answer open the tunnel.
     #[tokio::test]
-    async fn a_consent_message_in_the_same_read_as_the_handshake_response_is_asked() {
-        let (client, mut gateway) = pipe();
-        let serve = tokio::spawn(async move {
-            gateway.upgrade().await;
-            let mut both = handshake_response(0);
-            both.extend(tunnel_response_with_consent("Agree?"));
-            gateway.send(&both).await;
-            gateway.read_packets().await;
-            gateway.read_packets().await;
-            let tunnel_auth = gateway.read_packets().await;
-            gateway.send(&tunnel_auth_response()).await;
-            gateway.read_packets().await;
-            gateway.send(&channel_response()).await;
-            (tunnel_auth, gateway)
-        });
-        let mut asked = Vec::new();
-        open_over(
-            client,
-            "gw.example",
-            None,
-            machine("tok"),
-            |_| {},
-            async |message: &str| {
-                asked.push(message.to_string());
-                true
-            },
-            TIMEOUT,
-        )
-        .await
-        .unwrap();
-        assert_eq!(serve.await.unwrap().0, TUNNEL_AUTH);
-        assert_eq!(asked, ["Agree?"]);
+    async fn a_tunnel_response_with_the_handshake_response_fails_and_the_host_is_not_asked() {
+        for early in [tunnel_response(), tunnel_response_with_consent("Agree?")] {
+            let failure = failure_given(
+                cookie_never_asked,
+                |mut gateway| async move {
+                    gateway.upgrade().await;
+                    let mut both = handshake_response(0);
+                    both.extend(early);
+                    gateway.send(&both).await;
+                    std::future::pending::<()>().await;
+                },
+                TIMEOUT,
+            )
+            .await;
+            assert_eq!(failure.stage, STAGE_TUNNEL_CREATE);
+            assert!(
+                matches!(
+                    failure.kind,
+                    GatewayFailureKind::Protocol(GatewayErrorKind::UnexpectedPacket {
+                        packet_type: tsgu::PKT_TYPE_TUNNEL_RESPONSE
+                    })
+                ),
+                "{failure:?}"
+            );
+        }
     }
 
-    /// The requests the consent message answers are with the gateway before the host is asked,
-    /// so nothing of them goes out after a decline.
     #[tokio::test(start_paused = true)]
-    async fn the_requests_are_sent_before_the_host_is_asked() {
+    async fn the_handshake_request_is_sent_before_the_host_is_asked_for_the_cookie() {
         let (client, mut gateway) = pipe();
         let (seen_tx, seen_rx) = tokio::sync::oneshot::channel::<()>();
         let serve = tokio::spawn(async move {
@@ -1913,50 +2198,47 @@ pub(crate) mod tests {
                 .lines()
                 .find_map(|line| line.strip_prefix("Sec-WebSocket-Key: "))
                 .unwrap();
-            // The 101 response and both responses in one write, before any request is read.
+            // The 101 response and the handshake response in one write, before any request is read.
             let mut bytes = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\
                  Connection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n",
                 websocket::accept_for(key)
             )
             .into_bytes();
-            let mut both = handshake_response(0);
-            both.extend(tunnel_response_with_consent("Agree?"));
-            bytes.extend([0x82, both.len() as u8]);
-            bytes.extend(both);
+            let response = handshake_response(0);
+            bytes.extend([0x82, response.len() as u8]);
+            bytes.extend(response);
             gateway.io.write_all(&bytes).await.unwrap();
             let handshake = gateway.read_packets().await;
-            let tunnel_create = gateway.read_packets().await;
             seen_tx.send(()).unwrap();
             let after = gateway.try_read_frame().await;
-            (handshake, tunnel_create, after)
+            (handshake, after)
         });
         let mut seen_rx = Some(seen_rx);
         let failure = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            async |_: &str| {
+            async || {
                 let seen = seen_rx.take().expect("asked once");
                 tokio::time::timeout(Duration::from_secs(5), seen)
                     .await
-                    .expect("both requests reach the gateway before the host is asked")
+                    .expect("the request reaches the gateway before the host is asked")
                     .unwrap();
-                false
+                None
             },
+            consent_never_asked,
             TIMEOUT,
         )
         .await
         .unwrap_err();
-        let (handshake, tunnel_create, after) = serve.await.unwrap();
+        let (handshake, after) = serve.await.unwrap();
         assert_eq!(handshake, HANDSHAKE_REQUEST);
-        assert_eq!(tunnel_create, TUNNEL_CREATE);
         assert_eq!(after, Some((OPCODE_CLOSE, CLOSE_NORMAL.to_vec())));
         assert!(matches!(
             failure.kind,
-            GatewayFailureKind::Protocol(GatewayErrorKind::ConsentDeclined)
+            GatewayFailureKind::Protocol(GatewayErrorKind::CookieDeclined)
         ));
     }
 
@@ -1994,16 +2276,14 @@ pub(crate) mod tests {
         );
     }
 
-    /// The same when the handshake response shares that read, so the stage changed in it.
     #[tokio::test]
-    async fn a_gateway_that_closes_in_the_read_that_changed_the_stage_does_not_ask_the_host() {
-        let failure = failure_against(
+    async fn a_gateway_that_closes_with_its_handshake_response_is_not_followed_by_a_question() {
+        let failure = failure_given(
+            cookie_never_asked,
             |mut gateway| async move {
                 gateway.upgrade().await;
                 gateway.read_packets().await;
-                let mut both = handshake_response(0);
-                both.extend(tunnel_response_with_consent("Agree?"));
-                send_then_close(&mut gateway, &both).await;
+                send_then_close(&mut gateway, &handshake_response(0)).await;
                 std::future::pending::<()>().await;
             },
             TIMEOUT,
@@ -2053,15 +2333,16 @@ pub(crate) mod tests {
         let (client, mut gateway) = pipe();
         let server = tokio::spawn(async move {
             gateway.upgrade().await;
-            let mut both = handshake_response(0);
+            gateway.read_packets().await;
+            gateway.send(&handshake_response(0)).await;
+            gateway.read_packets().await;
+            let mut both = tunnel_response();
             both.extend(
-                Packet::TunnelResponse(TunnelResponse {
-                    server_version: 0,
-                    status_code: 0x8007_59E9,
-                    tunnel_id: None,
-                    caps_flags: None,
-                    soh_request: None,
-                    consent_msg: None,
+                Packet::TunnelAuthResponse(TunnelAuthResponse {
+                    error_code: 0x8007_59E9,
+                    redir_flags: None,
+                    idle_timeout: None,
+                    soh_response: None,
                 })
                 .encode()
                 .unwrap(),
@@ -2072,17 +2353,17 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         let failure = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |stage| stages.push(stage.to_string()),
-            never_asked,
+            gives("tok"),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
         .unwrap_err();
         server.abort();
-        assert_eq!(failure.stage, STAGE_TUNNEL_CREATE);
+        assert_eq!(failure.stage, STAGE_TUNNEL_AUTH);
         assert!(matches!(
             failure.kind,
             GatewayFailureKind::Protocol(GatewayErrorKind::Refused { code: 0x8007_59E9 })
@@ -2092,7 +2373,8 @@ pub(crate) mod tests {
             [
                 STAGE_WEBSOCKET_UPGRADE,
                 STAGE_HANDSHAKE,
-                STAGE_TUNNEL_CREATE
+                STAGE_TUNNEL_CREATE,
+                STAGE_TUNNEL_AUTH,
             ]
         );
     }
@@ -2131,20 +2413,39 @@ pub(crate) mod tests {
         F: FnOnce(StandIn<DuplexStream>) -> Fut,
         Fut: Future<Output = ()> + Send + 'static,
     {
+        failure_given(gives("tok"), serve, stage_timeout).await
+    }
+
+    async fn failure_given<F, Fut>(
+        mut on_cookie: impl AsyncFnMut() -> Option<PaaCookie>,
+        serve: F,
+        stage_timeout: Duration,
+    ) -> GatewayFailure
+    where
+        F: FnOnce(StandIn<DuplexStream>) -> Fut,
+        Fut: Future<Output = ()> + Send + 'static,
+    {
         let (client, gateway) = pipe();
         let server = tokio::spawn(serve(gateway));
+        let mut asked = false;
         let failure = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            async || {
+                asked = true;
+                on_cookie().await
+            },
+            consent_never_asked,
             stage_timeout,
         )
         .await
         .expect_err("the tunnel must not open");
         server.abort();
+        if [STAGE_WEBSOCKET_UPGRADE, STAGE_HANDSHAKE].contains(&failure.stage) {
+            assert!(!asked, "asked for the cookie before {failure}");
+        }
         assert!(
             failure
                 .to_string()
@@ -2267,11 +2568,11 @@ pub(crate) mod tests {
         });
         let failure = open_over(
             client,
-            "gw.example",
-            None,
-            machine("tok"),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            cookie_never_asked,
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -2444,11 +2745,11 @@ pub(crate) mod tests {
         });
         let mut stream = open_over(
             client,
-            "gw.example",
-            None,
-            machine(COOKIE),
+            UPGRADE,
+            machine(),
             |_| {},
-            never_asked,
+            gives(COOKIE),
+            consent_never_asked,
             TIMEOUT,
         )
         .await
@@ -2468,7 +2769,8 @@ pub(crate) mod tests {
         stream.shutdown().await.unwrap();
 
         // A tunnel the gateway refuses after it received the cookie.
-        let failure = failure_against(
+        let failure = failure_given(
+            gives(COOKIE),
             |mut gateway| async move {
                 gateway.upgrade().await;
                 gateway.read_packets().await;
@@ -2490,11 +2792,30 @@ pub(crate) mod tests {
         .await;
         assert_eq!(failure.stage, STAGE_TUNNEL_CREATE);
 
+        let refused = failure_given(
+            gives(&COOKIE.repeat(4000)),
+            |mut gateway| async move {
+                gateway.upgrade().await;
+                gateway.read_packets().await;
+                gateway.send(&handshake_response(0)).await;
+                std::future::pending::<()>().await;
+            },
+            TIMEOUT,
+        )
+        .await;
+        assert!(
+            matches!(
+                refused.kind,
+                GatewayFailureKind::Protocol(GatewayErrorKind::Cookie(_))
+            ),
+            "{refused}"
+        );
+
         assert!(
             logs_contain("gateway-tunnel-create") && logs_contain("channel is open"),
             "the tunnel's logs must be captured"
         );
-        let errors = format!("{failure} {failure:?} {debugged}");
+        let errors = format!("{failure} {failure:?} {refused} {refused:?} {debugged}");
         for form in cookie_forms(COOKIE) {
             assert!(
                 !logs_contain(&form),
