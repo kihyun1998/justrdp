@@ -138,3 +138,20 @@ parts:
   Channel Join records that Win11 skips (#525). The probe is the check.
 - What a row looks like and why its other tests fail lives in the
   [verification harness](../map/territory/verification-harness.md#interop-matrix) note.
+
+## Amendment (2026-12-22, #744) — a bump also signs in to an RD Gateway
+
+**A judgement, the maintainer's, not a derivation.** The version-bump gate has a third part:
+
+3. `a_real_rd_gateway_reaches_the_target_server`, run against the .131 gateway with
+   `JUSTRDP_TEST_GATEWAY_COOKIE` unset, gets past `gateway-websocket-upgrade`. While the gateway is
+   set to pluggable authentication the test then fails in `gateway-tunnel-create` with
+   `0x800759F9`, and that passes the gate; set to native authentication, the test itself passes. A
+   failure in `gateway-websocket-upgrade` fails the gate.
+
+**What it was decided on.** Since #744 `sspi` is no longer the NLA path only, as the 2026-10-22
+amendment has it: it also runs the NTLM exchange with an RD Gateway over HTTP, and that exchange
+ends with the upgrade. Everything after it sends no `sspi` token until the target's NLA.
+
+**What it does not cover.** The whole tunnel, which needs the gateway switched to native
+authentication and back ([RD Gateway](../map/territory/rd-gateway.md)).

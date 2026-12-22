@@ -2,7 +2,8 @@
 
 A **pure-Rust RDP client library**, written from scratch to replace `ironrdp`. It owns every
 RDP-native layer (X.224, MCS, GCC, capabilities, session loop, virtual channels, codecs,
-surfaces) and delegates only security-critical non-RDP work (`rustls` for TLS, `sspi` for NLA).
+surfaces) and delegates only security-critical non-RDP work (`rustls` for TLS, `sspi` for NLA
+and an RD Gateway's NTLM sign-in).
 The core is a **sans-IO state machine**: connect sequence and session loop are pure transitions
 (bytes in → actions/bytes out). `justrdp-tokio` makes them real, and it also holds what the core
 deliberately leaves out: the TLS handshake, the CredSSP token loop, per-stage timeouts, the
