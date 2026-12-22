@@ -387,7 +387,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `UnicodeString::from_str_nul` refuse one with `EncodeError::InvalidField`
   ([wire-framing](wire-framing.md)). `PaaCookie::from_bytes` takes a blob as given.
 - **A failure names the stage the machine was in when it failed.** One read can carry several
-  responses, so `open_over` asks the machine after each step, and announces every stage a step
+  responses, so `run_sequence` asks the machine after each step, and announces every stage a step
   passed through before it reports the outcome.
 - **A host can hand over its own connection to the gateway** (`open_gateway_over`, #736). A relay
   host that checks who owns the far end of its connection before the PAA cookie goes out has to
@@ -409,7 +409,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
-  `prepared`, `over_transport`, `open_over`, `Question`, `act`, `host_header`, `guid_text`,
+  `prepared`, `over_transport`, `open_over`, `upgrade_to_websocket`, `run_sequence`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
   `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
   `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`, `poll_close_response`,
@@ -422,7 +422,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `MAX_UPGRADE_RESPONSE_LEN`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
   `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
-  `relay_gateway_closing_with_next_data`, `gated_session_server`,
+  `relay_gateway_closing_with_next_data`, `open_tunnel`, `gated_session_server`,
   `a_real_rd_gateway_reaches_the_target_server`
 - `fuzz/fuzz_targets/tsgu.rs`, `fuzz/fuzz_targets/gateway.rs`, `fuzz/fuzz_targets/websocket.rs`
 - Stage strings: `gateway-tcp-connect`, `gateway-tls-handshake`, `gateway-websocket-upgrade`,

@@ -5000,6 +5000,22 @@ mod tests {
         }
     }
 
+    async fn open_tunnel(gateway: SocketAddr, target: SocketAddr) -> GatewayStream {
+        open_gateway(
+            gateway,
+            gateway_config(target),
+            |_| {},
+            gives("tok"),
+            async |_: &str| false,
+            GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..GatewayOptions::default()
+            },
+        )
+        .await
+        .unwrap()
+    }
+
     /// #613: the whole pre-MCS sequence runs end to end with the target inside the tunnel. The
     /// gateway relays opaque data packets; the X.224 confirm, the target's TLS and the CredSSP
     /// exchange are the target's own.
@@ -16884,19 +16900,7 @@ mod tests {
         )
         .unwrap();
         let target = mock_session_server(vec![server_io_frame(1003, &error_info)]).await;
-        let tunnel = open_gateway(
-            relay_gateway().await,
-            gateway_config(target),
-            |_| {},
-            gives("tok"),
-            async |_: &str| false,
-            GatewayOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..GatewayOptions::default()
-            },
-        )
-        .await
-        .unwrap();
+        let tunnel = open_tunnel(relay_gateway().await, target).await;
         let connector = TlsConnector::from(Arc::new(
             client_config(
                 &TrustPolicy::DangerAcceptAny,
@@ -17218,19 +17222,11 @@ mod tests {
         let held = Arc::new(tokio::sync::Notify::new());
         let target = scripted_session_server(Vec::new(), held.clone()).await;
         let close = Arc::new(tokio::sync::Notify::new());
-        let tunnel = open_gateway(
+        let tunnel = open_tunnel(
             relay_gateway_closing(close.clone(), 0x8007_59F8).await,
-            gateway_config(target),
-            |_| {},
-            gives("tok"),
-            async |_: &str| false,
-            GatewayOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..GatewayOptions::default()
-            },
+            target,
         )
-        .await
-        .unwrap();
+        .await;
         let connector = TlsConnector::from(Arc::new(
             client_config(
                 &TrustPolicy::DangerAcceptAny,
@@ -17275,19 +17271,11 @@ mod tests {
         )
         .await;
         let close = Arc::new(tokio::sync::Notify::new());
-        let tunnel = open_gateway(
+        let tunnel = open_tunnel(
             relay_gateway_closing_with_next_data(close.clone(), 0x8007_59F8).await,
-            gateway_config(target),
-            |_| {},
-            gives("tok"),
-            async |_: &str| false,
-            GatewayOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..GatewayOptions::default()
-            },
+            target,
         )
-        .await
-        .unwrap();
+        .await;
         let connector = TlsConnector::from(Arc::new(
             client_config(
                 &TrustPolicy::DangerAcceptAny,
@@ -23057,19 +23045,7 @@ mod tests {
                 let mut buf = [0u8; 64];
                 tokio::time::timeout(Duration::from_secs(2), sock.read(&mut buf)).await
             });
-            let tunnel = open_gateway(
-                relay_gateway().await,
-                gateway_config(target_addr),
-                |_| {},
-                gives("tok"),
-                async |_: &str| false,
-                GatewayOptions {
-                    trust: TrustPolicy::DangerAcceptAny,
-                    ..GatewayOptions::default()
-                },
-            )
-            .await
-            .unwrap();
+            let tunnel = open_tunnel(relay_gateway().await, target_addr).await;
 
             let mut stages = Vec::new();
             let refused = connect_over_gateway(

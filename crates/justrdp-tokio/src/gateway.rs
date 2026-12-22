@@ -315,6 +315,40 @@ impl std::fmt::Display for GatewayClosed {
 impl std::error::Error for GatewayClosed {}
 
 impl GatewayStream {
+    fn new(
+        io: impl GatewayIo + 'static,
+        machine: GatewayStateMachine,
+        close_timeout: Duration,
+    ) -> Self {
+        Self {
+            io: Box::new(io),
+            frames: FrameDecoder::new(),
+            machine,
+            rng: SystemRandom::new(),
+            channel: GatewayChannel::default(),
+            readable: Vec::new(),
+            read_pos: 0,
+            out: Vec::new(),
+            out_pos: 0,
+            chunk: Vec::new(),
+            question: None,
+            closed: None,
+            io_ended: false,
+            ended: None,
+            close_sent: false,
+            unflushed: false,
+            write_waker: None,
+            read_waker: None,
+            tls_key_exchange_group: None,
+            keep_alive: None,
+            close_timeout,
+            close_deadline: None,
+            awaits_close_response: false,
+            fill_waker: None,
+            close_waker: None,
+        }
+    }
+
     /// What the gateway granted with the Gateway Channel: the tunnel and channel ids, the
     /// negotiated capabilities, the redirection flags of its policy, and the idle timeout.
     pub fn channel(&self) -> &GatewayChannel {
@@ -984,19 +1018,44 @@ struct UpgradeContext<'a> {
 async fn open_over<S>(
     mut io: S,
     context: UpgradeContext<'_>,
-    mut machine: GatewayStateMachine,
+    machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
     mut sign_in: GatewaySignIn<
         impl AsyncFnMut() -> Option<PaaCookie>,
         impl AsyncFnMut() -> Option<Credentials>,
     >,
-    mut on_consent: impl AsyncFnMut(&str) -> bool,
+    on_consent: impl AsyncFnMut(&str) -> bool,
     stage_timeout: Duration,
 ) -> Result<GatewayStream, GatewayFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
     on_stage(STAGE_WEBSOCKET_UPGRADE);
+    let after_upgrade = upgrade_to_websocket(&mut io, context, &mut sign_in, stage_timeout).await?;
+    run_sequence(
+        io,
+        &after_upgrade,
+        machine,
+        on_stage,
+        sign_in,
+        on_consent,
+        stage_timeout,
+    )
+    .await
+}
+
+async fn upgrade_to_websocket<S>(
+    io: &mut S,
+    context: UpgradeContext<'_>,
+    sign_in: &mut GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
+    stage_timeout: Duration,
+) -> Result<Vec<u8>, GatewayFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 16];
     let mut connection_id = [0u8; 16];
@@ -1025,44 +1084,35 @@ where
         expected_accept: websocket::accept_for(&key),
         timeout: stage_timeout,
     };
-    let after_upgrade = match &mut sign_in {
-        GatewaySignIn::Cookie(_) => exchange.upgrade_for_cookie(&mut io).await?,
+    let after_upgrade = match sign_in {
+        GatewaySignIn::Cookie(_) => exchange.upgrade_for_cookie(io).await?,
         GatewaySignIn::Password(on_password) => {
             exchange
-                .upgrade_with_password(&mut io, context.channel_binding, on_password)
+                .upgrade_with_password(io, context.channel_binding, on_password)
                 .await?
         }
     };
     tracing::debug!("the RD Gateway upgraded the connection to WebSocket");
+    Ok(after_upgrade)
+}
 
+async fn run_sequence<S>(
+    io: S,
+    after_upgrade: &[u8],
+    mut machine: GatewayStateMachine,
+    mut on_stage: impl FnMut(&str),
+    mut sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
+    mut on_consent: impl AsyncFnMut(&str) -> bool,
+    stage_timeout: Duration,
+) -> Result<GatewayStream, GatewayFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
     let start = machine.start();
-    let mut stream = GatewayStream {
-        io: Box::new(io),
-        frames: FrameDecoder::new(),
-        machine,
-        rng,
-        channel: GatewayChannel::default(),
-        readable: Vec::new(),
-        read_pos: 0,
-        out: Vec::new(),
-        out_pos: 0,
-        chunk: Vec::new(),
-        question: None,
-        closed: None,
-        io_ended: false,
-        ended: None,
-        close_sent: false,
-        unflushed: false,
-        write_waker: None,
-        read_waker: None,
-        tls_key_exchange_group: None,
-        keep_alive: None,
-        close_timeout: stage_timeout,
-        close_deadline: None,
-        awaits_close_response: false,
-        fill_waker: None,
-        close_waker: None,
-    };
+    let mut stream = GatewayStream::new(io, machine, stage_timeout);
     on_stage(SEQUENCE[0]);
     let mut announced = 0;
     for action in start {
@@ -1077,7 +1127,7 @@ where
     }
     // One read can carry several responses, so the stage a step ends in is asked of the
     // machine afterwards, and the stages it passed through are announced before the outcome.
-    let mut step = stream.ingest(&after_upgrade);
+    let mut step = stream.ingest(after_upgrade);
     loop {
         let stage = stream.machine.stage();
         announce_up_to(stage, &mut announced, &mut on_stage);
