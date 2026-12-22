@@ -119,6 +119,8 @@ pub enum ProcessorOutput {
         width: u16,
         /// New output height in pixels.
         height: u16,
+        /// The session's monitors on the server, as sent.
+        monitors: Vec<justrdp_pdu::gcc::MonitorDef>,
     },
 }
 
@@ -141,6 +143,8 @@ pub(crate) enum DvcEvent {
         width: u16,
         /// New output height in pixels.
         height: u16,
+        /// The session's monitors on the server, as sent.
+        monitors: Vec<justrdp_pdu::gcc::MonitorDef>,
     },
     /// The server opened a host channel (ADR-0018).
     HostOpened {
@@ -777,11 +781,16 @@ impl Drdynvc {
                     self.display_control = Some((channel_id, caps));
                     events.push(DvcEvent::DisplayControlReady);
                 }
-                ProcessorOutput::OutputResized { width, height } => {
+                ProcessorOutput::OutputResized {
+                    width,
+                    height,
+                    monitors,
+                } => {
                     events.push(DvcEvent::OutputResized {
                         channel,
                         width,
                         height,
+                        monitors,
                     });
                 }
             }

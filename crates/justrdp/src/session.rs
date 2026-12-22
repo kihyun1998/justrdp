@@ -205,6 +205,18 @@ pub enum SessionOutput {
     Cursor(CursorEvent),
     /// Bytes the adapter must write to the socket (reactivation / drdynvc traffic).
     WriteBytes(Vec<u8>),
+    /// The Monitor Layout the server applied (issue #766), from its Monitor Layout PDU
+    /// (`[MS-RDPBCGR]` 2.2.12.1) or, on a session with the Graphics Pipeline, its Reset Graphics
+    /// PDU (`[MS-RDPEGFX]` 2.2.2.14). It is measured on the framebuffer as it is from here on:
+    /// after a resize it comes before the first [`SessionOutput::Frame`] of the new size.
+    ///
+    /// One for each PDU that tells it, so the same layout can come again. A server sends the
+    /// Monitor Layout PDU only to a host that set `SUPPORT_MONITOR_LAYOUT_PDU` in
+    /// [`crate::ClientCoreConfig::early_capability_flags`]; the one it sends during the connect is
+    /// [`crate::ActivationResult::monitor_layout`]. A layout that does not fit the Virtual
+    /// Desktop is dropped, and no output says so: how long the last one holds is on
+    /// [`crate::ServerMonitorLayout`].
+    MonitorLayout(crate::ServerMonitorLayout),
     /// The Display Control channel is open and the server's caps arrived:
     /// [`SessionStateMachine::request_resize`] is valid from now on.
     DisplayControlReady,
@@ -1291,6 +1303,18 @@ impl SessionStateMachine {
     }
 
     /// Dispatch a Share Data PDU's (decompressed) body.
+    fn tell_monitor_layout(
+        &self,
+        source: &'static str,
+        monitors: &[justrdp_pdu::gcc::MonitorDef],
+        outputs: &mut Vec<SessionOutput>,
+    ) {
+        outputs.extend(
+            crate::ServerMonitorLayout::place(source, monitors, self.config.desktop_size)
+                .map(SessionOutput::MonitorLayout),
+        );
+    }
+
     fn on_share_data(
         &mut self,
         data: share::ShareDataHeader,
@@ -1449,6 +1473,12 @@ impl SessionStateMachine {
                     "server Play Sound"
                 );
                 outputs.push(SessionOutput::PlaySound(beep));
+                Ok(())
+            }
+            share::PDU_TYPE2_MONITOR_LAYOUT => {
+                let pdu = justrdp_pdu::monitor_layout::MonitorLayoutPdu::decode(cur)
+                    .map_err(SessionError::Decode)?;
+                self.tell_monitor_layout("session", &pdu.monitors, outputs);
                 Ok(())
             }
             // The rest: skipped, cursor unread, until their epics. (Set Error Info, the
@@ -2027,6 +2057,7 @@ impl SessionStateMachine {
                     channel,
                     width,
                     height,
+                    monitors,
                 } => {
                     if (width, height) != self.config.desktop_size {
                         // Resize first, commit the new size only if it succeeded — otherwise a
@@ -2041,6 +2072,7 @@ impl SessionStateMachine {
                         self.config.desktop_size = (width, height);
                         self.orders.discard_held();
                     }
+                    self.tell_monitor_layout("egfx", &monitors, outputs);
                 }
                 DvcEvent::HostOpened { name, channel } => {
                     outputs.push(SessionOutput::DynamicChannelOpened { name, channel });
@@ -2451,8 +2483,10 @@ impl SessionStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::monitor::tests::{at, wire_monitor};
     use crate::{Monitor, MonitorLayoutError};
     use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
+    use justrdp_pdu::gcc::{MonitorDef, MonitorFlags};
 
     const IO: u16 = 1003;
     const USER: u16 = 1007;
@@ -6670,16 +6704,105 @@ mod tests {
         );
     }
 
-    /// An `RDPGFX_RESET_GRAPHICS_PDU` body. `[MS-RDPEGFX]` 2.2.2.14 fixes `pduLength` at 340
-    /// including the 8-byte header; only `width` and `height` are consumed, so `monitorCount`
-    /// and the monitor array are a single monitor and zeroes.
     fn reset_graphics_body(width: u32, height: u32) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&width.to_le_bytes());
-        body.extend_from_slice(&height.to_le_bytes());
-        body.extend_from_slice(&1u32.to_le_bytes());
-        body.resize(340 - 8, 0);
-        body
+        justrdp_pdu::egfx::encode_reset_graphics(width, height, &[]).unwrap()[8..].to_vec()
+    }
+
+    const TWO_MONITORS: [MonitorDef; 2] = [
+        wire_monitor([-4, 0, -1, 3], MonitorFlags::empty()),
+        wire_monitor([0, 0, 3, 3], MonitorFlags::PRIMARY),
+    ];
+
+    fn two_monitors() -> SessionOutput {
+        SessionOutput::MonitorLayout(crate::ServerMonitorLayout {
+            monitors: vec![at(0, 0, 4, 4, false), at(4, 0, 4, 4, true)],
+        })
+    }
+
+    fn monitor_layout(monitors: &[MonitorDef]) -> Vec<u8> {
+        server_data_pdu(
+            share::PDU_TYPE2_MONITOR_LAYOUT,
+            &crate::connect::tests::monitor_layout_body(monitors),
+        )
+    }
+
+    #[test]
+    fn a_reactivations_monitor_layout_reaches_the_host_before_its_frame() {
+        let mut sm = reactivating();
+        assert_eq!(
+            sm.process_bytes(&monitor_layout(&TWO_MONITORS)).unwrap(),
+            [two_monitors()]
+        );
+        assert!(matches!(
+            font_map(&mut sm)[..],
+            [SessionOutput::Frame(_), SessionOutput::Reactivated]
+        ));
+        assert_eq!(
+            sm.process_bytes(&monitor_layout(&TWO_MONITORS)).unwrap(),
+            [two_monitors()],
+            "and while the session is active"
+        );
+    }
+
+    #[test]
+    fn a_monitor_layout_that_does_not_fit_is_dropped_and_the_session_goes_on() {
+        let mut sm = reactivating();
+        assert_eq!(
+            sm.process_bytes(&monitor_layout(&[wire_monitor(
+                [0, 0, 8, 3],
+                MonitorFlags::PRIMARY
+            )]))
+            .unwrap(),
+            []
+        );
+        assert_eq!(
+            sm.process_bytes(&monitor_layout(&TWO_MONITORS)).unwrap(),
+            [two_monitors()]
+        );
+    }
+
+    #[test]
+    fn a_truncated_monitor_layout_is_a_typed_error() {
+        let mut body = crate::connect::tests::monitor_layout_body(&TWO_MONITORS);
+        body.pop();
+        let result =
+            reactivating().process_bytes(&server_data_pdu(share::PDU_TYPE2_MONITOR_LAYOUT, &body));
+        assert!(
+            matches!(
+                result,
+                Err(SessionError::Decode(
+                    justrdp_pdu::DecodeError::NotEnoughBytes { .. }
+                ))
+            ),
+            "{result:?}"
+        );
+    }
+
+    #[test]
+    fn a_graphics_pipeline_resize_hands_the_host_its_monitor_layout() {
+        let reset = |width, monitors: &[MonitorDef]| {
+            justrdp_pdu::egfx::encode_reset_graphics(width, 4, monitors).unwrap()[8..].to_vec()
+        };
+        let mut sm = with_open_dvc(8, justrdp_pdu::egfx::CHANNEL_NAME);
+        let mut outputs = |body: Vec<u8>| -> Vec<SessionOutput> {
+            server_egfx(8, justrdp_pdu::egfx::CMDID_RESET_GRAPHICS, &body)
+                .iter()
+                .flat_map(|frame| sm.process_bytes(frame).unwrap())
+                .collect()
+        };
+        assert_eq!(outputs(reset(16, &[])), [], "a reset naming no monitor");
+        assert_eq!(outputs(reset(8, &TWO_MONITORS)), [two_monitors()]);
+        assert_eq!(
+            outputs(reset(8, &TWO_MONITORS)),
+            [two_monitors()],
+            "each reset tells it, at the same size too"
+        );
+        assert_eq!(
+            outputs(reset(7, &TWO_MONITORS)),
+            [],
+            "a layout wider than the output it came with"
+        );
+        assert_eq!(sm.framebuffer.width(), 7, "the output is resized anyway");
     }
 
     /// ADR-0014's amendment left one channel-originated failure unattributed: a `ResetGraphics`

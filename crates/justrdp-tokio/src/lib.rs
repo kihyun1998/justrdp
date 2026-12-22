@@ -1339,6 +1339,7 @@ async fn drive_session_with_input(
                 SessionOutput::PlaySound(_) => {
                     // As above: the core already emitted the `rdp_play_sound` record.
                 }
+                SessionOutput::MonitorLayout(_) => {}
                 SessionOutput::PersistentBitmap(_) => {
                     // No event sink here: a host that keeps persistent bitmaps receives them
                     // through run_session_with_commands.
@@ -1525,6 +1526,11 @@ pub enum SessionEvent {
     /// The server asked for a beep (`[MS-RDPBCGR]` 2.2.9.1.1.5, issue #354). Whether and how it
     /// sounds is the host's.
     PlaySound(justrdp_pdu::sound::PlaySound),
+    /// The Monitor Layout the server applied, by which a host splits the picture per monitor
+    /// (issue #766). After a resize it comes before the first frame of the new size, and the
+    /// same layout can come again: [`SessionOutput::MonitorLayout`]. The one a server sends during
+    /// the connect is [`ActivationResult::monitor_layout`].
+    MonitorLayout(justrdp::ServerMonitorLayout),
     /// A bitmap the server cached with a persistent key (issue #570). Keeping it for a later
     /// session, and where, is the host's.
     PersistentBitmap(justrdp::PersistentBitmap),
@@ -1587,6 +1593,7 @@ pub enum SessionEvent {
 /// [`SessionEvent::Reactivated`], [`SessionEvent::DisplayControlReady`],
 /// [`SessionEvent::ShutdownDenied`], [`SessionEvent::SaveSessionInfo`],
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
+/// [`SessionEvent::MonitorLayout`],
 /// [`SessionEvent::ChannelData`], [`SessionEvent::ChannelMessageDropped`],
 /// [`SessionEvent::DynamicChannelOpened`], [`SessionEvent::DynamicChannelData`],
 /// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
@@ -1653,6 +1660,9 @@ async fn drive_session_with_commands(
                 }
                 SessionOutput::PlaySound(beep) => {
                     on_event(SessionEvent::PlaySound(beep));
+                }
+                SessionOutput::MonitorLayout(layout) => {
+                    on_event(SessionEvent::MonitorLayout(layout));
                 }
                 SessionOutput::PersistentBitmap(bitmap) => {
                     on_event(SessionEvent::PersistentBitmap(bitmap));
@@ -14648,8 +14658,8 @@ mod tests {
 
         /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
         /// and read the effective DPI over the clipboard (the connect must join `cliprdr`).
-        /// With `resize`, wait for Display Control, send its layout, wait for the full frame at
-        /// its Virtual Desktop size and read again. Returns the readings in order.
+        /// With `resize`, wait for Display Control, send its layout, wait for a frame at its
+        /// Virtual Desktop size and read again. Returns the readings in order.
         pub(super) async fn dpi_readings(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
@@ -14686,6 +14696,41 @@ mod tests {
             what: &'static str,
             pick: fn(String) -> Option<String>,
         ) -> Vec<String> {
+            probe_session(outcome, capabilities, resize, probe, what, pick)
+                .await
+                .0
+        }
+
+        /// A server's layout as [`screens_of`] gives a `screens=` reading, which measures from the
+        /// primary monitor.
+        pub(super) fn screens_in(layout: &justrdp::ServerMonitorLayout) -> String {
+            let primary = layout
+                .monitors
+                .iter()
+                .find(|m| m.primary)
+                .expect("a server's layout has a primary");
+            let mut screens: Vec<String> = layout
+                .monitors
+                .iter()
+                .map(|m| {
+                    let x = i32::from(m.x) - i32::from(primary.x);
+                    let y = i32::from(m.y) - i32::from(primary.y);
+                    format!("{x},{y},{},{},{}", m.width, m.height, u8::from(m.primary))
+                })
+                .collect();
+            screens.sort_unstable();
+            screens.join(";")
+        }
+
+        /// [`probe_readings`], and the Monitor Layouts the session handed the host, in order.
+        pub(super) async fn probe_session(
+            outcome: ConnectOutcome,
+            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+            resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
+            probe: &'static str,
+            what: &'static str,
+            pick: fn(String) -> Option<String>,
+        ) -> (Vec<String>, Vec<justrdp::ServerMonitorLayout>) {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
             use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
             use std::sync::Mutex;
@@ -14787,9 +14832,7 @@ mod tests {
                             let start = tokio::time::Instant::now();
                             while !resized.load(Ordering::SeqCst) {
                                 if start.elapsed() > Duration::from_secs(30) {
-                                    return Err(
-                                        "no full frame at the new size within 30 s".to_string()
-                                    );
+                                    return Err("no frame at the new size within 30 s".to_string());
                                 }
                                 tokio::time::sleep(Duration::from_millis(100)).await;
                             }
@@ -14811,16 +14854,15 @@ mod tests {
             let frames_in_sink = frames.clone();
             let resized_in_sink = resized.clone();
             let mut reader = ClipboardReader::new(CF_UNICODETEXT);
+            let mut layouts = Vec::new();
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
-                    |frame, _| {
+                    |frame, framebuffer| {
                         frames_in_sink.count(frame);
-                        if target.is_some_and(|(width, height)| {
-                            (frame.x, frame.y, frame.width, frame.height) == (0, 0, width, height)
-                        }) {
+                        if target == Some((framebuffer.width(), framebuffer.height())) {
                             resized_in_sink.store(true, Ordering::SeqCst);
                         }
                     },
@@ -14829,6 +14871,7 @@ mod tests {
                         SessionEvent::DisplayControlReady => {
                             display_ready.store(true, Ordering::SeqCst);
                         }
+                        SessionEvent::MonitorLayout(layout) => layouts.push(layout),
                         SessionEvent::ChannelData { channel: on, data } => {
                             assert_eq!(on, channel, "only cliprdr is a host channel");
                             let mut clipboard = clipboard.lock().unwrap();
@@ -14873,7 +14916,7 @@ mod tests {
             ended
                 .expect("the session ended within 240 s")
                 .expect("the session ran without a protocol failure");
-            driven.expect("the desktop was driven")
+            (driven.expect("the desktop was driven"), layouts)
         }
 
         /// Run `body` against the test VM under the suite lock, then **always** return the
@@ -20498,6 +20541,95 @@ mod tests {
                     format!("0,0,{width},{height},1"),
                     "-1024,100,1024,600,0;0,0,1280,800,1".to_string(),
                 ]
+            );
+        })
+        .await
+    }
+
+    /// Real-VM acceptance for #766 without the Graphics Pipeline: the server's Monitor Layout PDU
+    /// tells the host each layout, once in the connect and once in the resize's reactivation.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn the_host_learns_the_servers_monitor_layout_on_the_real_vm() {
+        the_host_learns_the_servers_monitor_layout(gcc::ClientEarlyCapabilityFlags::empty()).await
+    }
+
+    /// Real-VM acceptance for #766 with the Graphics Pipeline, where a resize brings the layout in
+    /// a Reset Graphics PDU.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn the_host_learns_the_servers_monitor_layout_with_egfx_on_the_real_vm() {
+        the_host_learns_the_servers_monitor_layout(
+            gcc::ClientEarlyCapabilityFlags::SUPPORT_DYN_VC_GFX_PROTOCOL,
+        )
+        .await
+    }
+
+    /// Connect with two monitors and resize to two others, one of them left of the primary, with
+    /// `flags` beside `SUPPORT_MONITOR_LAYOUT_PDU`: the layouts the host is handed are the ones the
+    /// server reads ([`vm::SCREENS_PROBE`]).
+    async fn the_host_learns_the_servers_monitor_layout(flags: gcc::ClientEarlyCapabilityFlags) {
+        use justrdp::{Monitor, ServerMonitor, cliprdr};
+
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.core.early_capability_flags = config.core.early_capability_flags
+                | gcc::ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU
+                | flags;
+            config.channels = vec![
+                cliprdr::channel_def(),
+                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            config.monitor_layout = MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 800).as_primary(),
+                Monitor::new(1280, 100, 1024, 600),
+            ]);
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let connected = outcome
+                .activation
+                .monitor_layout
+                .clone()
+                .expect("the connect brings the server's layout");
+            let resize = MonitorLayout::new(vec![
+                Monitor::new(-800, 200, 800, 600),
+                Monitor::new(0, 0, 1280, 1024).as_primary(),
+            ]);
+            let (screens, layouts) = vm::probe_session(
+                outcome,
+                capabilities,
+                Some((resize, (2080, 1024))),
+                vm::SCREENS_PROBE,
+                "screens",
+                vm::screens_of,
+            )
+            .await;
+            eprintln!("#766: the server sees {screens:?}; the host got {connected:?}, {layouts:?}");
+            let resized = layouts
+                .last()
+                .expect("the resize brings the server's layout");
+            assert_eq!(
+                resized.monitors,
+                [
+                    ServerMonitor {
+                        x: 0,
+                        y: 200,
+                        width: 800,
+                        height: 600,
+                        primary: false,
+                    },
+                    ServerMonitor {
+                        x: 800,
+                        y: 0,
+                        width: 1280,
+                        height: 1024,
+                        primary: true,
+                    },
+                ]
+            );
+            assert_eq!(
+                [vm::screens_in(&connected), vm::screens_in(resized)],
+                screens[..]
             );
         })
         .await

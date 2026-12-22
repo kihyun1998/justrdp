@@ -17,6 +17,7 @@
 
 use crate::cursor::ReadCursor;
 use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
+use crate::gcc::{self, MonitorDef};
 
 /// The dynamic channel name the server uses in its drdynvc Create Request.
 pub const CHANNEL_NAME: &str = "Microsoft::Windows::RDS::Graphics";
@@ -208,6 +209,9 @@ pub enum EgfxPdu<'a> {
         width: u32,
         /// New output height in pixels.
         height: u32,
+        /// `monitorDefArray`: the session's monitors on the server, at most
+        /// [`RESET_GRAPHICS_MAX_MONITORS`].
+        monitors: Vec<MonitorDef>,
     },
     /// Create an off-screen surface.
     CreateSurface {
@@ -435,8 +439,17 @@ fn decode_body(cmd_id: u16, body: &[u8]) -> Result<EgfxPdu<'_>, DecodeError> {
         CMDID_RESET_GRAPHICS => {
             let width = cur.read_u32_le()?;
             let height = cur.read_u32_le()?;
-            // monitorCount + monitorDefArray + padding to 340 bytes: not consumed.
-            EgfxPdu::ResetGraphics { width, height }
+            EgfxPdu::ResetGraphics {
+                width,
+                height,
+                monitors: {
+                    let count = gcc::read_monitor_count(
+                        &mut cur,
+                        "RDPGFX_RESET_GRAPHICS_PDU.monitorCount",
+                    )?;
+                    gcc::read_monitor_defs(&mut cur, count)?
+                },
+            }
         }
         CMDID_CREATE_SURFACE => EgfxPdu::CreateSurface {
             surface_id: cur.read_u16_le()?,
@@ -754,24 +767,8 @@ pub fn encode_caps_confirm(capset: CapSet) -> Result<Vec<u8>, EncodeError> {
     Ok(out)
 }
 
-/// One `TS_MONITOR_DEF` (`[MS-RDPBCGR]` 2.2.1.3.6.1) of a Reset Graphics PDU: inclusive edges in
-/// the virtual desktop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MonitorDef {
-    /// Left edge (inclusive).
-    pub left: i32,
-    /// Top edge (inclusive).
-    pub top: i32,
-    /// Right edge (inclusive).
-    pub right: i32,
-    /// Bottom edge (inclusive).
-    pub bottom: i32,
-    /// `flags`: `TS_MONITOR_PRIMARY` (`0x00000001`) marks the primary monitor.
-    pub flags: u32,
-}
-
 /// The most monitors a Reset Graphics PDU carries (2.2.2.14).
-pub const RESET_GRAPHICS_MAX_MONITORS: usize = 16;
+pub const RESET_GRAPHICS_MAX_MONITORS: usize = gcc::MAX_MONITORS;
 
 const RESET_GRAPHICS_PDU_LENGTH: u32 = 340;
 
@@ -785,23 +782,12 @@ pub fn encode_reset_graphics(
     height: u32,
     monitors: &[MonitorDef],
 ) -> Result<Vec<u8>, EncodeError> {
-    if monitors.len() > RESET_GRAPHICS_MAX_MONITORS {
-        return Err(EncodeError::TooLong {
-            field: "RDPGFX_RESET_GRAPHICS_PDU.monitorCount",
-            len: monitors.len(),
-            max: RESET_GRAPHICS_MAX_MONITORS,
-        });
-    }
+    let count = gcc::monitor_count("RDPGFX_RESET_GRAPHICS_PDU.monitorCount", monitors.len())?;
     let mut out = header(CMDID_RESET_GRAPHICS, RESET_GRAPHICS_PDU_LENGTH);
     out.extend_from_slice(&width.to_le_bytes());
     out.extend_from_slice(&height.to_le_bytes());
-    out.extend_from_slice(&(monitors.len() as u32).to_le_bytes());
-    for m in monitors {
-        for v in [m.left, m.top, m.right, m.bottom] {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        out.extend_from_slice(&m.flags.to_le_bytes());
-    }
+    out.extend_from_slice(&count.to_le_bytes());
+    gcc::write_monitor_defs(&mut out, monitors);
     out.resize(RESET_GRAPHICS_PDU_LENGTH as usize, 0);
     Ok(out)
 }
@@ -1023,6 +1009,7 @@ fn multipart_header(len: usize) -> Result<(u16, u32), EncodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gcc::MonitorFlags;
     use proptest::prelude::*;
 
     proptest! {
@@ -1105,21 +1092,71 @@ mod tests {
                 origin_y: 50,
             }
         );
+    }
 
-        // ResetGraphics carries monitor defs + padding to 340 bytes; only w/h are consumed.
+    fn two_monitor_reset_ws2019_sent() -> Vec<u8> {
         let mut body = vec![0u8; 332];
-        body[0..4].copy_from_slice(&1024u32.to_le_bytes());
-        body[4..8].copy_from_slice(&768u32.to_le_bytes());
-        body[8..12].copy_from_slice(&1u32.to_le_bytes());
-        let blob = pdu(CMDID_RESET_GRAPHICS, &body);
-        let pdus = decode_all(&blob).unwrap();
+        for (at, value) in [
+            2304u32, 800, 2, 0, 0, 0x4ff, 0x31f, 1, 0x500, 0x64, 0x8ff, 0x2bb,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            body[at * 4..][..4].copy_from_slice(&value.to_le_bytes());
+        }
+        body
+    }
+
+    #[test]
+    fn reset_graphics_decodes_the_servers_monitors() {
+        let blob = pdu(CMDID_RESET_GRAPHICS, &two_monitor_reset_ws2019_sent());
         assert_eq!(
-            pdus[0],
-            EgfxPdu::ResetGraphics {
-                width: 1024,
-                height: 768,
-            }
+            decode_all(&blob).unwrap(),
+            [EgfxPdu::ResetGraphics {
+                width: 2304,
+                height: 800,
+                monitors: vec![
+                    MonitorDef {
+                        left: 0,
+                        top: 0,
+                        right: 1279,
+                        bottom: 799,
+                        flags: MonitorFlags::PRIMARY,
+                    },
+                    MonitorDef {
+                        left: 1280,
+                        top: 100,
+                        right: 2303,
+                        bottom: 699,
+                        flags: MonitorFlags::empty(),
+                    },
+                ],
+            }]
         );
+    }
+
+    #[test]
+    fn reset_graphics_short_of_its_monitors_or_with_a_17th_is_a_typed_error() {
+        let body = two_monitor_reset_ws2019_sent();
+        for len in 0..52 {
+            assert!(
+                matches!(
+                    decode_all(&pdu(CMDID_RESET_GRAPHICS, &body[..len])),
+                    Err(DecodeError::NotEnoughBytes { .. })
+                ),
+                "{len} bytes"
+            );
+        }
+        let mut seventeen = body;
+        seventeen[8] = 17;
+        seventeen.resize(12 + 17 * 20, 0);
+        assert!(matches!(
+            decode_all(&pdu(CMDID_RESET_GRAPHICS, &seventeen)),
+            Err(DecodeError::InvalidField {
+                field: "RDPGFX_RESET_GRAPHICS_PDU.monitorCount",
+                ..
+            })
+        ));
     }
 
     #[test]
@@ -1573,6 +1610,7 @@ mod tests {
         fn what_a_server_sends_round_trips(
             capset in arb_capset(),
             size in any::<[u32; 2]>(),
+            monitors in proptest::collection::vec(gcc::arb_monitor_def(), 0..=RESET_GRAPHICS_MAX_MONITORS),
             surface in any::<[u16; 3]>(),
             pixel_format in any::<u8>(),
             origin in any::<[u32; 2]>(),
@@ -1585,7 +1623,7 @@ mod tests {
             let [surface_id, width, height] = surface;
             let [timestamp, frame_id] = frame;
             let mut blob = encode_caps_confirm(capset).unwrap();
-            blob.extend_from_slice(&encode_reset_graphics(size[0], size[1], &[]).unwrap());
+            blob.extend_from_slice(&encode_reset_graphics(size[0], size[1], &monitors).unwrap());
             blob.extend_from_slice(&encode_create_surface(surface_id, width, height, pixel_format));
             blob.extend_from_slice(&encode_map_surface_to_output(surface_id, origin[0], origin[1]));
             blob.extend_from_slice(&encode_start_frame(timestamp, frame_id));
@@ -1605,7 +1643,7 @@ mod tests {
                 decode_all(&blob).unwrap(),
                 vec![
                     EgfxPdu::CapsConfirm { version: capset.version(), flags },
-                    EgfxPdu::ResetGraphics { width: size[0], height: size[1] },
+                    EgfxPdu::ResetGraphics { width: size[0], height: size[1], monitors },
                     EgfxPdu::CreateSurface { surface_id, width, height, pixel_format },
                     EgfxPdu::MapSurfaceToOutput { surface_id, origin_x: origin[0], origin_y: origin[1] },
                     EgfxPdu::StartFrame { frame_id },
@@ -1666,7 +1704,7 @@ mod tests {
             top: 2,
             right: 1279,
             bottom: 1023,
-            flags: 1,
+            flags: MonitorFlags::PRIMARY,
         };
         let reset = encode_reset_graphics(1280, 1024, &[monitor; 16]).unwrap();
         assert_eq!(reset.len(), 340);

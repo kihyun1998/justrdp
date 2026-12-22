@@ -28,6 +28,7 @@ pub mod gcc;
 pub mod input;
 pub mod license;
 pub mod mcs;
+pub mod monitor_layout;
 pub mod nego;
 pub mod orders;
 pub mod output_control;

@@ -385,10 +385,11 @@ recorded.
 ## Known holes / open
 
 - Multi-monitor (epic #27): connecting with several monitors (#764) and a resize to another layout
-  of several (#765, [virtual channels](virtual-channels.md)) are built; the server's Monitor Layout
-  PDU (#766) is not, and a `FrameUpdate` is still measured on the Virtual Desktop, which the host splits per monitor. A
-  server without `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal is proven with
-  scripted confirm bytes only.
+  of several (#765, [virtual channels](virtual-channels.md)) are built, and the host learns the
+  layout the server applied (#766, [session loop](session-loop-dispatch.md)). A `FrameUpdate` is
+  still measured on the Virtual Desktop, which the host splits per monitor. A server without
+  `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal is proven with scripted confirm
+  bytes only.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's
   decode** (#668). `ClientCoreData::decode` reads every field through `serverSelectedProtocol`,
   while 2.2.1.3.2 makes every field from `postBeta2ColorDepth` on optional; no such client has

@@ -102,6 +102,8 @@ _Avoid_: desktop (alone, when more than one monitor is meant), screen
 **Monitor Layout**:
 The client's monitors as the server is asked to see them: each one's position relative to the one
 primary monitor, size, scale and orientation. A single-monitor session has a layout of one.
+The layout the server applied, which it tells back, is the server's Monitor Layout: each monitor's
+position and size in the **Virtual Desktop** and which one is primary, nothing else.
 _Avoid_: display configuration, monitor list
 
 **Open frame**:

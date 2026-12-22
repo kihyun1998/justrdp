@@ -15,6 +15,9 @@
 //! single meaning by the same rules, and refuses more than the connect does, each as a
 //! [`crate::ResizeError`]: a monitor outside 200–8192 pixels a side, and monitors that overlap or
 //! stand apart, which the server would ignore without an answer (3.1.5.2).
+//!
+//! The layout the server applied comes back as a [`ServerMonitorLayout`], where each monitor is in
+//! the Virtual Desktop.
 
 use crate::framebuffer::MAX_DESKTOP_DIM;
 use justrdp_pdu::displaycontrol::{self, DeviceScaleFactor, Orientation};
@@ -150,6 +153,104 @@ impl MonitorLayout {
     pub fn single(width: u32, height: u32) -> Self {
         Self::new(vec![Monitor::new(0, 0, width, height).as_primary()])
     }
+}
+
+/// One monitor of a [`ServerMonitorLayout`]: its rectangle in the Virtual Desktop, in the
+/// coordinates of a [`crate::FrameUpdate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerMonitor {
+    /// The left edge.
+    pub x: u16,
+    /// The top edge.
+    pub y: u16,
+    /// The width in pixels, at least 1.
+    pub width: u16,
+    /// The height in pixels, at least 1.
+    pub height: u16,
+    /// Whether the server marks this monitor as the primary one.
+    pub primary: bool,
+}
+
+/// The Monitor Layout the server applied: where each monitor's picture is in the Virtual Desktop.
+/// It can differ from the [`MonitorLayout`] the host asked for. Every monitor lies inside the
+/// Virtual Desktop.
+///
+/// It holds for the size of the Virtual Desktop it came with. A server need not send a new one when
+/// that size changes, and one that does not fit is dropped; so a host that gets a
+/// [`crate::FrameUpdate`] of a framebuffer of another size, with no new layout before it, has no
+/// layout, and drops the last one.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ServerMonitorLayout {
+    /// The monitors, in the server's order; never empty.
+    pub monitors: Vec<ServerMonitor>,
+}
+
+impl ServerMonitorLayout {
+    pub(crate) fn place(
+        source: &'static str,
+        monitors: &[gcc::MonitorDef],
+        desktop_size: (u16, u16),
+    ) -> Option<Self> {
+        let count = monitors.len();
+        let left = monitors.iter().map(|m| m.left).min();
+        let top = monitors.iter().map(|m| m.top).min();
+        let (Some(left), Some(top)) = (left, top) else {
+            tracing::debug!(
+                target: "rdp_monitor_layout",
+                source,
+                "a Monitor Layout of no monitor, dropped"
+            );
+            return None;
+        };
+        let placed: Result<Vec<_>, _> = monitors
+            .iter()
+            .map(|m| {
+                let across = span(m.left, m.right, left, desktop_size.0);
+                let down = span(m.top, m.bottom, top, desktop_size.1);
+                let (Some((x, width)), Some((y, height))) = (across, down) else {
+                    return Err(m);
+                };
+                Ok(ServerMonitor {
+                    x,
+                    y,
+                    width,
+                    height,
+                    primary: m.flags.contains(gcc::MonitorFlags::PRIMARY),
+                })
+            })
+            .collect();
+        match placed {
+            Ok(monitors) => {
+                tracing::debug!(
+                    target: "rdp_monitor_layout",
+                    source,
+                    count,
+                    first = ?&monitors[..count.min(gcc::MAX_MONITORS)],
+                    "the server's Monitor Layout"
+                );
+                Some(Self { monitors })
+            }
+            Err(misfit) => {
+                tracing::warn!(
+                    target: "rdp_monitor_layout",
+                    source,
+                    count,
+                    ?misfit,
+                    left,
+                    top,
+                    ?desktop_size,
+                    "a Monitor Layout that does not fit the Virtual Desktop, dropped"
+                );
+                None
+            }
+        }
+    }
+}
+
+fn span(first: i32, last: i32, origin: i32, size: u16) -> Option<(u16, u16)> {
+    let start = i64::from(first) - i64::from(origin);
+    let end = i64::from(last) - i64::from(origin) + 1;
+    (start < end && end <= i64::from(size)).then_some((start as u16, (end - start) as u16))
 }
 
 /// The largest Virtual Desktop width or height a layout of more than one monitor may span
@@ -626,5 +727,201 @@ impl Placed<'_> {
             gcc::ClientMonitorData { monitors },
             gcc::ClientMonitorExtendedData { attributes },
         )
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    const PRIMARY: gcc::MonitorFlags = gcc::MonitorFlags::PRIMARY;
+    const OTHER: gcc::MonitorFlags = gcc::MonitorFlags::empty();
+
+    pub(crate) const fn wire_monitor(
+        [left, top, right, bottom]: [i32; 4],
+        flags: gcc::MonitorFlags,
+    ) -> gcc::MonitorDef {
+        gcc::MonitorDef {
+            left,
+            top,
+            right,
+            bottom,
+            flags,
+        }
+    }
+
+    fn read(monitors: &[gcc::MonitorDef], desktop_size: (u16, u16)) -> Option<Vec<ServerMonitor>> {
+        ServerMonitorLayout::place("test", monitors, desktop_size).map(|layout| layout.monitors)
+    }
+
+    pub(crate) fn at(x: u16, y: u16, width: u16, height: u16, primary: bool) -> ServerMonitor {
+        ServerMonitor {
+            x,
+            y,
+            width,
+            height,
+            primary,
+        }
+    }
+
+    #[test]
+    fn the_servers_layout_is_measured_from_the_virtual_desktops_corner() {
+        assert_eq!(
+            read(
+                &[
+                    wire_monitor([-800, 200, -1, 799], OTHER),
+                    wire_monitor([0, 0, 1279, 1023], PRIMARY),
+                ],
+                (2080, 1024)
+            ),
+            Some(vec![
+                at(0, 200, 800, 600, false),
+                at(800, 0, 1280, 1024, true)
+            ])
+        );
+        assert_eq!(
+            read(
+                &[
+                    wire_monitor([0, 0, 1279, 799], PRIMARY),
+                    wire_monitor([1280, 0, 2079, 799], OTHER),
+                    wire_monitor([3000, 0, 3799, 799], OTHER),
+                    wire_monitor([3800, 0, 4599, 799], OTHER),
+                ],
+                (4600, 800)
+            ),
+            Some(vec![
+                at(0, 0, 1280, 800, true),
+                at(1280, 0, 800, 800, false),
+                at(3000, 0, 800, 800, false),
+                at(3800, 0, 800, 800, false),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_monitor_above_the_primary_moves_the_primary_down() {
+        assert_eq!(
+            read(
+                &[
+                    wire_monitor([0, 0, 1279, 799], PRIMARY),
+                    wire_monitor([100, -600, 1123, -1], OTHER),
+                ],
+                (1280, 1400)
+            ),
+            Some(vec![
+                at(0, 600, 1280, 800, true),
+                at(100, 0, 1024, 600, false)
+            ])
+        );
+    }
+
+    #[test]
+    fn a_layout_with_a_monitor_outside_the_virtual_desktop_is_dropped() {
+        let whole = wire_monitor([0, 0, 1279, 799], PRIMARY);
+        assert_eq!(
+            read(&[whole], (1280, 800)),
+            Some(vec![at(0, 0, 1280, 800, true)])
+        );
+        for (what, monitors, desktop_size) in [
+            ("one column too wide", vec![whole], (1279, 800)),
+            ("one row too tall", vec![whole], (1280, 799)),
+            (
+                "no width",
+                vec![whole, wire_monitor([5, 0, 4, 9], OTHER)],
+                (1280, 800),
+            ),
+            (
+                "no height",
+                vec![whole, wire_monitor([0, 5, 9, 4], OTHER)],
+                (1280, 800),
+            ),
+            (
+                "the whole i32 range",
+                vec![wire_monitor(
+                    [i32::MIN, i32::MIN, i32::MAX, i32::MAX],
+                    PRIMARY,
+                )],
+                (u16::MAX, u16::MAX),
+            ),
+            ("no monitor", vec![], (1280, 800)),
+        ] {
+            assert_eq!(read(&monitors, desktop_size), None, "{what}");
+        }
+        assert_eq!(
+            read(&[whole, wire_monitor([5, 6, 5, 6], OTHER)], (1280, 800)),
+            Some(vec![at(0, 0, 1280, 800, true), at(5, 6, 1, 1, false)]),
+            "one pixel is a monitor"
+        );
+    }
+
+    const SERVER_CHOSEN_COUNT: usize = 3_000;
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_record_of_a_layout_does_not_grow_with_the_servers_monitor_count() {
+        let whole = [wire_monitor([0, 0, 1279, 799], PRIMARY); SERVER_CHOSEN_COUNT];
+        assert!(read(&whole, (1280, 800)).is_some());
+        assert_eq!(read(&whole, (1279, 800)), None);
+        logs_assert(|lines: &[&str]| {
+            let records: Vec<_> = lines
+                .iter()
+                .filter(|line| line.contains("rdp_monitor_layout:"))
+                .collect();
+            match records[..] {
+                [taken, dropped]
+                    if [taken, dropped]
+                        .iter()
+                        .all(|r| r.contains("count=3000") && r.len() < 2_000)
+                        && taken.contains("DEBUG")
+                        && dropped.contains("WARN")
+                        && dropped.contains("right: 1279") =>
+                {
+                    Ok(())
+                }
+                _ => Err(format!(
+                    "{} records of {:?} bytes",
+                    records.len(),
+                    records.iter().map(|r| r.len()).collect::<Vec<_>>()
+                )),
+            }
+        });
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_layout_of_no_monitor_leaves_a_record() {
+        assert_eq!(read(&[], (1280, 800)), None);
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .filter(|line| line.contains("DEBUG") && line.contains("rdp_monitor_layout:"))
+                .count()
+            {
+                1 => Ok(()),
+                n => Err(format!("{n} records")),
+            }
+        });
+    }
+
+    proptest! {
+        #[test]
+        fn every_monitor_handed_to_the_host_lies_inside_the_virtual_desktop(
+            corners in proptest::collection::vec(
+                prop_oneof![any::<[i32; 4]>(), proptest::array::uniform4(-40i32..40)],
+                0..=20,
+            ),
+            desktop_size in prop_oneof![any::<(u16, u16)>(), (1u16..80, 1u16..80)],
+        ) {
+            let monitors: Vec<_> = corners.iter().map(|c| wire_monitor(*c, OTHER)).collect();
+            if let Some(read) = read(&monitors, desktop_size) {
+                prop_assert_eq!(read.len(), monitors.len());
+                for m in read {
+                    prop_assert!(m.width > 0 && m.height > 0);
+                    prop_assert!(u32::from(m.x) + u32::from(m.width) <= u32::from(desktop_size.0));
+                    prop_assert!(u32::from(m.y) + u32::from(m.height) <= u32::from(desktop_size.1));
+                }
+            }
+        }
     }
 }

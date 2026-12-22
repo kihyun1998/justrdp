@@ -46,6 +46,8 @@ pub const PDU_TYPE2_BITMAPCACHE_PERSISTENT_LIST: u8 = 0x2B;
 pub const PDU_TYPE2_FONT_MAP: u8 = 0x28;
 /// `pduType2`: Save Session Info PDU (server → client, logon notifications).
 pub const PDU_TYPE2_SAVE_SESSION_INFO: u8 = 0x26;
+/// `pduType2`: Monitor Layout PDU, the server's (body: [`crate::monitor_layout::MonitorLayoutPdu`]).
+pub const PDU_TYPE2_MONITOR_LAYOUT: u8 = 0x37;
 /// `pduType2`: Set Keyboard Indicators PDU (server → client, the lock state; 2.2.8.2.1).
 pub const PDU_TYPE2_SET_KEYBOARD_INDICATORS: u8 = 0x29;
 /// `pduType2`: Play Sound PDU (server → client, a beep; 2.2.9.1.1.5).

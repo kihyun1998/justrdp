@@ -724,9 +724,10 @@ impl MonitorFlags {
     }
 }
 
-/// One monitor of the Client Monitor Data (`TS_MONITOR_DEF`, `[MS-RDPBCGR]` 2.2.1.3.6.1): its
-/// rectangle relative to the primary monitor's top-left corner, the right and bottom edges
-/// inclusive. Every value reaches the wire, and the decoder, verbatim.
+/// One monitor (`TS_MONITOR_DEF`, `[MS-RDPBCGR]` 2.2.1.3.6.1) of the Client Monitor Data, the
+/// server's Monitor Layout PDU or its Reset Graphics PDU: its rectangle relative to the primary
+/// monitor's top-left corner, the right and bottom edges inclusive. Every value reaches the wire,
+/// and the decoder, verbatim.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MonitorDef {
     /// `left`.
@@ -758,12 +759,7 @@ impl ClientMonitorData {
         let count = monitor_count("TS_UD_CS_MONITOR.monitorCount", self.monitors.len())?;
         out.extend_from_slice(&0u32.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
-        for monitor in &self.monitors {
-            for value in [monitor.left, monitor.top, monitor.right, monitor.bottom] {
-                out.extend_from_slice(&value.to_le_bytes());
-            }
-            out.extend_from_slice(&monitor.flags.bits().to_le_bytes());
-        }
+        write_monitor_defs(out, &self.monitors);
         Ok(())
     }
 
@@ -774,18 +770,9 @@ impl ClientMonitorData {
         let mut cur = ReadCursor::new(body, "client monitor data");
         cur.read_u32_le()?; // flags (reserved)
         let count = read_monitor_count(&mut cur, "TS_UD_CS_MONITOR.monitorCount")?;
-        let monitors = (0..count)
-            .map(|_| {
-                Ok(MonitorDef {
-                    left: cur.read_u32_le()? as i32,
-                    top: cur.read_u32_le()? as i32,
-                    right: cur.read_u32_le()? as i32,
-                    bottom: cur.read_u32_le()? as i32,
-                    flags: MonitorFlags::from_bits(cur.read_u32_le()?),
-                })
-            })
-            .collect::<Result<_, DecodeError>>()?;
-        Ok(Self { monitors })
+        Ok(Self {
+            monitors: read_monitor_defs(&mut cur, count)?,
+        })
     }
 }
 
@@ -868,7 +855,7 @@ impl ClientMonitorExtendedData {
     }
 }
 
-fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
+pub(crate) fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
     if len > MAX_MONITORS {
         return Err(EncodeError::TooLong {
             field,
@@ -879,7 +866,10 @@ fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
     Ok(len as u32)
 }
 
-fn read_monitor_count(cur: &mut ReadCursor<'_>, field: &'static str) -> Result<usize, DecodeError> {
+pub(crate) fn read_monitor_count(
+    cur: &mut ReadCursor<'_>,
+    field: &'static str,
+) -> Result<usize, DecodeError> {
     let count = cur.read_u32_le()?;
     if count as usize > MAX_MONITORS {
         return Err(DecodeError::InvalidField {
@@ -888,6 +878,32 @@ fn read_monitor_count(cur: &mut ReadCursor<'_>, field: &'static str) -> Result<u
         });
     }
     Ok(count as usize)
+}
+
+pub(crate) fn write_monitor_defs(out: &mut Vec<u8>, monitors: &[MonitorDef]) {
+    for m in monitors {
+        for edge in [m.left, m.top, m.right, m.bottom] {
+            out.extend_from_slice(&edge.to_le_bytes());
+        }
+        out.extend_from_slice(&m.flags.bits().to_le_bytes());
+    }
+}
+
+pub(crate) fn read_monitor_defs(
+    cur: &mut ReadCursor<'_>,
+    count: usize,
+) -> Result<Vec<MonitorDef>, DecodeError> {
+    (0..count)
+        .map(|_| {
+            Ok(MonitorDef {
+                left: cur.read_u32_le()? as i32,
+                top: cur.read_u32_le()? as i32,
+                right: cur.read_u32_le()? as i32,
+                bottom: cur.read_u32_le()? as i32,
+                flags: MonitorFlags::from_bits(cur.read_u32_le()?),
+            })
+        })
+        .collect()
 }
 
 const MONITOR_COUNT_MISMATCH: &str = "not the Client Monitor Data's monitorCount";
@@ -1650,20 +1666,7 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
             redirected_session_id: id,
         }
     }));
-    let def = (
-        any::<i32>(),
-        any::<i32>(),
-        any::<i32>(),
-        any::<i32>(),
-        any::<u32>(),
-    )
-        .prop_map(|(left, top, right, bottom, flags)| MonitorDef {
-            left,
-            top,
-            right,
-            bottom,
-            flags: MonitorFlags::from_bits(flags),
-        });
+    let def = arb_monitor_def();
     let attributes = (
         any::<u32>(),
         any::<u32>(),
@@ -1704,6 +1707,25 @@ pub(crate) fn arb_client_gcc_blocks() -> impl proptest::strategy::Strategy<Value
             monitor_extended,
         },
     )
+}
+
+#[cfg(test)]
+pub(crate) fn arb_monitor_def() -> impl proptest::strategy::Strategy<Value = MonitorDef> {
+    use proptest::prelude::*;
+    (
+        any::<i32>(),
+        any::<i32>(),
+        any::<i32>(),
+        any::<i32>(),
+        any::<u32>(),
+    )
+        .prop_map(|(left, top, right, bottom, flags)| MonitorDef {
+            left,
+            top,
+            right,
+            bottom,
+            flags: MonitorFlags::from_bits(flags),
+        })
 }
 
 #[cfg(test)]

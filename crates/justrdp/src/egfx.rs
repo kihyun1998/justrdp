@@ -691,7 +691,11 @@ impl GraphicsProcessor {
                 self.confirmed_version = Some(version);
                 self.confirmed_flags = flags;
             }
-            EgfxPdu::ResetGraphics { width, height } => {
+            EgfxPdu::ResetGraphics {
+                width,
+                height,
+                monitors,
+            } => {
                 tracing::debug!(target: "rdp_egfx", width, height, "ResetGraphics");
                 // **Frees nothing, deliberately** (#170/#172). Dropping Progressive state here
                 // was correct while the bootstrap decoder keyed contexts by `codecContextId`
@@ -711,7 +715,11 @@ impl GraphicsProcessor {
                 let height = u16::try_from(height).map_err(|_| {
                     invalid("RDPGFX_RESET_GRAPHICS_PDU", "output height exceeds u16")
                 })?;
-                outputs.push(ProcessorOutput::OutputResized { width, height });
+                outputs.push(ProcessorOutput::OutputResized {
+                    width,
+                    height,
+                    monitors,
+                });
             }
             EgfxPdu::CreateSurface {
                 surface_id,
@@ -3661,12 +3669,23 @@ mod tests {
         let mut body = vec![0u8; 332];
         body[0..4].copy_from_slice(&1024u32.to_le_bytes());
         body[4..8].copy_from_slice(&768u32.to_le_bytes());
+        body[8] = 1;
+        body[20..24].copy_from_slice(&1023u32.to_le_bytes());
+        body[24..28].copy_from_slice(&767u32.to_le_bytes());
+        body[28] = 1;
         let outputs = feed(&mut p, egfx::CMDID_RESET_GRAPHICS, &body);
         assert_eq!(
             outputs,
             vec![Out::OutputResized {
                 width: 1024,
                 height: 768,
+                monitors: vec![justrdp_pdu::gcc::MonitorDef {
+                    left: 0,
+                    top: 0,
+                    right: 1023,
+                    bottom: 767,
+                    flags: justrdp_pdu::gcc::MonitorFlags::PRIMARY,
+                }],
             }]
         );
     }
@@ -5407,10 +5426,19 @@ mod tests {
                 .u32(4)
                 .u32(f)
                 .done(egfx::CMDID_CAPS_CONFIRM)),
-            2 => (any::<u32>(), any::<u32>()).prop_map(|(w, h)| Body::default()
-                .u32(w)
-                .u32(h)
-                .done(egfx::CMDID_RESET_GRAPHICS)),
+            2 => (
+                any::<u32>(),
+                any::<u32>(),
+                prop_oneof![0u32..=20, any::<u32>()],
+                proptest::collection::vec(any::<[u32; 5]>(), 0..=20),
+            )
+                .prop_map(|(w, h, declared, monitors)| {
+                    let mut body = Body::default().u32(w).u32(h).u32(declared);
+                    for field in monitors.into_iter().flatten() {
+                        body = body.u32(field);
+                    }
+                    body.done(egfx::CMDID_RESET_GRAPHICS)
+                }),
             6 => (surface_id(), dim(), dim(), pixel_format()).prop_map(|(s, w, h, pf)| {
                 Body::default()
                     .u16(s)

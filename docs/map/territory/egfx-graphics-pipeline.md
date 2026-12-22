@@ -365,8 +365,9 @@ acknowledge frames. It is server→client only, and it is reachable only if
   `EgfxFrameAcknowledgement`, `FrameAcknowledgeError`, `MAX_PENDING_FRAMES`, `PendingFrame`
 - `justrdp-pdu/src/egfx.rs` — `EgfxPdu`, `Rect16`, `Point16`, `decode_all`, `CapSet`,
   `encode_caps_advertise`, `encode_frame_acknowledge`, `wrap_uncompressed`, and for a host's
-  test server `EgfxClientPdu`, `decode_client_all`, `encode_caps_confirm`, `MonitorDef`,
-  `encode_reset_graphics`, `encode_create_surface`, `encode_map_surface_to_output`,
+  test server `EgfxClientPdu`, `decode_client_all`, `encode_caps_confirm`,
+  `encode_reset_graphics` (its monitors are `gcc::MonitorDef`), `encode_create_surface`,
+  `encode_map_surface_to_output`,
   `encode_start_frame`, `encode_end_frame`, `encode_wire_to_surface_1`,
   `encode_wire_to_surface_2`, `Avc420Region`,
   `Avc420BitmapStream`

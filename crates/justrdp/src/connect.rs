@@ -404,6 +404,11 @@ pub struct ActivationResult {
     /// [`crate::SessionOutput::SaveSessionInfo`] instead. Both legs, one PDU: read whichever
     /// arrives.
     pub save_session_info: Vec<justrdp_pdu::session_info::SaveSessionInfo>,
+    /// The Monitor Layout the server sent before the Font Map (`[MS-RDPBCGR]` 2.2.12.1), for
+    /// [`Self::desktop_size`]. `None` when it sent none, which it must not when the host left
+    /// `SUPPORT_MONITOR_LAYOUT_PDU` out of [`ClientCoreConfig::early_capability_flags`], or one
+    /// that does not fit the desktop. A later one is [`crate::SessionOutput::MonitorLayout`].
+    pub monitor_layout: Option<crate::ServerMonitorLayout>,
     /// The [`ConnectConfig::persistent_bitmaps`] whose keys the Persistent Key List PDU
     /// announced, for [`crate::SessionConfig::persistent_bitmaps`]: empty when none was sent.
     pub persistent_bitmaps: Vec<crate::PersistentBitmap>,
@@ -715,6 +720,7 @@ pub struct ConnectStateMachine {
     server_capabilities: Vec<CapabilitySet>,
     /// Save Session Info PDUs seen before the Font Map, handed over in [`ActivationResult`].
     save_session_info: Vec<justrdp_pdu::session_info::SaveSessionInfo>,
+    monitor_layout: Option<crate::ServerMonitorLayout>,
     /// The persistent bitmaps a Persistent Key List PDU announced, handed over in
     /// [`ActivationResult`].
     announced_bitmaps: Vec<crate::PersistentBitmap>,
@@ -783,6 +789,7 @@ impl ConnectStateMachine {
             negotiated_size: (0, 0),
             server_capabilities: Vec::new(),
             save_session_info: Vec::new(),
+            monitor_layout: None,
             announced_bitmaps: Vec::new(),
             key_list_sent: false,
             layout,
@@ -1701,6 +1708,7 @@ impl ConnectStateMachine {
                     .bitmap()
                     .map(|b| (b.desktop_width, b.desktop_height))
                     .unwrap_or(self.layout.desktop_size);
+                self.monitor_layout = None;
                 self.server_capabilities = demand.capability_sets;
                 if let Some(security) = self.security.as_mut() {
                     let salted = |sets: &[CapabilitySet]| {
@@ -1857,6 +1865,7 @@ impl ConnectStateMachine {
                                 server_capabilities: std::mem::take(&mut self.server_capabilities),
                                 leftover: std::mem::take(&mut self.inbox),
                                 save_session_info: std::mem::take(&mut self.save_session_info),
+                                monitor_layout: self.monitor_layout.take(),
                                 persistent_bitmaps: std::mem::take(&mut self.announced_bitmaps),
                             },
                         }])
@@ -1903,6 +1912,16 @@ impl ConnectStateMachine {
                             .map_err(ConnectError::Decode)?;
                         crate::session::log_save_session_info("connect", &info);
                         self.save_session_info.push(info);
+                        Ok(Vec::new())
+                    }
+                    share::PDU_TYPE2_MONITOR_LAYOUT => {
+                        let pdu = justrdp_pdu::monitor_layout::MonitorLayoutPdu::decode(&mut cur)
+                            .map_err(ConnectError::Decode)?;
+                        self.monitor_layout = crate::ServerMonitorLayout::place(
+                            "connect",
+                            &pdu.monitors,
+                            self.negotiated_size,
+                        );
                         Ok(Vec::new())
                     }
                     // Anything else the server interleaves here is skipped. Set Error Info and
@@ -1961,6 +1980,7 @@ fn decode_mcs_frame(frame: &[u8]) -> Result<&[u8], justrdp_pdu::DecodeError> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::monitor::tests::{at, wire_monitor};
     use justrdp_pdu::gcc::{
         CHANNEL_OPTION_INITIALIZED, COLOR_DEPTH_8BPP, CONNECTION_TYPE_LAN, ChannelDef,
         ClientEarlyCapabilityFlags, HIGH_COLOR_DEPTH_24BPP, KEYBOARD_TYPE_IBM_ENHANCED,
@@ -4410,6 +4430,82 @@ pub(crate) mod tests {
                 ))]
             ),
             "a Plain Notify missing its 576-byte pad should be typed, got {actions:?}"
+        );
+    }
+
+    pub(crate) fn monitor_layout_body(monitors: &[gcc::MonitorDef]) -> Vec<u8> {
+        let mut body = (monitors.len() as u32).to_le_bytes().to_vec();
+        for m in monitors {
+            for edge in [m.left, m.top, m.right, m.bottom] {
+                body.extend_from_slice(&edge.to_le_bytes());
+            }
+            body.extend_from_slice(&m.flags.bits().to_le_bytes());
+        }
+        body
+    }
+
+    fn feed_monitor_layout(
+        sm: &mut ConnectStateMachine,
+        monitors: &[gcc::MonitorDef],
+    ) -> Vec<Action> {
+        sm.process(Event::Received(&server_io_frame(&server_share_data(
+            share::PDU_TYPE2_MONITOR_LAYOUT,
+            &monitor_layout_body(monitors),
+        ))))
+    }
+
+    #[test]
+    fn the_servers_monitor_layout_rides_out_in_the_activation_result() {
+        let mut sm = capability_waiting();
+        sm.process(Event::Received(&server_io_frame(&server_demand_active(
+            2080, 1024,
+        ))));
+        let layout = [
+            wire_monitor([-800, 200, -1, 799], gcc::MonitorFlags::empty()),
+            wire_monitor([0, 0, 1279, 1023], gcc::MonitorFlags::PRIMARY),
+        ];
+        assert_eq!(feed_monitor_layout(&mut sm, &layout), []);
+        assert_eq!(sm.stage(), "activation", "it advances no stage");
+        let (_, result) = finish_activation(sm);
+        assert_eq!(
+            result.monitor_layout,
+            Some(crate::ServerMonitorLayout {
+                monitors: vec![at(0, 200, 800, 600, false), at(800, 0, 1280, 1024, true),],
+            })
+        );
+    }
+
+    #[test]
+    fn a_new_demand_active_drops_the_monitor_layout_of_the_one_before() {
+        let mut sm = capability_waiting();
+        let demand_active = server_io_frame(&server_demand_active(800, 600));
+        sm.process(Event::Received(&demand_active));
+        let whole = wire_monitor([0, 0, 799, 599], gcc::MonitorFlags::PRIMARY);
+        feed_monitor_layout(&mut sm, &[whole]);
+        assert!(sm.monitor_layout.is_some(), "the first layout was kept");
+        sm.process(Event::Received(&demand_active));
+        let (_, result) = finish_activation(sm);
+        assert_eq!(result.monitor_layout, None);
+    }
+
+    #[test]
+    fn a_malformed_monitor_layout_fails_the_connect() {
+        let mut sm = finalizing();
+        let whole = wire_monitor([0, 0, 1279, 799], gcc::MonitorFlags::PRIMARY);
+        let mut body = monitor_layout_body(&[whole]);
+        body.pop();
+        let actions = sm.process(Event::Received(&server_io_frame(&server_share_data(
+            share::PDU_TYPE2_MONITOR_LAYOUT,
+            &body,
+        ))));
+        assert!(
+            matches!(
+                actions.as_slice(),
+                [Action::FailWith(ConnectError::Decode(
+                    justrdp_pdu::DecodeError::NotEnoughBytes { .. }
+                ))]
+            ),
+            "{actions:?}"
         );
     }
 

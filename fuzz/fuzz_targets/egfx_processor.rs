@@ -98,7 +98,7 @@ impl Body {
 #[derive(Arbitrary, Debug)]
 enum Cmd {
     CapsConfirm(u32, u32),
-    ResetGraphics(u32, u32),
+    ResetGraphics(u32, u32, u32, Vec<[u32; 5]>),
     CreateSurface(u16, u16, u16, u8),
     DeleteSurface(u16),
     MapSurfaceToOutput(u16, u32, u32),
@@ -125,10 +125,13 @@ impl Cmd {
                 .u32(4)
                 .u32(*f)
                 .header(egfx::CMDID_CAPS_CONFIRM),
-            Cmd::ResetGraphics(w, h) => Body::default()
-                .u32(*w)
-                .u32(*h)
-                .header(egfx::CMDID_RESET_GRAPHICS),
+            Cmd::ResetGraphics(w, h, declared, monitors) => {
+                let mut b = Body::default().u32(*w).u32(*h).u32(*declared);
+                for field in monitors.iter().flatten() {
+                    b = b.u32(*field);
+                }
+                b.header(egfx::CMDID_RESET_GRAPHICS)
+            }
             Cmd::CreateSurface(s, w, h, pf) => Body::default()
                 .u16(*s)
                 .u16(*w)

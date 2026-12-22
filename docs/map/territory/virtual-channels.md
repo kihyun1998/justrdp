@@ -647,13 +647,16 @@ yet written where they would have stopped one:
 | 1024x600 at (1280, 800), touching at one point | none in 30 s, 2 of 2, against 3.1.5.2 |
 | 1024x600 at (1280, 799), sharing one pixel of edge | applied, both read where asked, 1 of 1 |
 | 1024x600 at (1280, 798), sharing two pixels of edge | applied, both read where asked, 1 of 1 |
-| 800x600 at (1280, 0), and a pair of 800x600 at (3000, 0) and (3800, 0) that touch only each other | applied at a Demand Active of 4600x800, but the pair read at (2080, 0) and (2880, 0), 1 of 1 |
+| 800x600 at (1280, 0), and a pair of 800x600 at (3000, 0) and (3800, 0) that touch only each other | applied at a Demand Active of 4600x800, but `AllScreens` read the pair at (2080, 0) and (2880, 0), 1 of 1 |
 
 "None" is no full frame at the new size; the logs kept, one run of each gap and overlap and both of
 the one-point layout, hold no DeactivateAll either. The core now refuses the first four rows. Two
-groups apart are sent, and this server's monitors then are not where the host put them. What it
-makes of a 1-pixel gap between monitors that each still touch another, a 2x2 of 801-wide monitors
-rounded down, was not measured, nor was Windows 11. How the connect reads a gap or an overlap is in
+groups apart are sent. The pair's (2080, 0) and (2880, 0) are only what `Screen.AllScreens` reads:
+with 800x800 monitors at the same positions the server painted the pair at (3000, 0) and (3800, 0),
+where the host put it, and its Monitor Layout says the same (#766,
+[session loop](session-loop-dispatch.md)). What it makes of a 1-pixel gap between monitors that each
+still touch another, a 2x2 of 801-wide monitors rounded down, was not measured, nor was Windows 11.
+How the connect reads a gap or an overlap is in
 [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
 
 **The DPI reading takes the answer on the server's latest announcement (#741, 2026-12-21).** One

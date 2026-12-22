@@ -55,7 +55,9 @@ property of the whole untrusted surface.
   client's Refresh Rect for a host's test server (ADR-0021's 2026-12-09 amendment); its proptest
   and the `output_control` fuzz target came with it (#688). The proptest weights `numberOfAreas`
   onto counts its generated tail can back, so the rectangle reads are reached and a short tail
-  still truncates them.
+  still truncates them. `monitor_layout::MonitorLayoutPdu::decode` came with a proptest weighted
+  the same way and the `monitor_layout` fuzz target (#766); its count has no stated maximum, so
+  the bytes left are its only bound.
 - [Pointer & cursor](../territory/pointer-cursor.md) — mask/stride arithmetic.
 - [Licensing](../territory/licensing.md) — five server parses off one cursor, every length
   server-supplied. Added by #230, which is also when four of the five acquired their first
@@ -256,9 +258,9 @@ that trusts its server too much) rather than as memory safety.
   `PointerUpdate::decode_fastpath` and `decode_set_error_info` are the first server-to-client
   session decoders with a round trip. #689 added the dynamic channels' server-direction encoders,
   so `DvcMessage::decode`, `DisplayControlPdu::decode` and `egfx::decode_all` round-trip the PDUs
-  a host's test server sends on them, but for the fields those decoders do not read: Reset
-  Graphics' monitors, Start Frame's `timestamp` and the Capabilities Request's `PriorityCharge`s,
-  which the R3 tests check instead. #687 added the connection setup's, so `decode_connect_response`,
+  a host's test server sends on them (Reset Graphics' monitors since #766), but for the fields
+  those decoders do not read: Start Frame's `timestamp` and the Capabilities Request's
+  `PriorityCharge`s, which the R3 tests check instead. #687 added the connection setup's, so `decode_connect_response`,
   the Attach User and Channel Join Confirm decoders, `LicenseError::decode`, `DemandActive::decode`
   and `FontMap::decode` round-trip, and the decoders of what that server reads from its client,
   `mcs::ErectDomainRequest`, `AttachUserRequest` and `ChannelJoinRequest`, `capability::ConfirmActive`

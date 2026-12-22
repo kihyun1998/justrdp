@@ -25,7 +25,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `Reactivated` · `DisplayControlReady` ·
   `ShutdownDenied` · `SaveSessionInfo` · `KeyboardIndicators` · `PlaySound` · `ChannelData` ·
   `ChannelMessageDropped` · `DynamicChannelOpened` · `DynamicChannelData` ·
-  `DynamicChannelClosed` · `GraphicsFrameEnded` (the live list is `SessionOutput` in
+  `DynamicChannelClosed` · `GraphicsFrameEnded` · `MonitorLayout` (the live list is `SessionOutput` in
   `session.rs`). Anything the
   host cannot learn from one of these, it cannot learn at all
   — which is the argument #228 turned on: a `pduType2` that falls into the catch-all
@@ -36,6 +36,37 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   drains the outputs, which is what makes a captured stream a complete test input.
 - **`DisplayControlReady` is a capability gate, not an event of interest** — it is
   the point at which `request_resize` stops returning `ResizeError::NotReady`.
+- **The server's Monitor Layout reaches the host from three places, as one type** (#766):
+  the Monitor Layout PDU (`[MS-RDPBCGR]` 2.2.12.1) before the connect's Font Map, in
+  `ActivationResult::monitor_layout`; the same PDU later, and an EGFX `ResetGraphics`'s monitor
+  array (`[MS-RDPEGFX]` 2.2.2.14), as `SessionOutput::MonitorLayout`. A resize brings only one of
+  the last two, which one depending on the Graphics Pipeline (Reference behaviour), so a host
+  reads one output either way.
+  - `ServerMonitor` gives each rectangle from the Virtual Desktop's top-left corner, where a
+    `FrameUpdate` is measured. The wire measures from the primary monitor's corner with inclusive
+    right and bottom edges, so the origin is the smallest `left` and the smallest `top` of all
+    monitors. It is a type of its own and not `Monitor`, whose scale, orientation and physical
+    size the server does not tell.
+  - A layout with an empty monitor, or one reaching outside the desktop size the same leg
+    settled, is dropped whole with an `rdp_monitor_layout` warning and the session goes on: the
+    bytes decode, nothing else depends on them, and a rectangle past the framebuffer would
+    make a host index outside it. One naming no monitor, which 2.2.2.14 allows, is dropped with a
+    debug record. A PDU shorter than its count is a decode error like its siblings'.
+  - A record names the count and at most 16 monitors, or the first that does not fit, never the
+    whole array: the PDU's count is the server's and its bytes can be compressed, and with the
+    array in it a 63-byte frame of 3,196 monitors wrote a 368 KB warning (probe, 2026-12-22).
+  - **A layout holds for the desktop size it came with.** Where the size changes and no layout that
+    fits comes, the host is told nothing and drops the last one itself, by the framebuffer's size
+    (`ServerMonitorLayout`'s doc). Documenting this, over an event that says there is no layout,
+    was the maintainer's call (2026-12-22), shown that the event needs the session to track one
+    more state so as not to tell every host without the flag at each resize, and that WS2019 sent
+    a fitting layout at every resize measured.
+  - The Monitor Layout PDU's count has no stated maximum, so more than 16 monitors decode, bounded
+    by the bytes present, as in FreeRDP 3.32.1 (`rdp_recv_monitor_layout_pdu`). `ResetGraphics`
+    has one, 16 (a MUST), and a 17th is refused, as in FreeRDP (`rdpgfx_recv_reset_graphics_pdu`).
+  - Each PDU is handed on, with no comparison to the last: an EGFX connect tells the same layout in
+    `ActivationResult` and again in its `ResetGraphics`. A Demand Active drops what an earlier one
+    in the same connect brought.
 - **Reactivation is in-scope for this machine** (`Phase::Reactivating`): a resize
   round-trips through capability exchange while the session's caches survive,
   because caches belong to the connection rather than the share.
@@ -295,17 +326,47 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   server (#688)
 - `justrdp-pdu/src/errinfo.rs` — `ErrorInfo`, `decode_set_error_info`, `encode_set_error_info` (#688)
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SHUTDOWN_REQUEST`, `PDU_TYPE2_SHUTDOWN_DENIED`,
-  `PDU_TYPE2_SAVE_SESSION_INFO`, `PDU_TYPE2_SET_KEYBOARD_INDICATORS`, `PDU_TYPE2_PLAY_SOUND`; a
-  host's test server reads a client's Shutdown Request, which has no body, with
-  `ShareControlHeader::decode` and `ShareDataHeader::decode` (#688)
+  `PDU_TYPE2_SAVE_SESSION_INFO`, `PDU_TYPE2_SET_KEYBOARD_INDICATORS`, `PDU_TYPE2_PLAY_SOUND`,
+  `PDU_TYPE2_MONITOR_LAYOUT` (#766); a host's test server reads a client's Shutdown Request, which
+  has no body, with `ShareControlHeader::decode` and `ShareDataHeader::decode` (#688)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
 - `justrdp-pdu/src/sound.rs` — `PlaySound` (#354)
+- `justrdp-pdu/src/monitor_layout.rs` — `MonitorLayoutPdu` (#766)
+- `justrdp/src/monitor.rs` — `ServerMonitorLayout`, `ServerMonitor` (#766)
 - `justrdp-pdu/src/output_control.rs` — `InclusiveRect`, `encode_refresh_rect`,
   `encode_suppress_output` (#438), `decode_refresh_rect` (#688)
 - `justrdp/src/session.rs` — `request_refresh_rect`, `request_suppress_output`,
   `request_resume_output`, `OutputControlError` (#438)
 
 ## Reference behaviour
+
+**WS2019 tells its Monitor Layout by one PDU or the other after a resize** (#766, 2026-12-22, the
+box at 192.168.136.136, temporary probes and then
+`the_host_learns_the_servers_monitor_layout_on_the_real_vm` and
+`the_host_learns_the_servers_monitor_layout_with_egfx_on_the_real_vm`). With
+`SUPPORT_MONITOR_LAYOUT_PDU` set, the Monitor Layout PDU came in every connect, right after the
+Demand Active and before the server's Synchronize, with and without the Graphics Pipeline, and for
+one monitor too. No connect without the flag brought one.
+
+| | Monitor Layout PDU | `ResetGraphics` with its monitors |
+|---|---|---|
+| connect, legacy graphics | yes | no |
+| connect, EGFX | yes | yes, the same layout |
+| resize, legacy graphics | yes, after the reactivation's Demand Active | no |
+| resize, EGFX | no, and no reactivation | yes |
+
+Two monitors at (0, 0) and (1280, 100), then a resize to one at (-800, 200) beside the primary: the
+PDU, the `ResetGraphics` and PowerShell's `Screen.AllScreens` in the session (`vm::SCREENS_PROBE`)
+gave the same rectangles, and the primary's taskbar was painted from the x the conversion gives,
+800. The bodies it sent for these two layouts are the decoders' test inputs in
+`justrdp-pdu/src/egfx.rs` and `justrdp-pdu/src/monitor_layout.rs`. In every layout measured the
+monitors' bounding box was the Demand Active's (or the `ResetGraphics`') desktop size.
+
+**Where two groups of monitors stand apart, the PDU is where the pixels are and `AllScreens` is
+not** (same day, one run each with and without EGFX). After a resize to 1280x800 at 0 and 800x800 at
+1280, 3000 and 3800, both PDUs said 3000 and 3800 and the taskbars were painted there, while
+`AllScreens` said 2080 and 2880. A connect with a gap of 20 pixels opens one screen, and both PDUs
+say one monitor of the whole Virtual Desktop. Windows 11 was not measured.
 
 **Play Sound: this VM never sends it, by design** (#354, 2026-10-01). `[MS-RDPBCGR]` product
 behaviour note <45> (on 3.2.5.9.4.1): from Windows 7 / Server 2008 R2 on, *"all system and

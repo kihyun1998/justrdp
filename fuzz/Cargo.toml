@@ -312,6 +312,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "monitor_layout"
+path = "fuzz_targets/monitor_layout.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "sound"
 path = "fuzz_targets/sound.rs"
 test = false

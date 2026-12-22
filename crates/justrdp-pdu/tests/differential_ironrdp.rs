@@ -1006,7 +1006,7 @@ mod server_dynamic_channels {
     };
     use ironrdp_pdu::decode as ironrdp_decode;
     use ironrdp_pdu::geometry::ExclusiveRectangle;
-    use justrdp_pdu::{displaycontrol, dvc, egfx};
+    use justrdp_pdu::{displaycontrol, dvc, egfx, gcc};
 
     fn iron_dvc(pdu: &[u8]) -> DrdynvcServerPdu {
         ironrdp_decode(pdu).expect("ironrdp decodes it")
@@ -1134,19 +1134,19 @@ mod server_dynamic_channels {
     #[test]
     fn ironrdp_decodes_our_egfx_reset_graphics() {
         let monitors = [
-            egfx::MonitorDef {
+            gcc::MonitorDef {
                 left: 0,
                 top: 0,
                 right: 1279,
                 bottom: 1023,
-                flags: 1,
+                flags: gcc::MonitorFlags::PRIMARY,
             },
-            egfx::MonitorDef {
+            gcc::MonitorDef {
                 left: -1024,
                 top: 16,
                 right: -1,
                 bottom: 783,
-                flags: 0,
+                flags: gcc::MonitorFlags::empty(),
             },
         ];
         for monitors in [&monitors[..], &[]] {
@@ -1162,7 +1162,7 @@ mod server_dynamic_channels {
                 .collect();
             let ours: Vec<_> = monitors
                 .iter()
-                .map(|m| (m.left, m.top, m.right, m.bottom, m.flags))
+                .map(|m| (m.left, m.top, m.right, m.bottom, m.flags.bits()))
                 .collect();
             assert_eq!(theirs, ours);
         }
