@@ -277,9 +277,21 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   [Virtual channels](virtual-channels.md) for the reassembly rules and whose call each was.
 - **A PDU on the message channel is answered before any channel dispatch** (#770). A Send Data
   Indication on `SessionConfig::message_channel_id`, in any phase, goes to
-  `message_channel::answer`, whose RTT Measure Response goes out as the session's own bytes; nothing
-  reaches the host. What the channel carries, and what is skipped, is in
+  `message_channel::receive`, whose RTT Measure Response goes out as the session's own bytes. What
+  the channel carries, and what is skipped, is in
   [MCS / GCC channel setup](mcs-gcc-channel-setup.md).
+- **`process_bytes` ends at a Bandwidth Measure Stop** (#771). Its results need the elapsed time, which
+  only the adapter has, so `SessionOutput::BandwidthMeasureStopped` is the last output of its call
+  and what follows waits, as after a spent budget (`has_pending_input`). The adapter writes
+  `answer_bandwidth_measure(elapsed_ms)` and resumes. Reading on would let a later answer take the
+  earlier place in the Standard RDP Security keystream while the results went out behind it. A host
+  that never answers loses the results and nothing else: the next call reads on. With
+  `SessionConfig::bandwidth_measuring` the first call opens with `BandwidthMeasureStarted`, for a
+  measurement the connect left open ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)).
+- **Each frame is counted for a running measurement where its security is known** (#771): in
+  `on_frame` and `on_protected_fastpath_pdu`. A fast-path frame the paint budget stops is read again
+  by the next call, so it is counted at its first section, or under Standard RDP Security where it is
+  decrypted, which happens once (`a_frame_stopped_by_the_budget_is_counted_once`).
 - **The host can ask for a redraw or a pause; the server's General set says whether it may**
   (#438). Refresh Rect and Suppress Output are client-to-server only. `refreshRectSupport` and
   `suppressOutputSupport` are server-only fields (2.2.7.1.1; the client's own copy is ignored), so
@@ -314,7 +326,8 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `apply_surface_bits` (#150), `PAINT_BUDGET_FRAMEBUFFERS`, `apply_bitmap_update`,
   `note_paint_budget` (#367), `on_fastpath_pdu`, `on_data_pdu`, `on_pointer` and
   `set_cursor_shape`, which charge work that paints nothing (#507)
-- `justrdp/src/message_channel.rs` — `answer`, `MessageChannelError` (#770)
+- `justrdp/src/message_channel.rs` — `receive`, `MessageChannelError` (#770), `BandwidthMeter`,
+  `bandwidth_answer` (#771)
 - `justrdp/src/disconnect.rs` — `classify`, `DisconnectClass`, `DisconnectReason`,
   `ServerDisconnectCause`
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`, `FastPathUpdate`
@@ -444,7 +457,7 @@ Measured with throwaway probes and by mutating the adapter's command handler
 ## Blast radius
 
 - [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the connect answers the message channel with
-  the same `message_channel::answer` (#770).
+  the same `message_channel::receive` (#770) and the same `BandwidthMeter` type (#771).
 - [RD Gateway](rd-gateway.md) — inside a tunnel the gateway's keep-alives and pings are
   answered from the stream's read side, so a runner that stops reading stops answering them,
   and the gateway's close status reaches the runner only through a read or write error.

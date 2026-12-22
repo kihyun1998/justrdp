@@ -6,7 +6,7 @@
 //! (Synchronize / Control / Font List ↔ Font Map) → `session-active`.
 
 use crate::advertise::ConnectConfigError;
-use crate::message_channel::{self, MessageChannelError};
+use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
@@ -63,6 +63,8 @@ pub struct ClientCoreConfig {
     pub dig_product_id: String,
     /// `connectionType` (read only with
     /// [`gcc::ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE`]).
+    /// [`gcc::CONNECTION_TYPE_AUTODETECT`] can cost [`ClientInfoConfig::performance_flags`] its
+    /// effect.
     pub connection_type: u8,
 }
 
@@ -278,7 +280,9 @@ pub struct ClientInfoConfig {
     pub timezone: client_info::TimezoneInfo,
     /// `clientSessionId` — 2.2.1.11.1.1.1: ignored by the server, SHOULD be zero.
     pub session_id: u32,
-    /// `performanceFlags` (`PERF_*` bits).
+    /// `performanceFlags` (`PERF_*` bits). With [`gcc::CONNECTION_TYPE_AUTODETECT`] in
+    /// [`ClientCoreConfig::connection_type`], a server that can determine the connection type SHOULD
+    /// ignore them (`[MS-RDPBCGR]` 2.2.1.3.2).
     pub performance_flags: u32,
     /// The auto-reconnect cookie a previous session's Save Session Info carried (issue #306),
     /// as the server sent it. The Client Info PDU carries the verifier derived from it
@@ -377,6 +381,13 @@ pub enum Action {
         /// The activation results the session loop starts from.
         result: ActivationResult,
     },
+    /// The server started a bandwidth measurement (`[MS-RDPBCGR]` 3.2.5.14), or started one over:
+    /// the time [`Event::BandwidthElapsed`] takes runs from the read that brought the bytes. Only a
+    /// connect that set `SUPPORT_NET_CHAR_AUTODETECT` gets it.
+    BandwidthMeasureStarted,
+    /// That measurement stopped, and the adapter must answer with [`Event::BandwidthElapsed`],
+    /// ahead of any further [`Event::Received`].
+    BandwidthMeasureStopped,
     /// The connect attempt failed; surface this error and tear down.
     FailWith(ConnectError),
 }
@@ -418,6 +429,9 @@ pub struct ActivationResult {
     /// The [`ConnectConfig::persistent_bitmaps`] whose keys the Persistent Key List PDU
     /// announced, for [`crate::SessionConfig::persistent_bitmaps`]: empty when none was sent.
     pub persistent_bitmaps: Vec<crate::PersistentBitmap>,
+    /// A bandwidth measurement of the session started during the connect and has not stopped, for
+    /// [`crate::SessionConfig::bandwidth_measuring`].
+    pub bandwidth_measuring: bool,
 }
 
 /// An input handed to the machine by the host adapter.
@@ -448,6 +462,14 @@ pub enum Event<'a> {
     /// HYBRID_EX only: the 4-byte Early User Authorization Result PDU the adapter read (after
     /// [`Action::AwaitEarlyUserAuth`]). Little-endian; the machine decodes grant/deny.
     EarlyUserAuthResult(&'a [u8]),
+    /// How long a bandwidth measurement took, after [`Action::BandwidthMeasureStopped`]. The
+    /// machine sends the results, and goes on with the bytes it holds.
+    BandwidthElapsed {
+        /// The milliseconds since the last [`Action::BandwidthMeasureStarted`], from the read that
+        /// brought the one to the read that brought the other. Less than one goes out as one, since
+        /// the server divides by it (`[MS-RDPBCGR]` 3.3.5.14).
+        elapsed_ms: u32,
+    },
 }
 
 impl Event<'_> {
@@ -459,6 +481,7 @@ impl Event<'_> {
             Event::TlsEstablished(_) => EventKind::TlsEstablished,
             Event::NlaComplete => EventKind::NlaComplete,
             Event::EarlyUserAuthResult(_) => EventKind::EarlyUserAuthResult,
+            Event::BandwidthElapsed { .. } => EventKind::BandwidthElapsed,
         }
     }
 }
@@ -478,6 +501,8 @@ pub enum EventKind {
     NlaComplete,
     /// [`Event::EarlyUserAuthResult`].
     EarlyUserAuthResult,
+    /// [`Event::BandwidthElapsed`].
+    BandwidthElapsed,
 }
 
 /// Why a connect attempt failed.
@@ -737,6 +762,7 @@ pub struct ConnectStateMachine {
     /// The Connect-Initial asks for network characteristics detection.
     asks_for_detection: bool,
     message_channel_id: Option<u16>,
+    bandwidth: BandwidthMeter,
 }
 
 const SOURCE_DESCRIPTOR: &[u8] = b"justrdp\0";
@@ -805,6 +831,7 @@ impl ConnectStateMachine {
             layout,
             asks_for_detection: false,
             message_channel_id: None,
+            bandwidth: BandwidthMeter::default(),
         })
     }
 
@@ -863,9 +890,27 @@ impl ConnectStateMachine {
                     .expect("the core's RDP_NEG_REQ and correlation info are at most 44 bytes");
                 vec![Action::WriteBytes(frame)]
             }
-            (stage, Event::Received(bytes)) if stage.accepts_received() => {
+            (stage, Event::Received(bytes))
+                if stage.accepts_received() && !self.bandwidth.awaits_elapsed() =>
+            {
                 self.inbox.extend_from_slice(bytes);
                 self.drain_frames()
+            }
+            (stage, Event::BandwidthElapsed { elapsed_ms })
+                if stage.accepts_received() && self.bandwidth.awaits_elapsed() =>
+            {
+                let answer = self.message_channel_id.and_then(|channel_id| {
+                    message_channel::bandwidth_answer(
+                        &mut self.bandwidth,
+                        elapsed_ms,
+                        self.user_channel_id,
+                        channel_id,
+                        self.security.as_mut(),
+                    )
+                });
+                let mut actions: Vec<Action> = answer.into_iter().map(Action::WriteBytes).collect();
+                actions.extend(self.drain_frames());
+                actions
             }
             (Stage::TlsHandshake { selected }, Event::TlsEstablished(_))
                 if selected == SecurityProtocol::SSL =>
@@ -956,11 +1001,12 @@ impl ConnectStateMachine {
     }
 
     /// Process as many complete TPKT frames as the inbox holds. Stops on the first failure or
-    /// terminal action; any unconsumed bytes stay buffered for the next stage.
+    /// terminal action, and at a bandwidth measurement whose time the adapter owes; any unconsumed
+    /// bytes stay buffered.
     fn drain_frames(&mut self) -> Vec<Action> {
         let mut actions = Vec::new();
         loop {
-            if matches!(self.stage, Stage::Done { .. }) {
+            if matches!(self.stage, Stage::Done { .. }) || self.bandwidth.awaits_elapsed() {
                 break;
             }
             let frame_len = match tpkt::frame_len(&self.inbox) {
@@ -1109,15 +1155,21 @@ impl ConnectStateMachine {
             .and_then(mcs::SendDataIndication::decode)
             .map_err(ConnectError::Decode)?;
         if self.message_channel_id == Some(ind.channel_id) {
-            let answer = message_channel::answer(
+            let received = message_channel::receive(
                 ind.user_data,
                 self.user_channel_id,
                 ind.channel_id,
                 self.security.as_mut(),
+                &mut self.bandwidth,
             )?;
-            return Ok(answer.into_iter().map(Action::WriteBytes).collect());
+            return Ok(match received {
+                Received::Nothing => Vec::new(),
+                Received::Answer(frame) => vec![Action::WriteBytes(frame)],
+                Received::BandwidthMeasureStarted => vec![Action::BandwidthMeasureStarted],
+                Received::BandwidthMeasureStopped => vec![Action::BandwidthMeasureStopped],
+            });
         }
-        match self.unprotect(ind.user_data, keep_header)? {
+        match self.unprotect(ind.user_data, keep_header, frame.len())? {
             Inbound::Ignored => Ok(Vec::new()),
             Inbound::Clear => step(self, ind.user_data),
             Inbound::Decrypted(data) => step(self, &data),
@@ -1277,13 +1329,28 @@ impl ConnectStateMachine {
 
     /// The security header's work on one inbound PDU. With `keep_header`, the data handed back
     /// starts with a basic security header carrying the PDU's flags, as licensing reads it.
-    fn unprotect(&mut self, data: &[u8], keep_header: bool) -> Result<Inbound, ConnectError> {
+    ///
+    /// A bandwidth measurement counts the PDU here: past its security header where it has one, and
+    /// otherwise the `frame_len` bytes of its frame.
+    fn unprotect(
+        &mut self,
+        data: &[u8],
+        keep_header: bool,
+        frame_len: usize,
+    ) -> Result<Inbound, ConnectError> {
         let Some(security) = self.security.as_mut() else {
+            self.bandwidth.received(if keep_header {
+                data.len()
+                    .saturating_sub(client_info::BASIC_SECURITY_HEADER_LEN)
+            } else {
+                frame_len
+            });
             return Ok(Inbound::Clear);
         };
         let pdu = security
             .unprotect_slow_path(data)
             .map_err(ConnectError::StandardSecurity)?;
+        self.bandwidth.received(pdu.payload.len());
         if pdu.flags & NOT_FOR_THE_CONNECT_SEQUENCE != 0 {
             tracing::debug!(
                 target: "rdp_standard_security",
@@ -1303,7 +1370,8 @@ impl ConnectStateMachine {
             return Ok(Inbound::Ignored);
         }
         if keep_header {
-            let mut out = Vec::with_capacity(4 + pdu.payload.len());
+            let mut out =
+                Vec::with_capacity(client_info::BASIC_SECURITY_HEADER_LEN + pdu.payload.len());
             client_info::encode_basic_security_header(&mut out, pdu.flags);
             out.extend_from_slice(&pdu.payload);
             return Ok(Inbound::Decrypted(out));
@@ -1912,6 +1980,7 @@ impl ConnectStateMachine {
                                 save_session_info: std::mem::take(&mut self.save_session_info),
                                 monitor_layout: self.monitor_layout.take(),
                                 persistent_bitmaps: std::mem::take(&mut self.announced_bitmaps),
+                                bandwidth_measuring: self.bandwidth.is_measuring(),
                             },
                         }])
                     }
@@ -3388,13 +3457,11 @@ pub(crate) mod tests {
 
     // ---- network characteristics detection (#770) ----
 
-    /// `config`'s machine asking for detection, its Connection Request out. The flag is set after
-    /// `new`, which refuses it (`advertise::check`).
-    fn negotiating_with_detection(config: ConnectConfig) -> ConnectStateMachine {
-        let mut sm = negotiating_with(config);
-        let flags = &mut sm.config.core.early_capability_flags;
+    /// `config`'s machine asking for detection, its Connection Request out.
+    fn negotiating_with_detection(mut config: ConnectConfig) -> ConnectStateMachine {
+        let flags = &mut config.core.early_capability_flags;
         *flags = *flags | ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT;
-        sm
+        negotiating_with(config)
     }
 
     /// [`negotiating_with_detection`]'s machine past a Connection Confirm with `confirm_flags`,
@@ -3607,9 +3674,250 @@ pub(crate) mod tests {
         }
     }
 
+    fn bandwidth_start(request_type: [u8; 2]) -> Vec<u8> {
+        server_message_frame(&message_channel::bandwidth_start(request_type))
+    }
+
+    const CONNECT_TIME_START: [u8; 2] = [0x14, 0x10];
+    const SESSION_START: [u8; 2] = [0x14, 0x00];
+
+    fn bandwidth_answer(
+        sequence_number: u8,
+        response_type: u8,
+        elapsed_ms: u32,
+        byte_count: u32,
+    ) -> Action {
+        Action::WriteBytes(message_channel::bandwidth_results_frame(
+            1007,
+            MESSAGE_CHANNEL,
+            message_channel::bandwidth_results(
+                sequence_number,
+                response_type,
+                elapsed_ms,
+                byte_count,
+            ),
+        ))
+    }
+
+    /// 3.2.5.14: each Payload's and the Stop's `payloadLength` and 8 bytes of header, and nothing
+    /// else that arrives; a second Start starts over. The connect goes on around it.
+    #[test]
+    fn a_connect_time_bandwidth_measurement_counts_its_payloads_and_its_stop() {
+        let payload = |len| server_message_frame(&message_channel::bandwidth_payload(len));
+        let stop = |sequence| {
+            server_message_frame(&message_channel::bandwidth_stop_connect_time(sequence))
+        };
+        let mut sm = licensing_with_detection();
+        assert_eq!(sm.process(Event::Received(&payload(200))), []);
+        for _ in 0..2 {
+            assert_eq!(
+                sm.process(Event::Received(&bandwidth_start(CONNECT_TIME_START))),
+                [Action::BandwidthMeasureStarted]
+            );
+            assert_eq!(sm.process(Event::Received(&payload(100))), []);
+        }
+        assert_eq!(
+            sm.process(Event::Received(&rtt_request(8, [0x01, 0x10]))),
+            [rtt_answer(8)]
+        );
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        assert_eq!(sm.process(Event::Received(&license)), []);
+        assert_eq!(sm.process(Event::Received(&payload(3))), []);
+        assert_eq!(
+            sm.process(Event::Received(&stop(5))),
+            [Action::BandwidthMeasureStopped]
+        );
+        let counted = (100 + 8) + (3 + 8) + (2 + 8);
+        assert_eq!(
+            sm.process(Event::BandwidthElapsed { elapsed_ms: 250 }),
+            [bandwidth_answer(5, 0x03, 250, counted)]
+        );
+
+        assert_eq!(
+            sm.process(Event::Received(&stop(6))),
+            [bandwidth_answer(6, 0x03, 1, 2 + 8)],
+            "a Stop without a Start is answered at once"
+        );
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        sm.process(Event::Received(&demand));
+        finish_activation(sm);
+    }
+
+    /// A WS2022 with RDS licensing starts the session's own measurement in the middle of licensing
+    /// (IronRDP 905c28b3), and that one counts every byte, a licensing PDU without its security
+    /// header.
+    #[test]
+    fn a_bandwidth_measurement_of_the_session_is_answered_during_the_connect() {
+        let mut sm = licensing_with_detection();
+        assert_eq!(
+            sm.process(Event::Received(&bandwidth_start(SESSION_START))),
+            [Action::BandwidthMeasureStarted]
+        );
+        let license = license_alert(license::STATUS_VALID_CLIENT);
+        sm.process(Event::Received(&server_io_frame(&license)));
+        sm.process(Event::Received(&rtt_request(1, [0x01, 0x00])));
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        sm.process(Event::Received(&demand));
+        let stop = server_message_frame(&message_channel::bandwidth_stop(0));
+        assert_eq!(
+            sm.process(Event::Received(&stop)),
+            [Action::BandwidthMeasureStopped]
+        );
+        let counted = (license.len() - 4) + 6 + demand.len();
+        assert_eq!(
+            sm.process(Event::BandwidthElapsed { elapsed_ms: 40 }),
+            [bandwidth_answer(0, 0x0B, 40, counted as u32)]
+        );
+        finish_activation(sm);
+    }
+
+    fn font_map() -> Vec<u8> {
+        server_io_frame(
+            &share::encode_share_data(
+                1002,
+                SHARE_ID,
+                share::STREAM_LOW,
+                share::PDU_TYPE2_FONT_MAP,
+                &[0, 0, 0, 0, 3, 0, 4, 0],
+            )
+            .unwrap(),
+        )
+    }
+
+    /// The results wait for the time only the adapter can give, and the frames that came with the
+    /// Stop, the Font Map's session-active among them, wait for the results.
+    #[test]
+    fn what_follows_a_bandwidth_stop_waits_for_its_results() {
+        let mut sm = licensing_with_detection();
+        let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        sm.process(Event::Received(&license));
+        sm.process(Event::Received(&demand));
+        let burst = [
+            bandwidth_start(SESSION_START),
+            server_message_frame(&message_channel::bandwidth_stop(2)),
+            font_map(),
+        ]
+        .concat();
+        assert_eq!(
+            sm.process(Event::Received(&burst)),
+            [
+                Action::BandwidthMeasureStarted,
+                Action::BandwidthMeasureStopped
+            ]
+        );
+        let actions = sm.process(Event::BandwidthElapsed { elapsed_ms: 0 });
+        let [answer, Action::SessionActive { .. }] = actions.as_slice() else {
+            panic!("{actions:?}");
+        };
+        assert_eq!(*answer, bandwidth_answer(2, 0x0B, 1, 0));
+    }
+
+    /// A machine waiting for the time a stopped bandwidth measurement took.
+    fn bandwidth_stopped() -> ConnectStateMachine {
+        let mut sm = licensing_with_detection();
+        sm.process(Event::Received(&bandwidth_start(SESSION_START)));
+        let stop = server_message_frame(&message_channel::bandwidth_stop(0));
+        assert_eq!(
+            sm.process(Event::Received(&stop)),
+            [Action::BandwidthMeasureStopped]
+        );
+        sm
+    }
+
+    /// A connect that failed over a stopped measurement has no results left to send.
+    #[test]
+    fn a_failed_connect_answers_no_stopped_measurement() {
+        let mut sm = bandwidth_stopped();
+        sm.process(Event::Connected);
+        assert_eq!(
+            sm.process(Event::BandwidthElapsed { elapsed_ms: 1 }),
+            [Action::FailWith(ConnectError::UnexpectedEvent {
+                stage: "capability-exchange",
+                event: EventKind::BandwidthElapsed,
+            })]
+        );
+    }
+
+    /// The connect ends with a measurement of the session still open: the session goes on with it.
+    /// One that stopped, and a connect-time one, are not handed on.
+    #[test]
+    fn an_open_bandwidth_measurement_is_handed_to_the_session() {
+        let stop = server_message_frame(&message_channel::bandwidth_stop(0));
+        for (measurement, open) in [
+            (vec![], false),
+            (bandwidth_start(SESSION_START), true),
+            (bandwidth_start(CONNECT_TIME_START), false),
+            ([bandwidth_start(SESSION_START), stop].concat(), false),
+        ] {
+            let mut sm = licensing_with_detection();
+            let license = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+            sm.process(Event::Received(&[license, measurement].concat()));
+            if sm.bandwidth.awaits_elapsed() {
+                sm.process(Event::BandwidthElapsed { elapsed_ms: 1 });
+            }
+            let demand = server_io_frame(&server_demand_active(1920, 1080));
+            sm.process(Event::Received(&demand));
+            let actions = sm.process(Event::Received(&font_map()));
+            let [Action::SessionActive { result }] = actions.as_slice() else {
+                panic!("{actions:?}");
+            };
+            assert_eq!(result.bandwidth_measuring, open);
+        }
+    }
+
+    /// Under Standard RDP Security the results go out encrypted, and only what follows a security
+    /// header is counted.
+    #[test]
+    fn a_bandwidth_measurement_under_standard_security_is_counted_and_answered_encrypted() {
+        let (mut sm, last) = standard_joined_from(
+            negotiating_with_detection(standard_config()),
+            Some(MESSAGE_CHANNEL),
+        );
+        let [_, Action::WriteBytes(info), Action::McsConnected { .. }] = last.as_slice() else {
+            panic!("{last:?}");
+        };
+        let mut peer = standard_peer();
+        peer.unprotect_slow_path(&client_user_data(info)).unwrap();
+        let request = |peer: &mut StandardSecurity, pdu: &[u8]| {
+            server_message_frame(&peer.protect_slow_path(client_info::SEC_AUTODETECT_REQ, pdu))
+        };
+
+        sm.process(Event::Received(&request(&mut peer, &[6, 0, 0, 0, 0x14, 0])));
+        let license = license_alert(license::STATUS_VALID_CLIENT);
+        let license = peer.protect_slow_path(client_info::SEC_LICENSE_PKT, &license[4..]);
+        assert_eq!(sm.process(Event::Received(&server_io_frame(&license))), []);
+        let demand = server_demand_active(1920, 1080);
+        let protected = server_io_frame(&peer.protect_slow_path(0, &demand));
+        for action in sm.process(Event::Received(&protected)) {
+            let Action::WriteBytes(frame) = action else {
+                panic!("{action:?}");
+            };
+            peer.unprotect_slow_path(&client_user_data(&frame)).unwrap();
+        }
+        assert_eq!(
+            sm.process(Event::Received(&request(&mut peer, &[6, 0, 3, 0, 0x29, 4]))),
+            [Action::BandwidthMeasureStopped]
+        );
+        let actions = sm.process(Event::BandwidthElapsed { elapsed_ms: 15 });
+        let [Action::WriteBytes(answer)] = actions.as_slice() else {
+            panic!("{actions:?}");
+        };
+        let pdu = peer.unprotect_slow_path(&client_user_data(answer)).unwrap();
+        assert_eq!(
+            pdu.flags,
+            client_info::SEC_AUTODETECT_RSP | client_info::SEC_ENCRYPT
+        );
+        let counted = license_alert(license::STATUS_VALID_CLIENT).len() - 4 + demand.len();
+        assert_eq!(
+            pdu.payload,
+            message_channel::bandwidth_results(3, 0x0B, 15, counted as u32)
+        );
+    }
+
     /// What else arrives on the message channel needs no answer and stops nothing: an Initiate
     /// Multitransport Request and a Heartbeat, both seen from WS2019 when a client asks for them
-    /// (#770), and a Bandwidth Measure Start.
+    /// (#770).
     #[test]
     fn another_message_channel_pdu_is_ignored_in_the_connect() {
         let mut sm = licensing_with_detection();
@@ -3617,7 +3925,6 @@ pub(crate) mod tests {
             [
                 server_message_frame(&[&[0x02u8, 0, 0, 0][..], &[0; 24]].concat()),
                 server_message_frame(&message_channel::HEARTBEAT),
-                server_message_frame(&[0x00, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x14, 0x10]),
             ]
         };
         for frame in others() {
@@ -3691,12 +3998,13 @@ pub(crate) mod tests {
     // ---- ordering-contract (stage × event) tests ----
 
     /// All event kinds, for the stage × event mismatch matrix.
-    const ALL_EVENT_KINDS: [EventKind; 5] = [
+    const ALL_EVENT_KINDS: [EventKind; 6] = [
         EventKind::Connected,
         EventKind::Received,
         EventKind::TlsEstablished,
         EventKind::NlaComplete,
         EventKind::EarlyUserAuthResult,
+        EventKind::BandwidthElapsed,
     ];
 
     /// A representative event of `kind`. Payloads are minimal — for a mismatched (stage, event)
@@ -3708,6 +4016,7 @@ pub(crate) mod tests {
             EventKind::TlsEstablished => Event::TlsEstablished(&[]),
             EventKind::NlaComplete => Event::NlaComplete,
             EventKind::EarlyUserAuthResult => Event::EarlyUserAuthResult(&[0, 0, 0, 0]),
+            EventKind::BandwidthElapsed => Event::BandwidthElapsed { elapsed_ms: 1 },
         }
     }
 
@@ -3742,7 +4051,7 @@ pub(crate) mod tests {
         // expect yields FailWith(UnexpectedEvent { stage, event }) — never a panic, never a
         // silent misparse.
         type Make = fn() -> ConnectStateMachine;
-        let stages: [(Make, &str, &[EventKind]); 12] = [
+        let stages: [(Make, &str, &[EventKind]); 13] = [
             (
                 || ConnectStateMachine::new(config()).unwrap(),
                 "tcp-connect",
@@ -3792,6 +4101,11 @@ pub(crate) mod tests {
                 &[EventKind::Received],
             ),
             (finalizing, "activation", &[EventKind::Received]),
+            (
+                bandwidth_stopped,
+                "capability-exchange",
+                &[EventKind::BandwidthElapsed],
+            ),
             // Terminal machines keep reporting the label of the stage where the connect ended.
             (done_failed, "x224-negotiate", &[]),
         ];

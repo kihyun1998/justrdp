@@ -143,6 +143,10 @@ pub const COLOR_DEPTH_24BPP: u16 = 0xCA04;
 pub const KEYBOARD_TYPE_IBM_ENHANCED: u32 = 4;
 /// `connectionType` — LAN.
 pub const CONNECTION_TYPE_LAN: u8 = 6;
+/// `CONNECTION_TYPE_AUTODETECT` (`[MS-RDPBCGR]` 2.2.1.3.2): the server measures the network. It
+/// goes with `SUPPORT_NET_CHAR_AUTODETECT` in `earlyCapabilityFlags`. A server that can determine
+/// the connection type SHOULD then ignore the client's `performanceFlags`.
+pub const CONNECTION_TYPE_AUTODETECT: u8 = 7;
 
 /// `secAccessSequence` — the only defined value, `RNS_UD_SAS_DEL` (protocol constant).
 const SAS_SEQUENCE_DEL: u16 = 0xAA03;

@@ -339,6 +339,91 @@ fn the_rtt_measure_pdus_agree_with_ironrdp() {
     }
 }
 
+/// The Bandwidth Measure Start, Payload, Stop and Results (`[MS-RDPBCGR]` 2.2.14.1.2 to 2.2.14.1.4,
+/// 2.2.14.2.2): each side reads what the other writes, and both write the same bytes.
+#[test]
+fn the_bandwidth_measure_pdus_agree_with_ironrdp() {
+    use iron_autodetect::AutoDetectRequest as Theirs;
+    fn agree(theirs: &Theirs, ours: autodetect::AutoDetectRequest<'_>, our_bytes: &[u8]) {
+        assert_eq!(our_bytes, ironrdp_encode_vec(theirs).unwrap());
+        assert_eq!(&ironrdp_decode::<Theirs>(our_bytes).unwrap(), theirs);
+        assert_eq!(
+            autodetect::AutoDetectRequest::decode(&mut ReadCursor::new(our_bytes, "test")),
+            Ok(ours)
+        );
+    }
+    for sequence_number in [0, 1, 0x1234, u16::MAX] {
+        for connect_time in [false, true] {
+            let start = autodetect::BandwidthMeasureStart {
+                sequence_number,
+                connect_time,
+            };
+            let theirs = if connect_time {
+                Theirs::bw_start_connect_time(sequence_number)
+            } else {
+                Theirs::bw_start_continuous(sequence_number)
+            };
+            agree(
+                &theirs,
+                autodetect::AutoDetectRequest::BandwidthMeasureStart(start),
+                &start.encode(),
+            );
+
+            let ours = autodetect::BandwidthMeasureResults {
+                sequence_number,
+                connect_time,
+                time_delta_ms: 0x0102_0304,
+                byte_count: 0xA0B0_C0D0,
+            };
+            let theirs = iron_autodetect::AutoDetectResponse::BandwidthMeasureResults {
+                sequence_number,
+                response_type: if connect_time {
+                    iron_autodetect::BW_RESULTS_CONNECT_TIME
+                } else {
+                    iron_autodetect::BW_RESULTS_CONTINUOUS
+                },
+                time_delta_ms: ours.time_delta_ms,
+                byte_count: ours.byte_count,
+            };
+            let bytes = ironrdp_encode_vec(&theirs).unwrap();
+            assert_eq!(ours.encode().as_slice(), bytes);
+            assert_eq!(
+                autodetect::BandwidthMeasureResults::decode(&mut ReadCursor::new(&bytes, "test")),
+                Ok(ours)
+            );
+        }
+        for payload in [&[0xAA][..], &[0x55; 4096]] {
+            let load = autodetect::BandwidthMeasurePayload {
+                sequence_number,
+                payload,
+            };
+            agree(
+                &Theirs::bw_payload(sequence_number, payload.to_vec()),
+                autodetect::AutoDetectRequest::BandwidthMeasurePayload(load),
+                &load.encode().unwrap(),
+            );
+            let stop = autodetect::BandwidthMeasureStop {
+                sequence_number,
+                payload: Some(payload),
+            };
+            agree(
+                &Theirs::bw_stop_connect_time(sequence_number, payload.to_vec()),
+                autodetect::AutoDetectRequest::BandwidthMeasureStop(stop),
+                &stop.encode().unwrap(),
+            );
+        }
+        let stop = autodetect::BandwidthMeasureStop {
+            sequence_number,
+            payload: None,
+        };
+        agree(
+            &Theirs::bw_stop_continuous(sequence_number),
+            autodetect::AutoDetectRequest::BandwidthMeasureStop(stop),
+            &stop.encode().unwrap(),
+        );
+    }
+}
+
 /// The Client Message Channel Data (`[MS-RDPBCGR]` 2.2.1.3.7): ironrdp reads the block only when it
 /// is sent, writes the same body, and our decoder reads what ironrdp wrote.
 #[test]

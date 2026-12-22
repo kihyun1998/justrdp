@@ -83,6 +83,7 @@ fuzz_target!(|input: &[u8]| {
             },
             drdynvc_channel_id: None,
             message_channel_id: None,
+            bandwidth_measuring: false,
             static_channels: Vec::new(),
             dynamic_channels: Vec::new(),
             egfx: Default::default(),

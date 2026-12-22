@@ -120,6 +120,19 @@ growing a third of its size.
   `run_session_with_input_releases_an_unended_frame` and its `run_session_with_commands` twin, on
   tokio's paused clock over a loopback TLS server, and
   `the_release_deadline_follows_the_frame_open_now` for the restart.
+- **The adapter times the server's bandwidth measurements, from read to read** (#771). The core has no
+  clock, so it signals the Start and the Stop, and `BandwidthTimer` gives it the milliseconds between
+  the two reads that brought them, in `connect_inner` and in both session loops. The moment is the
+  read's and not the signal's: outputs run in order, so what the runner decodes and paints between
+  a read and its Stop would otherwise count as network time. On WS2019 with a debug build one Stop was
+  handled 185 ms after its Start and 32 ms after it by the reads. Time the runner spends between two
+  reads does count, and the bytes wait in the socket meanwhile. A Start and a Stop in one read are
+  0 ms apart, which the core sends as 1. A measurement the connect left open, and a Start in the
+  bytes it left over, are timed from the runner's start
+  (`a_bandwidth_measurement_across_the_font_map_is_timed_from_the_sessions_start`).
+  `a_connect_time_bandwidth_measurement_is_timed_and_the_connect_completes` and
+  `run_session_with_input_times_a_bandwidth_measurement`, with its `run_session_with_commands` twin,
+  run on the real clock with wide bounds.
 - **With host acknowledgement the release also announces frames** (#683). A frame that ends in
   the same read that opens the next one keeps its pixels, and so its `GraphicsFrameEnded`, until
   a later flush or this release, so on such a server the host's acknowledgements wait on
@@ -165,7 +178,7 @@ growing a third of its size.
   `run_session_with_input`, `run_session_with_commands`, `drive_session_with_input`,
   `drive_session_with_commands`, `SessionCommand`,
   `SessionEvent`, `SessionFailure`, `generate_license_entropy`, `write_frame`,
-  `OPEN_FRAME_RELEASE`, `OpenFrameRelease`
+  `OPEN_FRAME_RELEASE`, `OpenFrameRelease`, `BandwidthTimer` (#771)
 - `justrdp-tokio/src/trust.rs` — the injected policy (see
   [TLS transport security](tls-transport-security.md))
 

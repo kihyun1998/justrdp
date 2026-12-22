@@ -56,6 +56,9 @@ pub const SEC_INFO_PKT: u16 = 0x0040;
 /// thing the server sends back after the Client Info PDU.
 pub const SEC_LICENSE_PKT: u16 = 0x0080;
 
+/// The size of a basic security header (`TS_SECURITY_HEADER`, `[MS-RDPBCGR]` 2.2.8.1.1.2.1).
+pub const BASIC_SECURITY_HEADER_LEN: usize = 4;
+
 /// Write a basic security header (`TS_SECURITY_HEADER`): `flags` + `flagsHi` (always 0; the
 /// `FLAGSHI_VALID` bit is never set by this client).
 pub fn encode_basic_security_header(out: &mut Vec<u8>, flags: u16) {

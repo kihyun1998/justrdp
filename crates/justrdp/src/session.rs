@@ -14,7 +14,7 @@ use crate::cursor::{CursorEvent, CursorImage};
 use crate::disconnect::{DisconnectReason, ServerDisconnectCause};
 use crate::dvc::{Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
-use crate::message_channel::{self, MessageChannelError};
+use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
@@ -116,8 +116,13 @@ pub struct SessionConfig {
     /// [`SessionOutput::ChannelData`] and [`SessionStateMachine::send_channel`] sends on it.
     pub static_channels: Vec<crate::StaticChannel>,
     /// The MCS message channel ([`crate::McsConnectResult::message_channel_id`]), on which the
-    /// session answers the server's RTT Measure Requests, or `None` without one.
+    /// session answers the server's RTT and bandwidth measurements, or `None` without one.
     pub message_channel_id: Option<u16>,
+    /// The connect ended inside a bandwidth measurement
+    /// ([`crate::ActivationResult::bandwidth_measuring`]). The session measures the rest of it: the
+    /// first [`SessionStateMachine::process_bytes`] opens with
+    /// [`SessionOutput::BandwidthMeasureStarted`], and what the connect read is not counted.
+    pub bandwidth_measuring: bool,
     /// The dynamic channel names the host terminates (ADR-0018): a Create Request for one is
     /// accepted, and its messages surface as [`SessionOutput::DynamicChannelData`]. A name the
     /// core terminates (Display Control, the Graphics Pipeline) is refused by
@@ -222,6 +227,16 @@ pub enum SessionOutput {
     /// Desktop is dropped, and no output says so: how long the last one holds is on
     /// [`crate::ServerMonitorLayout`].
     MonitorLayout(crate::ServerMonitorLayout),
+    /// A bandwidth measurement started (`[MS-RDPBCGR]` 3.2.5.14), or started over: the time
+    /// [`SessionStateMachine::answer_bandwidth_measure`] takes runs from the read that brought the
+    /// bytes. It comes only on a session with a [`SessionConfig::message_channel_id`], and opens the
+    /// first call of one with [`SessionConfig::bandwidth_measuring`].
+    BandwidthMeasureStarted,
+    /// That measurement stopped, and the server waits for its results:
+    /// [`SessionStateMachine::answer_bandwidth_measure`]. Always the last output of its call;
+    /// what the server sent after it is read once the call is resumed
+    /// ([`SessionStateMachine::has_pending_input`]).
+    BandwidthMeasureStopped,
     /// The Display Control channel is open and the server's caps arrived:
     /// [`SessionStateMachine::request_resize`] is valid from now on.
     DisplayControlReady,
@@ -626,8 +641,12 @@ pub struct SessionStateMachine {
     /// A fast-path frame decrypted once and not finished: a budget stop re-enters it, and the
     /// cipher must not see it twice.
     decrypted_fastpath: Option<Vec<u8>>,
-    /// The last call stopped at its budget with input left in the inbox.
+    /// The last call stopped, at its budget or at a Bandwidth Measure Stop, with input left in the
+    /// inbox.
     paused: bool,
+    bandwidth: BandwidthMeter,
+    /// The first call has yet to say that the measurement the connect left open starts here.
+    announces_measurement: bool,
     /// Reassembly buffer for a fragmented fast-path update (FIRST … NEXT … LAST), keyed by
     /// the update code in flight (fragments of one update are never interleaved with
     /// another's — MS-RDPBCGR 2.2.9.1.2.1).
@@ -740,6 +759,7 @@ impl SessionStateMachine {
                 )
             })
             .collect();
+        let bandwidth_measuring = config.bandwidth_measuring;
         Ok(Self {
             config,
             framebuffer,
@@ -751,6 +771,8 @@ impl SessionStateMachine {
             security: None,
             decrypted_fastpath: None,
             paused: false,
+            announces_measurement: bandwidth_measuring,
+            bandwidth: BandwidthMeter::new(bandwidth_measuring),
             fragment: None,
             bulk: crate::bulk::Bulk::default(),
             cursor_cache: vec![None; usize::from(cache_size)],
@@ -837,13 +859,16 @@ impl SessionStateMachine {
     /// disambiguates (TPKT's version byte is `0x03`, a fast-path header has `action == 0`).
     ///
     /// A call starts no further PDU, fast-path section or drawing order once it has bought one
-    /// update's paint budget, and keeps the rest; [`Self::has_pending_input`] then says so, and
-    /// a call with no bytes continues.
+    /// update's paint budget, nor past a [`SessionOutput::BandwidthMeasureStopped`], and keeps the
+    /// rest; [`Self::has_pending_input`] then says so, and a call with no bytes continues.
     pub fn process_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SessionOutput>, SessionError> {
         self.inbox.extend_from_slice(bytes);
         self.call_spent = 0;
         self.paused = false;
         let mut outputs = Vec::new();
+        if std::mem::take(&mut self.announces_measurement) {
+            outputs.push(SessionOutput::BandwidthMeasureStarted);
+        }
         // A resumed message is the call's first unit of work.
         let mut handled_one = false;
         if self.drdynvc.has_pending() {
@@ -918,6 +943,10 @@ impl SessionStateMachine {
                 self.paused = true;
                 break;
             }
+            if outputs.last() == Some(&SessionOutput::BandwidthMeasureStopped) {
+                self.paused = consumed < inbox.len();
+                break;
+            }
         }
         inbox.drain(..consumed);
         self.inbox = inbox;
@@ -935,6 +964,9 @@ impl SessionStateMachine {
         outputs: &mut Vec<SessionOutput>,
     ) -> Result<bool, SessionError> {
         let Some(security) = self.security.as_mut() else {
+            if self.next_section == 0 {
+                self.bandwidth.received(frame.len());
+            }
             return self.on_fastpath_pdu(frame, outputs);
         };
         let plain = match self.decrypted_fastpath.take() {
@@ -945,6 +977,7 @@ impl SessionStateMachine {
                 let data = security
                     .unprotect_fast_path(flags, body)
                     .map_err(SessionError::StandardSecurity)?;
+                self.bandwidth.received(data.len());
                 // The same header without its flags, and a length that fits what is left: the
                 // parser reads past the length fields without checking them.
                 let mut plain = vec![frame[0] & 0x3F, 0x80, 0];
@@ -1228,13 +1261,23 @@ impl SessionStateMachine {
         }
         let indication = mcs::SendDataIndication::decode(body).map_err(SessionError::Decode)?;
         if self.config.message_channel_id == Some(indication.channel_id) {
-            let answer = message_channel::answer(
+            let received = message_channel::receive(
                 indication.user_data,
                 self.config.user_channel_id,
                 indication.channel_id,
                 self.security.as_mut(),
+                &mut self.bandwidth,
             )?;
-            outputs.extend(answer.map(SessionOutput::WriteBytes));
+            match received {
+                Received::Nothing => {}
+                Received::Answer(frame) => outputs.push(SessionOutput::WriteBytes(frame)),
+                Received::BandwidthMeasureStarted => {
+                    outputs.push(SessionOutput::BandwidthMeasureStarted);
+                }
+                Received::BandwidthMeasureStopped => {
+                    outputs.push(SessionOutput::BandwidthMeasureStopped);
+                }
+            }
             return Ok(());
         }
         let decrypted = match self.security.as_mut() {
@@ -1242,6 +1285,7 @@ impl SessionStateMachine {
                 let pdu = security
                     .unprotect_slow_path(indication.user_data)
                     .map_err(SessionError::StandardSecurity)?;
+                self.bandwidth.received(pdu.payload.len());
                 if pdu.flags & NOT_SHARE_OR_CHANNEL_DATA != 0 {
                     tracing::debug!(
                         target: "rdp_standard_security",
@@ -1252,7 +1296,10 @@ impl SessionStateMachine {
                 }
                 Some(pdu.payload)
             }
-            None => None,
+            None => {
+                self.bandwidth.received(frame.len());
+                None
+            }
         };
         let user_data = decrypted.as_deref().unwrap_or(indication.user_data);
         if indication.channel_id != self.config.io_channel_id {
@@ -2119,8 +2166,26 @@ impl SessionStateMachine {
         Ok(())
     }
 
-    /// Whether the last [`Self::process_bytes`] stopped at its budget with input left: a call
-    /// with no bytes continues it. A caller that stops calling leaves that input unprocessed.
+    /// The frame that answers a [`SessionOutput::BandwidthMeasureStopped`]: how many bytes arrived
+    /// in the `elapsed_ms` milliseconds since the last [`SessionOutput::BandwidthMeasureStarted`],
+    /// from the read that brought the one to the read that brought the other. The core keeps no
+    /// clock. A measurement of less than a millisecond goes out as one, since the server divides by
+    /// it (`[MS-RDPBCGR]` 3.3.5.14).
+    ///
+    /// `None` when no measurement stopped, or it was already answered. Ask before the next
+    /// [`Self::process_bytes`], since the server reads its answers in order.
+    pub fn answer_bandwidth_measure(&mut self, elapsed_ms: u32) -> Option<Vec<u8>> {
+        message_channel::bandwidth_answer(
+            &mut self.bandwidth,
+            elapsed_ms,
+            self.config.user_channel_id,
+            self.config.message_channel_id?,
+            self.security.as_mut(),
+        )
+    }
+
+    /// Whether the last [`Self::process_bytes`] stopped with input left, at its budget or at a
+    /// [`SessionOutput::BandwidthMeasureStopped`]: a call with no bytes continues it. A caller that stops calling leaves that input unprocessed.
     pub fn has_pending_input(&self) -> bool {
         self.paused
     }
@@ -2940,6 +3005,7 @@ mod tests {
             })
             .collect(),
             message_channel_id: None,
+            bandwidth_measuring: false,
             dynamic_channels: vec![HOST_DVC.to_string()],
             egfx: Default::default(),
             persistent_bitmaps: Vec::new(),
@@ -8628,17 +8694,308 @@ mod tests {
         assert_eq!(sm.process_bytes(&request(8)), Ok(vec![answer(8)]));
     }
 
-    /// The rest of what WS2019 sends on the message channel (#770): a Bandwidth Measure Start and
-    /// Stop, a Network Characteristics Result, and a Heartbeat.
+    fn message_frame(user_data: &[u8]) -> Vec<u8> {
+        server_channel_frame(MESSAGE_CHANNEL, user_data)
+    }
+
+    fn bandwidth_start() -> Vec<u8> {
+        message_frame(&crate::message_channel::bandwidth_start([0x14, 0x00]))
+    }
+
+    fn bandwidth_stop(sequence_number: u8) -> Vec<u8> {
+        message_frame(&crate::message_channel::bandwidth_stop(sequence_number))
+    }
+
+    /// What answers a Stop in the session under TLS.
+    fn bandwidth_answer(sequence_number: u8, elapsed_ms: u32, byte_count: u32) -> Vec<u8> {
+        crate::message_channel::bandwidth_results_frame(
+            1009,
+            MESSAGE_CHANNEL,
+            crate::message_channel::bandwidth_results(
+                sequence_number,
+                0x0B,
+                elapsed_ms,
+                byte_count,
+            ),
+        )
+    }
+
+    fn one_bitmap_fastpath() -> Vec<u8> {
+        fastpath::encode_pdu(&[(
+            fastpath::FP_UPDATE_BITMAP,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &one_bitmap_rectangle(),
+        )])
+        .unwrap()
+    }
+
+    /// 3.2.5.14: every byte between the Start and the Stop, an auto-detect request without the
+    /// security header it always has; what comes before and after is not counted.
+    #[test]
+    fn a_bandwidth_measurement_counts_every_byte_between_its_start_and_its_stop() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        let fast = one_bitmap_fastpath();
+        let slow = server_data_pdu(share::PDU_TYPE2_SET_ERROR_INFO, &[0; 4]);
+        let rtt = message_frame(&crate::message_channel::rtt_request(1, [0x01, 0x00]));
+
+        sm.process_bytes(&fast).unwrap();
+        assert_eq!(
+            sm.process_bytes(&bandwidth_start()),
+            Ok(vec![SessionOutput::BandwidthMeasureStarted])
+        );
+        sm.process_bytes(&fast).unwrap();
+        sm.process_bytes(&slow).unwrap();
+        sm.process_bytes(&rtt).unwrap();
+        for user_data in [
+            &crate::message_channel::bandwidth_payload(20)[..],
+            &crate::message_channel::HEARTBEAT,
+        ] {
+            assert_eq!(sm.process_bytes(&message_frame(user_data)), Ok(vec![]));
+        }
+        assert_eq!(
+            sm.process_bytes(&bandwidth_stop(5)),
+            Ok(vec![SessionOutput::BandwidthMeasureStopped])
+        );
+        assert!(!sm.has_pending_input());
+        let counted = (fast.len() + slow.len() + 6 + (8 + 20) + 4) as u32;
+        assert_eq!(
+            sm.answer_bandwidth_measure(37),
+            Some(bandwidth_answer(5, 37, counted))
+        );
+        assert_eq!(sm.answer_bandwidth_measure(37), None);
+
+        sm.process_bytes(&fast).unwrap();
+        sm.process_bytes(&bandwidth_start()).unwrap();
+        sm.process_bytes(&bandwidth_stop(6)).unwrap();
+        assert_eq!(
+            sm.answer_bandwidth_measure(2),
+            Some(bandwidth_answer(6, 2, 0))
+        );
+    }
+
+    /// 3.2.5.14: a Start before the Stop starts over.
+    #[test]
+    fn a_second_bandwidth_start_starts_the_count_over() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        let fast = one_bitmap_fastpath();
+        sm.process_bytes(&bandwidth_start()).unwrap();
+        sm.process_bytes(&fast).unwrap();
+        sm.process_bytes(&fast).unwrap();
+        assert_eq!(
+            sm.process_bytes(&bandwidth_start()),
+            Ok(vec![SessionOutput::BandwidthMeasureStarted])
+        );
+        sm.process_bytes(&fast).unwrap();
+        sm.process_bytes(&bandwidth_stop(0)).unwrap();
+        assert_eq!(
+            sm.answer_bandwidth_measure(9),
+            Some(bandwidth_answer(0, 9, fast.len() as u32))
+        );
+    }
+
+    /// The results wait for the time only the host can give, so nothing after the Stop is read,
+    /// and nothing it asks for is answered, before them.
+    #[test]
+    fn a_call_ends_at_a_bandwidth_stop_and_what_follows_waits() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        let rtt = message_frame(&crate::message_channel::rtt_request(3, [0x01, 0x00]));
+        let burst = [
+            bandwidth_start(),
+            one_bitmap_fastpath(),
+            bandwidth_stop(0),
+            rtt,
+        ]
+        .concat();
+        let outputs = sm.process_bytes(&burst).unwrap();
+        assert!(
+            matches!(
+                outputs.as_slice(),
+                [
+                    SessionOutput::BandwidthMeasureStarted,
+                    SessionOutput::Frame(_),
+                    SessionOutput::BandwidthMeasureStopped,
+                ]
+            ),
+            "{outputs:?}"
+        );
+        assert!(sm.has_pending_input());
+        assert_eq!(
+            sm.answer_bandwidth_measure(1),
+            Some(bandwidth_answer(0, 1, one_bitmap_fastpath().len() as u32))
+        );
+        assert_eq!(
+            sm.process_bytes(&[]),
+            Ok(vec![SessionOutput::WriteBytes(
+                crate::message_channel::rtt_answer_frame(1009, MESSAGE_CHANNEL, 3)
+            )])
+        );
+        assert!(!sm.has_pending_input());
+    }
+
+    /// A frame the paint budget stops is read again on the next call and was received once.
+    #[test]
+    fn a_frame_stopped_by_the_budget_is_counted_once() {
+        let small = one_bitmap_rectangle();
+        let sections = [(
+            fastpath::FP_UPDATE_BITMAP,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &small[..],
+        ); 2 * PAINT_BUDGET_FRAMEBUFFERS + 1];
+        let measure = |sm: &mut SessionStateMachine, start: &[u8], frame: &[u8], stop: &[u8]| {
+            let mut outputs = sm.process_bytes(&[start, frame, stop].concat()).unwrap();
+            let mut calls = 1;
+            while outputs.last() != Some(&SessionOutput::BandwidthMeasureStopped) {
+                assert!(sm.has_pending_input(), "{outputs:?}");
+                outputs = sm.process_bytes(&[]).unwrap();
+                calls += 1;
+            }
+            assert_eq!(calls, 3, "the budget stopped inside the frame, twice");
+            sm.answer_bandwidth_measure(7).unwrap()
+        };
+
+        let frame = fastpath::encode_pdu(&sections).unwrap();
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        assert_eq!(
+            measure(&mut sm, &bandwidth_start(), &frame, &bandwidth_stop(0)),
+            bandwidth_answer(0, 7, frame.len() as u32)
+        );
+
+        let (client, mut server) = standard_pair();
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new())
+            .unwrap()
+            .with_standard_security(Some(client));
+        let protected = protected_fastpath(&mut server, &sections);
+        let results = measure(&mut sm, &bandwidth_start(), &protected, &bandwidth_stop(0));
+        let pdu = server
+            .unprotect_slow_path(&client_user_data(&results))
+            .unwrap();
+        // Without the PDU's own 3-byte header.
+        let counted = frame.len() as u32 - 3;
+        assert_eq!(
+            pdu.payload,
+            crate::message_channel::bandwidth_results(0, 0x0B, 7, counted)
+        );
+    }
+
+    /// 3.3.5.14 divides by `timeDelta`, so a measurement shorter than a millisecond is one.
+    #[test]
+    fn a_bandwidth_measurement_of_no_time_reports_one_millisecond() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        let fast = one_bitmap_fastpath();
+        sm.process_bytes(&[bandwidth_start(), fast.clone(), bandwidth_stop(0)].concat())
+            .unwrap();
+        assert_eq!(
+            sm.answer_bandwidth_measure(0),
+            Some(bandwidth_answer(0, 1, fast.len() as u32))
+        );
+    }
+
+    /// A measurement the connect left open goes on here, its bytes and its time both from the first
+    /// call.
+    #[test]
+    fn a_bandwidth_measurement_the_connect_left_open_is_measured_from_the_sessions_start() {
+        let config = SessionConfig {
+            bandwidth_measuring: true,
+            ..detecting_config()
+        };
+        let mut sm = SessionStateMachine::new(config, Vec::new()).unwrap();
+        assert_eq!(
+            sm.process_bytes(&[]),
+            Ok(vec![SessionOutput::BandwidthMeasureStarted])
+        );
+        assert_eq!(sm.process_bytes(&[]), Ok(vec![]));
+        let fast = one_bitmap_fastpath();
+        sm.process_bytes(&fast).unwrap();
+        assert_eq!(
+            sm.process_bytes(&bandwidth_stop(4)),
+            Ok(vec![SessionOutput::BandwidthMeasureStopped])
+        );
+        assert_eq!(
+            sm.answer_bandwidth_measure(60),
+            Some(bandwidth_answer(4, 60, fast.len() as u32))
+        );
+    }
+
+    /// With no measurement open, a Stop is answered at once, with nothing counted.
+    #[test]
+    fn a_bandwidth_stop_without_a_start_is_answered_at_once() {
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
+        sm.process_bytes(&one_bitmap_fastpath()).unwrap();
+        assert_eq!(
+            sm.process_bytes(&bandwidth_stop(4)),
+            Ok(vec![SessionOutput::WriteBytes(bandwidth_answer(4, 1, 0))])
+        );
+        assert_eq!(sm.answer_bandwidth_measure(8), None);
+    }
+
+    /// 3.2.5.14 counts only what follows a security header, and the results' keystream follows the
+    /// PDUs before them.
+    #[test]
+    fn a_bandwidth_measurement_under_standard_security_leaves_the_security_header_out() {
+        use justrdp_pdu::client_info::{SEC_AUTODETECT_REQ, SEC_AUTODETECT_RSP};
+        let (client, mut server) = standard_pair();
+        let mut sm = SessionStateMachine::new(detecting_config(), Vec::new())
+            .unwrap()
+            .with_standard_security(Some(client));
+        let bitmap = one_bitmap_rectangle();
+        let request = |server: &mut justrdp_security::standard::StandardSecurity, pdu: &[u8]| {
+            message_frame(&server.protect_slow_path(SEC_AUTODETECT_REQ, pdu))
+        };
+        let start = request(&mut server, &[6, 0, 0, 0, 0x14, 0]);
+        let fast = protected_fastpath(
+            &mut server,
+            &[(
+                fastpath::FP_UPDATE_BITMAP,
+                fastpath::FP_FRAGMENT_SINGLE,
+                &bitmap,
+            )],
+        );
+        let error_info = {
+            let clear = server_data_pdu(share::PDU_TYPE2_SET_ERROR_INFO, &[0; 4]);
+            x224::decode_data(tpkt::decode(&clear).unwrap()).unwrap()[7..].to_vec()
+        };
+        let slow = server_io_frame(&server.protect_slow_path(0, &error_info));
+        let stop = request(&mut server, &[6, 0, 9, 0, 0x29, 4]);
+        let rtt = request(&mut server, &[6, 0, 5, 0, 1, 0]);
+
+        let outputs = sm
+            .process_bytes(&[start, fast, slow, stop, rtt].concat())
+            .unwrap();
+        assert_eq!(
+            outputs.last(),
+            Some(&SessionOutput::BandwidthMeasureStopped)
+        );
+        let results = sm.answer_bandwidth_measure(12).unwrap();
+        let outputs = sm.process_bytes(&[]).unwrap();
+        let [SessionOutput::WriteBytes(rtt_answer)] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        // The update's 3-byte header (its code, then its size), then the bitmap.
+        let counted = 3 + bitmap.len() + error_info.len();
+        for (frame, payload) in [
+            (
+                &results,
+                &crate::message_channel::bandwidth_results(9, 0x0B, 12, counted as u32)[..],
+            ),
+            (rtt_answer, &[6, 1, 5, 0, 0, 0]),
+        ] {
+            let pdu = server
+                .unprotect_slow_path(&client_user_data(frame))
+                .unwrap();
+            assert_ne!(pdu.flags & SEC_AUTODETECT_RSP, 0);
+            assert_eq!(pdu.payload, payload);
+        }
+    }
+
+    /// The rest of what WS2019 sends on the message channel (#770): a Network Characteristics
+    /// Result, and a Heartbeat.
     #[test]
     fn another_message_channel_pdu_is_ignored_in_the_session() {
         let mut sm = SessionStateMachine::new(detecting_config(), Vec::new()).unwrap();
         for user_data in [
-            &[0x00u8, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x14, 0x00][..],
-            &[0x00, 0x10, 0, 0, 0x06, 0x00, 0, 0, 0x29, 0x04],
             &[
                 0x00, 0x10, 0, 0, 0x0E, 0x00, 2, 0, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0,
-            ],
+            ][..],
             &crate::message_channel::HEARTBEAT,
         ] {
             let frame = server_channel_frame(MESSAGE_CHANNEL, user_data);

@@ -1,5 +1,5 @@
-//! Network Characteristics Detection (`[MS-RDPBCGR]` 2.2.14): the RTT Measure Request a server
-//! sends on the MCS message channel and the RTT Measure Response a client answers with. Each
+//! Network Characteristics Detection (`[MS-RDPBCGR]` 2.2.14): the RTT and bandwidth measure
+//! requests a server sends on the MCS message channel and the responses a client answers with. Each
 //! follows a basic security header, whose flag is [`SEC_AUTODETECT_REQ`] on a request and
 //! [`SEC_AUTODETECT_RSP`] on a response; the types here are what follows that header.
 //!
@@ -7,20 +7,37 @@
 //! [`SEC_AUTODETECT_RSP`]: crate::client_info::SEC_AUTODETECT_RSP
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError};
 
 const TYPE_ID_AUTODETECT_REQUEST: u8 = 0x00;
 const TYPE_ID_AUTODETECT_RESPONSE: u8 = 0x01;
 const RTT_REQUEST_AFTER_CONNECT: u16 = 0x0001;
 const RTT_REQUEST_CONNECT_TIME: u16 = 0x1001;
 const RTT_RESPONSE: u16 = 0x0000;
-const RTT_HEADER_LEN: u8 = 0x06;
+const BANDWIDTH_START_AFTER_CONNECT: u16 = 0x0014;
+const BANDWIDTH_START_CONNECT_TIME: u16 = 0x1014;
+const BANDWIDTH_PAYLOAD: u16 = 0x0002;
+const BANDWIDTH_STOP_AFTER_CONNECT: u16 = 0x0429;
+const BANDWIDTH_STOP_CONNECT_TIME: u16 = 0x002B;
+const BANDWIDTH_RESULTS_AFTER_CONNECT: u16 = 0x000B;
+const BANDWIDTH_RESULTS_CONNECT_TIME: u16 = 0x0003;
+/// `headerLength` of a PDU that ends at its type.
+const HEADER_LEN: u8 = 0x06;
+/// `headerLength` of a request that carries a payload, whose `payloadLength` it counts.
+const PAYLOAD_HEADER_LEN: u8 = 0x08;
+const BANDWIDTH_RESULTS_LEN: u8 = 0x0E;
 
 /// An auto-detect request (2.2.14.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AutoDetectRequest {
+pub enum AutoDetectRequest<'a> {
     /// An RTT Measure Request.
     RttMeasure(RttMeasureRequest),
+    /// A Bandwidth Measure Start.
+    BandwidthMeasureStart(BandwidthMeasureStart),
+    /// A Bandwidth Measure Payload.
+    BandwidthMeasurePayload(BandwidthMeasurePayload<'a>),
+    /// A Bandwidth Measure Stop.
+    BandwidthMeasureStop(BandwidthMeasureStop<'a>),
     /// Another request type, whose fields after `requestType` are not read.
     Other {
         /// `sequenceNumber`.
@@ -46,29 +63,95 @@ pub struct RttMeasureResponse {
     pub sequence_number: u16,
 }
 
-impl AutoDetectRequest {
-    /// Decode a request. A `headerTypeId` other than 0, and an RTT Measure Request whose
-    /// `headerLength` is not 6, are errors.
-    pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
-        let header_length = cur.read_u8()?;
-        type_id(cur, TYPE_ID_AUTODETECT_REQUEST)?;
-        let sequence_number = cur.read_u16_le()?;
-        let request_type = cur.read_u16_le()?;
-        let connect_time = match request_type {
-            RTT_REQUEST_AFTER_CONNECT => false,
-            RTT_REQUEST_CONNECT_TIME => true,
-            _ => {
-                return Ok(Self::Other {
+/// Bandwidth Measure Start (`RDP_BW_START`, 2.2.14.1.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandwidthMeasureStart {
+    /// `sequenceNumber`.
+    pub sequence_number: u16,
+    /// `requestType` 0x1014, whose measurement counts the Bandwidth Measure Payloads, rather than
+    /// 0x0014, whose measurement counts every byte received.
+    pub connect_time: bool,
+}
+
+/// Bandwidth Measure Payload (`RDP_BW_PAYLOAD`, 2.2.14.1.3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandwidthMeasurePayload<'a> {
+    /// `sequenceNumber`.
+    pub sequence_number: u16,
+    /// `payload`.
+    pub payload: &'a [u8],
+}
+
+/// Bandwidth Measure Stop (`RDP_BW_STOP`, 2.2.14.1.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandwidthMeasureStop<'a> {
+    /// `sequenceNumber`, which the results repeat.
+    pub sequence_number: u16,
+    /// `payload` of a `requestType` 0x002B, sent during the connect sequence, or `None` for 0x0429,
+    /// sent after it.
+    pub payload: Option<&'a [u8]>,
+}
+
+/// Bandwidth Measure Results (`RDP_BW_RESULTS`, 2.2.14.2.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BandwidthMeasureResults {
+    /// `sequenceNumber` of the Stop it answers.
+    pub sequence_number: u16,
+    /// `responseType` 0x0003, which answers a connect-time Stop, rather than 0x000B.
+    pub connect_time: bool,
+    /// `timeDelta`, the milliseconds from the Start to the Stop.
+    pub time_delta_ms: u32,
+    /// `byteCount`, the bytes the measurement counted.
+    pub byte_count: u32,
+}
+
+impl<'a> AutoDetectRequest<'a> {
+    /// Decode a request. A `headerTypeId` other than 0, and a `headerLength` other than the one an
+    /// RTT or bandwidth measure request of its type has, are errors.
+    pub fn decode(cur: &mut ReadCursor<'a>) -> Result<Self, DecodeError> {
+        let (header_length, sequence_number, request_type) =
+            read_header(cur, TYPE_ID_AUTODETECT_REQUEST)?;
+        match request_type {
+            RTT_REQUEST_AFTER_CONNECT | RTT_REQUEST_CONNECT_TIME => {
+                expect_header_length(header_length, HEADER_LEN)?;
+                Ok(Self::RttMeasure(RttMeasureRequest {
                     sequence_number,
-                    request_type,
-                });
+                    connect_time: request_type == RTT_REQUEST_CONNECT_TIME,
+                }))
             }
-        };
-        rtt_header_length(header_length)?;
-        Ok(Self::RttMeasure(RttMeasureRequest {
-            sequence_number,
-            connect_time,
-        }))
+            BANDWIDTH_START_AFTER_CONNECT | BANDWIDTH_START_CONNECT_TIME => {
+                expect_header_length(header_length, HEADER_LEN)?;
+                Ok(Self::BandwidthMeasureStart(BandwidthMeasureStart {
+                    sequence_number,
+                    connect_time: request_type == BANDWIDTH_START_CONNECT_TIME,
+                }))
+            }
+            BANDWIDTH_PAYLOAD => {
+                expect_header_length(header_length, PAYLOAD_HEADER_LEN)?;
+                Ok(Self::BandwidthMeasurePayload(BandwidthMeasurePayload {
+                    sequence_number,
+                    payload: payload(cur)?,
+                }))
+            }
+            BANDWIDTH_STOP_CONNECT_TIME => {
+                expect_header_length(header_length, PAYLOAD_HEADER_LEN)?;
+                Ok(Self::BandwidthMeasureStop(BandwidthMeasureStop {
+                    sequence_number,
+                    payload: Some(payload(cur)?),
+                }))
+            }
+            BANDWIDTH_STOP_AFTER_CONNECT => {
+                expect_header_length(header_length, HEADER_LEN)?;
+                Ok(Self::BandwidthMeasureStop(BandwidthMeasureStop {
+                    sequence_number,
+                    payload: None,
+                }))
+            }
+            _ => Ok(Self::Other {
+                sequence_number,
+                request_type,
+            }),
+        }
     }
 }
 
@@ -80,7 +163,8 @@ impl RttMeasureRequest {
         } else {
             RTT_REQUEST_AFTER_CONNECT
         };
-        rtt_pdu(
+        header(
+            HEADER_LEN,
             TYPE_ID_AUTODETECT_REQUEST,
             self.sequence_number,
             request_type,
@@ -88,26 +172,72 @@ impl RttMeasureRequest {
     }
 }
 
+impl BandwidthMeasureStart {
+    /// The request's bytes.
+    pub fn encode(&self) -> [u8; 6] {
+        let request_type = if self.connect_time {
+            BANDWIDTH_START_CONNECT_TIME
+        } else {
+            BANDWIDTH_START_AFTER_CONNECT
+        };
+        header(
+            HEADER_LEN,
+            TYPE_ID_AUTODETECT_REQUEST,
+            self.sequence_number,
+            request_type,
+        )
+    }
+}
+
+impl BandwidthMeasurePayload<'_> {
+    /// The request's bytes. A payload over 65535 bytes is refused.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        payload_pdu(self.sequence_number, BANDWIDTH_PAYLOAD, self.payload)
+    }
+}
+
+impl BandwidthMeasureStop<'_> {
+    /// The request's bytes. A payload that is empty, or over 65535 bytes, is refused.
+    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
+        match self.payload {
+            Some([]) => Err(EncodeError::InvalidField {
+                field: "payload",
+                reason: "empty on a connect-time Bandwidth Measure Stop",
+            }),
+            Some(payload) => {
+                payload_pdu(self.sequence_number, BANDWIDTH_STOP_CONNECT_TIME, payload)
+            }
+            None => Ok(header(
+                HEADER_LEN,
+                TYPE_ID_AUTODETECT_REQUEST,
+                self.sequence_number,
+                BANDWIDTH_STOP_AFTER_CONNECT,
+            )
+            .to_vec()),
+        }
+    }
+}
+
 impl RttMeasureResponse {
     /// Decode a response, as a relay host reads it (ADR-0021). A `headerTypeId` other than 1, a
     /// `headerLength` other than 6 and a `responseType` other than 0 are errors.
     pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
-        let header_length = cur.read_u8()?;
-        type_id(cur, TYPE_ID_AUTODETECT_RESPONSE)?;
-        let sequence_number = cur.read_u16_le()?;
-        if cur.read_u16_le()? != RTT_RESPONSE {
+        let (header_length, sequence_number, response_type) =
+            read_header(cur, TYPE_ID_AUTODETECT_RESPONSE)?;
+        if response_type != RTT_RESPONSE {
             return Err(DecodeError::InvalidField {
                 field: "responseType",
                 reason: "not an RTT Measure Response",
             });
         }
-        rtt_header_length(header_length)?;
+        expect_header_length(header_length, HEADER_LEN)?;
         Ok(Self { sequence_number })
     }
 
     /// The response's bytes.
     pub fn encode(&self) -> [u8; 6] {
-        rtt_pdu(
+        header(
+            HEADER_LEN,
             TYPE_ID_AUTODETECT_RESPONSE,
             self.sequence_number,
             RTT_RESPONSE,
@@ -115,30 +245,105 @@ impl RttMeasureResponse {
     }
 }
 
-fn type_id(cur: &mut ReadCursor<'_>, expected: u8) -> Result<(), DecodeError> {
-    if cur.read_u8()? != expected {
+impl BandwidthMeasureResults {
+    /// Decode the results, as a relay host reads them (ADR-0021). A `headerTypeId` other than 1, a
+    /// `headerLength` other than 14 and a `responseType` other than 0x0003 and 0x000B are errors.
+    pub fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        let (header_length, sequence_number, response_type) =
+            read_header(cur, TYPE_ID_AUTODETECT_RESPONSE)?;
+        let connect_time = match response_type {
+            BANDWIDTH_RESULTS_CONNECT_TIME => true,
+            BANDWIDTH_RESULTS_AFTER_CONNECT => false,
+            _ => {
+                return Err(DecodeError::InvalidField {
+                    field: "responseType",
+                    reason: "not a Bandwidth Measure Results",
+                });
+            }
+        };
+        expect_header_length(header_length, BANDWIDTH_RESULTS_LEN)?;
+        Ok(Self {
+            sequence_number,
+            connect_time,
+            time_delta_ms: cur.read_u32_le()?,
+            byte_count: cur.read_u32_le()?,
+        })
+    }
+
+    /// The results' bytes.
+    pub fn encode(&self) -> [u8; 14] {
+        let response_type = if self.connect_time {
+            BANDWIDTH_RESULTS_CONNECT_TIME
+        } else {
+            BANDWIDTH_RESULTS_AFTER_CONNECT
+        };
+        let mut out = [0; 14];
+        out[..6].copy_from_slice(&header(
+            BANDWIDTH_RESULTS_LEN,
+            TYPE_ID_AUTODETECT_RESPONSE,
+            self.sequence_number,
+            response_type,
+        ));
+        out[6..10].copy_from_slice(&self.time_delta_ms.to_le_bytes());
+        out[10..].copy_from_slice(&self.byte_count.to_le_bytes());
+        out
+    }
+}
+
+/// `headerLength`, `sequenceNumber` and the type of a PDU whose `headerTypeId` is `type_id`.
+fn read_header(cur: &mut ReadCursor<'_>, type_id: u8) -> Result<(u8, u16, u16), DecodeError> {
+    let header_length = cur.read_u8()?;
+    if cur.read_u8()? != type_id {
         return Err(DecodeError::InvalidField {
             field: "headerTypeId",
             reason: "not the auto-detect direction being read",
         });
     }
-    Ok(())
+    Ok((header_length, cur.read_u16_le()?, cur.read_u16_le()?))
 }
 
-fn rtt_header_length(header_length: u8) -> Result<(), DecodeError> {
-    if header_length != RTT_HEADER_LEN {
+fn expect_header_length(header_length: u8, expected: u8) -> Result<(), DecodeError> {
+    if header_length != expected {
         return Err(DecodeError::InvalidField {
             field: "headerLength",
-            reason: "not 6 on an RTT measure PDU",
+            reason: "not the length of the auto-detect PDU's type",
         });
     }
     Ok(())
 }
 
-fn rtt_pdu(type_id: u8, sequence_number: u16, pdu_type: u16) -> [u8; 6] {
+/// `payloadLength` and the payload it counts.
+fn payload<'a>(cur: &mut ReadCursor<'a>) -> Result<&'a [u8], DecodeError> {
+    let len = cur.read_u16_le()?;
+    cur.read_slice(usize::from(len))
+}
+
+fn header(header_length: u8, type_id: u8, sequence_number: u16, pdu_type: u16) -> [u8; 6] {
     let [s0, s1] = sequence_number.to_le_bytes();
     let [t0, t1] = pdu_type.to_le_bytes();
-    [RTT_HEADER_LEN, type_id, s0, s1, t0, t1]
+    [header_length, type_id, s0, s1, t0, t1]
+}
+
+fn payload_pdu(
+    sequence_number: u16,
+    request_type: u16,
+    payload: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let len = u16::try_from(payload.len()).map_err(|_| EncodeError::TooLong {
+        field: "payload",
+        len: payload.len(),
+        max: usize::from(u16::MAX),
+    })?;
+    let mut out = Vec::with_capacity(usize::from(PAYLOAD_HEADER_LEN) + payload.len());
+    out.extend_from_slice(&header(
+        PAYLOAD_HEADER_LEN,
+        TYPE_ID_AUTODETECT_REQUEST,
+        sequence_number,
+        request_type,
+    ));
+    out.extend_from_slice(&len.to_le_bytes());
+    out.extend_from_slice(payload);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -146,12 +351,16 @@ mod tests {
     use super::*;
     use proptest::prelude::*;
 
-    fn request(body: &[u8]) -> Result<AutoDetectRequest, DecodeError> {
+    fn request(body: &[u8]) -> Result<AutoDetectRequest<'_>, DecodeError> {
         AutoDetectRequest::decode(&mut ReadCursor::new(body, "test request"))
     }
 
     fn response(body: &[u8]) -> Result<RttMeasureResponse, DecodeError> {
         RttMeasureResponse::decode(&mut ReadCursor::new(body, "test response"))
+    }
+
+    fn results(body: &[u8]) -> Result<BandwidthMeasureResults, DecodeError> {
+        BandwidthMeasureResults::decode(&mut ReadCursor::new(body, "test results"))
     }
 
     /// WS2019 and Windows 11 send the first request, and FreeRDP 3.33.1 answers with the response
@@ -184,17 +393,142 @@ mod tests {
         assert_eq!(response(&answer.encode()), Ok(answer));
     }
 
-    /// Request types WS2019 sends in a session (#770): a Bandwidth Measure Start and Stop, and a
-    /// Network Characteristics Result, whose two fields here are made up and left unread.
+    /// WS2019 and Windows 11 send the Start and the Stop that carry 0x0014 and 0x0429 (#770); the
+    /// connect-time types and the Payload are 2.2.14.1.2 to 2.2.14.1.4's values.
+    #[test]
+    fn the_bandwidth_requests_are_these_bytes() {
+        for (bytes, connect_time) in [
+            ([0x06, 0x00, 0x00, 0x00, 0x14, 0x00], false),
+            ([0x06, 0x00, 0x00, 0x00, 0x14, 0x10], true),
+        ] {
+            let start = BandwidthMeasureStart {
+                sequence_number: 0,
+                connect_time,
+            };
+            assert_eq!(
+                request(&bytes),
+                Ok(AutoDetectRequest::BandwidthMeasureStart(start))
+            );
+            assert_eq!(start.encode(), bytes);
+        }
+        let payload = BandwidthMeasurePayload {
+            sequence_number: 0x1234,
+            payload: &[0xAA, 0xBB, 0xCC],
+        };
+        let bytes = [
+            0x08, 0x00, 0x34, 0x12, 0x02, 0x00, 0x03, 0x00, 0xAA, 0xBB, 0xCC,
+        ];
+        assert_eq!(
+            request(&bytes),
+            Ok(AutoDetectRequest::BandwidthMeasurePayload(payload))
+        );
+        assert_eq!(payload.encode().unwrap(), bytes);
+        for (bytes, payload) in [
+            (&[0x06, 0x00, 0x05, 0x00, 0x29, 0x04][..], None),
+            (
+                &[0x08, 0x00, 0x05, 0x00, 0x2B, 0x00, 0x02, 0x00, 0xAA, 0xBB],
+                Some(&[0xAAu8, 0xBB][..]),
+            ),
+        ] {
+            let stop = BandwidthMeasureStop {
+                sequence_number: 5,
+                payload,
+            };
+            assert_eq!(
+                request(bytes),
+                Ok(AutoDetectRequest::BandwidthMeasureStop(stop))
+            );
+            assert_eq!(stop.encode().unwrap(), bytes);
+        }
+    }
+
+    /// 2.2.14.2.2: `responseType` 0x0003 for the connect sequence and 0x000B after it.
+    #[test]
+    fn the_bandwidth_results_are_these_bytes() {
+        for (response_type, connect_time) in [(0x03, true), (0x0B, false)] {
+            let measured = BandwidthMeasureResults {
+                sequence_number: 0x1234,
+                connect_time,
+                time_delta_ms: 0x0102_0304,
+                byte_count: 4882,
+            };
+            let bytes = [
+                0x0E,
+                0x01,
+                0x34,
+                0x12,
+                response_type,
+                0x00,
+                0x04,
+                0x03,
+                0x02,
+                0x01,
+                0x12,
+                0x13,
+                0x00,
+                0x00,
+            ];
+            assert_eq!(measured.encode(), bytes);
+            assert_eq!(results(&bytes), Ok(measured));
+        }
+    }
+
+    /// 2.2.14.1.4 wants a connect-time Stop's payload to be longer than zero: one that is not is
+    /// read, since its answer needs nothing more, and is not written.
+    #[test]
+    fn an_empty_connect_time_stop_is_read_and_not_written() {
+        let stop = BandwidthMeasureStop {
+            sequence_number: 1,
+            payload: Some(&[]),
+        };
+        assert_eq!(
+            request(&[0x08, 0x00, 0x01, 0x00, 0x2B, 0x00, 0x00, 0x00]),
+            Ok(AutoDetectRequest::BandwidthMeasureStop(stop))
+        );
+        assert!(matches!(
+            stop.encode(),
+            Err(EncodeError::InvalidField {
+                field: "payload",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_payload_its_length_field_cannot_carry_is_refused() {
+        let longest = vec![0; 0xFFFF];
+        let too_long = vec![0; 0x1_0000];
+        let refused = Err(EncodeError::TooLong {
+            field: "payload",
+            len: 0x1_0000,
+            max: 0xFFFF,
+        });
+        let payload = |payload| BandwidthMeasurePayload {
+            sequence_number: 0,
+            payload,
+        };
+        assert!(payload(&longest).encode().is_ok());
+        assert_eq!(payload(&too_long).encode(), refused);
+        let stop = |payload| BandwidthMeasureStop {
+            sequence_number: 0,
+            payload: Some(payload),
+        };
+        assert!(stop(&longest).encode().is_ok());
+        assert_eq!(stop(&too_long).encode(), refused);
+    }
+
+    /// The Network Characteristics Result WS2019 sends in a session (#770), whose two fields here
+    /// are made up and left unread, and the two types only a UDP transport carries (2.2.14.1.2,
+    /// 2.2.14.1.4).
     #[test]
     fn another_request_type_is_named_and_its_body_left_unread() {
         for (bytes, request_type) in [
-            (&[0x06, 0x00, 0x00, 0x00, 0x14, 0x00][..], 0x0014),
-            (&[0x06, 0x00, 0x00, 0x00, 0x29, 0x04], 0x0429),
             (
-                &[0x0E, 0x00, 0x00, 0x00, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0],
+                &[0x0E, 0x00, 0x00, 0x00, 0x40, 0x08, 1, 0, 0, 0, 1, 0, 0, 0][..],
                 0x0840,
             ),
+            (&[0x06, 0x00, 0x00, 0x00, 0x14, 0x01], 0x0114),
+            (&[0x06, 0x00, 0x00, 0x00, 0x29, 0x06], 0x0629),
         ] {
             assert_eq!(
                 request(bytes),
@@ -206,8 +540,8 @@ mod tests {
         }
     }
 
-    /// 2.2.14.1.1 and 2.2.14.2.1 fix `headerLength` at 6, `headerTypeId` at 0 or 1 and the
-    /// response's `responseType` at 0.
+    /// 2.2.14.1.1 to 2.2.14.1.4, 2.2.14.2.1 and 2.2.14.2.2 fix `headerLength` by the type,
+    /// `headerTypeId` at 0 or 1 and each response's `responseType`.
     #[test]
     fn a_field_outside_what_the_section_allows_is_refused() {
         let field = |result: Result<(), DecodeError>| match result {
@@ -222,6 +556,32 @@ mod tests {
         assert_eq!(response(&[6, 0, 1, 0, 0, 0]), "headerTypeId");
         assert_eq!(response(&[8, 1, 1, 0, 0, 0]), "headerLength");
         assert_eq!(response(&[6, 1, 1, 0, 3, 0]), "responseType");
+        assert_eq!(request(&[8, 0, 1, 0, 0x14, 0x00]), "headerLength");
+        assert_eq!(request(&[8, 0, 1, 0, 0x14, 0x10]), "headerLength");
+        assert_eq!(request(&[6, 0, 1, 0, 0x02, 0x00, 0, 0]), "headerLength");
+        assert_eq!(request(&[6, 0, 1, 0, 0x2B, 0x00, 1, 0, 0]), "headerLength");
+        assert_eq!(request(&[8, 0, 1, 0, 0x29, 0x04]), "headerLength");
+        let results = |head: [u8; 6]| {
+            let bytes = [&head[..], &[0; 8]].concat();
+            field(results(&bytes).map(drop))
+        };
+        assert_eq!(results([0x0E, 0, 1, 0, 3, 0]), "headerTypeId");
+        assert_eq!(results([0x06, 1, 1, 0, 3, 0]), "headerLength");
+        assert_eq!(results([0x0E, 1, 1, 0, 0, 0]), "responseType");
+    }
+
+    #[test]
+    fn a_payload_shorter_than_its_length_is_refused() {
+        for request_type in [0x02, 0x2B] {
+            assert_eq!(
+                request(&[8, 0, 1, 0, request_type, 0, 3, 0, 0xAA, 0xBB]),
+                Err(DecodeError::NotEnoughBytes {
+                    context: "test request",
+                    needed: 3,
+                    got: 2,
+                })
+            );
+        }
     }
 
     proptest! {
@@ -230,24 +590,63 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(2048))]
         #[test]
         fn decode_never_panics_on_arbitrary_input(
-            header_length in prop_oneof![3 => Just(6u8), 1 => any::<u8>()],
+            header_length in prop_oneof![6 => prop::sample::select(vec![6u8, 8, 14]), 1 => any::<u8>()],
             type_id in prop_oneof![3 => 0u8..=1, 1 => any::<u8>()],
-            rest in proptest::collection::vec(any::<u8>(), 0..=32),
+            sequence_number in any::<[u8; 2]>(),
+            pdu_type in prop_oneof![
+                6 => prop::sample::select(vec![
+                    0x0001u16, 0x1001, 0x0014, 0x1014, 0x0002, 0x002B, 0x0429, 0x0000, 0x0003, 0x000B,
+                ]),
+                1 => any::<u16>(),
+            ],
+            rest in proptest::collection::vec(prop_oneof![1 => Just(0u8), 1 => any::<u8>()], 0..=28),
             keep in 0usize..=34,
         ) {
             let mut body = vec![header_length, type_id];
+            body.extend_from_slice(&sequence_number);
+            body.extend_from_slice(&pdu_type.to_le_bytes());
             body.extend_from_slice(&rest);
             body.truncate(keep);
             let _ = request(&body);
             let _ = response(&body);
+            let _ = results(&body);
         }
 
         #[test]
         fn the_rtt_pdus_round_trip(sequence_number in any::<u16>(), connect_time in any::<bool>()) {
             let asked = RttMeasureRequest { sequence_number, connect_time };
-            prop_assert_eq!(request(&asked.encode()), Ok(AutoDetectRequest::RttMeasure(asked)));
+            let bytes = asked.encode();
+            prop_assert_eq!(request(&bytes), Ok(AutoDetectRequest::RttMeasure(asked)));
             let answer = RttMeasureResponse { sequence_number };
             prop_assert_eq!(response(&answer.encode()), Ok(answer));
+        }
+
+        #[test]
+        fn the_bandwidth_pdus_round_trip(
+            sequence_number in any::<u16>(),
+            connect_time in any::<bool>(),
+            payload in proptest::collection::vec(any::<u8>(), 1..=64),
+            (time_delta_ms, byte_count) in any::<(u32, u32)>(),
+        ) {
+            let start = BandwidthMeasureStart { sequence_number, connect_time };
+            let bytes = start.encode();
+            prop_assert_eq!(request(&bytes), Ok(AutoDetectRequest::BandwidthMeasureStart(start)));
+            let load = BandwidthMeasurePayload { sequence_number, payload: &payload };
+            let bytes = load.encode().unwrap();
+            prop_assert_eq!(request(&bytes), Ok(AutoDetectRequest::BandwidthMeasurePayload(load)));
+            let stop = BandwidthMeasureStop {
+                sequence_number,
+                payload: connect_time.then_some(&payload[..]),
+            };
+            let bytes = stop.encode().unwrap();
+            prop_assert_eq!(request(&bytes), Ok(AutoDetectRequest::BandwidthMeasureStop(stop)));
+            let measured = BandwidthMeasureResults {
+                sequence_number,
+                connect_time,
+                time_delta_ms,
+                byte_count,
+            };
+            prop_assert_eq!(results(&measured.encode()), Ok(measured));
         }
     }
 }

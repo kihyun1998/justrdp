@@ -149,9 +149,9 @@ rather than by capability:
   option or capability set whose traffic the core skips or rejects, and any set it cannot read.
   The classification is the table in [capability exchange](../territory/capability-exchange-activation.md),
   each row derived from the spec and the dispatch that would receive the traffic. The same pass
-  found the default's `DYNVC_GFX` obligation to support auto-detect unmet. It is latent while
-  no message channel is requested, which since #770 only `NETCHAR_AUTODETECT` does, a row of that
-  table.
+  found the default's `DYNVC_GFX` obligation to support auto-detect unmet. #770 and #771 met it, and
+  `NETCHAR_AUTODETECT` moved to that table's honoured column only when its last request had an
+  answer.
 
 - **#150** — the allow-list grew by three sets at once (Surface Commands, Multifragment Update,
   NSCodec in Bitmap Codecs), each row naming what it invites: Set Surface Bits, reassembled

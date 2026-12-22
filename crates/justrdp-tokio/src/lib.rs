@@ -777,6 +777,7 @@ async fn connect_inner<W: ConnectWire>(
     let mut transport = Transport::Absent;
     let mut dial = Some(dial);
     let mut readbuf = [0u8; 8192];
+    let mut timer = BandwidthTimer::new();
     // Filled at the McsConnected milestone; consumed when SessionActive terminates the loop.
     let mut mcs: Option<McsConnectResult> = None;
     let mut queue: VecDeque<Action> = sm.start().into();
@@ -979,6 +980,12 @@ async fn connect_inner<W: ConnectWire>(
                         tls_key_exchange_group: group,
                     });
                 }
+                Action::BandwidthMeasureStarted => timer.start(),
+                Action::BandwidthMeasureStopped => {
+                    let elapsed_ms = timer.elapsed_ms();
+                    queue.extend(sm.process(Event::BandwidthElapsed { elapsed_ms }));
+                    announce_stage(&mut sm, &mut announced, &mut on_stage);
+                }
                 Action::FailWith(e) => return Err(ConnectFailure::Protocol(e)),
             }
         }
@@ -988,6 +995,7 @@ async fn connect_inner<W: ConnectWire>(
         // machine reassembles TPKT frames itself, so raw chunks are fine.
         let read =
             with_stage_timeout(sm.stage(), timeouts.stage, transport.read(&mut readbuf)).await;
+        timer.bytes_arrived();
         let n = match read {
             Err(ConnectFailure::Io(e))
                 if e.kind() == io::ErrorKind::ConnectionReset
@@ -1157,6 +1165,49 @@ impl OpenFrameRelease {
     }
 }
 
+/// Times the server's bandwidth measurements, from the read that brought the Start to the read that
+/// brought the Stop.
+struct BandwidthTimer {
+    read_at: tokio::time::Instant,
+    started_at: tokio::time::Instant,
+}
+
+impl BandwidthTimer {
+    fn new() -> Self {
+        let now = tokio::time::Instant::now();
+        Self {
+            read_at: now,
+            started_at: now,
+        }
+    }
+
+    fn bytes_arrived(&mut self) {
+        self.read_at = tokio::time::Instant::now();
+    }
+
+    fn start(&mut self) {
+        self.started_at = self.read_at;
+    }
+
+    fn elapsed_ms(&self) -> u32 {
+        let elapsed = self.read_at.duration_since(self.started_at);
+        u32::try_from(elapsed.as_millis()).unwrap_or(u32::MAX)
+    }
+
+    async fn answer(
+        &self,
+        stream: &mut (impl AsyncWrite + Unpin),
+        machine: &mut SessionStateMachine,
+    ) -> Result<(), SessionFailure> {
+        if let Some(results) = machine.answer_bandwidth_measure(self.elapsed_ms()) {
+            write_frame(stream, &results)
+                .await
+                .map_err(SessionFailure::Io)?;
+        }
+        Ok(())
+    }
+}
+
 /// A failure of the server's TLS handshake, or of the trust policy on it, as the connect reports it.
 fn tls_failure(failure: trust::TlsFailure) -> ConnectFailure {
     match failure {
@@ -1294,6 +1345,7 @@ async fn drive_session_with_input(
     let mut readbuf = [0u8; 16 * 1024];
     let mut input_open = true;
     let mut open_frames = OpenFrameRelease::default();
+    let mut timer = BandwidthTimer::new();
     // Drain bytes the connect sequence already buffered (ActivationResult::leftover, handed
     // to SessionStateMachine::new) before the first socket read.
     let mut pending = machine
@@ -1321,6 +1373,8 @@ async fn drive_session_with_input(
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
+                SessionOutput::BandwidthMeasureStarted => timer.start(),
+                SessionOutput::BandwidthMeasureStopped => timer.answer(stream, machine).await?,
                 SessionOutput::ShutdownDenied => {
                     // Same shape as the line below: this entry point has no event sink, so the
                     // refusal is logged. A host that wants to *act* on it uses
@@ -1396,6 +1450,7 @@ async fn drive_session_with_input(
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
+                        timer.bytes_arrived();
                         pending = feed_session(machine, &readbuf[..n])?;
                     }
                     Err(e) => {
@@ -1638,6 +1693,7 @@ async fn drive_session_with_commands(
     let mut readbuf = [0u8; 16 * 1024];
     let mut commands_open = true;
     let mut open_frames = OpenFrameRelease::default();
+    let mut timer = BandwidthTimer::new();
     let mut pending = machine
         .process_bytes(&[])
         .map_err(SessionFailure::Protocol)?;
@@ -1651,6 +1707,8 @@ async fn drive_session_with_commands(
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
+                SessionOutput::BandwidthMeasureStarted => timer.start(),
+                SessionOutput::BandwidthMeasureStopped => timer.answer(stream, machine).await?,
                 SessionOutput::Deactivated => on_event(SessionEvent::Deactivated),
                 SessionOutput::Reactivated => {
                     on_event(SessionEvent::Reactivated(machine.server_announcement()))
@@ -1721,6 +1779,7 @@ async fn drive_session_with_commands(
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
+                        timer.bytes_arrived();
                         pending = feed_session(machine, &readbuf[..n])?;
                     }
                     Err(e) => {
@@ -2268,6 +2327,15 @@ mod tests {
             persistent_bitmaps: Vec::new(),
             standard_security: None,
         }
+    }
+
+    /// `config` with network detection on, as `[MS-RDPBCGR]` 2.2.1.3.2 pairs the two fields.
+    fn with_network_detection(mut config: ConnectConfig) -> ConnectConfig {
+        config.core.connection_type = gcc::CONNECTION_TYPE_AUTODETECT;
+        config.core.early_capability_flags = config.core.early_capability_flags
+            | gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT
+            | gcc::ClientEarlyCapabilityFlags::VALID_CONNECTION_TYPE;
+        config
     }
 
     /// A captured X.224 Connection Confirm carrying an 8-byte RDP negotiation structure.
@@ -3639,6 +3707,15 @@ mod tests {
         cert
     }
 
+    /// The message channel the server names to a client that asks for network detection.
+    fn session_active_message_channel(config: &ConnectConfig) -> Option<u16> {
+        config
+            .core
+            .early_capability_flags
+            .contains(gcc::ClientEarlyCapabilityFlags::SUPPORT_NET_CHAR_AUTODETECT)
+            .then_some(1004 + config.channels.len() as u16)
+    }
+
     fn session_active_connect_response(config: &ConnectConfig, security: &[u8]) -> Vec<u8> {
         use justrdp_pdu::{ber, per};
         let block = |kind: u16, body: &[u8], out: &mut Vec<u8>| {
@@ -3657,6 +3734,9 @@ mod tests {
         block(0x0C01, &core, &mut blocks);
         block(0x0C02, security, &mut blocks);
         block(0x0C03, &network, &mut blocks);
+        if let Some(id) = session_active_message_channel(config) {
+            block(0x0C04, &id.to_le_bytes(), &mut blocks);
+        }
 
         let mut gcc = Vec::new();
         per::write_choice(&mut gcc, 0);
@@ -3704,7 +3784,11 @@ mod tests {
         per::write_u16(&mut attach, user, 1001, "initiator").unwrap();
         script.extend(frame(&attach));
         let channels = (1004..).take(config.channels.len());
-        for id in [user, mcs::IO_CHANNEL_ID].into_iter().chain(channels) {
+        for id in [user, mcs::IO_CHANNEL_ID]
+            .into_iter()
+            .chain(channels)
+            .chain(session_active_message_channel(config))
+        {
             let mut join = Vec::new();
             per::write_choice(&mut join, 15 << 2 | 2);
             per::write_enum(&mut join, 0);
@@ -3808,6 +3892,17 @@ mod tests {
         script
     }
 
+    /// A payload as it goes out without Standard RDP Security, behind a basic security header where
+    /// it has `flags`.
+    fn clear_wire(flags: u16, payload: &[u8]) -> Vec<u8> {
+        let mut wire = Vec::new();
+        if flags != 0 {
+            client_info::encode_basic_security_header(&mut wire, flags);
+        }
+        wire.extend_from_slice(payload);
+        wire
+    }
+
     async fn session_active_server(
         tls: Option<rustls::ServerConfig>,
     ) -> (
@@ -3837,14 +3932,7 @@ mod tests {
                 peer.protect_slow_path(flags, payload)
             })
         } else {
-            session_active_script(&config, &[0; 8], |flags, payload| {
-                let mut wire = Vec::new();
-                if flags != 0 {
-                    client_info::encode_basic_security_header(&mut wire, flags);
-                }
-                wire.extend_from_slice(payload);
-                wire
-            })
+            session_active_script(&config, &[0; 8], clear_wire)
         };
         let selected: u8 = if standard { 0 } else { 1 };
         let (group_tx, group_rx) = tokio::sync::oneshot::channel();
@@ -3966,6 +4054,184 @@ mod tests {
             "Standard RDP Security ran"
         );
         assert_eq!(outcome.tls_key_exchange_group, None);
+    }
+
+    /// An auto-detect request on the message channel `channel`.
+    fn auto_detect_request(channel: u16, request: &[u8]) -> Vec<u8> {
+        server_io_frame(
+            channel,
+            &clear_wire(client_info::SEC_AUTODETECT_REQ, request),
+        )
+    }
+
+    /// The Bandwidth Measure Results the client writes to `stream`, read until they arrive.
+    async fn bandwidth_results_from(
+        stream: &mut (impl AsyncRead + Unpin),
+    ) -> justrdp_pdu::autodetect::BandwidthMeasureResults {
+        let header = [0x00, 0x20, 0x00, 0x00, 0x0E, 0x01];
+        let mut written = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            let at = written.windows(header.len()).position(|w| w == header);
+            if let Some(results) = at.and_then(|at| written.get(at + 4..at + 18)) {
+                let mut cur = justrdp_pdu::cursor::ReadCursor::new(results, "results");
+                return justrdp_pdu::autodetect::BandwidthMeasureResults::decode(&mut cur).unwrap();
+            }
+            let n = stream.read(&mut buf).await.unwrap();
+            assert_ne!(n, 0, "the client closed without the results");
+            written.extend_from_slice(&buf[..n]);
+        }
+    }
+
+    /// What a server that measures the network sends, cut at the end of licensing.
+    struct DetectingServer {
+        config: ConnectConfig,
+        channel: u16,
+        until_licensed: Vec<u8>,
+        /// The Demand Active and the finalization.
+        activation: Vec<u8>,
+    }
+
+    impl DetectingServer {
+        fn new() -> Self {
+            let config = with_network_detection(session_active_config(false));
+            let channel = session_active_message_channel(&config).unwrap();
+            let script = session_active_script(&config, &[0; 8], clear_wire);
+            let mut frames = Vec::new();
+            let mut rest = &script[..];
+            while !rest.is_empty() {
+                let (frame, after) = rest.split_at(justrdp_pdu::tpkt::frame_len(rest).unwrap());
+                frames.push(frame);
+                rest = after;
+            }
+            let activation = frames.split_off(frames.len() - 5).concat();
+            Self {
+                until_licensed: frames.concat(),
+                activation,
+                config,
+                channel,
+            }
+        }
+
+        /// Accept one connect and bring it to the end of licensing.
+        async fn license(
+            &self,
+            listener: TcpListener,
+        ) -> tokio_rustls::server::TlsStream<TcpStream> {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut scratch = [0u8; 4096];
+            let _ = sock.read(&mut scratch).await.unwrap();
+            sock.write_all(&confirm_frame([0x02, 0x01, 0x08, 0x00, 1, 0, 0, 0]))
+                .await
+                .unwrap();
+            let provider = rustls::crypto::aws_lc_rs::default_provider();
+            let tls_config = self_signed_server_config(provider, rustls::DEFAULT_VERSIONS);
+            let acceptor = TlsAcceptor::from(Arc::new(tls_config));
+            let mut tls = acceptor.accept(sock).await.unwrap();
+            let _ = tls.read(&mut scratch).await.unwrap();
+            tls.write_all(&self.until_licensed).await.unwrap();
+            tls
+        }
+    }
+
+    /// A server measures the bandwidth between licensing and its Demand Active, which it holds
+    /// back until the results arrive, as FreeRDP-based servers do (IronRDP 905c28b3).
+    #[tokio::test]
+    async fn a_connect_time_bandwidth_measurement_is_timed_and_the_connect_completes() {
+        let script = DetectingServer::new();
+        let (config, channel) = (script.config.clone(), script.channel);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut tls = script.license(listener).await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let start = auto_detect_request(channel, &[6, 0, 0, 0, 0x14, 0x10]);
+            tls.write_all(&start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let mut payload = vec![8, 0, 1, 0, 0x02, 0x00, 100, 0];
+            payload.resize(8 + 100, 0xA5);
+            let stop = [8, 0, 2, 0, 0x2B, 0x00, 1, 0, 0xA5];
+            let measured = [
+                auto_detect_request(channel, &payload),
+                auto_detect_request(channel, &stop),
+            ];
+            tls.write_all(&measured.concat()).await.unwrap();
+            let results = bandwidth_results_from(&mut tls).await;
+            tls.write_all(&script.activation).await.unwrap();
+            let mut scratch = [0u8; 4096];
+            while matches!(tls.read(&mut scratch).await, Ok(n) if n > 0) {}
+            results
+        });
+
+        let outcome = connect_danger(addr, config, test_credentials(), |_| {})
+            .await
+            .unwrap();
+        assert_eq!(outcome.mcs.message_channel_id, Some(channel));
+        assert!(!outcome.activation.bandwidth_measuring);
+        drop(outcome);
+        let results = server.await.unwrap();
+        assert!(results.connect_time, "{results:?}");
+        assert_eq!(results.sequence_number, 2);
+        assert_eq!(results.byte_count, (100 + 8) + (1 + 8));
+        assert!(
+            (50..500).contains(&results.time_delta_ms),
+            "the server waited 100 ms after its Start: {results:?}"
+        );
+    }
+
+    /// A measurement the server starts before its Demand Active and stops in the session is
+    /// measured from the session's start, its bytes and its time both.
+    #[tokio::test]
+    async fn a_bandwidth_measurement_across_the_font_map_is_timed_from_the_sessions_start() {
+        use justrdp_pdu::fastpath;
+        let script = DetectingServer::new();
+        let (config, channel) = (script.config.clone(), script.channel);
+        let capabilities = config.capabilities.clone();
+        let update = fastpath::encode_pdu(&[(
+            fastpath::FP_UPDATE_SYNCHRONIZE,
+            fastpath::FP_FRAGMENT_SINGLE,
+            &[],
+        )])
+        .unwrap();
+        let counted = update.len() as u32;
+        let session_runs = Arc::new(tokio::sync::Notify::new());
+        let go = session_runs.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let mut tls = script.license(listener).await;
+            let start = auto_detect_request(channel, &[6, 0, 0, 0, 0x14, 0x00]);
+            tls.write_all(&start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            tls.write_all(&script.activation).await.unwrap();
+            go.notified().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let stop = auto_detect_request(channel, &[6, 0, 3, 0, 0x29, 0x04]);
+            tls.write_all(&[update, stop].concat()).await.unwrap();
+            let results = bandwidth_results_from(&mut tls).await;
+            let _ = tls.shutdown().await;
+            results
+        });
+
+        let outcome = connect_danger(addr, config, test_credentials(), |_| {})
+            .await
+            .unwrap();
+        assert!(outcome.activation.bandwidth_measuring);
+        let session_config = session_config_from(&outcome, capabilities);
+        let mut machine =
+            SessionStateMachine::new(session_config, outcome.activation.leftover).unwrap();
+        let mut stream = outcome.stream;
+        session_runs.notify_one();
+        let ended = run_session(&mut stream, &mut machine, |_, _| {}, |_| {}).await;
+        assert!(ended.is_ok(), "{ended:?}");
+        let results = server.await.unwrap();
+        assert!(!results.connect_time, "{results:?}");
+        assert_eq!(results.sequence_number, 3);
+        assert_eq!(results.byte_count, counted);
+        assert!(
+            (50..500).contains(&results.time_delta_ms),
+            "the server waited 100 ms into the session: {results:?}"
+        );
     }
 
     /// Spawn a server that completes X.224 but then speaks garbage instead of TLS, so the handshake
@@ -13229,6 +13495,7 @@ mod tests {
                 .find(|c| c.name == "drdynvc")
                 .map(|c| c.id),
             message_channel_id: outcome.mcs.message_channel_id,
+            bandwidth_measuring: outcome.activation.bandwidth_measuring,
             static_channels: outcome.mcs.static_channels.clone(),
             dynamic_channels: Vec::new(),
             egfx: Default::default(),
@@ -16239,6 +16506,7 @@ mod tests {
                 server: justrdp::ServerAnnouncement::default(),
                 drdynvc_channel_id: None,
                 message_channel_id: None,
+                bandwidth_measuring: false,
                 static_channels: Vec::new(),
                 dynamic_channels: Vec::new(),
                 egfx: Default::default(),
@@ -16295,6 +16563,7 @@ mod tests {
             server: justrdp::ServerAnnouncement::default(),
             drdynvc_channel_id: None,
             message_channel_id: None,
+            bandwidth_measuring: false,
             static_channels: vec![justrdp::StaticChannel {
                 name: "cliprdr".to_string(),
                 id: CHANNEL,
@@ -16446,6 +16715,7 @@ mod tests {
                 server: justrdp::ServerAnnouncement::default(),
                 drdynvc_channel_id: None,
                 message_channel_id: None,
+                bandwidth_measuring: false,
                 static_channels: Vec::new(),
                 dynamic_channels: Vec::new(),
                 egfx: Default::default(),
@@ -16520,6 +16790,7 @@ mod tests {
                 server: justrdp::ServerAnnouncement::default(),
                 drdynvc_channel_id: None,
                 message_channel_id: None,
+                bandwidth_measuring: false,
                 static_channels: Vec::new(),
                 dynamic_channels: Vec::new(),
                 egfx: Default::default(),
@@ -16630,6 +16901,7 @@ mod tests {
             server: justrdp::ServerAnnouncement::default(),
             drdynvc_channel_id: Some(1004),
             message_channel_id: None,
+            bandwidth_measuring: false,
             static_channels: Vec::new(),
             dynamic_channels: Vec::new(),
             egfx,
@@ -17074,6 +17346,26 @@ mod tests {
         }
     }
 
+    /// A session on the 16 x 8 desktop that takes ScrBlt orders.
+    fn scrblt_session_config() -> justrdp::SessionConfig {
+        justrdp::SessionConfig {
+            user_channel_id: 1007,
+            io_channel_id: 1003,
+            share_id: 0x0001_03EA,
+            desktop_size: (16, 8),
+            capabilities: legacy_orders_config(&[justrdp_pdu::capability::ORDER_NEG_SCRBLT_INDEX])
+                .capabilities,
+            server: justrdp::ServerAnnouncement::default(),
+            drdynvc_channel_id: None,
+            message_channel_id: None,
+            bandwidth_measuring: false,
+            static_channels: Vec::new(),
+            dynamic_channels: Vec::new(),
+            egfx: Default::default(),
+            persistent_bitmaps: Vec::new(),
+        }
+    }
+
     /// Run `runner` over a loopback session the server plays `script` into, until the frame sink
     /// has received `frames` rects, and return each with the virtual time it arrived. The clock
     /// is tokio's paused one, so it advances only to the next timer: the script's delays and the
@@ -17094,7 +17386,6 @@ mod tests {
         frames: usize,
         cancel_at: Option<usize>,
     ) -> (Vec<(Duration, FrameUpdate)>, DisconnectReason) {
-        use justrdp_pdu::capability;
         let done = Arc::new(tokio::sync::Notify::new());
         let addr = scripted_session_server(script, done.clone()).await;
         let watchdog = done.clone();
@@ -17116,25 +17407,8 @@ mod tests {
             .connect(ServerName::try_from("localhost").unwrap(), sock)
             .await
             .unwrap();
-        let mut machine = SessionStateMachine::new(
-            justrdp::SessionConfig {
-                user_channel_id: 1007,
-                io_channel_id: 1003,
-                share_id: 0x0001_03EA,
-                desktop_size: (16, 8),
-                capabilities: legacy_orders_config(&[capability::ORDER_NEG_SCRBLT_INDEX])
-                    .capabilities,
-                server: justrdp::ServerAnnouncement::default(),
-                drdynvc_channel_id: None,
-                message_channel_id: None,
-                static_channels: Vec::new(),
-                dynamic_channels: Vec::new(),
-                egfx: Default::default(),
-                persistent_bitmaps: Vec::new(),
-            },
-            Vec::new(),
-        )
-        .expect("the test desktop size is within MAX_DESKTOP_DIM");
+        let mut machine = SessionStateMachine::new(scrblt_session_config(), Vec::new())
+            .expect("the test desktop size is within MAX_DESKTOP_DIM");
 
         let started = tokio::time::Instant::now();
         let mut delivered = Vec::new();
@@ -17171,6 +17445,75 @@ mod tests {
         let ended = ended.unwrap_or_else(|e| panic!("{runner}: {e:?}"));
         done.notify_one();
         (delivered, ended)
+    }
+
+    /// `runner` times a measurement from the read that brought its last Start to the read that
+    /// brought its Stop: neither the first Start nor the frame sink's 500 ms are in it.
+    async fn a_bandwidth_measurement_is_timed_by(runner: &str) {
+        const CHANNEL: u16 = 1006;
+        let mut machine = SessionStateMachine::new(
+            justrdp::SessionConfig {
+                message_channel_id: Some(CHANNEL),
+                ..scrblt_session_config()
+            },
+            Vec::new(),
+        )
+        .unwrap();
+        let painted = orders_update(&[scrblt_order(12, 2)]);
+        let counted = painted.len() as u32;
+        let (mut stream, mut server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            let start = auto_detect_request(CHANNEL, &[6, 0, 0, 0, 0x14, 0x00]);
+            let stop = auto_detect_request(CHANNEL, &[6, 0, 4, 0, 0x29, 0x04]);
+            server.write_all(&start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            server.write_all(&start).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            server.write_all(&[painted, stop].concat()).await.unwrap();
+            bandwidth_results_from(&mut server).await
+        });
+        let on_frame = |_: &FrameUpdate, _: &Framebuffer| {
+            std::thread::sleep(Duration::from_millis(500));
+        };
+        let ended = match runner {
+            "run_session_with_input" => {
+                let (_tx, mut input) = tokio::sync::mpsc::channel(1);
+                run_session_with_input(&mut stream, &mut machine, on_frame, |_| {}, &mut input)
+                    .await
+            }
+            _ => {
+                let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    on_frame,
+                    |_| {},
+                    |_| {},
+                    &mut commands,
+                    &CancellationToken::new(),
+                )
+                .await
+            }
+        };
+        assert!(ended.is_ok(), "{runner}: {ended:?}");
+        let results = peer.await.unwrap();
+        assert!(!results.connect_time, "{runner}: {results:?}");
+        assert_eq!(results.sequence_number, 4, "{runner}");
+        assert_eq!(results.byte_count, counted, "{runner}");
+        assert!(
+            (50..500).contains(&results.time_delta_ms),
+            "{runner}: the server waited 100 ms: {results:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_session_with_input_times_a_bandwidth_measurement() {
+        a_bandwidth_measurement_is_timed_by("run_session_with_input").await;
+    }
+
+    #[tokio::test]
+    async fn run_session_with_commands_times_a_bandwidth_measurement() {
+        a_bandwidth_measurement_is_timed_by("run_session_with_commands").await;
     }
 
     /// One fast-path PDU of `sections` Orders sections, each `rows` full-width ScrBlt rows:
@@ -17250,6 +17593,7 @@ mod tests {
                 server: justrdp::ServerAnnouncement::default(),
                 drdynvc_channel_id: None,
                 message_channel_id: None,
+                bandwidth_measuring: false,
                 static_channels: Vec::new(),
                 dynamic_channels: Vec::new(),
                 egfx: Default::default(),
@@ -17331,6 +17675,7 @@ mod tests {
                 server: justrdp::ServerAnnouncement::default(),
                 drdynvc_channel_id: None,
                 message_channel_id: None,
+                bandwidth_measuring: false,
                 static_channels: Vec::new(),
                 dynamic_channels: Vec::new(),
                 egfx: Default::default(),
@@ -18906,6 +19251,62 @@ mod tests {
             }
             std::fs::write(&path, ppm).expect("write the visual dump");
             eprintln!("visual dump for confirmation: {}", path.display());
+        })
+        .await
+    }
+
+    /// Issue #771: with network detection on and connection type 0x07 the session paints, and the
+    /// server takes the answers. Its first Network Characteristics Result (`requestType` 0x08C0)
+    /// comes before anything is measured; a second, or a 0x0880, only to a client that answers the
+    /// bandwidth requests (#770).
+    #[tokio::test]
+    #[traced_test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_session_with_network_detection_paints_and_is_measured_on_the_real_vm() {
+        with_vm_session(|vm| async move {
+            let config = with_network_detection(test_config());
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            assert!(outcome.mcs.message_channel_id.is_some());
+            let mut machine = SessionStateMachine::new(
+                session_config_from(&outcome, capabilities),
+                outcome.activation.leftover,
+            )
+            .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+            let mut covered = 0u64;
+            let ended = tokio::time::timeout(
+                Duration::from_secs(60),
+                run_session(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| covered += u64::from(frame.width) * u64::from(frame.height),
+                    |_| {},
+                ),
+            )
+            .await;
+            assert!(ended.is_err(), "the session ended early: {ended:?}");
+            let desktop = machine.framebuffer();
+            let desktop = u64::from(desktop.width()) * u64::from(desktop.height());
+            assert!(covered >= desktop / 2, "{covered} of {desktop} pixels");
+            logs_assert(|lines| {
+                let count = |text: &str| lines.iter().filter(|l| l.contains(text)).count();
+                let started = count("Bandwidth Measure Start connect_time");
+                let answered = count("Bandwidth Measure Stop answered");
+                let results = count("request_type=0x0880") + count("request_type=0x08c0");
+                let rtt = count("RTT Measure Request answered");
+                eprintln!(
+                    "network detection: {started} started, {answered} answered, {rtt} RTT, \
+                     {results} results"
+                );
+                if answered > 0 && results > 1 && started.abs_diff(answered) <= 1 {
+                    Ok(())
+                } else {
+                    Err(format!(
+                        "{started} started, {answered} answered, {results} results"
+                    ))
+                }
+            });
         })
         .await
     }

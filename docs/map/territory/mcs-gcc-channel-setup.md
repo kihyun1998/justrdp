@@ -150,12 +150,37 @@ places the sequence in a state machine.
     `SessionConfig::message_channel_id`. Zero is not joined, as 2.2.1.4.5 says, and neither is a
     channel the client did not ask for.
   - A message channel PDU opens with the basic security header, under TLS too, and its flags name
-    the PDU (`SEC_AUTODETECT_REQ` 0x1000, `SEC_AUTODETECT_RSP` 0x2000). `message_channel::answer`
+    the PDU (`SEC_AUTODETECT_REQ` 0x1000, `SEC_AUTODETECT_RSP` 0x2000). `message_channel::receive`
     is the one reader for the connect and the session: an RTT Measure Request (0x1001 or 0x0001) is
     answered at once with its sequence number (3.2.5.14), under Standard RDP Security encrypted;
-    another request type or PDU is logged and skipped (ADR-0009), and a malformed one is an error.
+    a bandwidth measurement is below; another request type or PDU is logged and skipped (ADR-0009),
+    and a malformed one is an error.
     The connect dispatches by channel ID before the stage reads the PDU it expects, only once Client
     Info is out, so a request between Client Info and licensing does not disturb the licensing.
+  - **A bandwidth measurement counts what 3.2.5.14 names, and the adapter times it** (#771).
+    `BandwidthMeter` holds it, in the connect and in the session alike, because a server may run
+    either kind in the connect (IronRDP's `905c28b3`, Reference behaviour).
+    - After a connect-time Start (0x1014) only the Bandwidth Measure Payloads and the Stop count, each
+      its `payloadLength` and 8. After the other Start (0x0014) every byte counts: a whole frame, or
+      where a PDU has a security header only what follows it. That is every message channel PDU, a
+      licensing PDU, and every PDU under Standard RDP Security. The frames of the Start and the Stop
+      are not between the two and do not count. A second Start starts over.
+    - The results (0x0003 for a connect-time Stop, 0x000B for the other) carry the Stop's sequence
+      number. The core has no clock (ADR-0001 Amendment), so it says `BandwidthMeasureStarted` and
+      `BandwidthMeasureStopped` and takes the milliseconds back, as `WaveConfirm` does for sound
+      ([audio output](audio-output.md)). A clock reading handed in with every read would have changed
+      `Event::Received` and `process_bytes` for every host, for a feature that is off by default.
+    - The connect reads no frame after a Stop until `Event::BandwidthElapsed` arrives: the Font Map in
+      the same read would end the connect, and the results with it.
+    - `timeDelta` 0 goes out as 1, because the server divides by it (3.3.5.14). IronRDP floors it the
+      same way; FreeRDP 3.32.1 does not.
+    - A measurement started by 0x0014 and still open at the Font Map goes on in the session, from the
+      session's start: `ActivationResult::bandwidth_measuring` to `SessionConfig::bandwidth_measuring`,
+      and the first `process_bytes` opens with `BandwidthMeasureStarted`, so its bytes and its time
+      begin together. Bytes in `ActivationResult::leftover` count; those the connect read do not.
+    - A Stop without a Start is answered at once with 1 ms and 0 bytes, or the Stop's own bytes, as
+      IronRDP does, because FreeRDP-based servers wait for the connect-time result before they go on
+      (`905c28b3`).
   - A relay host reads both blocks back (`ClientGccBlocks::message_channel`,
     `multi_transport_flags`, every flag bit kept); either without its 4 bytes of `flags` is an
     error, as in FreeRDP 3.32.1 and `ironrdp-pdu` 0.11.
@@ -265,9 +290,11 @@ places the sequence in a state machine.
   `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
   `ConferenceCreateResponse::encode` (#687), `ClientMonitorData`, `MonitorDef`, `MonitorFlags`,
   `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764), `ClientGccBlocks` (#770)
-- `justrdp-pdu/src/autodetect.rs` — `AutoDetectRequest`, `RttMeasureRequest`, `RttMeasureResponse` (#770)
-- `justrdp-pdu/src/client_info.rs` — `SEC_AUTODETECT_REQ`, `SEC_AUTODETECT_RSP` (#770)
-- `justrdp/src/message_channel.rs` — `answer`, `MessageChannelError` (#770)
+- `justrdp-pdu/src/autodetect.rs` — `AutoDetectRequest`, `RttMeasureRequest`, `RttMeasureResponse` (#770),
+  `BandwidthMeasureStart`, `BandwidthMeasurePayload`, `BandwidthMeasureStop`, `BandwidthMeasureResults` (#771)
+- `justrdp-pdu/src/client_info.rs` — `SEC_AUTODETECT_REQ`, `SEC_AUTODETECT_RSP` (#770), `BASIC_SECURITY_HEADER_LEN` (#771)
+- `justrdp/src/message_channel.rs` — `receive`, `MessageChannelError` (#770), `BandwidthMeter`,
+  `bandwidth_answer` (#771)
 - `justrdp-pdu/src/nego.rs` — `EXTENDED_CLIENT_DATA_SUPPORTED`, `NegResponse::Selected`'s `flags` (#764)
 - `justrdp/src/monitor.rs` — `Monitor`, `MonitorLayout`, `MonitorLayoutError`, and
   `MonitorLayout::for_connect`, which derives the Core Data fields and the two blocks (#764)
@@ -385,7 +412,8 @@ requests, 98 to 605 of them):
   3.33.1 reads the message channel there, with a comment that names 2012 R2 and 2019
   (`libfreerdp/core/connection.c`). IronRDP's commit `905c28b3` measured a WS2022 RD Session Host
   with RDS licensing: a Bandwidth Measure Start between the platform challenge response and the new
-  license, on every connect, from continuous detection starting early. A WS2025 set up the same way
+  license, on every connect, and again while it prepares the Demand Active, from continuous detection
+  starting early. A WS2025 set up the same way
   sent its first request once the session was up. The connect here reads the message channel from
   Client Info to the Font Map, so such a request does not stop it.
 - The first message is mostly a Network Characteristics Result (0x08C0, sequence number 0: base RTT
@@ -394,13 +422,33 @@ requests, 98 to 605 of them):
   connect to Windows 11 a bandwidth start and stop came first.
 - RTT requests and results share one rising sequence counter. Bandwidth start (0x0014) and stop
   (0x0429, no payload) always carry 0, and RTT requests also arrive between a start and its stop.
-- After the first answer come results 0x0840 (RTT only). 0x0880, and 0x08C0 again, came only to
-  FreeRDP, which answers the bandwidth requests. Leaving those unanswered stalled nothing: the
+- After the first answer come results 0x0840 (RTT only). 0x0880, and 0x08C0 again, came only to a
+  client that answers the bandwidth requests: FreeRDP, and justrdp since #771. Leaving those unanswered stalled nothing: the
   server kept sending both kinds, and stopped within 6 s (WS2019) and 13 s (Windows 11) on an idle
   desktop, as it does for FreeRDP after about 10 s, until there is activity again.
 - On the wire: request `00 10 00 00 06 00 01 00 01 00`, response `00 20 00 00 06 01 01 00 00 00`.
 - With its defaults (heartbeat and multitransport on) FreeRDP also got an Initiate Multitransport
   Request (0x0002) between licensing and Demand Active, and a Heartbeat (0x4000) every second.
+
+**Both servers take the bandwidth answers** (#771, 2026-12-22, the same two VMs). justrdp with
+detection on and connection type 0x07, a debug build, 60 s from session-active on an idle desktop, one
+connect each; all painted:
+
+| Connect | Measurements, all answered | RTT requests | Results | `timeDelta` ms, median and longest | `byteCount`, smallest, median and largest |
+|---|---|---|---|---|---|
+| WS2019, EGFX | 14 | 26 | 4 of 0x08C0, 9 of 0x0840 | 1, 103 | 1749, 4901, 13059 |
+| Windows 11, EGFX | 23 | 36 | 6 of 0x08C0, 15 of 0x0840 | 1, 201 | 4220, 4901, 24375 |
+| WS2019, no EGFX | 53 | 0 | none | 3, 133 | 2221, 22490, 50173 |
+| Windows 11, no EGFX | 0 | 0 | none | | |
+
+- The first 0x08C0 is the initial one above (bandwidth 512). The next carried bandwidth 5148 on
+  WS2019 and 8251 on Windows 11, so the server computed them from the answers. With the results held
+  back, WS2019 sent 38 measurements and that first 0x08C0 alone.
+- Every measurement was the session's kind (0x0014, 0x0429, sequence number 0), none came before the
+  session, and no Stop came without a Start.
+- Most measurements last under a millisecond on this virtual network (10 of 14 and 19 of 23 went out
+  as 1), so the bandwidth they give the server is a floor's, below the link's.
+- With the defaults, detection off, WS2019 named no message channel, sent nothing on one, and painted.
 
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
@@ -484,7 +532,7 @@ recorded.
   channel-option flags live there.
 - [Wire framing primitives](wire-framing.md) — BER/PER readers are the substrate.
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — answers the message channel this phase
-  opened, through the same `message_channel::answer` (#770).
+  opened, through the same `message_channel::receive` (#770).
 
 ## Known holes / open
 
@@ -512,3 +560,14 @@ recorded.
 - **The answer to a connect-time RTT request (0x1001) is proven with scripted bytes only** (#770): no
   real server has been seen sending one, to justrdp or to FreeRDP. So is the answer to a request that
   arrives inside a reactivation, between its Deactivate-All and its Font Map.
+- **A bandwidth measurement in the connect is proven with scripted bytes only** (#771), both kinds: a
+  mock server over TLS and the sans-IO machine. No server here sends one. So is one under Standard RDP
+  Security, in the connect and in the session.
+- **A measurement that starts in the connect and stops in the session is reported short** (#771). The
+  bytes and the time before the session starts are in neither number, where 3.2.5.14 counts from the
+  Start, so the server gets the rate of the session's part and not of the whole. Not seen from a
+  server here. IronRDP's `905c28b3` names one that could: a WS2022 sends auto-detect requests while
+  it prepares the Demand Active. Closing it takes the count and the Start's moment, which only the
+  adapter has, across the `ConnectOutcome` or the runners' arguments.
+- **The results reach no host** (#771): the Network Characteristics Results are logged and skipped
+  until #772.
