@@ -268,9 +268,10 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   outranks it on a read and on a write, the higher layer's word over the lower's
   ([Session loop & dispatch](session-loop-dispatch.md)). A close with status 0 is an orderly end
   and stays an unexpected disconnect. `class()` puts every status in `DisconnectClass::Unknown`:
-  mapping HRESULTs to host reactions was left out of #622 at its confirm stop, and what a
-  Windows gateway sends when it ends a session is not measured. `GatewayStream::close_status`
-  still returns the code.
+  mapping HRESULTs to host reactions was left out of #622 at its confirm stop. What a Windows
+  gateway sends when it ends a session itself is not measured; what it sends after the target
+  ended one is in *Reference behaviour* (#774). `GatewayStream::close_status` still returns the
+  code.
 - **The client answers keep-alives and does not originate them**, as FreeRDP
   (`rdg_process_keep_alive_packet`). `[MS-TSGU]` 3.3.3.1 and 3.3.6.4 give the client a
   keep-alive timer of its own (15 minutes by default, 8 in the clients note <53> lists). It is
@@ -427,6 +428,7 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_TARGET` | the target as the gateway resolves it, `host` or `host:port` (3389 when omitted) |
 | `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie; unset, the test signs in to the gateway with the target's logon |
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
+| `JUSTRDP_TEST_SERVER` | optional: the VM whose harness lock the test holds, as for the real-VM tests |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
@@ -451,9 +453,22 @@ connect reached session-active.
 
 **The cookie given when it is asked for, on the same gateway** (#736, 2026-12-22). The test's host
 was asked once `gateway-tunnel-create` was announced, the gateway took the cookie, and the
-connect reached session-active, desktop 1280×800. The test ends there without signing out, which
-leaves the session disconnected on the target; a harness test run against it next
-(`JUSTRDP_TEST_SERVER=ws2019-131`) signs it out.
+connect reached session-active, desktop 1280×800. The test ended there without signing out, which
+left the session disconnected on the target. Since #774 it waits for the desktop and signs the
+session out over the gateway's stream, with the teardown's `sign_out_session`, so it also closes
+whatever the account left open on the target. The sign-out it types is the Windows Server VMs'
+(`shutdown /l /f`), so the target has to be one. The test passes only when the session ends as a
+user logoff: a close by the gateway, or a dropped connection, before that fails it. It holds the
+harness lock of the VM `JUSTRDP_TEST_SERVER` names, so set that variable to the target's VM when
+other VM tests run in the same process.
+
+**What the gateway sends after the target signs the session out** (#774, 2026-12-22, two runs of
+that test in native authentication, by password). The target's Set Error Info
+(`ERRINFO_LOGOFF_BY_USER`) and its MCS Disconnect Provider Ultimatum came first. In both runs the
+gateway closed the channel 5.0 s after the ultimatum with status `0x800759D8`, which
+`[MS-TSGU]` 2.2.6.1 names `E_PROXY_INTERNALERROR`, a generic catch-all. So a nonzero close
+status does not by itself mean the session failed. The session ended as the logoff, since a
+server attribution that arrived before the close outranks it.
 
 **HTTP NTLM on the same gateway** (#744, 2026-12-22), first as it was, set to pluggable
 authentication, then switched to native authentication.
@@ -527,8 +542,6 @@ presents neither.
 
 **Still open after it**:
 
-- what the gateway sends when the target ends the connection: a close packet and its status, or
-  the end of the stream. The run ended at session-active;
 - **the nonce length of the tunnel response.** `[MS-TSGU]` 2.2.10.21 says 16 bytes (a GUID) and
   `tsgu` follows it; FreeRDP's `rdg.c` skips 20 and IronRDP's `ironrdp-mstsgu` reads a `u16`,
   neither with a reason. It is present only under `fieldsPresent` 0x4

@@ -45,7 +45,7 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 |---|---|
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`(선택) | VM 계정 |
 | `JUSTRDP_TEST_SERVER` | 주 테스트 묶음을 다른 VM으로 돌림 (`ws2019`, `ws2019-131`, `ws2008r2`, `win11`) |
-| `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE`(선택) | RD Gateway 테스트. 쿠키가 없으면 VM 계정의 비밀번호로 게이트웨이에 로그인합니다 |
+| `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE`(선택) | RD Gateway 테스트. 쿠키가 없으면 VM 계정의 비밀번호로 게이트웨이에 로그인합니다. 끝날 때 대상 서버에서 그 계정의 세션을 로그오프합니다 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
 | `JUSTRDP_WRITE_CONNECT_FIXTURES` | 연결 fixture를 의도적으로 다시 쓸 때만 |

@@ -278,7 +278,8 @@ point to compare it with.
   every session, so both clients see the same stream and need no input. The test takes the suite
   lock through `with_self_ending_vm_session`, which skips the teardown, since a tidying
   connection would log on and start the workload again. A probe that never passes CredSSP
-  (#682) uses it too: it opens no session to tidy. The CPU windows are cut
+  (#682) uses it too: it opens no session to tidy; so does the real-gateway test (#774), which
+  signs its own session out. The CPU windows are cut
   where the median per-second series shows the animation start (`parse.py`'s `HEAVY_FROM_S`).
 - **Both clients from the same WSL install**, alternating justrdp and FreeRDP, 10 s apart.
   `campaign.sh` runs the 20 timing sessions, then the 20 CPU sessions; timing and CPU are
@@ -439,8 +440,8 @@ in-session query.
       to the set at connect.
   - On 2008 R2 the resize test still fails: it has no Display Control.
   - **A reattach can wait 60 s for its first paint** (#540). `connect_reaches_session_active_against_real_vm`
-    drops its connection about 0.1 s into the logon. The teardown connects 0.13 s later, and
-    Win11 then sent nothing at all for 60.0 s, followed by 478 frame updates, every one handed
+    dropped its connection about 0.1 s into the logon until #774. The teardown connected 0.13 s
+    later, and Win11 then sent nothing at all for 60.0 s, followed by 478 frame updates, every one handed
     to the host. A 45 s wait gave up with "0 frames", and the frames that came after are what
     painted the dump. So the teardown waits up to 90 s for its first paint
     (`TEARDOWN_DESKTOP_DEADLINE`), and its overall budget is 180 s.
@@ -703,11 +704,39 @@ right (2026-11-09).
   every later test failed, master `ff97721` included. That happened 4 of 4 times. With the test
   waiting on `await_desktop` first, it happened 0 of 3 times, with the same half-finished
   `rdpdr` handshake in both runs. So the early disconnect is the cause, and the protocol state
-  was not. Nothing else in the suite ends that early, which is why this never showed before.
+  was not.
+
+  **Measured again with another test (#774, 2026-12-22, WS2019 at .136).** Before every run a
+  check test had to paint and end with `LogoffByUser`, so no run inherited a black session. The
+  third column counts from session-active:
+
+  | Test | Let go | At | Left black |
+  |---|---|---|---|
+  | `display_control_resize_against_real_vm` | at the resized full frame | 0.89 to 1.33 s | 2 of 5 (at 1.14 and 1.24 s) |
+  | the same | after `await_desktop` | 7.0 to 12.8 s | 0 of 10 |
+  | `connect_reaches_session_active_against_real_vm` | at the first PDU | 2 to 13 ms | 0 of 6 |
+
+  - **It is intermittent**, so a test that passes without the wait shows little. 2 of 5 against
+    0 of 10 is too few runs to rule out chance on their own; they point the same way as #307's.
+  - **Why letting go within 13 ms left no black session is an inference from the log order, not
+    shown.** In the 53 runs on .136 that day whose connection lasted long enough, the server's
+    first logon announcement (Save Session Info) came 0.35 to 1.57 s after session-active. A
+    connection dropped within 13 ms was gone by then, so the logon finished on the connection the
+    teardown opened. The resize test let go 0.24 to 0.30 s after the announcement that names the
+    account, in its black runs and its clean ones alike.
+  - **Eight tests let go early**, found by reading how each `#[ignore]`d VM test ends; since #774
+    each waits. Those that only connect use `run_until_settled`. A test that reads for a fixed
+    8 s or more was left as it is, and was not measured.
+  - **`await_desktop` does not notice a black session it inherits.** A black session sends
+    full-screen black updates and goes quiet, which is what it waits for. The sign-out is what
+    fails.
+
   **Recovery needs the VM console** (`query session` → `logoff <id>`): the harness cannot sign
   out of a shell that does not paint, and the VM's RPC is not reachable from the host
-  (`Error 1722`). The 2026-09-21 occurrence in memory `test_environment` has the same symptom
-  and an unknown trigger.
+  (`Error 1722`). `vmrun` does not replace the console on .136: VMware Tools does not run there,
+  so it cannot run a guest command (#774). Connecting again 3 minutes later found the session
+  still black. The 2026-09-21 occurrence in memory `test_environment` has the same symptom and an
+  unknown trigger.
 
 - **The oracle roster is derived, never listed — and the obvious derivation is wrong.** This
   file's `## Code` section named seven files under `justrdp-codecs/tests/` when there were ten;
@@ -1055,8 +1084,8 @@ right (2026-11-09).
   serialisation lock and signs the session out afterwards *even when the body panicked*.
   The suite no longer needs `--test-threads=1`, and **15 of 15 pass in parallel** (measured
   2026-08-19; PLACEHOLDER_RUNS). Most of that run is teardown: a single-test run
-  (`connect_reaches_session_active_against_real_vm`, whose body is a connect and three
-  assertions) measures **28.8 s end to end**, so the sign-out is ~26 s of it — and it runs
+  (`connect_reaches_session_active_against_real_vm`, whose body was then a connect and three
+  assertions) measured **28.8 s end to end**, so the sign-out is ~26 s of it — and it runs
   after *every* test, including the twelve that dirty nothing. That is the price of #182's
   actual lesson, which is that "whichever test makes a mess cleans it up" is the property
   that failed.

@@ -5338,59 +5338,71 @@ mod tests {
             domain: std::env::var("JUSTRDP_TEST_DOMAIN").ok(),
         };
 
-        let sign_in = match &cookie {
-            Some(cookie) => GatewaySignIn::Cookie(async || {
-                eprintln!("gateway asks for the PAA cookie");
-                Some(
-                    justrdp::gateway::PaaCookie::from_token(cookie)
-                        .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
-                )
-            }),
-            None => GatewaySignIn::Password(async || {
-                eprintln!("gateway asks for the credentials");
-                Some(credentials.clone())
-            }),
-        };
-        let tunnel = open_gateway(
-            gateway,
-            justrdp::gateway::GatewayConfig {
-                target_host: target.host.clone(),
-                target_port: target.port,
-                client_name: "justrdp".to_string(),
-            },
-            |stage| eprintln!("gateway stage: {stage}"),
-            sign_in,
-            async |message: &str| {
-                eprintln!("gateway consent message, accepted: {message:?}");
-                true
-            },
-            GatewayOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..GatewayOptions::default()
-            },
-        )
-        .await
-        .expect("the tunnel opens");
-        eprintln!("gateway channel: {:?}", tunnel.channel());
+        vm::with_self_ending_vm_session(|_vm| async move {
+            let sign_in = match &cookie {
+                Some(cookie) => GatewaySignIn::Cookie(async || {
+                    eprintln!("gateway asks for the PAA cookie");
+                    Some(
+                        justrdp::gateway::PaaCookie::from_token(cookie)
+                            .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
+                    )
+                }),
+                None => GatewaySignIn::Password(async || {
+                    eprintln!("gateway asks for the credentials");
+                    Some(credentials.clone())
+                }),
+            };
+            let tunnel = open_gateway(
+                gateway,
+                justrdp::gateway::GatewayConfig {
+                    target_host: target.host.clone(),
+                    target_port: target.port,
+                    client_name: "justrdp".to_string(),
+                },
+                |stage| eprintln!("gateway stage: {stage}"),
+                sign_in,
+                async |message: &str| {
+                    eprintln!("gateway consent message, accepted: {message:?}");
+                    true
+                },
+                GatewayOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .expect("the tunnel opens");
+            eprintln!("gateway channel: {:?}", tunnel.channel());
 
-        let outcome = connect_over_gateway(
-            tunnel,
-            target,
-            test_config(),
-            credentials,
-            |stage| eprintln!("connect stage: {stage}"),
-            ConnectOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..ConnectOptions::default()
-            },
-        )
+            let config = test_config();
+            let session_capabilities = config.capabilities.clone();
+            let outcome = connect_over_gateway(
+                tunnel,
+                target,
+                config,
+                credentials,
+                |stage| eprintln!("connect stage: {stage}"),
+                ConnectOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    ..ConnectOptions::default()
+                },
+            )
+            .await
+            .expect("the connect reaches session-active through the gateway");
+            assert!(matches!(outcome.stream, SessionStream::GatewayTls(_)));
+            eprintln!(
+                "session active through the gateway: desktop {:?}",
+                outcome.activation.desktop_size
+            );
+            let reason = vm::sign_out_session(outcome, session_capabilities, vm::SIGN_OUT).await;
+            assert_eq!(
+                reason.class(),
+                justrdp::DisconnectClass::UserLogoff,
+                "the session ended without signing out: {reason:?}"
+            );
+            eprintln!("signed out through the gateway");
+        })
         .await
-        .expect("the connect reaches session-active through the gateway");
-        assert!(matches!(outcome.stream, SessionStream::GatewayTls(_)));
-        eprintln!(
-            "session active through the gateway: desktop {:?}",
-            outcome.activation.desktop_size
-        );
     }
 
     /// A stand-in for the bound `subjectPublicKey`; both ends of an in-memory exchange use it.
@@ -5690,13 +5702,15 @@ mod tests {
             let config = test_config();
             let requested = config.requested;
             let requested_size = single_monitor_size(&config);
+            let session_capabilities = config.capabilities.clone();
 
             let mut stages = Vec::new();
             // The VM presents a self-signed cert: trusting it is an explicit, test-site decision
             // (issue #36) — the default chain policy is not weakened to make the suite pass.
             let result = vm.try_connect(config, |s| stages.push(s.to_string())).await;
             eprintln!("stages: {stages:?}");
-            let outcome = result.expect("connect should reach session-active against the real VM");
+            let mut outcome =
+                result.expect("connect should reach session-active against the real VM");
             eprintln!("mcs result: {:?}", outcome.mcs);
             eprintln!(
                 "activation: share_id={:#010x} desktop={:?} server_capsets={} leftover={}",
@@ -5764,11 +5778,11 @@ mod tests {
             // Session-active proof: the server starts streaming on its own (graphics / pointer /
             // logon notifications). At least one complete inbound PDU must arrive — either already
             // buffered in `leftover` or readable from the live stream.
-            let mut stream = outcome.stream;
-            let mut inbox = outcome.activation.leftover;
+            let stream = &mut outcome.stream;
+            let inbox = &mut outcome.activation.leftover;
             let mut buf = [0u8; 8192];
             let frame_len = loop {
-                match justrdp_pdu::tpkt::frame_len(&inbox) {
+                match justrdp_pdu::tpkt::frame_len(inbox) {
                     Ok(n) if inbox.len() >= n => break n,
                     Ok(_) | Err(justrdp_pdu::DecodeError::NotEnoughBytes { .. }) => {
                         let n =
@@ -5790,6 +5804,7 @@ mod tests {
                 inbox.len()
             );
             assert!(frame_len > 0);
+            run_until_settled(outcome, session_capabilities).await;
 
             // The connect leg's PDU milestones (#252). `connect.rs` emitted **no** tracing at
             // all until then, which is why this test could prove it reached session-active and
@@ -5883,9 +5898,13 @@ mod tests {
                 env vars"]
     async fn connect_negotiates_the_hybrid_group_against_the_real_win11_vm() {
         with_vm_session_on(vm::Target::AudioInput, |vm| async move {
-            let outcome = vm.connect(test_config()).await;
+            let config = test_config();
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let group = outcome.tls_key_exchange_group;
+            run_until_settled(outcome, session_capabilities).await;
             assert_eq!(
-                outcome.tls_key_exchange_group,
+                group,
                 Some(rustls::NamedGroup::X25519MLKEM768),
                 "the Windows 11 VM must offer X25519MLKEM768: enable it with \
                  Enable-TlsEccCurve -Name \"X25519_MLKEM768\" -Position 0, as \
@@ -11341,7 +11360,9 @@ mod tests {
         with_vm_session(|vm| async move {
             use justrdp_pdu::capability::CapabilitySet;
 
-            let outcome = vm.connect(legacy_graphics_config()).await;
+            let config = legacy_graphics_config();
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
             let caps = &outcome.activation.server_capabilities;
             let bpp = caps.iter().find_map(|set| match set {
                 CapabilitySet::Bitmap(b) => Some(b.preferred_bits_per_pixel),
@@ -11360,7 +11381,7 @@ mod tests {
                 "#428 row: selected={:?} desktop={:?} bpp={bpp:?} codecs={codecs:?}",
                 outcome.mcs.selected, outcome.activation.desktop_size
             );
-            drop(outcome);
+            run_until_settled(outcome, session_capabilities).await;
 
             let config = test_config();
             let session_capabilities = config.capabilities.clone();
@@ -11407,7 +11428,9 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn vm_advertised_bitmap_codecs_and_surface_commands() {
         with_vm_session(|vm| async move {
-        let outcome = vm.connect(legacy_graphics_config()).await;
+        let config = legacy_graphics_config();
+        let session_capabilities = config.capabilities.clone();
+        let outcome = vm.connect(config).await;
 
         let caps = &outcome.activation.server_capabilities;
         eprintln!("server advertised {} capability sets:", caps.len());
@@ -11443,6 +11466,7 @@ mod tests {
         eprintln!(
             "#150 probe: SurfaceCommands(0x1C)={has_surface_commands}  NSCodec-in-BitmapCodecs={has_nscodec}"
         );
+        run_until_settled(outcome, session_capabilities).await;
         })
         .await
     }
@@ -13351,7 +13375,14 @@ mod tests {
                         | justrdp_pdu::capability::CapabilitySet::BitmapCodecs(_)
                 )
             });
+            let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
+            let mut machine = SessionStateMachine::new(
+                session_config_from(&outcome, session_capabilities),
+                outcome.activation.leftover.clone(),
+            )
+            .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
             let mut stream = outcome.stream;
             let mut inbox = outcome.activation.leftover;
             let mut buf = [0u8; 16384];
@@ -13362,8 +13393,19 @@ mod tests {
             let mut captured: Vec<justrdp_pdu::update::BitmapData> = Vec::new();
             let mut fragment: Vec<u8> = Vec::new();
             let mut total_rects = 0usize;
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-            'capture: while captured.len() < 32 {
+            let frames = vm::Frames::default();
+            let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE);
+            tokio::pin!(settled);
+            loop {
+                for output in pending.drain(..) {
+                    match output {
+                        justrdp::SessionOutput::Frame(frame) => frames.count(&frame),
+                        justrdp::SessionOutput::WriteBytes(bytes) => {
+                            stream.write_all(&bytes).await.expect("write to the VM");
+                        }
+                        _ => {}
+                    }
+                }
                 while let Some(&first) = inbox.first() {
                     let len = if justrdp_pdu::fastpath::is_fastpath(first) {
                         justrdp_pdu::fastpath::frame_len(&inbox)
@@ -13409,15 +13451,21 @@ mod tests {
                             .expect("captured bitmap update decodes");
                         for rect in update.rectangles {
                             total_rects += 1;
-                            if rect.compressed {
+                            if rect.compressed && captured.len() < 32 {
                                 captured.push(rect);
                             }
                         }
                     }
                 }
-                match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-                    Ok(Ok(n)) if n > 0 => inbox.extend_from_slice(&buf[..n]),
-                    _ => break 'capture,
+                tokio::select! {
+                    _ = &mut settled => break,
+                    read = stream.read(&mut buf) => {
+                        let n = read.expect("read from the VM");
+                        assert!(n > 0, "the server closed the session");
+                        inbox.extend_from_slice(&buf[..n]);
+                        pending = feed_drained(&mut machine, &buf[..n])
+                            .expect("every bitmap update decodes");
+                    }
                 }
             }
             eprintln!(
@@ -13507,10 +13555,17 @@ mod tests {
         vm: &vm::Vm,
         config: ConnectConfig,
     ) -> (usize, Vec<justrdp_pdu::session_info::SaveSessionInfo>) {
-        use std::sync::{Arc, Mutex};
-
         let capabilities = config.capabilities.clone();
         let outcome = vm.connect(config).await;
+        run_until_settled(outcome, capabilities).await
+    }
+
+    async fn run_until_settled(
+        outcome: ConnectOutcome,
+        capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+    ) -> (usize, Vec<justrdp_pdu::session_info::SaveSessionInfo>) {
+        use std::sync::{Arc, Mutex};
+
         let mut infos = outcome.activation.save_session_info.clone();
         let mut machine = SessionStateMachine::new(
             session_config_from(&outcome, capabilities),
@@ -14913,7 +14968,7 @@ mod tests {
         /// reason this is knowable at all: the teardown dumps the desktop as a PPM on timeout,
         /// and it showed Notepad's save dialog rather than the *"close N apps and sign out"*
         /// screen #182 had trained everyone to expect.
-        const SIGN_OUT: &str = "shutdown /l /f";
+        pub(super) const SIGN_OUT: &str = "shutdown /l /f";
 
         /// PowerShell input that defines `d`, which copies `dpi=<x>` for the monitor at the
         /// origin: its effective DPI, read per-monitor aware.
@@ -15459,6 +15514,14 @@ mod tests {
                 eprintln!("vm harness: teardown could not connect — session left as-is");
                 return;
             };
+            sign_out_session(outcome, capabilities, target.sign_out()).await;
+        }
+
+        pub(super) async fn sign_out_session(
+            outcome: ConnectOutcome,
+            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+            command: &'static str,
+        ) -> justrdp::DisconnectReason {
             let desktop = outcome.activation.desktop_size;
             let mut machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
@@ -15473,19 +15536,13 @@ mod tests {
                 // A reattach can wait a long time for its first paint (Windows 11 sent nothing
                 // for 60 s after a session dropped 0.1 s into its logon, #540), so the teardown
                 // waits longer than a test does before `start_menu_run` waits its own way.
-                let signed = sign_out_drive(
-                    &tx,
-                    &frames,
-                    desktop,
-                    target.sign_out(),
-                    TEARDOWN_DESKTOP_DEADLINE,
-                )
-                .await;
+                let signed =
+                    sign_out_drive(&tx, &frames, desktop, command, TEARDOWN_DESKTOP_DEADLINE).await;
                 if let Err(why) = signed {
                     // Say it here rather than only failing below: this is the sentence that
                     // distinguishes "the sign-out was refused" from "the sign-out was never
                     // typed", and #182's whole cost was not being able to tell those apart.
-                    eprintln!("vm harness: teardown could not type the sign-out: {why}");
+                    eprintln!("vm harness: could not type the sign-out: {why}");
                     return;
                 }
                 // Hold the input channel open so the session loop keeps its input branch until
@@ -15521,8 +15578,9 @@ mod tests {
             match ended {
                 Ok(Ok(reason)) => {
                     tracing::debug!(?reason, "vm harness: session signed out");
+                    reason
                 }
-                Ok(Err(e)) => panic!("vm harness: teardown session failed: {e}"),
+                Ok(Err(e)) => panic!("vm harness: the sign-out session failed: {e}"),
                 Err(_elapsed) => {
                     // Dump what the desktop looked like: reading that PPM is what made #182
                     // diagnosable in the first place.
@@ -15545,8 +15603,8 @@ mod tests {
                     }
                     let _ = std::fs::write(&path, ppm);
                     panic!(
-                        "vm harness: the session did not sign out within 180s — the next test \
-                         would inherit this desktop; dumped to {}",
+                        "vm harness: the session did not sign out within 180s — the next \
+                         connection would inherit this desktop; dumped to {}",
                         path.display()
                     );
                 }
@@ -19440,12 +19498,14 @@ mod tests {
             unsafe {
                 std::env::set_var(CONNECT_CAPTURE_FILE, &dump);
             }
-            let outcome = vm.connect(test_config()).await;
+            let config = test_config();
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
             // SAFETY: see the matching `set_var` above -- same serialised, single-writer context.
             unsafe {
                 std::env::remove_var(CONNECT_CAPTURE_FILE);
             }
-            drop(outcome);
+            run_until_settled(outcome, session_capabilities).await;
 
             let raw = std::fs::read(&dump).expect("the connect capture file");
             assert!(!raw.is_empty(), "the capture armed but wrote nothing");
@@ -21306,9 +21366,20 @@ mod tests {
                     target.0, target.1
                 );
             };
-            let resized_in_sink = resized_seen.clone();
+            let frames = Arc::new(vm::Frames::default());
+            let frames_in_sink = frames.clone();
+            let resized_in_canceller = resized_seen.clone();
             let canceller = cancel.clone();
+            tokio::spawn(async move {
+                while !resized_in_canceller.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                let _ = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
+                canceller.cancel();
+            });
+            let resized_in_sink = resized_seen.clone();
             let on_frame = move |frame: &FrameUpdate, _fb: &Framebuffer| {
+                frames_in_sink.count(frame);
                 if (frame.width, frame.height) == target && (frame.x, frame.y) == (0, 0) {
                     // The post-reactivation full-screen re-emit at the new size.
                     eprintln!(
@@ -21316,12 +21387,11 @@ mod tests {
                         frame.width, frame.height
                     );
                     resized_in_sink.store(true, Ordering::SeqCst);
-                    canceller.cancel();
                 }
             };
 
             let result = tokio::time::timeout(
-                Duration::from_secs(30),
+                Duration::from_secs(90),
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
