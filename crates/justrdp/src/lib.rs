@@ -52,7 +52,7 @@ pub use egfx::{
 pub use framebuffer::{FrameUpdate, Framebuffer};
 pub use input::Scancode;
 pub use justrdp_pdu::input::InputEvent;
-pub use monitor::{Monitor, MonitorLayout, MonitorLayoutError};
+pub use monitor::{Monitor, MonitorLayout, MonitorLayoutError, ResizeError};
 pub use orders::PersistentBitmap;
 // `SessionOutput::KeyboardIndicators` carries this (issue #305), as for `SaveSessionInfo` below.
 pub use justrdp_pdu::input::KeyboardIndicators;
@@ -64,11 +64,11 @@ pub use justrdp_pdu::session_info::{
     LogonErrorNotification, LogonErrorsInfo, LogonInfo, LogonInfoExtended, SaveSessionInfo,
     ServerAutoReconnect,
 };
-// `ResizeRequest` carries these (issue #356).
+// `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 pub use session::{
-    ChannelSendError, OutputControlError, ResizeError, ResizeRequest, ServerAnnouncement,
-    SessionConfig, SessionError, SessionOutput, SessionStateMachine,
+    ChannelSendError, OutputControlError, ServerAnnouncement, SessionConfig, SessionError,
+    SessionOutput, SessionStateMachine,
 };
 
 // The host dynamic channel seam's errors (ADR-0018).

@@ -273,8 +273,9 @@ pub struct ClientCoreData {
     /// connect derives it from the Monitor Layout's primary monitor, `None` when that monitor is
     /// of unknown size, not rotated and at 100 percent.
     ///
-    /// A later `justrdp::ResizeRequest::new` is at 100 percent, so a host connected at another
-    /// scale keeps it across a resize only by building the request `with_scale`.
+    /// A later resize carries its own scale: `justrdp::MonitorLayout::single` is at 100 percent,
+    /// so a host connected at another scale keeps it across a resize only with a monitor built
+    /// `with_scale`.
     pub dpi: Option<DesktopDpi>,
 }
 

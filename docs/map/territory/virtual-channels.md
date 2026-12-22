@@ -67,21 +67,49 @@ glossary, which is vocabulary rather than a decision.
   header reader that cuts the message there, so a server Caps whose `Length` is below 20, or a
   Monitor Layout whose `Length` stops short of its monitors, is `DecodeError::NotEnoughBytes`
   rather than read from the bytes after it, and bytes after `Length` are not read.
-- **A resize carries the host's scale factors and orientation** (#356,
-  [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) Decision 2): one entry point,
-  `request_resize(ResizeRequest)`, whose `new(w, h)` is the old 100 percent, unrotated layout.
+- **A resize carries the host's Monitor Layout, every monitor of it** (#765): one entry point,
+  `request_resize(&MonitorLayout)`, the type the connect takes, in one Monitor Layout PDU in the
+  host's order. `MonitorLayout::single(w, h)` writes the frame a resize wrote before
+  (`a_one_monitor_resize_writes_the_bytes_it_wrote_before`). The primary is moved to the origin
+  and a layout with no single meaning is refused by the connect's rules
+  ([MCS / GCC channel setup](mcs-gcc-channel-setup.md)), as `ResizeError::MonitorLayout`. A
+  resize refuses more than the connect, and sends nothing on any refusal:
+  - `MonitorSize`: a monitor outside 200–8192 a side (`[MS-RDPEDISP]` 2.2.2.2.1), judged after an
+    odd width is rounded down to even.
+  - `MonitorsOverlap`, `MonitorApart` and `RoundedApart`: 3.1.5.2 has the server apply a layout
+    only where no monitors overlap and each is adjacent to another, and it has no answer for one it
+    does not apply. The first two are judged on the rounded widths. `RoundedApart` is a pair that
+    shared an edge before the rounding and does not after, whatever else each still touches: an odd
+    width with a neighbour against its right edge is refused, and one at the right end of a row is
+    rounded. One monitor has no neighbour to touch. Rounding and then refusing, over moving the
+    neighbour, refusing every odd width or sending the gap, was the maintainer's call
+    (2026-12-22), shown the server's silence below. The connect refuses none of the three.
+  - **Adjacent here is stricter than the specification**: two monitors must share an edge, at least
+    one pixel of it, where 3.1.5.2 takes adjacency *"even if only at a single point"*. The
+    maintainer's call (2026-12-22), shown that 3.1.5.2 allows it, that WS2019 ignored such a layout
+    in 2 of 2 runs and applied one sharing a single pixel of edge (Reference behaviour), and that
+    Windows 11 was not measured. A server that does apply a one-point layout would overturn it.
+    Each monitor is asked for one neighbour, as 3.1.5.2 asks, not that all of them connect.
+  - `TooManyMonitors` and `AreaTooLarge`: past the server's Caps, `MaxNumMonitors` or the
+    product of all three (2.2.2.1). Refused rather than cut to fit (#27, Q9).
+  - A Virtual Desktop past `MAX_DESKTOP_DIM` (16384) a side, as
+    `MonitorLayoutError::VirtualDesktopTooLarge`: the framebuffer refuses that size when the
+    server answers with it, which ends the session.
+- **A resize carries the host's scale factors, orientation and physical size** (#356, #765,
+  [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) Decision 2).
   `[MS-RDPEDISP]` 2.2.2.2.1 has the server *ignore* a value outside its set, and both scale
   factors when either one is, so the core makes the invalid ones unsendable rather than
   silent: `Orientation` and `DeviceScaleFactor` are enums of the values the server reads, and
-  a `DesktopScaleFactor` outside 100–500 is `ResizeError::InvalidScaleFactor`. That is
+  a `DesktopScaleFactor` outside 100–500 is `MonitorLayoutError::DesktopScaleFactor`. That is
   IronRDP's shape (`ironrdp-displaycontrol`); FreeRDP sends its settings verbatim. Product
   note <1>: only Windows 8.1 processes `DeviceScaleFactor`, so elsewhere it is a validity
-  gate for the desktop factor and nothing more. Physical size stays 0 (ignored). The scale a
+  gate for the desktop factor and nothing more. Physical size is sent as given, 0 (which the
+  server ignores) unless the host sets it. The scale a
   session starts at is the other path: the Client Core Data's DPI tail, `ClientCoreData::dpi`,
   which the connect derives from the Monitor Layout's primary monitor (#738, #764,
   [MCS / GCC channel setup](mcs-gcc-channel-setup.md)). A resize does not carry it over:
-  `ResizeRequest::new` is at 100 percent, so a host connected at another scale keeps it across a
-  resize only with `with_scale`.
+  `MonitorLayout::single` is at 100 percent, so a host connected at another scale keeps it across a
+  resize only with `Monitor::with_scale`.
 - **The drdynvc version answered is 2, and a compressed data PDU is a transport error on any
   channel** (#287). `[MS-RDPEDYC]` 1.7: version 3 adds *only* `DYNVC_DATA_FIRST_COMPRESSED` /
   `DYNVC_DATA_COMPRESSED`, which a receiver "MUST decompress" (3.1.5.2.6), and 2.2.3.3/2.2.3.4
@@ -559,7 +587,8 @@ glossary, which is vocabulary rather than a decision.
 - `justrdp-pdu/src/displaycontrol.rs` — `DisplayControlPdu`, `Caps`, `Monitor`,
   `DisplayControlClientPdu`, `encode_caps`, `encode_monitor_layout`, `Orientation`, `DeviceScaleFactor`, `MIN_DESKTOP_SCALE_FACTOR`,
   `MAX_DESKTOP_SCALE_FACTOR`, `reads_desktop_scale_factor` (#738)
-- `justrdp/src/session.rs` — `ResizeRequest`, `request_resize`, `ResizeError`
+- `justrdp/src/session.rs` — `request_resize`; `justrdp/src/monitor.rs` — `ResizeError`,
+  `MonitorLayout::for_resize` (#765)
 - `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `DvcError`, `Endpoint`,
   `CoreOwnedDynamicChannel`, `DynamicChannelError`
 - `justrdp/src/session.rs` — `SessionConfig::dynamic_channels`,
@@ -586,7 +615,7 @@ glossary, which is vocabulary rather than a decision.
 - Spec sections cited inline: `[MS-RDPBCGR]` 1.3.3, 2.2.6.1.1, 3.1.5.2.1, 3.1.5.2.2;
   `[MS-RDPEDYC]` 1.7, 2.2.2.2, 2.2.3.3, 2.2.3.4, 3.2;
   `[MS-RDPEDISP]` 1.3,
-  2.2.2.2, 2.2.2.2.1;
+  2.2.2.1, 2.2.2.2, 2.2.2.2.1, 3.1.5.2;
   `[MS-RDPECLIP]` 1.3.2.1, 2.1, 2.2.1, 2.2.2.1, 2.2.2.1.1, 2.2.2.1.1.1, 2.2.2.2, 2.2.3.1,
   2.2.3.1.2, 2.2.3.2, 2.2.4.1, 2.2.4.2, 2.2.5.1, 2.2.5.2, 2.2.5.2.3, 2.2.5.2.3.1, 2.2.5.3,
   2.2.5.4, 3.1.5.2.2, 3.1.5.3.1, 3.1.5.3.2, 3.1.5.3.4, 3.1.5.4.3, 3.1.5.4.5, 3.1.5.4.6;
@@ -599,6 +628,33 @@ DPI aware, read `GetDpiForMonitor` at the origin: 96 before, 144 after a Monitor
 1280x1024 with `DesktopScaleFactor` 150; the same run at 100 percent read 96 after
 (`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`). The session that reads it is
 `vm::dpi_readings`, which #738's connect-time test shares.
+
+**WS2019 shows a session resized from one monitor to two both of them, and ignores a layout it does
+not take (#765, 2026-12-22).** 192.168.136.136, legacy graphics, `MaxNumMonitors` 16, connected at
+1280x800. A resize to 1024x600 at the host's (100, 150) and a 1280x800 primary at (1124, 50) was
+answered with DeactivateAll in 4 ms and a Demand Active of 2304x800, and `Screen.AllScreens` read
+`-1024,100,1024,600` and `0,0,1280,800` primary, where it had read `0,0,1280,800` alone
+(`a_resize_to_two_monitors_shows_the_server_both_on_the_real_vm`, `vm::SCREENS_PROBE`), and the
+same test read the same on the second WS2019 box, 192.168.136.131. Other
+layouts around a 1280x800 primary at the origin, sent by temporary probes, the refusals above not
+yet written where they would have stopped one:
+
+| Second monitor | Answer |
+|---|---|
+| 1024x600 at (1281, 100), a gap of 1 pixel, what rounding 1281 down leaves | none in 30 s, 2 of 2 runs |
+| 1024x600 at (1282, 100), a gap of 2 pixels | none in 30 s, 2 of 2 |
+| 1024x600 at (1180, 100), overlapping by 100 pixels | none in 30 s, 2 of 2 |
+| 1024x600 at (1280, 800), touching at one point | none in 30 s, 2 of 2, against 3.1.5.2 |
+| 1024x600 at (1280, 799), sharing one pixel of edge | applied, both read where asked, 1 of 1 |
+| 1024x600 at (1280, 798), sharing two pixels of edge | applied, both read where asked, 1 of 1 |
+| 800x600 at (1280, 0), and a pair of 800x600 at (3000, 0) and (3800, 0) that touch only each other | applied at a Demand Active of 4600x800, but the pair read at (2080, 0) and (2880, 0), 1 of 1 |
+
+"None" is no full frame at the new size; the logs kept, one run of each gap and overlap and both of
+the one-point layout, hold no DeactivateAll either. The core now refuses the first four rows. Two
+groups apart are sent, and this server's monitors then are not where the host put them. What it
+makes of a 1-pixel gap between monitors that each still touch another, a 2x2 of 801-wide monitors
+rounded down, was not measured, nor was Windows 11. How the connect reads a gap or an overlap is in
+[MCS / GCC channel setup](mcs-gcc-channel-setup.md).
 
 **The DPI reading takes the answer on the server's latest announcement (#741, 2026-12-21).** One
 `Set-Clipboard` is announced by an empty Format List and then two `[13, 16, 1, 7]` lists

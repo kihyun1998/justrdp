@@ -13,6 +13,7 @@ use crate::cursor::{CursorEvent, CursorImage};
 use crate::disconnect::{DisconnectReason, ServerDisconnectCause};
 use crate::dvc::{Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
+use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
 use justrdp_pdu::capability::{self, CapabilitySet};
@@ -332,100 +333,6 @@ pub(crate) fn log_save_session_info(leg: &'static str, info: &session_info::Save
         }
     }
 }
-
-/// Why a [`SessionStateMachine::request_resize`] call was refused (the session itself is
-/// unaffected — the host may retry).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ResizeError {
-    /// The drdynvc channel was not granted, the server has not created the Display Control
-    /// channel, or its caps have not arrived yet (wait for
-    /// [`SessionOutput::DisplayControlReady`]).
-    NotReady,
-    /// The dimensions are outside MS-RDPEDISP 2.2.2.2.1's 200–8192 range, or the area
-    /// exceeds what the server's caps allow.
-    InvalidDimensions {
-        /// Why the dimensions were rejected.
-        reason: &'static str,
-    },
-    /// The desktop scale factor is outside 2.2.2.2.1's 100–500 percent, where the server
-    /// would ignore it.
-    InvalidScaleFactor {
-        /// The rejected desktop scale factor, in percent.
-        desktop_scale_factor: u32,
-    },
-}
-
-/// A client-initiated resize for [`SessionStateMachine::request_resize`]: one primary monitor
-/// with the host's size, scale factors and orientation (MS-RDPEDISP 2.2.2.2.1).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ResizeRequest {
-    /// Desktop width; an odd value is rounded down, as the spec forbids it.
-    pub width: u16,
-    /// Desktop height.
-    pub height: u16,
-    /// `DesktopScaleFactor`, in percent (100–500).
-    pub desktop_scale_factor: u32,
-    /// `DeviceScaleFactor`.
-    pub device_scale_factor: displaycontrol::DeviceScaleFactor,
-    /// `Orientation`.
-    pub orientation: displaycontrol::Orientation,
-}
-
-impl ResizeRequest {
-    /// A resize to `width` × `height` at 100 percent, not rotated.
-    pub fn new(width: u16, height: u16) -> Self {
-        Self {
-            width,
-            height,
-            desktop_scale_factor: displaycontrol::MIN_DESKTOP_SCALE_FACTOR,
-            device_scale_factor: displaycontrol::DeviceScaleFactor::Percent100,
-            orientation: displaycontrol::Orientation::Landscape,
-        }
-    }
-
-    /// The same request with these scale factors.
-    pub fn with_scale(
-        self,
-        desktop_scale_factor: u32,
-        device_scale_factor: displaycontrol::DeviceScaleFactor,
-    ) -> Self {
-        Self {
-            desktop_scale_factor,
-            device_scale_factor,
-            ..self
-        }
-    }
-
-    /// The same request with this orientation.
-    pub fn with_orientation(self, orientation: displaycontrol::Orientation) -> Self {
-        Self {
-            orientation,
-            ..self
-        }
-    }
-}
-
-impl core::fmt::Display for ResizeError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ResizeError::NotReady => {
-                write!(f, "Display Control is not ready (no channel or caps yet)")
-            }
-            ResizeError::InvalidDimensions { reason } => {
-                write!(f, "invalid resize dimensions: {reason}")
-            }
-            ResizeError::InvalidScaleFactor {
-                desktop_scale_factor,
-            } => write!(
-                f,
-                "desktop scale factor {desktop_scale_factor}% is outside 100–500 \
-                 (MS-RDPEDISP 2.2.2.2.1)"
-            ),
-        }
-    }
-}
-
-impl core::error::Error for ResizeError {}
 
 /// Why [`SessionStateMachine::request_refresh_rect`],
 /// [`SessionStateMachine::request_suppress_output`] or
@@ -2375,17 +2282,19 @@ impl SessionStateMachine {
         ))
     }
 
-    /// Encode a client-initiated resize as a Display Control Monitor Layout PDU
-    /// (MS-RDPEDISP 2.2.2.2): one primary monitor at the origin with the requested size, scale
-    /// factors and orientation. The
-    /// returned frames go to the socket verbatim; the server answers with
-    /// Deactivation–Reactivation (DeactivateAll → Demand Active carrying the new size), which
-    /// this machine already consumes — the framebuffer rebuilds and a full-screen
+    /// Encode a client-initiated resize to `layout` as a Display Control Monitor Layout PDU
+    /// (`[MS-RDPEDISP]` 2.2.2.2) carrying every monitor. The returned frames go to the socket
+    /// verbatim; the server answers with Deactivation–Reactivation (DeactivateAll → Demand Active
+    /// carrying the new size, the Virtual Desktop that encloses every monitor), which this
+    /// machine already consumes — the framebuffer rebuilds and a full-screen
     /// [`SessionOutput::Frame`] re-emit follows the reactivation Font Map.
     ///
-    /// Valid only after [`SessionOutput::DisplayControlReady`]. An odd `width` is rounded
-    /// down to even (the spec forbids odd widths; mstsc does the same).
-    pub fn request_resize(&mut self, request: ResizeRequest) -> Result<Vec<Vec<u8>>, ResizeError> {
+    /// Valid only after [`SessionOutput::DisplayControlReady`]. A layout whose primary is not at
+    /// the origin is moved so it is, as the connect does, and an odd monitor width is rounded down
+    /// to even (the spec forbids odd widths). With a monitor against its right edge that leaves a
+    /// gap, and the layout is refused ([`ResizeError::RoundedApart`]). A refused layout sends
+    /// nothing.
+    pub fn request_resize(&mut self, layout: &MonitorLayout) -> Result<Vec<Vec<u8>>, ResizeError> {
         let drdynvc_id = self
             .config
             .drdynvc_channel_id
@@ -2394,45 +2303,25 @@ impl SessionStateMachine {
             .drdynvc
             .display_control()
             .ok_or(ResizeError::NotReady)?;
-        let width = u32::from(request.width) & !1; // MS-RDPEDISP 2.2.2.2.1: width must be even
-        let height = u32::from(request.height);
-        let range = displaycontrol::MIN_MONITOR_DIMENSION..=displaycontrol::MAX_MONITOR_DIMENSION;
-        if !range.contains(&width) || !range.contains(&height) {
-            return Err(ResizeError::InvalidDimensions {
-                reason: "width/height must be within 200–8192 (MS-RDPEDISP 2.2.2.2.1)",
-            });
-        }
-        if u64::from(width) * u64::from(height) > caps.max_area() {
-            return Err(ResizeError::InvalidDimensions {
-                reason: "requested area exceeds the server's Display Control caps",
-            });
-        }
-        if !displaycontrol::reads_desktop_scale_factor(request.desktop_scale_factor) {
-            return Err(ResizeError::InvalidScaleFactor {
-                desktop_scale_factor: request.desktop_scale_factor,
-            });
-        }
+        let ResizeLayout {
+            width,
+            height,
+            monitors,
+        } = layout.for_resize(caps)?;
         tracing::debug!(
             target: "rdp_displaycontrol_resize",
             width,
             height,
-            desktop_scale_factor = request.desktop_scale_factor,
-            device_scale_factor = request.device_scale_factor.percent(),
-            orientation = request.orientation.degrees(),
+            ?monitors,
             "Monitor Layout resize request encoded"
         );
-        let layout = displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor {
-            desktop_scale_factor: request.desktop_scale_factor,
-            device_scale_factor: request.device_scale_factor.percent(),
-            orientation: request.orientation.degrees(),
-            ..displaycontrol::Monitor::primary(width, height)
-        }])
-        .expect("a one-monitor Monitor Layout is 56 bytes, inside its u32 Length");
+        let layout = displaycontrol::encode_monitor_layout(&monitors)
+            .expect("a Monitor Layout of at most 16 monitors is 656 bytes, inside its u32 Length");
         let chunks = dvc::encode_data(channel_id, &layout)
-            .expect("a one-monitor Monitor Layout is 56 bytes, which one Data PDU carries")
+            .expect("a Monitor Layout of at most 656 bytes is one Data PDU")
             .iter()
             .flat_map(|pdu| {
-                svc::encode_chunks(pdu).expect("a Data PDU of a 56-byte layout is far inside u32")
+                svc::encode_chunks(pdu).expect("a Data PDU of a 656-byte layout is far inside u32")
             })
             .collect::<Vec<_>>();
         Ok(self.unless_suspended(drdynvc_id, chunks))
@@ -2562,6 +2451,7 @@ impl SessionStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Monitor, MonitorLayoutError};
     use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 
     const IO: u16 = 1003;
@@ -6189,10 +6079,13 @@ mod tests {
 
         let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
         display_control_ready(&mut sm, 8192, 8192);
-        let resize = sm.request_resize(ResizeRequest::new(1280, 1024)).unwrap();
+        let resize = sm
+            .request_resize(&MonitorLayout::single(1280, 1024))
+            .unwrap();
         assert!(sm.process_bytes(&suspend).unwrap().is_empty());
         assert_eq!(
-            sm.request_resize(ResizeRequest::new(1280, 1024)).unwrap(),
+            sm.request_resize(&MonitorLayout::single(1280, 1024))
+                .unwrap(),
             Vec::<Vec<u8>>::new()
         );
         let written: Vec<SessionOutput> =
@@ -6449,12 +6342,14 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         assert_eq!(
-            sm.request_resize(ResizeRequest::new(1280, 1024)),
+            sm.request_resize(&MonitorLayout::single(1280, 1024)),
             Err(ResizeError::NotReady)
         );
         display_control_ready(&mut sm, 8192, 8192);
 
-        let frames = sm.request_resize(ResizeRequest::new(1280, 1024)).unwrap();
+        let frames = sm
+            .request_resize(&MonitorLayout::single(1280, 1024))
+            .unwrap();
         assert_eq!(frames.len(), 1, "a 56-byte layout fits one SVC chunk");
         let layout =
             displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)])
@@ -6559,14 +6454,17 @@ mod tests {
             let mut sm = SessionStateMachine::new(config(), Vec::new())
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             display_control_ready(&mut sm, 1920, 1080);
-            assert!(sm.request_resize(ResizeRequest::new(1280, 1024)).is_ok());
+            assert!(
+                sm.request_resize(&MonitorLayout::single(1280, 1024))
+                    .is_ok()
+            );
 
             for frame in server_dvc_create(7, name) {
                 sm.process_bytes(&frame).unwrap();
             }
             assert!(
                 matches!(
-                    sm.request_resize(ResizeRequest::new(1280, 1024)),
+                    sm.request_resize(&MonitorLayout::single(1280, 1024)),
                     Err(ResizeError::NotReady)
                 ),
                 "channel 7 was reused for {what}, not Display Control"
@@ -7412,34 +7310,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn request_resize_rounds_odd_widths_down_and_validates_ranges() {
-        let mut sm = SessionStateMachine::new(config(), Vec::new())
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        display_control_ready(&mut sm, 1920, 1080);
-
-        // Odd width 1281 → 1280 on the wire (MS-RDPEDISP forbids odd widths).
-        let frames = sm.request_resize(ResizeRequest::new(1281, 1024)).unwrap();
-        let layout_even =
-            displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor::primary(1280, 1024)])
-                .unwrap();
-        assert!(
-            frames[0]
-                .windows(layout_even.len())
-                .any(|w| w == layout_even)
-        );
-
-        // Out-of-range dimensions and caps-exceeding areas are typed errors.
-        assert!(matches!(
-            sm.request_resize(ResizeRequest::new(100, 768)),
-            Err(ResizeError::InvalidDimensions { .. })
-        ));
-        assert!(matches!(
-            sm.request_resize(ResizeRequest::new(8192, 8192)), // 64 MPx > 1920×1080 caps area
-            Err(ResizeError::InvalidDimensions { .. })
-        ));
-    }
-
     /// Issue #356: the host's scale factors and orientation reach the wire in the Monitor
     /// Layout, as the values 2.2.2.2.1 defines for them.
     #[test]
@@ -7473,20 +7343,20 @@ mod tests {
                 (100, 100, 0),
             ),
         ] {
-            let request = ResizeRequest::new(1280, 1024)
-                .with_scale(desktop, device)
-                .with_orientation(orientation);
-            let frames = sm.request_resize(request).unwrap();
-            let layout = displaycontrol::encode_monitor_layout(&[displaycontrol::Monitor {
-                desktop_scale_factor: wire.0,
-                device_scale_factor: wire.1,
-                orientation: wire.2,
-                ..displaycontrol::Monitor::primary(1280, 1024)
-            }])
-            .unwrap();
-            assert!(
-                frames[0].windows(layout.len()).any(|w| w == layout),
-                "{request:?} should encode {wire:?}"
+            let request = MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 1024)
+                    .as_primary()
+                    .with_scale(desktop, device)
+                    .with_orientation(orientation),
+            ]);
+            assert_sends_layout(
+                &sm.request_resize(&request).unwrap(),
+                &[displaycontrol::Monitor {
+                    desktop_scale_factor: wire.0,
+                    device_scale_factor: wire.1,
+                    orientation: wire.2,
+                    ..displaycontrol::Monitor::primary(1280, 1024)
+                }],
             );
         }
     }
@@ -7498,28 +7368,381 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         display_control_ready(&mut sm, 1920, 1080);
+        let scaled = |desktop| {
+            MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 1024)
+                    .as_primary()
+                    .with_scale(desktop, DeviceScaleFactor::Percent100),
+            ])
+        };
         for desktop in [0, 99, 501, u32::MAX] {
             assert_eq!(
-                sm.request_resize(
-                    ResizeRequest::new(1280, 1024)
-                        .with_scale(desktop, DeviceScaleFactor::Percent100)
-                ),
-                Err(ResizeError::InvalidScaleFactor {
-                    desktop_scale_factor: desktop
-                }),
+                sm.request_resize(&scaled(desktop)),
+                Err(ResizeError::MonitorLayout(
+                    MonitorLayoutError::DesktopScaleFactor {
+                        index: 0,
+                        value: desktop
+                    }
+                )),
                 "{desktop}%"
             );
         }
         for desktop in [100, 500] {
             assert!(
-                sm.request_resize(
-                    ResizeRequest::new(1280, 1024)
-                        .with_scale(desktop, DeviceScaleFactor::Percent100)
-                )
-                .is_ok(),
+                sm.request_resize(&scaled(desktop)).is_ok(),
                 "{desktop}% is in range"
             );
         }
+    }
+
+    fn assert_sends_layout(frames: &[Vec<u8>], monitors: &[displaycontrol::Monitor]) {
+        let [frame] = frames else {
+            panic!("expected one frame, got {frames:?}");
+        };
+        let layout = displaycontrol::encode_monitor_layout(monitors).unwrap();
+        assert!(
+            frame.ends_with(&layout),
+            "expected {monitors:?} in {frame:02x?}"
+        );
+    }
+
+    /// The bytes `request_resize` wrote for 1281x1024 before it took a Monitor Layout (#765).
+    #[test]
+    fn a_one_monitor_resize_writes_the_bytes_it_wrote_before() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready(&mut sm, 8192, 8192);
+        #[rustfmt::skip]
+        let before: Vec<u8> = vec![
+            0x03, 0x00, 0x00, 0x50, 0x02, 0xf0, 0x80, 0x64, 0x00, 0x06, 0x03, 0xed, 0x70, 0x42,
+            0x3a, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x30, 0x07,
+            0x02, 0x00, 0x00, 0x00, 0x38, 0x00, 0x00, 0x00, 0x28, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x05, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00,
+        ];
+        assert_eq!(
+            sm.request_resize(&MonitorLayout::single(1281, 1024)),
+            Ok(vec![before])
+        );
+    }
+
+    /// Every monitor goes in one PDU, in the host's order, moved so the primary is at the
+    /// origin (`[MS-RDPEDISP]` 2.2.2.2.1), with its physical size (#765).
+    #[test]
+    fn a_two_monitor_resize_sends_both_measured_from_the_primary() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let layout = MonitorLayout::new(vec![
+            Monitor::new(-924, 150, 1024, 600)
+                .with_scale(150, DeviceScaleFactor::Percent140)
+                .with_orientation(Orientation::Portrait),
+            Monitor::new(100, 50, 1280, 800)
+                .as_primary()
+                .with_physical_size(600, 340),
+        ]);
+        assert_sends_layout(
+            &sm.request_resize(&layout).unwrap(),
+            &[
+                displaycontrol::Monitor {
+                    flags: 0,
+                    left: -1024,
+                    top: 100,
+                    width: 1024,
+                    height: 600,
+                    physical_width: 0,
+                    physical_height: 0,
+                    orientation: 90,
+                    desktop_scale_factor: 150,
+                    device_scale_factor: 140,
+                },
+                displaycontrol::Monitor {
+                    flags: displaycontrol::MONITOR_PRIMARY,
+                    left: 0,
+                    top: 0,
+                    width: 1280,
+                    height: 800,
+                    physical_width: 600,
+                    physical_height: 340,
+                    orientation: 0,
+                    desktop_scale_factor: 100,
+                    device_scale_factor: 100,
+                },
+            ],
+        );
+    }
+
+    #[test]
+    fn a_sixteen_monitor_resize_is_one_frame() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let monitor = |n: i32| Monitor::new(n * 200, 0, 200, 200);
+        let mut monitors: Vec<Monitor> = (0..16).map(monitor).collect();
+        monitors[0] = monitors[0].as_primary();
+        let sent: Vec<displaycontrol::Monitor> = (0..16)
+            .map(|n| displaycontrol::Monitor {
+                flags: u32::from(n == 0),
+                left: n * 200,
+                ..displaycontrol::Monitor::primary(200, 200)
+            })
+            .collect();
+        assert_sends_layout(
+            &sm.request_resize(&MonitorLayout::new(monitors)).unwrap(),
+            &sent,
+        );
+    }
+
+    /// A layout the connect refuses is refused by a resize, with the same error (#765).
+    #[test]
+    fn a_resize_to_a_layout_with_no_single_meaning_is_refused() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 32, 8192, 8192);
+        let left = Monitor::new(0, 0, 800, 600);
+        let right = Monitor::new(800, 0, 800, 600);
+        let mut seventeen = vec![Monitor::new(0, 0, 200, 200); 17];
+        seventeen[0] = seventeen[0].as_primary();
+        for (monitors, error) in [
+            (vec![], MonitorLayoutError::NoPrimary),
+            (vec![left, right], MonitorLayoutError::NoPrimary),
+            (
+                vec![left.as_primary(), right.as_primary()],
+                MonitorLayoutError::SeveralPrimaries,
+            ),
+            (seventeen, MonitorLayoutError::TooManyMonitors { count: 17 }),
+        ] {
+            assert_eq!(
+                sm.request_resize(&MonitorLayout::new(monitors)),
+                Err(ResizeError::MonitorLayout(error))
+            );
+        }
+    }
+
+    /// The server's `MaxNumMonitors` and the product of its three caps bound the layout, each
+    /// itself still allowed (`[MS-RDPEDISP]` 2.2.2.1).
+    #[test]
+    fn a_resize_past_the_servers_caps_is_refused() {
+        let pair = |width| {
+            MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1000, 1000).as_primary(),
+                Monitor::new(1000, 0, width, 1000),
+            ])
+        };
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 1, 8192, 8192);
+        assert_eq!(
+            sm.request_resize(&pair(1000)),
+            Err(ResizeError::TooManyMonitors {
+                count: 2,
+                maximum: 1
+            })
+        );
+
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 2, 1000, 1000);
+        assert_eq!(
+            sm.request_resize(&pair(1002)),
+            Err(ResizeError::AreaTooLarge {
+                area: 2_002_000,
+                maximum: 2_000_000
+            })
+        );
+        assert!(
+            sm.request_resize(&pair(1001)).is_ok(),
+            "1001 is sent as 1000"
+        );
+    }
+
+    /// The Virtual Desktop a resize asks for is one the framebuffer takes: the server's answer
+    /// to a larger one would end the session (#765).
+    #[test]
+    fn a_resize_past_the_framebuffers_cap_is_refused() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let beside = |left| {
+            MonitorLayout::new(vec![
+                Monitor::new(0, 0, 8192, 200).as_primary(),
+                Monitor::new(left, 0, 8192, 200),
+            ])
+        };
+        let below = |top| {
+            MonitorLayout::new(vec![
+                Monitor::new(0, 0, 200, 8192).as_primary(),
+                Monitor::new(0, top, 200, 8192),
+            ])
+        };
+        assert!(sm.request_resize(&beside(8192)).is_ok());
+        assert!(sm.request_resize(&below(8192)).is_ok());
+        for (layout, width, height) in [(beside(8193), 16385, 200), (below(-8193), 200, 16385)] {
+            assert_eq!(
+                sm.request_resize(&layout),
+                Err(ResizeError::MonitorLayout(
+                    MonitorLayoutError::VirtualDesktopTooLarge {
+                        width,
+                        height,
+                        maximum: 16384
+                    }
+                ))
+            );
+        }
+    }
+
+    /// Each monitor is held to `[MS-RDPEDISP]` 2.2.2.2.1's 200–8192, and an odd width is sent
+    /// even.
+    #[test]
+    fn each_monitor_of_a_resize_is_held_to_the_spec_size() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let beside = |width, height| {
+            MonitorLayout::new(vec![
+                Monitor::new(0, 0, 800, 600).as_primary(),
+                Monitor::new(800, 0, width, height),
+            ])
+        };
+        for (width, height, sent) in [
+            (198, 600, 198),
+            (199, 600, 198),
+            (1, 600, 0),
+            (8194, 600, 8194),
+            (800, 199, 800),
+            (800, 8193, 800),
+        ] {
+            assert_eq!(
+                sm.request_resize(&beside(width, height)),
+                Err(ResizeError::MonitorSize {
+                    index: 1,
+                    width: sent,
+                    height
+                })
+            );
+        }
+        for (width, height, sent) in [(201, 200, 200), (8193, 8192, 8192)] {
+            assert_sends_layout(
+                &sm.request_resize(&beside(width, height)).unwrap(),
+                &[
+                    displaycontrol::Monitor::primary(800, 600),
+                    displaycontrol::Monitor {
+                        flags: 0,
+                        left: 800,
+                        ..displaycontrol::Monitor::primary(sent, height)
+                    },
+                ],
+            );
+        }
+    }
+
+    /// `[MS-RDPEDISP]` 3.1.5.2: the server applies a layout only where no monitors overlap and
+    /// each is adjacent to another. One shared point is not enough here (#765).
+    #[test]
+    fn a_resize_to_monitors_that_overlap_or_stand_apart_is_refused() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let primary = Monitor::new(0, 0, 800, 600).as_primary();
+        let at = |left, top| Monitor::new(left, top, 400, 300);
+        let apart = |index| Err(ResizeError::MonitorApart { index });
+        let overlap = |first, second| Err(ResizeError::MonitorsOverlap { first, second });
+        for (monitors, refused) in [
+            (vec![primary, at(801, 0)], apart(0)),
+            (vec![primary, at(-401, 0)], apart(0)),
+            (vec![primary, at(0, 601)], apart(0)),
+            (vec![primary, at(0, -301)], apart(0)),
+            (vec![primary, at(800, 601)], apart(0)),
+            (vec![primary, at(800, 600)], apart(0)),
+            (vec![primary, at(-400, -300)], apart(0)),
+            (vec![primary, at(800, -300)], apart(0)),
+            (vec![at(-400, 600), primary], apart(0)),
+            (vec![primary, at(800, 0), at(1200, 300)], apart(2)),
+            (vec![primary, at(800, 0), at(1201, 0)], apart(2)),
+            (vec![primary, at(799, 0)], overlap(0, 1)),
+            (vec![primary, at(-399, 0)], overlap(0, 1)),
+            (vec![primary, at(0, 599)], overlap(0, 1)),
+            (vec![primary, at(0, -299)], overlap(0, 1)),
+            (vec![primary, at(200, 100)], overlap(0, 1)),
+            (vec![primary, at(800, 0), at(1199, 0)], overlap(1, 2)),
+        ] {
+            assert_eq!(
+                sm.request_resize(&MonitorLayout::new(monitors.clone())),
+                refused,
+                "{monitors:?}"
+            );
+        }
+        for monitors in [
+            vec![Monitor::new(7, 9, 801, 600).as_primary()],
+            vec![primary, at(800, 0)],
+            vec![primary, at(-400, 0)],
+            vec![primary, at(0, 600)],
+            vec![primary, at(0, -300)],
+            vec![primary, at(800, 599)],
+            vec![primary, at(-400, -299)],
+            vec![primary, at(799, 600)],
+            vec![primary, at(-399, -300)],
+            vec![primary, at(800, 0), at(2000, 0), at(2400, 0)],
+            vec![primary, Monitor::new(800, 0, 401, 300)],
+        ] {
+            assert!(
+                sm.request_resize(&MonitorLayout::new(monitors.clone()))
+                    .is_ok(),
+                "{monitors:?}"
+            );
+        }
+    }
+
+    /// Rounding an odd width down may not part two monitors the host put edge to edge, whatever
+    /// else each still touches (#765).
+    #[test]
+    fn a_resize_whose_rounding_parts_two_monitors_is_refused() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 16, 8192, 8192);
+        let at = |left, top, width| Monitor::new(left, top, width, 600);
+        let primary = at(0, 0, 801).as_primary();
+        for (monitors, first, second) in [
+            (vec![primary, at(801, 0, 800)], 0, 1),
+            (vec![primary, at(801, 0, 800), at(1601, 0, 800)], 0, 1),
+            (vec![primary, at(800, 600, 800)], 0, 1),
+            (vec![primary, at(801, 0, 800), at(0, 600, 1602)], 0, 1),
+            (
+                vec![primary, at(801, 0, 801), at(0, 600, 801), at(801, 600, 801)],
+                0,
+                1,
+            ),
+            (
+                vec![at(-800, 0, 800), primary, at(801, 0, 800), at(1601, 0, 800)],
+                1,
+                2,
+            ),
+        ] {
+            assert_eq!(
+                sm.request_resize(&MonitorLayout::new(monitors.clone())),
+                Err(ResizeError::RoundedApart { first, second }),
+                "{monitors:?}"
+            );
+        }
+        for monitors in [
+            vec![primary, at(800, 0, 800)],
+            vec![primary, at(0, 600, 801)],
+            vec![primary, at(-800, 0, 800)],
+            vec![at(0, 0, 800).as_primary(), at(800, 0, 801), at(0, 600, 800)],
+        ] {
+            assert!(
+                sm.request_resize(&MonitorLayout::new(monitors.clone()))
+                    .is_ok(),
+                "{monitors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_resize_leaves_nothing_to_send_later() {
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        display_control_ready_caps(&mut sm, 1, 8192, 8192);
+        let flag = |flag| server_channel_frame(DRDYNVC, &flag_chunk(flag));
+        let suspend = flag(crate::svc::CHANNEL_FLAG_SUSPEND);
+        assert!(sm.process_bytes(&suspend).unwrap().is_empty());
+        let two = MonitorLayout::new(vec![
+            Monitor::new(0, 0, 800, 600).as_primary(),
+            Monitor::new(800, 0, 800, 600),
+        ]);
+        sm.request_resize(&two).unwrap_err();
+        let resume = flag(crate::svc::CHANNEL_FLAG_RESUME);
+        assert_eq!(sm.process_bytes(&resume).unwrap(), Vec::new());
     }
 
     #[test]
@@ -7536,7 +7759,8 @@ mod tests {
         // 1, where MAX² still fits u64 and would not exercise the guard).
         display_control_ready_caps(&mut sm, u32::MAX, u32::MAX, u32::MAX);
         assert!(
-            sm.request_resize(ResizeRequest::new(1280, 1024)).is_ok(),
+            sm.request_resize(&MonitorLayout::single(1280, 1024))
+                .is_ok(),
             "a saturated caps limit must not block a legitimately-bounded resize"
         );
     }
@@ -7563,7 +7787,7 @@ mod tests {
         );
         // And resize stays unavailable.
         assert_eq!(
-            sm.request_resize(ResizeRequest::new(1280, 1024)),
+            sm.request_resize(&MonitorLayout::single(1280, 1024)),
             Err(ResizeError::NotReady)
         );
     }
@@ -7573,8 +7797,10 @@ mod tests {
         let mut sm = SessionStateMachine::new(config(), Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         display_control_ready(&mut sm, 8192, 8192);
-        sm.request_resize(ResizeRequest::new(8, 4)).unwrap_err(); // below 200: validated
-        let _ = sm.request_resize(ResizeRequest::new(1280, 1024)).unwrap();
+        sm.request_resize(&MonitorLayout::single(8, 4)).unwrap_err(); // below 200: validated
+        let _ = sm
+            .request_resize(&MonitorLayout::single(1280, 1024))
+            .unwrap();
 
         // The server answers with the Deactivation–Reactivation cycle (already covered by
         // deactivate_reactivate_resizes_and_reemits_full_screen); here we assert the
@@ -7587,7 +7813,7 @@ mod tests {
             vec![SessionOutput::Deactivated]
         );
         assert!(
-            sm.request_resize(ResizeRequest::new(1024, 768)).is_ok(),
+            sm.request_resize(&MonitorLayout::single(1024, 768)).is_ok(),
             "resize survives deactivation"
         );
     }
@@ -7600,7 +7826,7 @@ mod tests {
         let mut sm = SessionStateMachine::new(cfg, Vec::new())
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
         assert_eq!(
-            sm.request_resize(ResizeRequest::new(1280, 1024)),
+            sm.request_resize(&MonitorLayout::single(1280, 1024)),
             Err(ResizeError::NotReady)
         );
         // What would have been drdynvc traffic is now unknown-static-channel noise: skipped.

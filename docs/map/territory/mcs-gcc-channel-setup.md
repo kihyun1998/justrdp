@@ -98,8 +98,9 @@ places the sequence in a state machine.
     and a Virtual Desktop past 32,766 pixels a side or under 200 (2.2.1.3.6). One monitor is held to
     65,535 a side instead, the `u16` the Core Data carries, and to no minimum: it sends no monitor
     block, the bytes were sent before #764, and 3.3.5.3.3 has the server clamp a desktop size past
-    its maximum rather than refuse it. Overlapping monitors and gaps are not refused; how a server
-    reads them is not measured.
+    its maximum rather than refuse it. Overlapping monitors and gaps are not refused here, where a
+    resize refuses them (#765, [virtual channels](virtual-channels.md)); what WS2019 makes of them
+    is in Reference behaviour.
   - **The two blocks are sent only to a server whose `RDP_NEG_RSP` sets
     `EXTENDED_CLIENT_DATA_SUPPORTED` (0x01)**, which 2.2.1.3.6 makes a MUST NOT otherwise. A layout of
     more than one monitor and a confirm without the flag fail the connect at the confirm, before the
@@ -292,6 +293,15 @@ selected `HYBRID_EX` and took the blocks, so its `RDP_NEG_RSP` set
 `EXTENDED_CLIENT_DATA_SUPPORTED` (its other flags were not read). A fresh logon each time, signed
 out after; one WS2019 box and one Windows 11 box.
 
+**WS2019 connects with monitors that overlap or stand apart, as one monitor** (#765, 2026-12-22, one
+run each, temporary probes). With a 1280x800 primary at the origin, a second monitor of 1024x600 at
+(1282, 100) gave one screen of `0,0,2306,800`, and at (1180, 100) one of `0,0,2204,800`: the
+Virtual Desktop as a single monitor. A resize to the same layouts is ignored
+([virtual channels](virtual-channels.md)). A connect with a Virtual Desktop of 17280x800 (monitors
+1280, 8000 and 8000 wide) reached its Demand Active at 17280x800, and `SessionStateMachine::new`
+then refused it as `FramebufferError::DesktopTooLarge`, past `MAX_DESKTOP_DIM`. Windows 11 was not
+measured.
+
 **mstsc's `/admin` differs from its plain connect in one bit** (#745, 2026-12-21). `mstsc.exe` on
 the development PC (Windows 11 Pro 10.0.26300), connected once plainly and once with `/admin` to a TLS-only listener
 (verification harness, Reference behaviour), sent Connect-Initials of 446 bytes each that differ in
@@ -374,9 +384,9 @@ recorded.
 
 ## Known holes / open
 
-- Multi-monitor (epic #27): connecting with several monitors is built (#764); a resize to another
-  layout of several monitors (#765) and the server's Monitor Layout PDU (#766) are not, and a
-  `FrameUpdate` is still measured on the Virtual Desktop, which the host splits per monitor. A
+- Multi-monitor (epic #27): connecting with several monitors (#764) and a resize to another layout
+  of several (#765, [virtual channels](virtual-channels.md)) are built; the server's Monitor Layout
+  PDU (#766) is not, and a `FrameUpdate` is still measured on the Virtual Desktop, which the host splits per monitor. A
   server without `EXTENDED_CLIENT_DATA_SUPPORTED` has not been seen; that refusal is proven with
   scripted confirm bytes only.
 - **A client whose core block stops before `serverSelectedProtocol` cannot pass a relay host's

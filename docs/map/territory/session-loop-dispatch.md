@@ -274,7 +274,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
 ## Code
 
 - `justrdp/src/session.rs` — `SessionStateMachine`, `SessionConfig`, `ServerAnnouncement`, `SessionOutput`,
-  `SessionError`, `Phase`, `ResizeError`, `cursor_event_for`, `request_shutdown`,
+  `SessionError`, `Phase`, `cursor_event_for`, `request_shutdown`,
   `apply_surface_bits` (#150), `PAINT_BUDGET_FRAMEBUFFERS`, `apply_bitmap_update`,
   `note_paint_budget` (#367), `on_fastpath_pdu`, `on_data_pdu`, `on_pointer` and
   `set_cursor_shape`, which charge work that paints nothing (#507)

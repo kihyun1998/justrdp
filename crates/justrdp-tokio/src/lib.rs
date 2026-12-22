@@ -27,7 +27,7 @@ use std::time::Duration;
 use justrdp::{
     Action, ActivationResult, ConnectConfig, ConnectError, ConnectStateMachine, CursorEvent,
     DisconnectReason, Event, FrameUpdate, Framebuffer, InputEvent, LicenseEntropy,
-    McsConnectResult, ResizeRequest, SessionError, SessionOutput, SessionStateMachine,
+    McsConnectResult, MonitorLayout, SessionError, SessionOutput, SessionStateMachine,
 };
 use justrdp_security::standard::{ClientRandom, StandardSecurity};
 use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
@@ -1421,12 +1421,13 @@ pub enum SessionCommand {
     /// dropped on its own ([`justrdp::SessionStateMachine::encode_input`]).
     Input(Vec<InputEvent>),
     /// Request a client-initiated desktop resize via the Display Control channel
-    /// (MS-RDPEDISP): the size, scale factors and orientation in the [`ResizeRequest`]. Valid
-    /// once [`SessionEvent::DisplayControlReady`] has fired; a request the machine refuses
+    /// (MS-RDPEDISP) to every monitor of the [`MonitorLayout`]; one monitor is
+    /// [`MonitorLayout::single`]. Valid once [`SessionEvent::DisplayControlReady`] has fired; a
+    /// layout the machine refuses
     /// ([`justrdp::ResizeError`]) is logged and dropped — the session keeps running and the
-    /// host may retry. The server answers with Deactivation–Reactivation; the new size shows up
-    /// as a full-screen frame update.
-    Resize(ResizeRequest),
+    /// host may retry. The server answers with Deactivation–Reactivation; the new size, the
+    /// Virtual Desktop that encloses every monitor, shows up as a full-screen frame update.
+    Resize(MonitorLayout),
     /// Ask the server to end the session — the Shutdown Request PDU (MS-RDPBCGR 2.2.2.1,
     /// issue #228). The server decides: a refusal arrives as
     /// [`SessionEvent::ShutdownDenied`] and leaves the session running, a grant arrives as
@@ -1714,23 +1715,19 @@ async fn drive_session_with_commands(
                             write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                         }
                     }
-                    Some(SessionCommand::Resize(request)) => {
-                        let (width, height) = (request.width, request.height);
-                        match machine.request_resize(request) {
+                    Some(SessionCommand::Resize(layout)) => {
+                        match machine.request_resize(&layout) {
                             Ok(frames) => {
-                                tracing::info!(
-                                    width,
-                                    height,
-                                    desktop_scale_factor = request.desktop_scale_factor,
-                                    "resize requested"
-                                );
+                                tracing::info!(monitors = ?layout.monitors, "resize requested");
                                 for frame in frames {
                                     write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                                 }
                             }
                             // Not fatal: the session is unaffected, the host may retry
                             // (e.g. after DisplayControlReady fires).
-                            Err(e) => tracing::warn!(width, height, error = %e, "resize refused"),
+                            Err(e) => {
+                                tracing::warn!(monitors = ?layout.monitors, error = %e, "resize refused");
+                            }
                         }
                     }
                     Some(SessionCommand::Shutdown) => {
@@ -14651,23 +14648,26 @@ mod tests {
 
         /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
         /// and read the effective DPI over the clipboard (the connect must join `cliprdr`).
-        /// With `resize`, wait for Display Control, send it, wait for the full frame at its
-        /// size and read again. Returns the readings in order.
+        /// With `resize`, wait for Display Control, send its layout, wait for the full frame at
+        /// its Virtual Desktop size and read again. Returns the readings in order.
         pub(super) async fn dpi_readings(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            resize: Option<justrdp::ResizeRequest>,
+            resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
         ) -> Vec<String> {
             probe_readings(outcome, capabilities, resize, DPI_PROBE, "DPI", dpi_of).await
         }
 
         /// PowerShell input that defines `d`, which copies `screens=` and, per monitor the
         /// server's session sees, `x,y,width,height,primary` separated by `;`, from
-        /// `System.Windows.Forms.Screen.AllScreens` (#764).
-        pub(super) const SCREENS_PROBE: &str = "Add-Type -AssemblyName System.Windows.Forms;\
-            function d{$s=[System.Windows.Forms.Screen]::AllScreens|ForEach-Object{\
+        /// `System.Windows.Forms.Screen.AllScreens` (#764). Each `d` reads in a new process: read
+        /// again in the same PowerShell after a resize, `AllScreens` gave the monitors from before
+        /// it (#765).
+        pub(super) const SCREENS_PROBE: &str = "function d{$s=powershell -NoProfile {\
+            Add-Type -AssemblyName System.Windows.Forms;\
+            [System.Windows.Forms.Screen]::AllScreens|ForEach-Object{\
             '{0},{1},{2},{3},{4}' -f $_.Bounds.X,$_.Bounds.Y,$_.Bounds.Width,$_.Bounds.Height,\
-            [int]$_.Primary};Set-Clipboard ('screens='+($s -join ';'))}";
+            [int]$_.Primary}};Set-Clipboard ('screens='+($s -join ';'))}";
 
         /// The monitors in a `screens=` reading, sorted, each `x,y,width,height,primary`.
         pub(super) fn screens_of(text: String) -> Option<String> {
@@ -14681,7 +14681,7 @@ mod tests {
         pub(super) async fn probe_readings(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            resize: Option<justrdp::ResizeRequest>,
+            resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
             probe: &'static str,
             what: &'static str,
             pick: fn(String) -> Option<String>,
@@ -14699,9 +14699,7 @@ mod tests {
                 .id;
             let session_config = session_config_from(&outcome, capabilities);
             let desktop = session_config.desktop_size;
-            let target = resize
-                .as_ref()
-                .map(|request| (request.width, request.height));
+            let target = resize.as_ref().map(|(_, size)| *size);
             if let Some(target) = target {
                 assert_ne!(desktop, target, "the resize must change the size");
             }
@@ -14781,9 +14779,9 @@ mod tests {
                         let mut readings =
                             vec![next_reading(&mut texts, DPI_DEADLINE, what, pick).await?];
 
-                        if let Some(request) = resize {
+                        if let Some((layout, _)) = resize {
                             commands_tx
-                                .send(SessionCommand::Resize(request))
+                                .send(SessionCommand::Resize(layout))
                                 .await
                                 .map_err(|_| "the session closed".to_string())?;
                             let start = tokio::time::Instant::now();
@@ -16069,7 +16067,7 @@ mod tests {
 
         let (tx, mut commands) = tokio::sync::mpsc::channel(4);
         // A resize before DisplayControlReady: refused (warn + drop), session keeps running.
-        tx.send(SessionCommand::Resize(ResizeRequest::new(1024, 768)))
+        tx.send(SessionCommand::Resize(MonitorLayout::single(1024, 768)))
             .await
             .unwrap();
         let cancel = CancellationToken::new();
@@ -19185,7 +19183,6 @@ mod tests {
     #[traced_test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn capture_clearcodec_reset_corpus_against_real_vm() {
-        use justrdp::ResizeRequest;
         use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
         use std::sync::{Arc, Mutex};
 
@@ -19287,8 +19284,9 @@ mod tests {
                             vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
 
                             commands_tx
-                                .send(SessionCommand::Resize(ResizeRequest::new(
-                                    target.0, target.1,
+                                .send(SessionCommand::Resize(MonitorLayout::single(
+                                    target.0.into(),
+                                    target.1.into(),
                                 )))
                                 .await
                                 .map_err(|_| closed())?;
@@ -20368,7 +20366,7 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm() {
         use justrdp::cliprdr;
-        use justrdp::{DeviceScaleFactor, ResizeRequest};
+        use justrdp::{DeviceScaleFactor, Monitor};
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
@@ -20378,9 +20376,12 @@ mod tests {
             ];
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let request =
-                ResizeRequest::new(1280, 1024).with_scale(150, DeviceScaleFactor::Percent100);
-            let dpi = vm::dpi_readings(outcome, capabilities, Some(request)).await;
+            let layout = MonitorLayout::new(vec![
+                Monitor::new(0, 0, 1280, 1024)
+                    .as_primary()
+                    .with_scale(150, DeviceScaleFactor::Percent100),
+            ]);
+            let dpi = vm::dpi_readings(outcome, capabilities, Some((layout, (1280, 1024)))).await;
             eprintln!("#356: effective DPI {dpi:?} before and after the 150% resize");
             assert_eq!(dpi, ["96", "144"], "150 percent is 144 DPI");
         })
@@ -20455,6 +20456,49 @@ mod tests {
             .await;
             eprintln!("#764: the server sees {screens:?}");
             assert_eq!(screens, ["0,0,1280,800,1;1280,100,1024,600,0"]);
+        })
+        .await
+    }
+
+    /// Real-VM acceptance for #765: a session connected with one monitor and resized to two shows
+    /// the server both. The host's layout puts its primary second and at (1124, 50), so the
+    /// resize moves both monitors by (-1124, -50). The monitors are read on the server before and
+    /// after ([`vm::SCREENS_PROBE`]).
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_resize_to_two_monitors_shows_the_server_both_on_the_real_vm() {
+        use justrdp::{Monitor, cliprdr};
+
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                cliprdr::channel_def(),
+                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            let (width, height) = single_monitor_size(&config);
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let layout = MonitorLayout::new(vec![
+                Monitor::new(100, 150, 1024, 600),
+                Monitor::new(1124, 50, 1280, 800).as_primary(),
+            ]);
+            let screens = vm::probe_readings(
+                outcome,
+                capabilities,
+                Some((layout, (2304, 800))),
+                vm::SCREENS_PROBE,
+                "screens",
+                vm::screens_of,
+            )
+            .await;
+            eprintln!("#765: the server sees {screens:?} before and after the resize");
+            assert_eq!(
+                screens,
+                [
+                    format!("0,0,{width},{height},1"),
+                    "-1024,100,1024,600,0;0,0,1280,800,1".to_string(),
+                ]
+            );
         })
         .await
     }
@@ -20569,8 +20613,9 @@ mod tests {
                     return;
                 }
                 resize_sent = true;
-                tx.try_send(SessionCommand::Resize(ResizeRequest::new(
-                    target.0, target.1,
+                tx.try_send(SessionCommand::Resize(MonitorLayout::single(
+                    target.0.into(),
+                    target.1.into(),
                 )))
                 .expect("queue the resize command");
                 eprintln!(

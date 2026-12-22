@@ -120,14 +120,14 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `EncodeError::TooLong` (#713). The core reaches it only through `send_dynamic_channel`, whose
   host message nothing else bounds, and passes it on as `DynamicChannelError::Encode`; what the
   core itself sends on a dynamic channel, a 20-byte Frame Acknowledge, a Caps Advertise held by
-  its capset count and a 56-byte one-monitor Monitor Layout, is far inside it. Its test checks
+  its capset count and a Monitor Layout of at most 656 bytes (16 monitors), is far inside it. Its test checks
   the length, not a 4 GiB message; a call site that writes `message.len() as u32` instead of the
   checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713), and
   a message past 4 GiB through `encode_data` itself is not run.
   `displaycontrol::encode_monitor_layout` refuses more than 107,374,181 monitors with
   `EncodeError::TooLong` naming `NumMonitors` (#715): its 32-bit `Length` counts 16 + 40 bytes
   a monitor, so it runs out long before `NumMonitors` does, and one more monitor would be written
-  as a `Length` of 0. The core sends one monitor and expects success. The test drives the count
+  as a `Length` of 0. The core sends at most 16 monitors and expects success. The test drives the count
   through the length computation, not 107 million monitors.
   `egfx::encode_caps_advertise` and `egfx::encode_caps_confirm` refuse a `CapSet::Flags` of
   version 10.1 with `EncodeError::InvalidField` naming `RDPGFX_CAPSET.version` (#718):

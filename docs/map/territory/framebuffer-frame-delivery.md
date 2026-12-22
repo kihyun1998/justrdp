@@ -77,8 +77,9 @@ the exact shape the map's *reference behaviour* section exists to make visible.
   `u32`) with `monitorCount` up to 16; `[MS-RDPEDISP]` 2.2.2.2.1 caps a **single monitor** at
   8192, which `SessionStateMachine::request_resize` already enforces outbound. So 32766 describes
   a multi-monitor span, and justrdp does not decode `monitorCount`. A connect with several
-  monitors is built (#764) and this one buffer holds their Virtual Desktop; the Known hole below
-  says what it does not cover. Microsoft's
+  monitors (#764) and a resize to several (#765) are built and this one buffer holds their Virtual
+  Desktop; the Known hole below says what it does not cover. A resize past `MAX_DESKTOP_DIM` a side
+  is refused before it is sent, a connect past it is not. Microsoft's
   conformance suite exercises 32766 on one axis in two positive tests; justrdp fails both, at the
   `ResetGraphics`. Kept rather than raised, as a judgement, in
   [ADR-0009](../../adr/0009-tolerant-negotiation-posture.md)'s 2026-09-16 amendment.
@@ -112,8 +113,8 @@ the exact shape the map's *reference behaviour* section exists to make visible.
 - **Nothing enforces the borrow's bound** except the sink's signature — a host that
   stores the slice is a compile error today only because of lifetimes, and there is
   no test asserting the contract's *intent* (no copy occurs).
-- Multi-monitor (epic #27): since #764 a connect with several monitors gets one buffer of the
-  Virtual Desktop, and a `FrameUpdate` is measured from its top-left corner; the host splits it per
+- Multi-monitor (epic #27): since #764 a connect with several monitors, and since #765 a resize to
+  several, gets one buffer of the Virtual Desktop, and a `FrameUpdate` is measured from its top-left corner; the host splits it per
   monitor. A session of several monitors was run only with legacy graphics (on WS2019 and
   Windows 11, [MCS / GCC channel setup](mcs-gcc-channel-setup.md)); under EGFX, whose
   `ResetGraphics` `monitorCount` is not decoded, it is not measured.

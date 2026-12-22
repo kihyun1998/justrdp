@@ -264,8 +264,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
 - `justrdp/src/connect.rs` — `ActivationResult`, `Stage`, `confirm_active_pdu` (#671),
   `confirm_active_pdu_len` (#703)
 - `justrdp-pdu/src/session_info.rs` — `SaveSessionInfo`
-- `justrdp/src/session.rs` — `Phase::Reactivating`, `ResizeError`, `SessionError::Capabilities`
-  (#673)
+- `justrdp/src/session.rs` — `Phase::Reactivating`, `SessionError::Capabilities` (#673)
 - Stage strings: `capability-exchange`, `session-active`
 
 ## Reference behaviour
@@ -406,7 +405,7 @@ still discriminate; no owned check was added. The licensing frames in the same f
 
 - **Client-initiated resize via Deactivation–Reactivation is only half-built** — the
   inbound request handler is missing (IronRDP's `ironrdp-displaycontrol` pushes and does not
-  pull); multi-monitor and DPI resize are epic #27.
+  pull). The resize to several monitors is built since #765.
 - Drawing orders are built for the bitmap cache path alone (#460, [drawing
   orders](drawing-orders.md)); every other order stays refused at the advertisement.
 - ADR-0009's tolerance for drawing orders, which the record says is not yet exercised, is
