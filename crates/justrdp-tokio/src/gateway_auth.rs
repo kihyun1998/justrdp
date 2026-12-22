@@ -38,7 +38,7 @@ pub enum GatewaySignIn<C, P> {
     /// An account name and password, checked by the gateway itself over HTTP NTLM. The password
     /// does not leave the process: the gateway gets an NTLM response made with it.
     ///
-    /// The callback is asked in [`STAGE_WEBSOCKET_UPGRADE`](crate::STAGE_WEBSOCKET_UPGRADE),
+    /// The callback is asked in [`STAGE_WEBSOCKET_UPGRADE`],
     /// when the gateway answered HTTP 401 with a scheme that carries NTLM: `Negotiate`, or
     /// `NTLM` where that is not offered. A gateway that upgrades the connection without
     /// authentication never asks. Failures are [`GatewayFailureKind::SignIn`] in that stage.
