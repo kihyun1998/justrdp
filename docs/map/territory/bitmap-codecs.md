@@ -551,12 +551,13 @@ fast-path Bitmap Update a host's test server sends (#690).
     took a median 26 to 32 % longer to RLE-encode in each of five alternating rounds against the
     code before #726 (12.63 to 16.48 ms in the second; i7-14700K, one pinned core, host busy). Two
     other forms without the copy were slower too; the copy with both buffers shared was within 3 %.
-    The `planar` benchmark group times `decompress` only and does not show this.
+    The `planar_compress` benchmark group times the encoder: 9.2 to 12.6 ms as it is against 14.6 to
+    16.1 ms without the copy, three alternating rounds; the `planar` group times `decompress` only.
 
 ## Code
 
 - `justrdp-codecs/benches/real_server_corpus.rs` — one criterion group per owned codec over its
-  real-server corpus (#555)
+  real-server corpus (#555), and `planar_compress` for the encoder (#726)
 - `justrdp-codecs/src/rle.rs` — `decompress`, `RleError`
 - `justrdp-codecs/src/planar.rs` — `decompress`, `compress`, `PlanarError`
 - `justrdp-codecs/src/nscodec.rs` — `decode`, `parse_header`, `split_planes`,

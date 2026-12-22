@@ -1,6 +1,7 @@
 //! Each owned codec timed over the real-server corpus in `tests/fixtures/` (#555), one criterion
 //! group per codec and one captured session per iteration, replayed in arrival order through a
-//! fresh decoder. Throughput is the corpus's input bytes. How to compare a change against master is
+//! fresh decoder. `planar_compress` times the one encoder, over the pixels the planar corpus decodes
+//! to. Throughput is the input bytes. How to compare a change against master is
 //! `docs/agents/thegraph.md` § *Proof of a performance claim*.
 
 use std::hint::black_box;
@@ -98,6 +99,19 @@ fn graphics(c: &mut Criterion) {
         || (),
         |_, r| {
             black_box(planar::decompress(&r.payload, r.a.into(), r.b.into()).unwrap());
+        },
+    );
+    let mut bitmaps = records("planar/ws2019-32bpp.bin");
+    for r in &mut bitmaps {
+        r.payload = planar::decompress(&r.payload, r.a.into(), r.b.into()).unwrap();
+    }
+    session(
+        c,
+        "planar_compress",
+        &bitmaps,
+        || (),
+        |_, r| {
+            black_box(planar::compress(&r.payload, r.a.into(), r.b.into(), true).unwrap());
         },
     );
     for corpus in ["ws2019-memblt-16bpp", "ws2008r2-15bpp", "ws2008r2-8bpp"] {
