@@ -6,9 +6,11 @@
 //! decoder refuses what it should, nor anything about orders this server never sent; the unit
 //! tests in `justrdp-pdu`'s `orders.rs` and `justrdp`'s `orders.rs` hold those.
 
-use justrdp::{SessionConfig, SessionOutput, SessionStateMachine};
+mod common;
+
+use justrdp::{SessionOutput, SessionStateMachine};
 use justrdp_pdu::capability::{self, CapabilitySet};
-use justrdp_pdu::{fastpath, gcc};
+use justrdp_pdu::fastpath;
 
 const MEMBLT: &[u8] = include_bytes!("fixtures/session/memblt.bin");
 
@@ -16,64 +18,39 @@ const MEMBLT: &[u8] = include_bytes!("fixtures/session/memblt.bin");
 /// sets without Surface Commands or Bitmap Codecs, MemBlt and Mem3Blt over a Revision 2 cache
 /// of 120, 120 and 2553 entries.
 fn machine() -> SessionStateMachine {
-    let core = gcc::ClientCoreData {
-        desktop_width: 1280,
-        desktop_height: 800,
-        ..Default::default()
-    };
-    let mut capabilities = capability::default_client_capabilities(&core);
-    capabilities.retain(|set| {
-        !matches!(
-            set,
-            CapabilitySet::SurfaceCommands(_)
-                | CapabilitySet::BitmapCodecs(_)
-                | CapabilitySet::BitmapCache(_)
-        )
-    });
-    for set in &mut capabilities {
-        match set {
-            CapabilitySet::Order(o) => {
-                o.order_support[capability::ORDER_NEG_MEMBLT_INDEX] = 1;
-                o.order_support[capability::ORDER_NEG_MEM3BLT_INDEX] = 1;
+    common::machine(|config| {
+        config.server.bits_per_pixel = 16;
+        let capabilities = &mut config.capabilities;
+        capabilities.retain(|set| {
+            !matches!(
+                set,
+                CapabilitySet::SurfaceCommands(_)
+                    | CapabilitySet::BitmapCodecs(_)
+                    | CapabilitySet::BitmapCache(_)
+            )
+        });
+        for set in capabilities.iter_mut() {
+            match set {
+                CapabilitySet::Order(o) => {
+                    o.order_support[capability::ORDER_NEG_MEMBLT_INDEX] = 1;
+                    o.order_support[capability::ORDER_NEG_MEM3BLT_INDEX] = 1;
+                }
+                CapabilitySet::Bitmap(b) => b.preferred_bits_per_pixel = 16,
+                _ => {}
             }
-            CapabilitySet::Bitmap(b) => b.preferred_bits_per_pixel = 16,
-            _ => {}
         }
-    }
-    capabilities.push(CapabilitySet::BitmapCacheRev2(
-        capability::BitmapCacheRev2CapabilitySet {
-            cache_flags: 0,
-            cells: [120, 120, 2553]
-                .map(|entries| capability::BitmapCacheCellInfo {
-                    entries,
-                    persistent: false,
-                })
-                .to_vec(),
-        },
-    ));
-    SessionStateMachine::new(
-        SessionConfig {
-            user_channel_id: 1007,
-            io_channel_id: 1003,
-            share_id: 0x0001_03EA,
-            desktop_size: (1280, 800),
-            capabilities,
-            server: justrdp::ServerAnnouncement {
-                input_flags: capability::INPUT_FLAG_SCANCODES,
-                bits_per_pixel: 16,
-                ..Default::default()
+        capabilities.push(CapabilitySet::BitmapCacheRev2(
+            capability::BitmapCacheRev2CapabilitySet {
+                cache_flags: 0,
+                cells: [120, 120, 2553]
+                    .map(|entries| capability::BitmapCacheCellInfo {
+                        entries,
+                        persistent: false,
+                    })
+                    .to_vec(),
             },
-            drdynvc_channel_id: None,
-            message_channel_id: None,
-            bandwidth_measuring: false,
-            static_channels: Vec::new(),
-            dynamic_channels: Vec::new(),
-            egfx: Default::default(),
-            persistent_bitmaps: Vec::new(),
-        },
-        Vec::new(),
-    )
-    .expect("1280x800 is within MAX_DESKTOP_DIM")
+        ));
+    })
 }
 
 /// FNV-1a over the framebuffer's RGB bytes, the form of the live session's PPM dump.

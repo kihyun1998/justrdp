@@ -6,41 +6,12 @@
 //! the decompressor rejects what it should; the unit tests in `ncrush.rs` and `bulk.rs` hold
 //! that half.
 
-use justrdp::{SessionConfig, SessionOutput, SessionStateMachine};
-use justrdp_pdu::{capability, fastpath, gcc};
+mod common;
+
+use justrdp::SessionOutput;
+use justrdp_pdu::fastpath;
 
 const NCRUSH: &[u8] = include_bytes!("fixtures/session/ncrush.bin");
-
-/// The session the capture was taken in: a 1280×800 desktop, the default capability sets.
-fn machine() -> SessionStateMachine {
-    let core = gcc::ClientCoreData {
-        desktop_width: 1280,
-        desktop_height: 800,
-        ..Default::default()
-    };
-    SessionStateMachine::new(
-        SessionConfig {
-            user_channel_id: 1007,
-            io_channel_id: 1003,
-            share_id: 0x0001_03EA,
-            desktop_size: (1280, 800),
-            capabilities: capability::default_client_capabilities(&core),
-            server: justrdp::ServerAnnouncement {
-                input_flags: capability::INPUT_FLAG_SCANCODES,
-                ..Default::default()
-            },
-            drdynvc_channel_id: None,
-            message_channel_id: None,
-            bandwidth_measuring: false,
-            static_channels: Vec::new(),
-            dynamic_channels: Vec::new(),
-            egfx: Default::default(),
-            persistent_bitmaps: Vec::new(),
-        },
-        Vec::new(),
-    )
-    .expect("1280x800 is within MAX_DESKTOP_DIM")
-}
 
 /// FNV-1a over the framebuffer's RGB bytes, the form of the live session's PPM dump.
 fn fnv1a_rgb(rgba: &[u8]) -> u64 {
@@ -56,7 +27,7 @@ fn fnv1a_rgb(rgba: &[u8]) -> u64 {
 /// Issue #455. One logon's desktop, captured 2026-10-15 from the WS2019 VM advertising NCRUSH.
 #[test]
 fn a_real_desktop_sent_ncrush_compressed_replays() {
-    let mut sm = machine();
+    let mut sm = common::machine(|_| {});
     let mut rest = NCRUSH;
     let mut flags = std::collections::BTreeMap::<u8, usize>::new();
     let mut covered = 0u64;
