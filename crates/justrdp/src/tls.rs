@@ -139,9 +139,11 @@ mod tests {
     fn certificate_der() -> &'static [u8] {
         static CERT: std::sync::OnceLock<Vec<u8>> = std::sync::OnceLock::new();
         CERT.get_or_init(|| {
-            rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+                .expect("rcgen generates a P-256 key");
+            rcgen::CertificateParams::new(vec!["localhost".to_string()])
+                .and_then(|params| params.self_signed(&key))
                 .expect("rcgen generates a self-signed certificate")
-                .cert
                 .der()
                 .to_vec()
         })
