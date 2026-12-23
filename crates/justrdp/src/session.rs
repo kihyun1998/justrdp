@@ -8606,22 +8606,22 @@ mod tests {
     #[test]
     fn a_host_dynamic_channel_name_cannot_exhaust_the_core_channels() {
         let mut sm = with_open_dvc(10, HOST_DVC);
-        for id in 11..=13 {
-            feed_all(&mut sm, server_dvc_create(id, HOST_DVC));
+        for id in 11..=137 {
+            opened_handle(&feed_all(&mut sm, server_dvc_create(id, HOST_DVC)));
         }
-        let refused = feed_all(&mut sm, server_dvc_create(14, HOST_DVC));
+        let refused = feed_all(&mut sm, server_dvc_create(138, HOST_DVC));
         assert_eq!(
             refused,
-            client_dvc_frames(&mut sm, &dvc::encode_create_response(14, 0x8000_4005)),
-            "a fifth channel for one host name is refused"
+            client_dvc_frames(&mut sm, &dvc::encode_create_response(138, 0x8000_4005)),
+            "a 129th channel for one host name is refused"
         );
         let accepted = feed_all(
             &mut sm,
-            server_dvc_create(15, justrdp_pdu::egfx::CHANNEL_NAME),
+            server_dvc_create(139, justrdp_pdu::egfx::CHANNEL_NAME),
         );
         assert_eq!(
             accepted.first(),
-            client_dvc_frames(&mut sm, &dvc::encode_create_response(15, 0)).first(),
+            client_dvc_frames(&mut sm, &dvc::encode_create_response(139, 0)).first(),
             "the Graphics Pipeline is still accepted"
         );
     }

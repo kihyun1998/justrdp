@@ -148,7 +148,8 @@ glossary, which is vocabulary rather than a decision.
   not an open host channel (a core channel's included); `send_dynamic_channel` also refuses a
   message past `u32::MAX` bytes with `DynamicChannelError::Encode`, the length Data First cannot
   announce (#713). The manager keeps the transport:
-  fragmentation both ways, the 4 MiB reassembly cap (still a transport error, ADR-0014),
+  fragmentation both ways, the 4 MiB reassembly cap and the 16 MiB one for the messages in
+  reassembly on one name together (both a transport error, ADR-0014),
   suspension (a held host message counts against the same 64 MiB bound as a static channel's)
   and the open-channel cap. A name a core processor terminates is
   `SessionError::DynamicChannelConfig` from `SessionStateMachine::new`.
@@ -160,12 +161,32 @@ glossary, which is vocabulary rather than a decision.
     already knows. `[MS-RDPEDYC]` 3.2.5.2: the server does not respond to a client-initiated
     Close, and a Close for an id no longer active MUST be ignored, so a stray one meets no
     binding.
-  - **The open-channel cap is per endpoint** (#385): 4 for each core processor and each host
-    name. It had been one pool of 4 per processor, so a server minting ids for one name could
-    spend the others' slots; with host names in the pool that would have let a host channel get
-    the Graphics Pipeline refused. A duplicated host name maps to its first entry and adds no
-    slots. Windows opens `WebAuthN_Channel` once per call, so there the cap also bounds how many
-    requests can wait ([WebAuthn redirection](webauthn-redirection.md)).
+  - **The open-channel cap is per endpoint** (#385): 128 for each core processor and each host
+    name (`MAX_OPEN_CHANNELS_PER_ENDPOINT`). It is there so a server minting ids for one name
+    cannot grow the open list without bound (#86). A Create Request past it is refused and the
+    session goes on. It had been one pool of 4 per processor, so a server minting ids for one name
+    could spend the others' slots; with host names in the pool that would have let a host channel
+    get the Graphics Pipeline refused. A duplicated host name maps to its first entry and adds no
+    slots.
+  - **128 openings, over the 4 it was until #746.** The 4 rested on conforming servers opening one
+    channel per name. `[MS-RDPEDYC]` (v20240423) does not say so: each Create Request makes a
+    channel for a listener found by its name, and the name is not used after that (3.2.3.2.1); no
+    limit is given. Windows 11 opens `WebAuthN_Channel` once per call and keeps it open until the
+    call is answered ([WebAuthn redirection](webauthn-redirection.md)), so there the cap is how
+    many requests can wait, and at 4 a cancel was refused with the fifth. FreeRDP (`7785e199b`,
+    2026-12-18) refuses past 128 open channels over all names together, and IronRDP (`148a65df2`)
+    has no limit for a listener that takes several; both read, not run. 128 for one name refuses no
+    opening FreeRDP takes. How many requests a real session has waiting is not measured. The core
+    processors have the same number, though their servers were seen to open one channel per name:
+    a lower one there would save nothing, since the next bullet bounds what the openings hold.
+  - **What one name's openings hold is bounded apart from their number** (#746): the declared
+    lengths of the messages in reassembly on one endpoint may add up to 16 MiB
+    (`MAX_REASSEMBLY_PER_ENDPOINT`), and a Data First past that is a transport error, as one past
+    4 MiB is. 16 MiB is what 4 openings of 4 MiB could hold, so a hostile server can make a name
+    hold no more than before, where 128 openings alone would have allowed 512 MiB, and no message
+    accepted before is refused. A session's bound stays 16 MiB for each of the two core processors
+    and each name the host registered. A message handed to the host is no longer counted: what a
+    host keeps of it is the host's to bound.
 
   **Not covered:** a host-terminated channel's protocol errors are the host's, as on a static
   channel, so ADR-0014's ladder does not reach them.

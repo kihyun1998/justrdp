@@ -33,10 +33,12 @@ channel seam (ADR-0018), as it drives the location helper. #746.
   its own bytes: a host with a security key forwards those, and one with the operating system's
   WebAuthn API reads the fields. CTAP extensions and the hmac-secret salts are handed over as CBOR
   and not taken apart.
-- **Four requests can wait at once.** The channel manager refuses a fifth opening of one channel name
-  ([Virtual channels](virtual-channels.md), #385), and a refused opening carries neither a request
-  nor a cancel (reproduced with the core's channel manager, 2026-12-23). The helper's documentation tells the host
-  to answer every request, at the latest once its timeout has passed, since Windows keeps none.
+- **128 requests can wait at once.** The channel manager refuses the next opening of one channel name
+  ([Virtual channels](virtual-channels.md), which has the number's ground), and a refused opening
+  carries neither a request nor a cancel. It was 4 at first, and a cancel was refused while four
+  requests waited (reproduced with the core's channel manager, 2026-12-23). The helper's
+  documentation tells the host to answer every request, at the latest once its timeout has passed,
+  since Windows keeps none.
 - **The host answers when it is ready.** An answer names no request, so the helper keeps which kind
   waits on which channel. It refuses an answer of another kind, a second answer, and one for a
   channel that closed. A second request on a channel whose first still waits is ignored, because
@@ -157,7 +159,5 @@ always writes `status` as zero; IronRDP sends a failure as an `HRESULT` alone.
   authenticator is a key in the test's memory, and its application a script.
 - **Extensions are unmeasured**: no request with a PRF salt, a large blob or `credProtect` was
   captured. The salts' layout is known from the example of 4.4.2.1 only.
-- **What an application gets when the fifth opening is refused is unmeasured.** The cap's reason in
-  the code, that a server opens one channel per name, does not hold for this channel; whether it
-  should be larger here is undecided.
+- **What an application gets when an opening is refused is unmeasured.**
 - **Windows Server 2022, 2025 and an updated 2019 are unmeasured.**

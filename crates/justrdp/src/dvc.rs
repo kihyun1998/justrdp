@@ -33,12 +33,11 @@ const SVC_MESSAGE_CAP: usize = 64 << 10;
 /// bytes; the cap leaves room for future channels without allowing unbounded allocation.
 const DVC_MESSAGE_CAP: usize = 4 << 20;
 
-/// Cap on simultaneously open dynamic channels, per endpoint: each core processor and each host
-/// channel name. Conforming servers open one channel per name (a Close frees its slot before
-/// any re-create); a server minting fresh channel ids for the same name must not grow the open
-/// list without bound (#86 — the allocation-cap discipline), nor spend another name's slots. At
-/// the cap a Create Request is refused, not fatal.
-const MAX_OPEN_CHANNELS_PER_ENDPOINT: usize = 4;
+// #86, #385, #746
+const MAX_OPEN_CHANNELS_PER_ENDPOINT: usize = 128;
+
+// #746
+const MAX_REASSEMBLY_PER_ENDPOINT: usize = 4 * DVC_MESSAGE_CAP;
 
 /// A dynamic-channel endpoint: one implementation per channel the client supports
 /// (Display Control today; EGFX and friends in their slices). The manager handles transport —
@@ -568,7 +567,7 @@ impl Drdynvc {
                 total_length,
                 data,
             } => {
-                let Some(open) = self.open.iter_mut().find(|c| c.channel_id == channel_id) else {
+                let Some(at) = self.open.iter().position(|c| c.channel_id == channel_id) else {
                     return Ok(Vec::new()); // data on a refused channel: skipped
                 };
                 if total_length as usize > DVC_MESSAGE_CAP {
@@ -577,13 +576,27 @@ impl Drdynvc {
                         reason: "dynamic channel message exceeds the reassembly cap",
                     }));
                 }
+                self.open[at].reassembly = None;
                 if data.len() >= total_length as usize {
                     // Degenerate single-fragment DataFirst: complete immediately.
-                    open.reassembly = None;
                     let message = data[..total_length as usize].to_vec();
                     return self.dispatch(channel_id, message);
                 }
-                open.reassembly = Some((total_length as usize, data.to_vec()));
+                let endpoint = self.open[at].endpoint;
+                let in_reassembly: usize = self
+                    .open
+                    .iter()
+                    .filter(|c| c.endpoint == endpoint)
+                    .filter_map(|c| c.reassembly.as_ref())
+                    .map(|(total, _)| total)
+                    .sum();
+                if in_reassembly + total_length as usize > MAX_REASSEMBLY_PER_ENDPOINT {
+                    return Err(DvcError::Transport(DecodeError::InvalidField {
+                        field: "DYNVC_DATA_FIRST.Length",
+                        reason: "the messages in reassembly on one channel name exceed their cap",
+                    }));
+                }
+                self.open[at].reassembly = Some((total_length as usize, data.to_vec()));
                 Ok(Vec::new())
             }
             DvcMessage::Data { channel_id, data } => {
@@ -802,7 +815,9 @@ impl Drdynvc {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::webauthn::{WebAuthnEvent, WebAuthnRedirection};
     use justrdp_pdu::svc;
+    use justrdp_pdu::webauthn::CHANNEL_NAME as WEBAUTHN;
 
     fn svc_payloads(message: &[u8]) -> Vec<Vec<u8>> {
         svc::encode_chunks(message).unwrap()
@@ -835,6 +850,11 @@ mod tests {
             events.extend(manager.on_svc_payload(&payload).unwrap());
         }
         events
+    }
+
+    fn with_host_names(names: &[&str]) -> Drdynvc {
+        let names: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+        Drdynvc::new(GraphicsProcessor::default(), &names).unwrap()
     }
 
     #[test]
@@ -976,6 +996,81 @@ mod tests {
             events[0],
             DvcEvent::Send(dvc::encode_create_response(0, CREATION_STATUS_OK))
         );
+    }
+
+    #[test]
+    fn a_cancel_reaches_the_host_while_many_webauthn_requests_wait() {
+        const GET_ASSERTION: &[u8] = include_bytes!(
+            "../../justrdp-pdu/tests/fixtures/webauthn/win11-get-assertion-request.bin"
+        );
+        const MAKE_CREDENTIAL: &[u8] = include_bytes!(
+            "../../justrdp-pdu/tests/fixtures/webauthn/win11-make-credential-request.bin"
+        );
+        const CANCEL: &[u8] =
+            include_bytes!("../../justrdp-pdu/tests/fixtures/webauthn/win11-cancel-request.bin");
+        let mut manager = with_host_names(&[WEBAUTHN]);
+        let mut webauthn = WebAuthnRedirection::new();
+        let mut id = 0;
+        let mut call = |message: &[u8]| {
+            id += 1;
+            feed(&mut manager, &create_request(id, WEBAUTHN));
+            dvc::encode_data(id.into(), message)
+                .unwrap()
+                .iter()
+                .flat_map(|pdu| feed(&mut manager, pdu))
+                .flat_map(|event| match event {
+                    DvcEvent::HostData { channel, data } => webauthn.process(channel, data),
+                    other => panic!("{other:?}"),
+                })
+                .collect::<Vec<_>>()
+        };
+
+        for _ in 0..9 {
+            let [WebAuthnEvent::Request { .. }] = call(GET_ASSERTION)[..] else {
+                panic!("a sign-in did not reach the host");
+            };
+        }
+        let [WebAuthnEvent::Request { channel: made, .. }] = call(MAKE_CREDENTIAL)[..] else {
+            panic!("the registration did not reach the host");
+        };
+        assert!(matches!(
+            call(CANCEL)[..],
+            [
+                WebAuthnEvent::Send { .. },
+                WebAuthnEvent::Cancelled { channel }
+            ] if channel == made
+        ));
+    }
+
+    #[test]
+    fn messages_in_reassembly_on_one_name_are_bounded_together() {
+        const MIB: u32 = 1 << 20;
+        let begin = |manager: &mut Drdynvc, id: u8, total: u32| {
+            let mut pdu = vec![dvc::CMD_DATA_FIRST << 4 | 2 << 2, id];
+            pdu.extend_from_slice(&total.to_le_bytes());
+            pdu.push(0);
+            manager.on_svc_payload(&svc_payloads(&pdu)[0])
+        };
+        let mut manager = with_host_names(&[WEBAUTHN, "Other"]);
+        for id in 1..=5 {
+            feed(&mut manager, &create_request(id, WEBAUTHN));
+        }
+        feed(&mut manager, &create_request(6, "Other"));
+
+        for id in 1..=4 {
+            assert_eq!(begin(&mut manager, id, 4 * MIB), Ok(Vec::new()));
+        }
+        assert_eq!(begin(&mut manager, 4, 4 * MIB), Ok(Vec::new()));
+        assert_eq!(begin(&mut manager, 6, 4 * MIB), Ok(Vec::new()));
+        assert!(matches!(
+            begin(&mut manager, 5, 2),
+            Err(DvcError::Transport(DecodeError::InvalidField {
+                field: "DYNVC_DATA_FIRST.Length",
+                ..
+            }))
+        ));
+        feed(&mut manager, &dvc::encode_close(1));
+        assert_eq!(begin(&mut manager, 5, 4 * MIB), Ok(Vec::new()));
     }
 
     #[test]

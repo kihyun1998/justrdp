@@ -15,8 +15,8 @@
 //! [`WebAuthnEvent::Request`] through [`WebAuthnRedirection::respond`] when it is ready, however
 //! much later. It tells [`WebAuthnRedirection::closed`] of every channel that closes.
 //!
-//! The session keeps at most four openings of one channel name at a time, and refuses the next:
-//! while four requests wait, neither another request nor a cancel arrives. So the host answers
+//! The session keeps at most 128 openings of one channel name at a time, and refuses the next:
+//! while 128 requests wait, neither another request nor a cancel arrives. So the host answers
 //! every request, at the latest once its timeout has passed.
 //!
 //! The application waits until its request is answered, a cancelled one too. So a request that
