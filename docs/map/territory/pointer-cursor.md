@@ -27,6 +27,13 @@ pixels in the frame — but nothing records that as a decision.
   decoded or re-emitted from the cache. A cursor never dirties the framebuffer, but each
   `CursorImage` is an owned copy: uncharged, 6,552 Cached Pointers in one 32 KB PDU held 236 MB
   of them in one call's outputs ([Session loop](session-loop-dispatch.md)).
+- **A 1 bpp shape's rows are read top-down, both masks; every other depth's bottom-up** (#782).
+  This departs from the spec. `[MS-RDPBCGR]` 2.2.9.1.1.4.4 calls both masks bottom-up, and
+  2.2.9.1.1.4.5 and 2.2.9.1.2.1.11 name no exception for 1 bpp. Servers send 1 bpp top-down, and
+  what a server sends binds the receive path (see `## Reference behaviour`). FreeRDP
+  (`color.c`, `vFlip = (xorBpp != 1)`) and `ironrdp-graphics` 0.11.2 (`flip_vertical`) do the
+  same. The hot spot needs no conversion: it counts from the top left of the upright shape. A host
+  that encodes a 1 bpp shape orders its rows the same way.
 - **A 4 bpp pointer is refused** (`PointerError::UnsupportedBpp`, #586). `[MS-RDPBCGR]`
   2.2.9.1.1.4.5 allows it (two palette indices per byte) and the `ironrdp-graphics` 0.11 oracle
   decodes it, but FreeRDP refuses it too (`color.c`, `freerdp_image_copy_from_pointer_data`
@@ -102,6 +109,20 @@ behaviour as a test rather than recording it as a citable fact.
 
 No Large Pointer set was advertised, so a live proof of the decoder needs the pointer **over a
 text field**. Anywhere else, the server has no shape to decode.
+
+**Row order at 1 bpp, read from the committed captures (#782).** Both servers store the masks
+top-down. In stored order, records counted from 0
+(`justrdp-codecs/tests/fixtures/pointer/`):
+
+| Capture | Shape | Rows with ink, as stored |
+|---|---|---|
+| `ws2019.bin` record 1, hotspot 8,9 on the wire | the I-beam | 2–17, columns 7–13: the rows of Windows' own `IDC_IBEAM` |
+| `ws2008r2.bin` record 0 | an arrow | 10–30, its tip at row 10, column 10 |
+
+Read bottom-up, the I-beam's ink lands in rows 14–29, 12 pixels below its hot spot. A host saw that
+on a live WS2019 session, where the 32 bpp shapes were upright. `real_server_corpus.rs` pins both
+shapes. Not measured: 8 bpp row order (no capture holds an 8 bpp shape), other servers, and 1 bpp
+shapes past 32×32.
 
 **Measured with the Large Pointer set (#767, 2026-12-22)**, over fast-path, in a session without
 the Graphics Pipeline. A full-screen window took cursors of 32, 48, 64, 96, 97, 128, 192, 256 and

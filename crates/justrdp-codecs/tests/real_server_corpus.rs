@@ -2,7 +2,8 @@
 //!
 //! A corpus proves **acceptance**: nothing in it is rejected. It does not prove the pixels or
 //! samples are right; that is the second half of an owned basis, and none of these files holds
-//! it (`docs/map/territory/verification-harness.md`). Each fixture directory's README names the
+//! it (`docs/map/territory/verification-harness.md`). The exception is two 1 bpp pointer shapes,
+//! held to the rows and columns their ink belongs in. Each fixture directory's README names the
 //! server, the advertised configuration, the date, and how the file was made.
 //!
 //! The format is one container for every codec: a `u32` count, then per record
@@ -159,18 +160,31 @@ fn xcrush_decompresses_every_section_ws2019_sent_in_order() {
     }
 }
 
+fn pointer_rgba(r: &Record) -> Result<Vec<u8>, pointer::PointerError> {
+    let xor_len = u32::from_le_bytes(r.payload[..4].try_into().unwrap()) as usize;
+    let (xor, and) = r.payload[4..].split_at(xor_len);
+    pointer::decode_pointer(r.a, r.b, r.c, xor, and, &Palette::default())
+}
+
+fn pointer_ink(rgba: &[u8], width: usize) -> Vec<(usize, usize)> {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter(|(_, pixel)| pixel[3] != 0)
+        .map(|(i, _)| (i / width, i % width))
+        .collect()
+}
+
 #[test]
 fn pointer_decodes_every_shape_the_servers_sent() {
     for (corpus, count) in [("pointer/ws2019.bin", 2), ("pointer/ws2008r2.bin", 9)] {
         let records = load(corpus);
         assert_eq!(records.len(), count, "{corpus}");
         for (i, r) in records.iter().enumerate() {
-            let xor_len = u32::from_le_bytes(r.payload[..4].try_into().unwrap()) as usize;
-            let (xor, and) = r.payload[4..].split_at(xor_len);
-            let rgba = pointer::decode_pointer(r.a, r.b, r.c, xor, and, &Palette::default())
-                .unwrap_or_else(|e| {
-                    panic!("{corpus} record {i} ({}x{} at {}): {e}", r.a, r.b, r.c)
-                });
+            let rgba = pointer_rgba(r).unwrap_or_else(|e| {
+                panic!("{corpus} record {i} ({}x{} at {}): {e}", r.a, r.b, r.c)
+            });
             assert_eq!(
                 rgba.len(),
                 usize::from(r.a) * usize::from(r.b) * 4,
@@ -178,6 +192,40 @@ fn pointer_decodes_every_shape_the_servers_sent() {
             );
         }
     }
+}
+
+#[test]
+fn the_1_bpp_i_beam_ws2019_sent_decodes_upright() {
+    let records = load("pointer/ws2019.bin");
+    let i_beam = &records[1];
+    assert_eq!((i_beam.a, i_beam.b, i_beam.c), (32, 32, 1));
+
+    // Windows' own IDC_IBEAM: a stem in column 10, a serif either side of it at both ends.
+    let mut want = Vec::new();
+    for row in 2..=17 {
+        if row == 2 || row == 17 {
+            want.extend([7, 8, 9, 11, 12, 13].map(|col| (row, col)));
+        } else {
+            want.push((row, 10));
+        }
+    }
+    let rgba = pointer_rgba(i_beam).unwrap();
+    assert_eq!(pointer_ink(&rgba, 32), want);
+}
+
+#[test]
+fn the_1_bpp_arrow_ws2008r2_sent_decodes_with_its_tip_up() {
+    let records = load("pointer/ws2008r2.bin");
+    let arrow = &records[0];
+    assert_eq!((arrow.a, arrow.b, arrow.c), (32, 32, 1));
+
+    let rgba = pointer_rgba(arrow).unwrap();
+    let ink = pointer_ink(&rgba, 32);
+    assert_eq!(ink[..3], [(10, 10), (11, 10), (11, 11)]);
+    assert_eq!(ink.last().unwrap().0, 30);
+    let pixel = |row: usize, col: usize| &rgba[(row * 32 + col) * 4..][..4];
+    assert_eq!(pixel(10, 10), [0, 0, 0, 255]);
+    assert_eq!(pixel(12, 11), [255, 255, 255, 255]);
 }
 
 #[test]

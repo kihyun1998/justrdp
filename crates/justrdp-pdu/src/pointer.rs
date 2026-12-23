@@ -38,8 +38,12 @@ pub const MAX_POINTER_DIMENSION: u16 = 96;
 pub const MAX_LARGE_POINTER_DIMENSION: u16 = 384;
 
 /// TS_COLORPOINTERATTRIBUTE (2.2.9.1.1.4.4): one pointer shape as XOR color data plus a 1-bpp
-/// AND mask, both stored bottom-up with scan lines padded to 2 bytes. Note the famous field
-/// asymmetry: the **length** fields are AND-first, the **data** is XOR-first.
+/// AND mask, with scan lines padded to 2 bytes. Note the famous field asymmetry: the **length**
+/// fields are AND-first, the **data** is XOR-first.
+///
+/// The scan lines of both masks run bottom-up, except in a shape whose `xorBpp` is 1, where both
+/// run top-down. The spec says bottom-up and names no exception, but servers send 1 bpp shapes
+/// top-down and the client's shape decoder reads them so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ColorPointerAttribute {
     /// `cacheIndex` — the slot this shape occupies in the pointer cache.
@@ -51,9 +55,9 @@ pub struct ColorPointerAttribute {
     pub width: u16,
     /// `height` in pixels, bounded as `width` is.
     pub height: u16,
-    /// `xorMaskData` — bottom-up scan lines, 2-byte aligned.
+    /// `xorMaskData` — scan lines, 2-byte aligned, in the order the type's docs give.
     pub xor_mask: Vec<u8>,
-    /// `andMaskData` — bottom-up 1-bpp scan lines, 2-byte aligned.
+    /// `andMaskData` — 1-bpp scan lines, 2-byte aligned, in the same order as `xorMaskData`.
     pub and_mask: Vec<u8>,
 }
 

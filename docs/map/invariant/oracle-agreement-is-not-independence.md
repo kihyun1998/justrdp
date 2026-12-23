@@ -99,6 +99,13 @@ show it.
   neither could reach the defects they were added for.
 - Memory `ironrdp_oracle_shares_lineage` records the lineage limit itself, naming
   ClearCodec and RemoteFX compositing as the weakest cases for DoD ④ independence.
+- **#782 — a disagreement settled on the spec's text alone, and settled wrongly.** #41 found that
+  the oracle does not flip a 1 bpp pointer, and diverged from it because `[MS-RDPBCGR]`
+  2.2.9.1.1.4.4 says bottom-up. No server's bytes were looked at, though the tie-break above names
+  them, and the captures of #554 sat unread for orientation until a host saw a pointer upside down.
+  The restatement test as it stood passed that divergence, since it asked only for a spec section or
+  the corpus. It now asks for the server's bytes on the receive path, where the servers differ from
+  the spec here ([pointer & cursor](../territory/pointer-cursor.md)).
 - **#286 — the first instance at the *design-constant* layer**, and every row above it is
   about decode output. `ironrdp-egfx`'s compositor carries `MAX_SURFACE_DIM: u16 = 16384`
   and `MAX_COMPOSITOR_BYTES = 256 * 1024 * 1024` — both of `justrdp::egfx`'s constants, at
@@ -108,7 +115,7 @@ show it.
   keeping 16384 was *"neither reference client goes higher"*, and that sentence is
   self-citation. The independent reference, FreeRDP, caps neither site. Adjudicated in
   [ADR-0009](../../adr/0009-tolerant-negotiation-posture.md)'s 2026-09-16 amendment. **The
-  restatement test below catches this one too** — *"our constant is 16384 and no server has
+  restatement test below catches this one** — *"our constant is 16384 and no server has
   ever sent more"* survives without naming ironrdp, and that is what the decision rests on.
   *(2026-12-22: the second half no longer holds. WS2019 answered a connect of three monitors spanning
   17280x800 with that size (#765,
@@ -122,7 +129,8 @@ subject to this.** The test is one question, asked before acting on a divergence
 
 > Restate the finding without naming the oracle. *"Our decoder does X and the spec
 > section / the corpus says Y"* survives; *"ironrdp-graphics does it differently"*
-> does not.
+> does not. On the receive path the spec section alone does not survive either where a
+> capture can be read: read what the server sent (#782).
 
 **And it recurs on a schedule nobody sets: whenever the oracle's own version moves.**
 A dependency bump normally changes the code under test; this one changes the

@@ -3,10 +3,8 @@
 //! `ironrdp-graphics`' pointer decoder (accelerated target: straight alpha, checkerboard
 //! inversion — the convention our decoder adopts).
 //!
-//! Coverage is 16/24/32 bpp. Two depths are pinned by hand vectors in the unit tests instead:
-//! 8 bpp (palettized) and 1 bpp (the oracle skips the spec's bottom-up scan-line flip for
-//! monochrome shapes; MS-RDPBCGR 2.2.9.1.1.4.4 says "bottom-up" for every xorBpp, so we flip and
-//! deliberately diverge).
+//! Coverage is 1/16/24/32 bpp. 8 bpp (palettized) is pinned by hand vectors in the unit tests
+//! instead. At 1 bpp both decoders read the rows top-down, as servers send them.
 
 use ironrdp_graphics::pointer::{DecodedPointer, PointerBitmapTarget};
 use ironrdp_pdu::pointer::{ColorPointerAttribute, Point16, PointerAttribute};
@@ -38,10 +36,10 @@ fn strides(width: usize, xor_bpp: usize) -> (usize, usize) {
 /// (AND=1 over white) special cases whenever the stream happens to produce them; the
 /// dedicated test below forces both.
 #[test]
-fn random_shapes_decode_byte_identically_at_16_24_32_bpp() {
+fn random_shapes_decode_byte_identically_to_the_oracle() {
     let mut lcg = Lcg(0x4151_3CFE);
     for &(width, height) in &[(2u16, 2u16), (3, 3), (8, 5), (31, 17), (32, 32), (96, 96)] {
-        for &xor_bpp in &[16u16, 24, 32] {
+        for &xor_bpp in &[1u16, 16, 24, 32] {
             let (and_stride, xor_stride) = strides(usize::from(width), usize::from(xor_bpp));
             let xor_mask = lcg.bytes(xor_stride * usize::from(height));
             let and_mask = lcg.bytes(and_stride * usize::from(height));
