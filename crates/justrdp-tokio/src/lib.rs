@@ -4857,14 +4857,18 @@ mod tests {
         SocketAddr,
         tokio::sync::oneshot::Receiver<Option<rustls::NamedGroup>>,
     ) {
-        use crate::gateway::tests::StandIn;
+        use crate::gateway::tests::{P256, StandIn};
         use crate::gateway_auth::tests::{NtlmGateway, sha_256_binding};
         use justrdp_pdu::tsgu::{Packet, PacketHeader};
 
-        let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+        let key = rcgen::KeyPair::generate_for(P256).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
         let acceptor = TlsAcceptor::from(Arc::new(server_config(
-            ck.cert.der().clone(),
-            ck.signing_key.serialize_der(),
+            certificate.der().clone(),
+            key.serialize_der(),
         )));
         let (group_tx, group_rx) = tokio::sync::oneshot::channel();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4882,7 +4886,7 @@ mod tests {
                     offers: "Negotiate, NTLM",
                     username,
                     password,
-                    channel_binding: sha_256_binding(ck.cert.der()),
+                    channel_binding: sha_256_binding(certificate.der()),
                 };
                 assert!(ntlm.upgrade(&mut gateway).await.1);
             } else {
