@@ -172,3 +172,29 @@ The Decision takes `sspi` for NLA. Since #744 `justrdp-tokio` also runs `sspi`'s
 clients over HTTP, to sign in to an RD Gateway with a password. No crate and no feature is added, and
 `sspi` stays in the adapter: the core opens the tunnel without a cookie and sees no NTLM message.
 What the HTTP exchange does is in [RD Gateway](../map/territory/rd-gateway.md).
+
+## Amendment (2026-12-23, #658): `zeroize` enters `justrdp-pdu`, `justrdp-security` and the core
+
+- Kind: **judgement**. The maintainer chose it on 2026-12-23 in #658; the maintainer reopens it.
+
+`zeroize` is now a direct dependency of `justrdp-pdu`, `justrdp-security` and `justrdp` too, and the
+2026-11-20 Amendment's "and of no other crate" ends. `justrdp-pdu` had no dependency and
+`justrdp-security` only `justrdp-pdu`. A record that says so (ADR-0012, ADR-0021) is read as "none but
+`zeroize`". No crate entered `Cargo.lock`. `justrdp-codecs` stays without one.
+
+Every secret justrdp holds below the adapter is covered: the RD Gateway's cookies,
+`ClientInfo::password`, the randoms and keys of Standard RDP Security and of licensing, and the
+auto-reconnect random and its verifier. A copy justrdp need not make is not made; one it does make is
+zeroed before its memory is freed. A public field that holds one has `zeroize`'s own type, as
+`Credentials::password` does.
+
+What the choice was made on:
+
+- **Accepted:** the type is in the public API of all four crates, so a major release of `zeroize`
+  breaks each. The fields' types changed at once, in one breaking change.
+- **Not chosen:** a wrapper type of our own in the API; zeroing written by hand, which needs `unsafe`
+  volatile writes; documenting the copies and leaving them.
+- **Left as they are:** the copies inside `rustls` and `sspi`, and the NLA path #616 closed.
+
+What is zeroed, what is not, and where the next copy would appear are in
+[Freed memory holds no secret](../map/invariant/freed-memory-holds-no-secret.md).

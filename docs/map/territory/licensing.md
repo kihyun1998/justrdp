@@ -33,8 +33,13 @@ decision of its own. That inference has never been written down as a record.
 - The premaster secret and the derived license keys follow `[MS-RDPELE]` 5.1.x
   verbatim; the entropy is host-supplied (`LicenseEntropy`) so the core stays
   deterministic and testable.
+- **The secrets are zeroed before their memory is freed** (#658): the premaster and master secrets,
+  `LicenseKeys`, `BigUint`'s values computed from a secret, and Standard RDP Security's client random,
+  keys and `Rc4` state. The hashes take their input in parts (`md5_of`, `sha1_of`), so no key is
+  joined with anything in a buffer; before, each MAC copied the MAC key and the whole PDU twice.
+  `LicenseKeys` and `LicenseEntropy` print no secret in `Debug`.
 - **A server's modulus is checked before the exponentiation** (`usable_modulus`, #601): with a zero
-  one `BigUint::rem` reduces nothing and `modpow` squares without bound. The same arithmetic with the
+  one `BigUint::reduce` reduces nothing and `modpow` squares without bound. The same arithmetic with the
   guard removed ran past 280 s against `u32::MAX` as the exponent. The server supplies both, on the
   default TLS path too.
 - **A Platform Challenge whose response would exceed 0x7FFF bytes fails the connect** (#670); the
@@ -54,8 +59,8 @@ decision of its own. That inference has never been written down as a record.
   `encode_new_license_request`, `encode_platform_challenge_response`, `LicenseError`,
   `LicenseError::encode` (#687)
 - `justrdp-security/src/license_crypto.rs` — `derive_license_keys`,
-  `encrypt_premaster_secret`, `usable_modulus`, `salted_hash`, `mac_data`, `rc4`, `md5`, `sha1`,
-  `BigUint`, `LicenseKeys`
+  `encrypt_premaster_secret`, `usable_modulus`, `salted_hash`, `salted_hashes`, `mac_data`, `rc4`, `md5`,
+  `md5_of`, `sha1`, `sha1_of`, `for_each_block`, `BigUint`, `LicenseKeys`
 - `justrdp-security/src/license_crypto.rs` — `Rc4`, `rsa_public_le`, which
   `justrdp-security/src/standard.rs` builds Standard RDP Security on: `StandardSecurity`,
   `ClientRandom`, `EncryptionMethod`, `EncryptionLevel`, `encrypt_client_random`,
@@ -87,6 +92,23 @@ spec has no such vector: section 4.1's dump does not state its client random, an
 that server's. The RSA value rests on 4.8's key and random, computed outside this code and recovered
 with 4.8's private exponent. 26 mutations of the layer each turned a named test red, or hung it where the guard they removed is the only bound.
 
+**What hashing in parts and zeroing cost Standard RDP Security** (#658, 2026-12-23). Time in ns for one
+call, `--release`, Windows, 128-bit RC4, the least of five runs before and after in turn, other work on
+the machine:
+
+| Call | Before | After |
+|---|---|---|
+| `protect`, 16 bytes | 651 | 446 |
+| `unprotect`, 16 bytes | 642 | 465 |
+| `protect`, 1,400 bytes | 4,935 | 4,616 |
+| `unprotect`, 1,400 bytes | 4,911 | 4,702 |
+| `protect`, 16,000 bytes | 52,345 | 48,628 |
+| `unprotect`, 16,000 bytes | 51,575 | 48,908 |
+| `StandardSecurity::new` | 4,761 | 4,188 |
+
+`encrypt_client_random` to a 2048-bit key took 7.02 ms before and 6.94 ms after. Runs of one build
+differ by up to a third, so what the table shows is that nothing got slower.
+
 **Which certificate form a server sends** (#603, 2026-11-09). Read from Server Security Data with
 `JUSTRDP_CONNECT_CAPTURE_FILE`, requesting Standard RDP Security:
 
@@ -115,6 +137,8 @@ whose frames carry this crate's basic security header around test-built bodies.
 
 ## Cross-cutting invariants
 
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — every secret of
+  `justrdp-security`.
 - [A decoded field with no reader is an unstated decision](../invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md)
   — `LicensePreamble.flags` (the protocol version in its low nibble) and `msg_size` (a
   declared length never compared to the actual body) have no readers anywhere, tests

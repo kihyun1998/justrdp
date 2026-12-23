@@ -247,7 +247,7 @@ places the sequence in a state machine.
   must fill the user data length after `Duca`, and a Send Data Request's PER length must cover its
   user data, a shortfall and a surplus both errors (#668's acceptance: a truncated PDU is an error).
   `SendDataIndication` and `decode_connect_response` on the client's receive path hold their
-  lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer. It
+  lengths the same way, since ADR-0009 §3(a) never lets tolerance relax byte validation. `encode_send_data_indication` shares `encode_send_data_request`'s writer, `write_send_data`, and `encode_send_data_request_frame` writes the X.224 Data TPDU and the TPKT frame around the request in one buffer; the core builds every client PDU on a channel with it (#658). It
   refuses user data over 0x7FFF bytes (`per::MAX_LENGTH`, the 15 bits `per::read_length` reads, as
   IronRDP's PER does) with `EncodeError::TooLong`, and an initiator below 1001 with
   `EncodeError::BelowBase` (#670); larger user data needs MCS segmentation, which is not built.
@@ -341,7 +341,7 @@ places the sequence in a state machine.
 - `justrdp-pdu/src/mcs.rs` — `ConnectResponse`, `AttachUserConfirm`,
   `ChannelJoinConfirm`, `DomainParameters`, `SendDataIndication`,
   `DisconnectProviderUltimatum`, `encode_attach_user_request`, `decode_connect_response`,
-  `decode_connect_initial`, `SendDataRequest`, `encode_send_data_indication` (#668),
+  `decode_connect_initial`, `SendDataRequest`, `encode_send_data_indication` (#668), `encode_send_data_request_frame` (#658),
   `encode_connect_initial` (#702), `encode_connect_response`, `AttachUserConfirm::encode`,
   `ChannelJoinConfirm::encode`, `ErectDomainRequest`, `AttachUserRequest`, `ChannelJoinRequest`
   (#687)
@@ -354,7 +354,7 @@ places the sequence in a state machine.
 - `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `ConnectConfigError::ClusterFlags` (#745),
   `ConnectConfigError::MonitorLayout` (#764)
 - `justrdp/src/connect.rs` — `ConnectConfig::cluster` (#745), `ConnectConfig::monitor_layout`, `ClientCoreConfig`,
-  `ConnectError::ExtendedClientDataUnsupported` (#764), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`, `send_data_frame`,
+  `ConnectError::ExtendedClientDataUnsupported` (#764), `McsConnectResult`, `StaticChannel`, `decode_mcs_frame`,
   `Stage::reads_mcs` (the stages that test for the ultimatum),
   `Stage::reads_disconnect_request` (those and X.224 negotiation, for the X.224 Disconnect Request)
 - Stage strings: `sm-user`, `sm-test`, and the MCS half of `capability-exchange`

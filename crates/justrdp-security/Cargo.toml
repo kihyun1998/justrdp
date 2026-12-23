@@ -14,6 +14,8 @@ test-peer = []
 [dependencies]
 # The security header and the Security Exchange PDU, as wire types.
 justrdp-pdu.workspace = true
+# Clears the keys and the randoms they derive from (ADR-0002 leaf dependency).
+zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

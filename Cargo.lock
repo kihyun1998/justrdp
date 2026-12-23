@@ -1457,6 +1457,7 @@ dependencies = [
  "tracing",
  "tracing-test",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -1479,6 +1480,7 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-pdu",
  "proptest",
+ "zeroize",
 ]
 
 [[package]]
@@ -1488,6 +1490,7 @@ dependencies = [
  "ironrdp-pdu",
  "justrdp-pdu",
  "proptest",
+ "zeroize",
 ]
 
 [[package]]

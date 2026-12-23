@@ -331,6 +331,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `apply_surface_bits` (#150), `PAINT_BUDGET_FRAMEBUFFERS`, `apply_bitmap_update`,
   `note_paint_budget` (#367), `on_fastpath_pdu`, `on_data_pdu`, `on_pointer` and
   `set_cursor_shape`, which charge work that paints nothing (#507)
+- `justrdp/src/receive_buffer.rs` — `ReceiveBuffer` (#658)
 - `justrdp/src/message_channel.rs` — `receive`, `MessageChannelError` (#770), `BandwidthMeter`,
   `bandwidth_answer` (#771)
 - `justrdp/src/disconnect.rs` — `classify`, `DisconnectClass`, `DisconnectReason`,
@@ -443,6 +444,10 @@ Measured with throwaway probes and by mutating the adapter's command handler
 
 ## Cross-cutting invariants
 
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — a Save Session Info's
+  cookie passes the receive buffer and, encrypted or compressed, a payload. They are zeroed in that
+  call alone (`zeroize_received`, #658): on a 16,000-byte PDU zeroing would be a cost to every
+  graphics PDU.
 - [A decoded field with no reader is an unstated decision](../invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md)
   — `ShareDataHeader.compressed_type` stated "must be 0 here" with no reader while `dvc.rs`
   rejected the identical class; #253 closed it in the decoder both this loop and the connect

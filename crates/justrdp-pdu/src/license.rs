@@ -205,7 +205,7 @@ pub enum ServerCertificate {
     /// (the signature is not verified: the proprietary signing key is public knowledge, ADR-0020).
     Proprietary(RsaPublicKey),
     /// `CERT_CHAIN_VERSION_2` — an X.509 chain, leaf last. Parsing X.509 needs an ASN.1
-    /// walker, which this dependency-free crate does not carry; the `justrdp` core extracts
+    /// walker, which this crate does not carry; the `justrdp` core extracts
     /// the key via `x509-cert` (the same leaf dependency the TLS public-key binding uses).
     X509Chain(Vec<Vec<u8>>),
 }

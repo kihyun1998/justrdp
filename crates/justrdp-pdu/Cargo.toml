@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# Clears the secrets these PDUs carry (ADR-0002 leaf dependency).
+zeroize.workspace = true
 
 [dev-dependencies]
 # Differential oracle for wire round-trips (`tests/differential_ironrdp.rs`,
@@ -31,6 +33,5 @@ ironrdp-displaycontrol = "0.10"
 ironrdp-egfx = "0.5"
 # Property-based robustness tests for the peer-controlled PDU parsers (ADR-0008, issue #97):
 # "decode never panics on arbitrary bytes". The differential oracle only checks correctness on
-# hand-written valid streams; proptest stresses the malformed/adversarial input space. Dev-only —
-# the crate itself stays zero-dependency (ADR-0002).
+# hand-written valid streams; proptest stresses the malformed/adversarial input space. Dev-only.
 proptest.workspace = true

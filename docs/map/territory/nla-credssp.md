@@ -155,10 +155,11 @@ and binding the exchange to the server's public key.
     before and after #729). ADR-0002's 2026-12-16 amendment names two of the three,
     `Win32_Security_Authentication_Identity` and `Win32_Security_Credentials`.
 
-- **No secret enters the sans-IO machine.** Credentials are an input to `connect()` or
+- **The host's password never enters the sans-IO machine.** Credentials are an input to `connect()` or
   `run_credssp` that the adapter holds; the machine's `Action::StartNla` carries only the selected protocol and the
   server key it extracted itself. This is why `justrdp-pdu` has no `TSRequest` codec and the
-  core hand-rolls none of the CredSSP crypto (ADR-0002).
+  core hand-rolls none of the CredSSP crypto (ADR-0002). Which other secrets the machines hold is in
+  [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md).
 - **Credentials are host-supplied and zeroed on drop** (#616). `Credentials::password` is a
   `zeroize::Zeroizing<String>` (ADR-0002's 2026-11-20 amendment). `Debug` is implemented by hand
   and `connect`'s tracing span skips the credentials, so justrdp itself writes no password to a
@@ -190,7 +191,6 @@ and binding the exchange to the server's public key.
   - Not reached: a copy the host made before handing the password over; a buffer the `String`
     left behind by reallocating, which `zeroize` 1.8.2 documents it cannot reach; what `sspi`
     and `rustls` copy inside themselves.
-  - The secrets under Standard RDP Security and on the gateway path are #658's.
 
 ## Code
 
@@ -203,7 +203,7 @@ and binding the exchange to the server's public key.
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
   `[patch.crates-io]` bridge that used to sit here was removed 2026-08-10); `zeroize = "1.8.2"`, which
-  the adapter's `Cargo.toml` takes for the password's type; `windows-sys = "0.61.2"`, the OS
+  every crate but `justrdp-codecs` takes for its secrets' types; `windows-sys = "0.61.2"`, the OS
   package's bindings, which the adapter takes on Windows only
 - Stage string: `nla-credssp`
 
@@ -215,7 +215,8 @@ defect), #689 (the maintainer's rework that fixed it).
 
 ## Cross-cutting invariants
 
-**None.**
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — `Credentials::password` was
+  its first instance (#616).
 
 ## Blast radius
 

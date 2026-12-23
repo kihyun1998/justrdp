@@ -8,6 +8,7 @@
 
 use crate::cursor::{ReadCursor, put_utf16_nul, utf16_string};
 use crate::error::{DecodeError, EncodeError};
+use zeroize::Zeroizing;
 
 /// `PKT_TYPE_HANDSHAKE_REQUEST` (2.2.5.3.3).
 pub const PKT_TYPE_HANDSHAKE_REQUEST: u16 = 0x1;
@@ -179,24 +180,27 @@ impl core::fmt::Debug for UnicodeString {
 }
 
 /// The `PAACookie` of `HTTP_TUNNEL_PACKET_OPTIONAL` (2.2.10.19): the contents of its
-/// `HTTP_byte_BLOB`. Its `Debug` prints the length and never the bytes.
+/// `HTTP_byte_BLOB`. Its `Debug` prints the length and never the bytes, and the bytes are zeroed
+/// when it is dropped.
 #[derive(Clone, PartialEq, Eq)]
-pub struct PaaCookie(Vec<u8>);
+pub struct PaaCookie(Zeroizing<Vec<u8>>);
+
+impl zeroize::ZeroizeOnDrop for PaaCookie {}
 
 impl PaaCookie {
     /// `token` as UTF-16LE followed by a NUL unit, the layout `mstsc.exe` sends.
     ///
     /// Refused with [`EncodeError::InvalidField`] when `token` holds U+0000, which the gateway
-    /// reads as the token's end.
+    /// reads as the token's end. `token` itself stays the caller's to clear.
     pub fn from_token(token: &str) -> Result<Self, EncodeError> {
-        let mut bytes = Vec::new();
+        let mut bytes = Zeroizing::new(Vec::with_capacity(2 * token.len() + 2));
         put_utf16_nul(&mut bytes, "HTTP_TUNNEL_PACKET_OPTIONAL.PAACookie", token)?;
         Ok(Self(bytes))
     }
 
     /// The blob exactly as given.
     pub fn from_bytes(bytes: Vec<u8>) -> Self {
-        Self(bytes)
+        Self(Zeroizing::new(bytes))
     }
 
     /// The bytes as they travel in the blob.
@@ -332,7 +336,7 @@ pub struct ChannelResponse {
     /// `udpPort`.
     pub udp_port: Option<u16>,
     /// `authnCookie`.
-    pub authn_cookie: Option<Vec<u8>>,
+    pub authn_cookie: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl core::fmt::Debug for ChannelResponse {
@@ -461,21 +465,39 @@ impl<'a> Packet<'a> {
     }
 
     /// Encode the whole packet, header included, with `reserved` fields zero.
+    ///
+    /// The bytes of a tunnel create hold its PAA cookie, and those of a channel response its
+    /// `authnCookie`. They are the caller's to clear; no other copy is left in freed memory.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        let mut body = Vec::new();
+        let mut out = Vec::with_capacity(2 * HEADER_LEN);
+        put_u16(&mut out, self.packet_type());
+        put_u16(&mut out, 0); // reserved
+        put_u32(&mut out, 0); // packetLength
+        self.write_body(&mut out)?;
+        let total = out.len();
+        let packet_length = u32::try_from(total).map_err(|_| EncodeError::TooLong {
+            field: "packetLength",
+            len: total,
+            max: u32::MAX as usize,
+        })?;
+        out[4..HEADER_LEN].copy_from_slice(&packet_length.to_le_bytes());
+        Ok(out)
+    }
+
+    fn write_body(&self, body: &mut Vec<u8>) -> Result<(), EncodeError> {
         match self {
             Packet::HandshakeRequest(p) => {
                 body.push(p.ver_major);
                 body.push(p.ver_minor);
-                put_u16(&mut body, p.client_version);
-                put_u16(&mut body, p.extended_auth);
+                put_u16(body, p.client_version);
+                put_u16(body, p.extended_auth);
             }
             Packet::HandshakeResponse(p) => {
-                put_u32(&mut body, p.error_code);
+                put_u32(body, p.error_code);
                 body.push(p.ver_major);
                 body.push(p.ver_minor);
-                put_u16(&mut body, p.server_version);
-                put_u16(&mut body, p.extended_auth);
+                put_u16(body, p.server_version);
+                put_u16(body, p.extended_auth);
             }
             Packet::TunnelCreate(p) => {
                 let mut fields = 0;
@@ -485,14 +507,14 @@ impl<'a> Packet<'a> {
                 if p.paa_cookie.is_some() {
                     fields |= TUNNEL_FIELD_PAA_COOKIE;
                 }
-                put_u32(&mut body, p.caps_flags);
-                put_u16(&mut body, fields);
-                put_u16(&mut body, 0); // reserved
+                put_u32(body, p.caps_flags);
+                put_u16(body, fields);
+                put_u16(body, 0); // reserved
                 if let Some(context) = p.reauth_tunnel_context {
                     body.extend_from_slice(&context.to_le_bytes());
                 }
                 if let Some(cookie) = &p.paa_cookie {
-                    put_blob(&mut body, "PAACookie", cookie.as_bytes())?;
+                    put_blob(body, "PAACookie", cookie.as_bytes())?;
                 }
             }
             Packet::TunnelResponse(p) => {
@@ -509,22 +531,22 @@ impl<'a> Packet<'a> {
                 if p.consent_msg.is_some() {
                     fields |= TUNNEL_RESPONSE_FIELD_CONSENT_MSG;
                 }
-                put_u16(&mut body, p.server_version);
-                put_u32(&mut body, p.status_code);
-                put_u16(&mut body, fields);
-                put_u16(&mut body, 0); // reserved
+                put_u16(body, p.server_version);
+                put_u32(body, p.status_code);
+                put_u16(body, fields);
+                put_u16(body, 0); // reserved
                 if let Some(id) = p.tunnel_id {
-                    put_u32(&mut body, id);
+                    put_u32(body, id);
                 }
                 if let Some(caps) = p.caps_flags {
-                    put_u32(&mut body, caps);
+                    put_u32(body, caps);
                 }
                 if let Some(soh) = &p.soh_request {
                     body.extend_from_slice(&soh.nonce);
-                    put_blob(&mut body, "serverCert", soh.server_cert.as_bytes())?;
+                    put_blob(body, "serverCert", soh.server_cert.as_bytes())?;
                 }
                 if let Some(msg) = &p.consent_msg {
-                    put_blob(&mut body, "consentMsg", msg.as_bytes())?;
+                    put_blob(body, "consentMsg", msg.as_bytes())?;
                 }
             }
             Packet::TunnelAuth(p) => {
@@ -533,10 +555,10 @@ impl<'a> Packet<'a> {
                 } else {
                     0
                 };
-                put_u16(&mut body, fields);
-                put_blob(&mut body, "clientName", p.client_name.as_bytes())?;
+                put_u16(body, fields);
+                put_blob(body, "clientName", p.client_name.as_bytes())?;
                 if let Some(soh) = &p.statement_of_health {
-                    put_blob(&mut body, "statementOfHealth", soh)?;
+                    put_blob(body, "statementOfHealth", soh)?;
                 }
             }
             Packet::TunnelAuthResponse(p) => {
@@ -550,29 +572,29 @@ impl<'a> Packet<'a> {
                 if p.soh_response.is_some() {
                     fields |= TUNNEL_AUTH_RESPONSE_FIELD_SOH_RESPONSE;
                 }
-                put_u32(&mut body, p.error_code);
-                put_u16(&mut body, fields);
-                put_u16(&mut body, 0); // reserved
+                put_u32(body, p.error_code);
+                put_u16(body, fields);
+                put_u16(body, 0); // reserved
                 if let Some(flags) = p.redir_flags {
-                    put_u32(&mut body, flags);
+                    put_u32(body, flags);
                 }
                 if let Some(timeout) = p.idle_timeout {
-                    put_u32(&mut body, timeout);
+                    put_u32(body, timeout);
                 }
                 if let Some(soh) = &p.soh_response {
-                    put_blob(&mut body, "SoHResponse", soh)?;
+                    put_blob(body, "SoHResponse", soh)?;
                 }
             }
             Packet::ChannelCreate(p) => {
                 body.push(count_u8("numResources", p.resources.len())?);
                 body.push(count_u8("numAltResources", p.alt_resources.len())?);
-                put_u16(&mut body, p.port);
-                put_u16(&mut body, p.protocol);
+                put_u16(body, p.port);
+                put_u16(body, p.protocol);
                 for name in &p.resources {
-                    put_blob(&mut body, "pResource", name.as_bytes())?;
+                    put_blob(body, "pResource", name.as_bytes())?;
                 }
                 for name in &p.alt_resources {
-                    put_blob(&mut body, "pAltResources", name.as_bytes())?;
+                    put_blob(body, "pAltResources", name.as_bytes())?;
                 }
             }
             Packet::ChannelResponse(p) => {
@@ -586,23 +608,23 @@ impl<'a> Packet<'a> {
                 if p.authn_cookie.is_some() {
                     fields |= CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE;
                 }
-                put_u32(&mut body, p.error_code);
-                put_u16(&mut body, fields);
-                put_u16(&mut body, 0); // reserved
+                put_u32(body, p.error_code);
+                put_u16(body, fields);
+                put_u16(body, 0); // reserved
                 if let Some(id) = p.channel_id {
-                    put_u32(&mut body, id);
+                    put_u32(body, id);
                 }
                 if let Some(port) = p.udp_port {
-                    put_u16(&mut body, port);
+                    put_u16(body, port);
                 }
                 if let Some(cookie) = &p.authn_cookie {
-                    put_blob(&mut body, "authnCookie", cookie)?;
+                    put_blob(body, "authnCookie", cookie)?;
                 }
             }
-            Packet::Data(data) => put_blob(&mut body, "data", data)?,
+            Packet::Data(data) => put_blob(body, "data", data)?,
             Packet::KeepAlive => {}
             Packet::CloseChannel { status_code } | Packet::CloseChannelResponse { status_code } => {
-                put_u32(&mut body, *status_code);
+                put_u32(body, *status_code);
             }
             Packet::Other {
                 packet_type,
@@ -619,18 +641,7 @@ impl<'a> Packet<'a> {
                 body.extend_from_slice(raw);
             }
         }
-        let total = HEADER_LEN + body.len();
-        let packet_length = u32::try_from(total).map_err(|_| EncodeError::TooLong {
-            field: "packetLength",
-            len: total,
-            max: u32::MAX as usize,
-        })?;
-        let mut out = Vec::with_capacity(total);
-        put_u16(&mut out, self.packet_type());
-        put_u16(&mut out, 0); // reserved
-        put_u32(&mut out, packet_length);
-        out.extend_from_slice(&body);
-        Ok(out)
+        Ok(())
     }
 }
 
@@ -669,7 +680,7 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
                 None
             };
             let paa_cookie = if fields & TUNNEL_FIELD_PAA_COOKIE != 0 {
-                Some(PaaCookie(read_blob(&mut cur)?.to_vec()))
+                Some(PaaCookie::from_bytes(read_blob(&mut cur)?.to_vec()))
             } else {
                 None
             };
@@ -806,7 +817,7 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
                 None
             };
             let authn_cookie = if fields & CHANNEL_RESPONSE_FIELD_AUTHNCOOKIE != 0 {
-                Some(read_blob(&mut cur)?.to_vec())
+                Some(Zeroizing::new(read_blob(&mut cur)?.to_vec()))
             } else {
                 None
             };
@@ -885,6 +896,69 @@ fn count_u8(field: &'static str, count: usize) -> Result<u8, EncodeError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+
+    const LONG_TOKEN: &str =
+        "eyJhbGciOiJSUzI1NiJ9.a-token-longer-than-one-growth-step-of-a-buffer.sig";
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    #[test]
+    fn the_paa_cookie_is_zeroized_on_drop() {
+        fn zeroized_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+        zeroized_on_drop::<PaaCookie>();
+    }
+
+    #[test]
+    fn a_paa_cookie_leaves_no_copy_in_freed_memory() {
+        let wire = utf16(LONG_TOKEN);
+        let needles: [&[u8]; 1] = [&wire[..32]];
+        let freed = freed_holding(&needles, || {
+            let cookie = PaaCookie::from_token(LONG_TOKEN).unwrap();
+            drop(cookie.clone());
+        });
+        assert_eq!(freed, 0, "from_token, a clone, and their drops");
+        let blob = wire.clone();
+        let freed = freed_holding(&needles, || drop(PaaCookie::from_bytes(blob)));
+        assert_eq!(freed, 0, "from_bytes");
+    }
+
+    #[test]
+    fn a_tunnel_create_leaves_no_copy_of_its_cookie_in_freed_memory() {
+        let wire = utf16(LONG_TOKEN);
+        let needles: [&[u8]; 1] = [&wire[..32]];
+        let packet = Packet::TunnelCreate(TunnelCreate {
+            caps_flags: 0x3F,
+            reauth_tunnel_context: Some(7),
+            paa_cookie: Some(PaaCookie::from_token(LONG_TOKEN).unwrap()),
+        });
+        let mut encoded = Vec::new();
+        let freed = freed_holding(&needles, || encoded = packet.encode().unwrap());
+        assert_eq!(freed, 0, "encode");
+        let freed = freed_holding(&needles, || drop(Packet::decode(&encoded).unwrap()));
+        assert_eq!(freed, 0, "decode and drop");
+    }
+
+    #[test]
+    fn a_channel_response_leaves_no_copy_of_its_authn_cookie_in_freed_memory() {
+        let cookie: [u8; 40] = core::array::from_fn(|i| (i * i) as u8 ^ 0x5B);
+        let packet = Packet::ChannelResponse(ChannelResponse {
+            error_code: 0,
+            channel_id: Some(1),
+            udp_port: Some(3391),
+            authn_cookie: Some(cookie.to_vec().into()),
+        });
+        let mut encoded = Vec::new();
+        let freed = freed_holding(&[&cookie], || encoded = packet.encode().unwrap());
+        assert_eq!(freed, 0, "encode");
+        let freed = freed_holding(&[&cookie], || {
+            drop(Packet::decode(&encoded).unwrap());
+            drop(packet);
+        });
+        assert_eq!(freed, 0, "decode and drop");
+    }
 
     /// Decode `bytes` to `expected`, and encode `expected` back to `bytes`.
     fn assert_both_ways(bytes: &[u8], expected: Packet<'_>) {
@@ -1021,7 +1095,7 @@ mod tests {
             error_code: 0,
             channel_id: Some(1),
             udp_port: Some(3391),
-            authn_cookie: Some(vec![0xDE, 0xAD]),
+            authn_cookie: Some(vec![0xDE, 0xAD].into()),
         };
         let printed = format!("{response:?}");
         assert!(printed.contains("len: 2"), "{printed}");
@@ -1344,7 +1418,7 @@ mod tests {
                 error_code: 0,
                 channel_id: Some(1),
                 udp_port: Some(3391),
-                authn_cookie: Some(cookie),
+                authn_cookie: Some(cookie.into()),
             }),
         );
     }
@@ -1370,7 +1444,7 @@ mod tests {
                 error_code: 0,
                 channel_id: Some(1),
                 udp_port: None,
-                authn_cookie: Some(vec![0xC0]),
+                authn_cookie: Some(vec![0xC0].into()),
             }),
         );
     }
@@ -1513,7 +1587,7 @@ mod tests {
                 error_code: 0,
                 channel_id: Some(1),
                 udp_port: Some(3391),
-                authn_cookie: Some(vec![4, 5]),
+                authn_cookie: Some(vec![4, 5].into()),
             }),
             Packet::Data(&[0x03, 0x00, 0x00, 0x13]),
             Packet::KeepAlive,
@@ -1830,7 +1904,7 @@ mod tests {
                     error_code: e,
                     channel_id: c,
                     udp_port: p,
-                    authn_cookie: a,
+                    authn_cookie: a.map(Zeroizing::new),
                 })),
             Just(Packet::Data(&[0x03, 0x00, 0x00, 0x13])),
             Just(Packet::KeepAlive),

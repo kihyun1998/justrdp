@@ -806,7 +806,7 @@ fn our_client_info_pdu_decodes_identically_in_ironrdp() {
             | ci::ClientInfoFlags::MOUSE_HAS_WHEEL,
         domain: "WORKGROUP".to_string(),
         username: "rdptest".to_string(),
-        password: String::new(),
+        password: Default::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
         extra: ci::ExtendedClientInfo {
@@ -890,14 +890,14 @@ fn our_client_auto_reconnect_cookie_decodes_in_ironrdp() {
     let cookie = ci::ClientAutoReconnect {
         version: 1,
         logon_id: 48,
-        security_verifier: [0x5A; 16],
+        security_verifier: Box::new([0x5A; 16].into()),
     };
     let ours = ci::ClientInfo {
         code_page: 0,
         flags: ci::ClientInfoFlags::MOUSE,
         domain: String::new(),
         username: "u".to_string(),
-        password: String::new(),
+        password: Default::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
         extra: ci::ExtendedClientInfo {
@@ -936,7 +936,7 @@ fn our_send_data_request_decodes_in_ironrdp_with_the_client_info_payload() {
         flags: ci::ClientInfoFlags::MOUSE,
         domain: String::new(),
         username: "u".to_string(),
-        password: String::new(),
+        password: Default::default(),
         alternate_shell: String::new(),
         work_dir: String::new(),
         extra: ci::ExtendedClientInfo {

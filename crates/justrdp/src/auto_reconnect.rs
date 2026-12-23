@@ -4,7 +4,8 @@
 
 use justrdp_pdu::client_info::ClientAutoReconnect;
 use justrdp_pdu::session_info::ServerAutoReconnect;
-use justrdp_security::license_crypto::md5;
+use justrdp_security::license_crypto::{md5, md5_of};
+use zeroize::Zeroizing;
 
 /// The MD5 block size, in bytes.
 const BLOCK: usize = 64;
@@ -13,25 +14,24 @@ const BLOCK: usize = 64;
 const ZERO_CLIENT_RANDOM: [u8; 32] = [0; 32];
 
 /// HMAC-MD5 (RFC 2104).
-fn hmac_md5(key: &[u8], msg: &[u8]) -> [u8; 16] {
-    let mut k = [0u8; BLOCK];
+fn hmac_md5(key: &[u8], msg: &[u8]) -> Zeroizing<[u8; 16]> {
+    let mut k = Zeroizing::new([0u8; BLOCK]);
     if key.len() > BLOCK {
         k[..16].copy_from_slice(&md5(key));
     } else {
         k[..key.len()].copy_from_slice(key);
     }
-    let mut inner = Vec::with_capacity(BLOCK + msg.len());
-    inner.extend(k.iter().map(|b| b ^ 0x36));
-    inner.extend_from_slice(msg);
-    let mut outer = Vec::with_capacity(BLOCK + 16);
-    outer.extend(k.iter().map(|b| b ^ 0x5c));
-    outer.extend_from_slice(&md5(&inner));
-    md5(&outer)
+    let pad = |with: u8| Zeroizing::new(k.map(|b| b ^ with));
+    let inner = Zeroizing::new(md5_of(&[&pad(0x36)[..], msg]));
+    Zeroizing::new(md5_of(&[&pad(0x5c)[..], &inner[..]]))
 }
 
 /// `SecurityVerifier = HMAC-MD5(ArcRandomBits, ClientRandom)`: the connection's client random
 /// under Standard RDP Security, the zero one Enhanced RDP Security implies otherwise.
-fn security_verifier(random_bits: &[u8; 16], client_random: Option<&[u8; 32]>) -> [u8; 16] {
+fn security_verifier(
+    random_bits: &[u8; 16],
+    client_random: Option<&[u8; 32]>,
+) -> Zeroizing<[u8; 16]> {
     hmac_md5(random_bits, client_random.unwrap_or(&ZERO_CLIENT_RANDOM))
 }
 
@@ -44,13 +44,31 @@ pub(crate) fn client_cookie(
     ClientAutoReconnect {
         version: server.version,
         logon_id: server.logon_id,
-        security_verifier: security_verifier(&server.random_bits, client_random),
+        security_verifier: Box::new(security_verifier(&server.random_bits, client_random)),
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+
+    #[test]
+    fn deriving_the_client_cookie_leaves_no_secret_in_freed_memory() {
+        let random_bits: [u8; 16] = core::array::from_fn(|i| (i * i) as u8 ^ 0x5B);
+        let client_random: [u8; 32] = core::array::from_fn(|i| (i * i * 3) as u8 ^ 0xA7);
+        let server = ServerAutoReconnect {
+            version: 1,
+            logon_id: 48,
+            random_bits: Box::new(random_bits.into()),
+        };
+        let verifier = security_verifier(&random_bits, Some(&client_random));
+        let needles: [&[u8]; 3] = [&random_bits, &client_random, &verifier[..]];
+        let freed = freed_holding(&needles, || {
+            drop(client_cookie(&server, Some(&client_random)));
+        });
+        assert_eq!(freed, 0);
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len())
@@ -101,7 +119,7 @@ mod tests {
         let server = ServerAutoReconnect {
             version: 7,
             logon_id: 48,
-            random_bits: [0xA5; 16],
+            random_bits: Box::new([0xA5; 16].into()),
         };
         let client = client_cookie(&server, None);
         assert_eq!(client.version, 7);

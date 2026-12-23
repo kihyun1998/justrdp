@@ -6,7 +6,8 @@
 //! also encodes the Connect-Response and the two confirms and decodes the three requests.
 //!
 //! All of these ride inside an X.224 Data TPDU ([`crate::x224::encode_data`]) inside a TPKT
-//! frame. This module produces and consumes the MCS payload only.
+//! frame. This module produces and consumes the MCS payload only, but for
+//! [`encode_send_data_request_frame`].
 //!
 //! Wire-format reference: ironrdp-pdu `mcs.rs` (the differential oracle).
 
@@ -16,7 +17,7 @@ use crate::gcc::{
     ClientGccBlocks, ConferenceCreateResponse, decode_conference_create_request,
     encode_conference_create_request,
 };
-use crate::{ber, per};
+use crate::{ber, per, tpkt, x224};
 
 /// `[APPLICATION 101]` — Connect-Initial.
 const TAG_CONNECT_INITIAL: u8 = 101;
@@ -431,7 +432,41 @@ pub fn encode_send_data_request(
     channel_id: u16,
     user_data: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    encode_send_data(
+    let mut out = Vec::with_capacity(MAX_SEND_DATA_HEADER_LEN + user_data.len());
+    write_send_data_request(&mut out, initiator_id, channel_id, user_data)?;
+    Ok(out)
+}
+
+/// [`encode_send_data_request`] as the whole frame that goes on the wire, in its X.224 Data TPDU
+/// and TPKT header. It is built in one buffer, so `user_data` is copied once.
+///
+/// # Errors
+///
+/// As for [`encode_send_data_request`].
+pub fn encode_send_data_request_frame(
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut frame = Vec::with_capacity(
+        tpkt::HEADER_LEN + x224::DATA_HEADER.len() + MAX_SEND_DATA_HEADER_LEN + user_data.len(),
+    );
+    frame.extend_from_slice(&[0; tpkt::HEADER_LEN]);
+    frame.extend_from_slice(&x224::DATA_HEADER);
+    write_send_data_request(&mut frame, initiator_id, channel_id, user_data)?;
+    let header = tpkt::header(frame.len())?;
+    frame[..tpkt::HEADER_LEN].copy_from_slice(&header);
+    Ok(frame)
+}
+
+fn write_send_data_request(
+    out: &mut Vec<u8>,
+    initiator_id: u16,
+    channel_id: u16,
+    user_data: &[u8],
+) -> Result<(), EncodeError> {
+    write_send_data(
+        out,
         CHOICE_SEND_DATA_REQUEST,
         [
             "SendDataRequest.initiator",
@@ -443,6 +478,8 @@ pub fn encode_send_data_request(
         user_data,
     )
 }
+
+const MAX_SEND_DATA_HEADER_LEN: usize = 8;
 
 /// Encode a Send Data Indication: `user_data` from `initiator_id` on `channel_id`, the
 /// server-to-client channel data a relay host or a host's test server writes to its client
@@ -458,7 +495,9 @@ pub fn encode_send_data_indication(
     channel_id: u16,
     user_data: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    encode_send_data(
+    let mut out = Vec::with_capacity(MAX_SEND_DATA_HEADER_LEN + user_data.len());
+    write_send_data(
+        &mut out,
         CHOICE_SEND_DATA_INDICATION,
         [
             "SendDataIndication.initiator",
@@ -468,24 +507,25 @@ pub fn encode_send_data_indication(
         initiator_id,
         channel_id,
         user_data,
-    )
+    )?;
+    Ok(out)
 }
 
-fn encode_send_data(
+fn write_send_data(
+    out: &mut Vec<u8>,
     choice: u8,
     [initiator_field, channel_field, user_data_field]: [&'static str; 3],
     initiator_id: u16,
     channel_id: u16,
     user_data: &[u8],
-) -> Result<Vec<u8>, EncodeError> {
-    let mut out = Vec::with_capacity(8 + user_data.len());
-    per::write_choice(&mut out, choice << 2);
-    per::write_u16(&mut out, initiator_id, USER_CHANNEL_BASE, initiator_field)?;
-    per::write_u16(&mut out, channel_id, 0, channel_field).expect("base 0 cannot underflow");
+) -> Result<(), EncodeError> {
+    per::write_choice(out, choice << 2);
+    per::write_u16(out, initiator_id, USER_CHANNEL_BASE, initiator_field)?;
+    per::write_u16(out, channel_id, 0, channel_field).expect("base 0 cannot underflow");
     out.push(SEND_DATA_PRIORITY_AND_SEGMENTATION);
-    per::write_length(&mut out, user_data_field, user_data.len())?;
+    per::write_length(out, user_data_field, user_data.len())?;
     out.extend_from_slice(user_data);
-    Ok(out)
+    Ok(())
 }
 
 /// A decoded Send Data Request — client-to-server channel data, as a relay host reads it from the
@@ -761,6 +801,10 @@ mod tests {
                 SendDataRequest::decode(&request),
                 Ok(SendDataRequest { initiator_id, channel_id, user_data: &user_data })
             );
+            prop_assert_eq!(
+                encode_send_data_request_frame(initiator_id, channel_id, &user_data),
+                tpkt::encode(&x224::encode_data(&request))
+            );
             let indication =
                 encode_send_data_indication(initiator_id, channel_id, &user_data).unwrap();
             prop_assert_eq!(
@@ -776,6 +820,10 @@ mod tests {
             len in 0x8000usize..=0x2_0000,
         ) {
             let user_data = vec![0; len];
+            prop_assert_eq!(
+                encode_send_data_request_frame(initiator_id, channel_id, &user_data),
+                encode_send_data_request(initiator_id, channel_id, &user_data)
+            );
             prop_assert_eq!(
                 encode_send_data_request(initiator_id, channel_id, &user_data),
                 Err(EncodeError::TooLong { field: "SendDataRequest.userData", len, max: 0x7FFF })

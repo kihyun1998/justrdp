@@ -3,8 +3,12 @@
 //!
 //! [`StandardSecurity`] is a value with no socket: bytes in, bytes out. The cipher state advances
 //! on every call, so PDUs must reach the wire in the order they were protected.
+//!
+//! The client random and every key derived from it are zeroed before their heap memory is freed.
+//! What a computation leaves on the stack and in registers is not, and the plaintext handed back
+//! is the caller's.
 
-use crate::license_crypto::{Rc4, md5, rsa_public_le, salted_hash, sha1, usable_modulus};
+use crate::license_crypto::{Rc4, md5_of, rsa_public_le, salted_hashes, sha1_of, usable_modulus};
 use justrdp_pdu::client_info::{
     MAC_SIGNATURE_SIZE, SEC_AUTODETECT_REQ, SEC_ENCRYPT, SEC_HEARTBEAT, SEC_LICENSE_PKT,
     SEC_REDIRECTION_PKT, SEC_SECURE_CHECKSUM, SEC_TRANSPORT_REQ, encode_basic_security_header,
@@ -12,6 +16,7 @@ use justrdp_pdu::client_info::{
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::error::DecodeError;
 use justrdp_pdu::license::RsaPublicKey;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 /// The size of the client and server randoms (5.3.4).
 pub const RANDOM_SIZE: usize = 32;
@@ -33,14 +38,18 @@ const MAY_STAY_IN_THE_CLEAR: u16 =
 const PAD1: [u8; 40] = [0x36; 40];
 const PAD2: [u8; 48] = [0x5C; 48];
 
-/// The client random. Its [`Debug`](core::fmt::Debug) output holds none of it.
+/// The client random, which every session key derives from. Its [`Debug`](core::fmt::Debug) output
+/// holds none of it. It is zeroed when dropped, and boxed so that moving it leaves no copy behind.
 #[derive(Clone, PartialEq, Eq)]
-pub struct ClientRandom([u8; RANDOM_SIZE]);
+pub struct ClientRandom(Box<Zeroizing<[u8; RANDOM_SIZE]>>);
+
+impl ZeroizeOnDrop for ClientRandom {}
 
 impl ClientRandom {
-    /// Wrap 32 bytes from a cryptographically safe source (5.3.4).
+    /// Wrap 32 bytes from a cryptographically safe source (5.3.4). The array passed in is a copy
+    /// of the caller's, which stays the caller's to clear.
     pub fn new(bytes: [u8; RANDOM_SIZE]) -> Self {
-        Self(bytes)
+        Self(Box::new(Zeroizing::new(bytes)))
     }
 
     /// The random itself.
@@ -181,19 +190,19 @@ pub fn encrypt_client_random(
 /// One direction's cipher: the key it started from, the current one and the keystream.
 struct Cipher {
     method: EncryptionMethod,
-    initial: [u8; 16],
-    current: [u8; 16],
+    initial: Zeroizing<[u8; 16]>,
+    current: Zeroizing<[u8; 16]>,
     rc4: Rc4,
     since_update: u32,
     total: u32,
 }
 
 impl Cipher {
-    fn new(method: EncryptionMethod, key: [u8; 16]) -> Self {
+    fn new(method: EncryptionMethod, key: &Zeroizing<[u8; 16]>) -> Self {
         Self {
             method,
-            initial: key,
-            current: key,
+            initial: key.clone(),
+            current: key.clone(),
             rc4: Rc4::new(&key[..method.key_len()]),
             since_update: 0,
             total: 0,
@@ -213,25 +222,34 @@ impl Cipher {
 
     fn update_key(&mut self) {
         let len = self.method.key_len();
-        let sha = sha1(&[&self.initial[..len], &PAD1, &self.current[..len]].concat());
-        let temp = md5(&[&self.initial[..len], &PAD2, &sha].concat());
-        let mut next = [0u8; 16];
-        next[..len].copy_from_slice(&temp[..len]);
-        Rc4::new(&temp[..len]).apply(&mut next[..len]);
-        self.method.salt(&mut next);
-        self.current = next;
-        self.rc4 = Rc4::new(&next[..len]);
+        let sha = Zeroizing::new(sha1_of(&[
+            &self.initial[..len],
+            &PAD1,
+            &self.current[..len],
+        ]));
+        let temp = Zeroizing::new(md5_of(&[&self.initial[..len], &PAD2, &sha[..]]));
+        self.current[..len].copy_from_slice(&temp[..len]);
+        Rc4::new(&temp[..len]).apply(&mut self.current[..len]);
+        self.method.salt(&mut self.current);
+        self.rc4 = Rc4::new(&self.current[..len]);
         self.since_update = 0;
     }
 }
 
 /// The session keys and cipher state of one connection, client side. Its
-/// [`Debug`](core::fmt::Debug) output holds none of them.
+/// [`Debug`](core::fmt::Debug) output holds none of them. They are zeroed when dropped, and boxed so
+/// that moving this value leaves no copy behind.
 pub struct StandardSecurity {
     method: EncryptionMethod,
     level: EncryptionLevel,
-    mac_key: [u8; 16],
     salted_mac: bool,
+    keys: Box<SessionKeys>,
+}
+
+impl ZeroizeOnDrop for StandardSecurity {}
+
+struct SessionKeys {
+    mac: Zeroizing<[u8; 16]>,
     outbound: Cipher,
     inbound: Cipher,
 }
@@ -285,34 +303,32 @@ impl StandardSecurity {
             .map_err(|_| StandardSecurityError::ServerRandomLength(server_random.len()))?;
         let client_random = client_random.as_bytes();
 
-        let blob = |secret: &[u8], inputs: [&[u8]; 3]| -> [u8; 48] {
-            let mut out = [0u8; 48];
-            for (chunk, input) in out.as_chunks_mut::<16>().0.iter_mut().zip(inputs) {
-                chunk.copy_from_slice(&salted_hash(secret, client_random, server_random, input));
-            }
-            out
-        };
-        let pre_master = [&client_random[..24], &server_random[..24]].concat();
+        let mut pre_master = Zeroizing::new([0u8; 48]);
+        pre_master[..24].copy_from_slice(&client_random[..24]);
+        pre_master[24..].copy_from_slice(&server_random[..24]);
+        let blob =
+            |secret: &[u8; 48], inputs| salted_hashes(secret, client_random, server_random, inputs);
         let master = blob(&pre_master, [b"A", b"BB", b"CCC"]);
         let session = blob(&master, [b"X", b"YY", b"ZZZ"]);
 
-        let final_hash =
-            |k: &[u8]| -> [u8; 16] { md5(&[k, client_random, server_random].concat()) };
-        let mut mac_key = [0u8; 16];
-        mac_key.copy_from_slice(&session[..16]);
+        let final_hash = |k: &[u8]| Zeroizing::new(md5_of(&[k, client_random, server_random]));
+        let mut mac = Zeroizing::new([0u8; 16]);
+        mac.copy_from_slice(&session[..16]);
         let mut decrypt = final_hash(&session[16..32]);
         let mut encrypt = final_hash(&session[32..48]);
-        method.salt(&mut mac_key);
+        method.salt(&mut mac);
         method.salt(&mut decrypt);
         method.salt(&mut encrypt);
 
         Ok(Self {
             method,
             level,
-            mac_key,
             salted_mac: false,
-            outbound: Cipher::new(method, encrypt),
-            inbound: Cipher::new(method, decrypt),
+            keys: Box::new(SessionKeys {
+                mac,
+                outbound: Cipher::new(method, &encrypt),
+                inbound: Cipher::new(method, &decrypt),
+            }),
         })
     }
 
@@ -337,23 +353,24 @@ impl StandardSecurity {
     /// How many PDUs this connection has protected and unprotected so far, in that order. Every
     /// 4,096 in a direction, that direction's key updates (5.3.7.1).
     pub fn packet_counts(&self) -> (u32, u32) {
-        (self.outbound.total, self.inbound.total)
+        (self.keys.outbound.total, self.keys.inbound.total)
     }
 
     /// This connection's other end, for a test that scripts a server.
     #[cfg(any(test, feature = "test-peer"))]
     pub fn into_server_peer(mut self) -> Self {
-        core::mem::swap(&mut self.outbound, &mut self.inbound);
+        let keys = &mut *self.keys;
+        core::mem::swap(&mut keys.outbound, &mut keys.inbound);
         self
     }
 
     /// The MAC of `plain` (5.3.6.1), salted with `count` when given (5.3.6.1.1).
     fn signature(&self, plain: &[u8], count: Option<u32>) -> [u8; MAC_SIGNATURE_SIZE] {
-        let key = &self.mac_key[..self.method.key_len()];
+        let key = &self.keys.mac[..self.method.key_len()];
         let len = (plain.len() as u32).to_le_bytes();
         let salt = count.map(u32::to_le_bytes);
-        let sha = sha1(&[key, &PAD1, &len, plain, salt.as_ref().map_or(&[], |s| s)].concat());
-        let digest = md5(&[key, &PAD2, &sha].concat());
+        let sha = sha1_of(&[key, &PAD1, &len, plain, salt.as_ref().map_or(&[], |s| s)]);
+        let digest = md5_of(&[key, &PAD2, &sha]);
         let mut out = [0u8; MAC_SIGNATURE_SIZE];
         out.copy_from_slice(&digest[..MAC_SIGNATURE_SIZE]);
         out
@@ -361,10 +378,10 @@ impl StandardSecurity {
 
     /// Sign and encrypt one PDU's data, returning the signature and the ciphertext.
     pub fn protect(&mut self, plain: &[u8], salted: bool) -> ([u8; MAC_SIGNATURE_SIZE], Vec<u8>) {
-        let count = salted.then_some(self.outbound.total);
+        let count = salted.then_some(self.keys.outbound.total);
         let signature = self.signature(plain, count);
         let mut data = plain.to_vec();
-        self.outbound.apply(&mut data);
+        self.keys.outbound.apply(&mut data);
         (signature, data)
     }
 
@@ -376,10 +393,11 @@ impl StandardSecurity {
         ciphertext: &[u8],
         salted: bool,
     ) -> Result<Vec<u8>, StandardSecurityError> {
-        let count = salted.then_some(self.inbound.total);
+        let count = salted.then_some(self.keys.inbound.total);
         let mut data = ciphertext.to_vec();
-        self.inbound.apply(&mut data);
+        self.keys.inbound.apply(&mut data);
         if &self.signature(&data, count) != signature {
+            data.zeroize();
             return Err(StandardSecurityError::MacMismatch);
         }
         Ok(data)
@@ -472,6 +490,146 @@ fn read_signature(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+
+    fn secrets_of(security: &StandardSecurity) -> Vec<Vec<u8>> {
+        let (client, server) = randoms();
+        let client = client.as_bytes();
+        let pre_master = [&client[..24], &server[..24]].concat();
+        let blob = |secret: &[u8], inputs| salted_hashes(secret, client, &server, inputs);
+        let master = blob(&pre_master, [b"A", b"BB", b"CCC"]);
+        let session = blob(&master[..], [b"X", b"YY", b"ZZZ"]);
+        vec![
+            client.to_vec(),
+            master[..16].to_vec(),
+            session[..16].to_vec(),
+            session[16..32].to_vec(),
+            session[32..].to_vec(),
+            security.keys.mac.to_vec(),
+            security.keys.outbound.initial.to_vec(),
+            security.keys.inbound.initial.to_vec(),
+            security.keys.outbound.current.to_vec(),
+            security.keys.inbound.current.to_vec(),
+            security.keys.outbound.rc4.state()[..32].to_vec(),
+            security.keys.inbound.rc4.state()[..32].to_vec(),
+        ]
+    }
+
+    fn freed_secrets(security: &StandardSecurity, run: impl FnOnce()) -> usize {
+        let secrets = secrets_of(security);
+        let needles: Vec<&[u8]> = secrets.iter().map(Vec::as_slice).collect();
+        freed_holding(&needles, run)
+    }
+
+    #[test]
+    fn what_holds_a_secret_is_zeroized_on_drop() {
+        fn zeroized_on_drop<T: ZeroizeOnDrop>() {}
+        zeroized_on_drop::<ClientRandom>();
+        zeroized_on_drop::<StandardSecurity>();
+        zeroized_on_drop::<Rc4>();
+        zeroized_on_drop::<crate::license_crypto::LicenseKeys>();
+    }
+
+    #[test]
+    fn deriving_moving_and_dropping_the_session_keys_leaves_none_in_freed_memory() {
+        for (_, method) in METHODS {
+            let twin = client(method);
+            assert_eq!(
+                freed_secrets(&twin, || drop(client(method))),
+                0,
+                "{method:?}"
+            );
+            let boxed = Box::new(client(method));
+            assert_eq!(
+                freed_secrets(&twin, || drop(*boxed)),
+                0,
+                "{method:?}, moved"
+            );
+        }
+    }
+
+    #[test]
+    fn protecting_a_pdu_leaves_neither_its_data_nor_the_mac_key_in_freed_memory() {
+        let plain: Vec<u8> = (0..200u32).map(|i| (i * i) as u8 ^ 0x5B).collect();
+        for (_, method) in METHODS {
+            for salted in [false, true] {
+                let (mut sender, mut receiver) = (client(method), server_of(method));
+                let mac_key = sender.keys.mac[..method.key_len()].to_vec();
+                let keyed = [&mac_key[..], &PAD1].concat();
+                let needles: [&[u8]; 2] = [&plain[..32], &keyed];
+                let mut protected = Default::default();
+                let freed = freed_holding(&needles, || protected = sender.protect(&plain, salted));
+                assert_eq!(freed, 0, "protect, {method:?}");
+                let (signature, ciphertext) = protected;
+                let mut received = Vec::new();
+                let freed = freed_holding(&needles, || {
+                    received = receiver.unprotect(&signature, &ciphertext, salted).unwrap();
+                });
+                assert_eq!(freed, 0, "unprotect, {method:?}");
+                assert_eq!(received, plain);
+            }
+        }
+    }
+
+    #[test]
+    fn a_pdu_whose_signature_does_not_match_leaves_no_decrypted_data_in_freed_memory() {
+        let plain: Vec<u8> = (0..200u32).map(|i| (i * i) as u8 ^ 0x5B).collect();
+        for (_, method) in METHODS {
+            let (mut sender, mut receiver) = (client(method), server_of(method));
+            let (mut signature, ciphertext) = sender.protect(&plain, false);
+            signature[0] ^= 1;
+            let freed = freed_holding(&[&plain[..32]], || {
+                assert_eq!(
+                    receiver.unprotect(&signature, &ciphertext, false),
+                    Err(StandardSecurityError::MacMismatch)
+                );
+            });
+            assert_eq!(freed, 0, "{method:?}");
+        }
+    }
+
+    #[test]
+    fn a_key_update_leaves_no_key_in_freed_memory() {
+        for (_, method) in METHODS {
+            let mut twin = client(method);
+            let mut updated = client(method);
+            for _ in 0..PACKETS_PER_KEY {
+                twin.protect(b"x", false);
+                updated.protect(b"x", false);
+            }
+            let before = freed_secrets(&twin, || {
+                updated.protect(b"x", false);
+            });
+            assert_eq!(before, 0, "the keys before the update, {method:?}");
+            twin.protect(b"x", false);
+            assert_eq!(
+                freed_secrets(&twin, || drop(updated)),
+                0,
+                "after, {method:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_client_random_leaves_no_copy_in_freed_memory() {
+        let bytes: [u8; 32] = core::array::from_fn(|i| (i * i) as u8 ^ 0x5B);
+        let limbs: Vec<u8> = bytes[..16]
+            .chunks(4)
+            .flat_map(|limb| [limb, &[0; 4]].concat())
+            .collect();
+        let random = ClientRandom::new(bytes);
+        let needles: [&[u8]; 2] = [&bytes, &limbs];
+        let freed = freed_holding(&needles, || {
+            encrypt_client_random(&random, &spec_key()).unwrap();
+        });
+        assert_eq!(freed, 0, "encrypt_client_random");
+        let boxed = Box::new(random.clone());
+        let freed = freed_holding(&needles, || {
+            drop(*boxed);
+            drop(random);
+        });
+        assert_eq!(freed, 0, "a move and the drops");
+    }
     use justrdp_pdu::client_info::{SEC_INFO_PKT, encode_security_exchange};
     use proptest::prelude::*;
 
@@ -574,7 +732,7 @@ mod tests {
             assert_eq!(receiver.unprotect(&sig, &ct, salted).unwrap(), plain);
         }
         assert_eq!(
-            md5(&all).to_vec(),
+            crate::license_crypto::md5(&all).to_vec(),
             total,
             "method {method} {dir} all packets"
         );
@@ -849,9 +1007,9 @@ mod tests {
         let (random, server) = randoms();
         let mut security = client(EncryptionMethod::Rc4Bit128);
         let keys = [
-            hex(&security.mac_key),
-            hex(&security.outbound.current),
-            hex(&security.inbound.current),
+            hex(security.keys.mac.as_slice()),
+            hex(security.keys.outbound.current.as_slice()),
+            hex(security.keys.inbound.current.as_slice()),
             hex(random.as_bytes()),
         ];
         let (sig, ct) = security.protect(b"secret", false);
@@ -859,7 +1017,7 @@ mod tests {
         let texts = [
             format!("{security:?}"),
             format!("{random:?}"),
-            format!("{:?}", security.outbound.rc4),
+            format!("{:?}", security.keys.outbound.rc4),
             format!("{error:?}"),
             error.to_string(),
         ];

@@ -7,6 +7,7 @@
 
 use crate::advertise::ConnectConfigError;
 use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
+use crate::receive_buffer::ReceiveBuffer;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
@@ -18,6 +19,7 @@ use justrdp_security::standard::{
     ClientRandom, EncryptionLevel, EncryptionMethod, StandardSecurity, StandardSecurityError,
     encrypt_client_random,
 };
+use zeroize::Zeroizing;
 
 /// The Client Core Data a host gives the connect (`[MS-RDPBCGR]` 2.2.1.3.2): every field of
 /// [`gcc::ClientCoreData`] but those the connect fills in. `desktopWidth`, `desktopHeight` and the
@@ -214,9 +216,7 @@ pub struct ConnectConfig {
 
 /// Caller-supplied licensing parameters (MS-RDPELE). Reaches the wire verbatim.
 ///
-/// Decision-10 note: the entropy below is **connection-scoped protocol nonce material**, not a
-/// user credential — it exists only to key the legacy licensing exchange, which itself rides
-/// inside the already-authenticated TLS session. User secrets still never enter this machine.
+/// The entropy below keys the licensing exchange of one connection. It is not a user credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LicenseConfig {
     /// Fresh per-connection randomness for the licensing key exchange. Generate with a real
@@ -231,24 +231,34 @@ pub struct LicenseConfig {
 }
 
 /// Per-connection randomness for licensing: the client random and the premaster secret the
-/// session keys derive from (MS-RDPELE 5.1.1–5.1.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// session keys derive from (MS-RDPELE 5.1.1–5.1.2). Its `Debug` prints the client random and never
+/// the premaster secret.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LicenseEntropy {
     /// `ClientRandom` (sent in the clear in the New License Request).
     pub client_random: [u8; license::RANDOM_SIZE],
-    /// The premaster secret (sent RSA-encrypted to the server certificate's key).
-    pub premaster_secret: [u8; license::PREMASTER_SECRET_SIZE],
+    /// The premaster secret (sent RSA-encrypted to the server certificate's key). Zeroed when
+    /// dropped, and boxed so that moving this struct leaves no copy behind.
+    pub premaster_secret: Box<Zeroizing<[u8; license::PREMASTER_SECRET_SIZE]>>,
+}
+
+impl core::fmt::Debug for LicenseEntropy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("LicenseEntropy")
+            .field("client_random", &self.client_random)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Caller-supplied fields of the Client Info PDU. Every field reaches the wire verbatim, and no
 /// string holds U+0000, which the server reads as the string's end ([`crate::advertise::check`]
 /// refuses one).
 ///
-/// There is deliberately **no password field**: the sans-IO machine never holds secrets
+/// There is deliberately **no password field**: a user's password never enters the sans-IO machine
 /// (ADR-0002; `docs/map/territory/nla-credssp.md`). Under NLA the session logs on with the
 /// CredSSP-delegated credentials, so the wire's password field is sent empty; a future
 /// autologon-over-plain-SSL feature would have to thread a password at the adapter boundary
-/// instead.
+/// instead. The one secret here is `reconnect_cookie`'s random, which is zeroed when dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientInfoConfig {
     /// `INFO_*` flags (e.g. AUTOLOGON, MOUSE, LOGON_NOTIFY) — caller policy, within
@@ -328,14 +338,15 @@ pub struct McsConnectResult {
 }
 
 /// A side effect the host adapter must perform on the machine's behalf. The machine is pure;
-/// these are its only outputs.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// these are its only outputs. Its `Debug` prints the length of the bytes to write, never the bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Action {
     /// Open the byte stream to the server: a TCP socket, or a tunnel through an RD Gateway.
     Connect,
     /// Write these bytes to the socket (the plaintext socket before [`Action::StartTls`], the
-    /// TLS stream after).
-    WriteBytes(Vec<u8>),
+    /// TLS stream after). They are zeroed when dropped: the Client Info PDU among them carries the
+    /// auto-reconnect verifier.
+    WriteBytes(Zeroizing<Vec<u8>>),
     /// Under Standard RDP Security, the server's certificate as it sent it, ahead of anything else
     /// the client sends after the MCS Connect-Response. It authenticates nothing by itself; trust
     /// is the host's (ADR-0005, ADR-0020), and a host that refuses stops driving the machine.
@@ -393,9 +404,49 @@ pub enum Action {
     FailWith(ConnectError),
 }
 
+impl core::fmt::Debug for Action {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Connect => f.write_str("Connect"),
+            Self::WriteBytes(bytes) => f
+                .debug_struct("WriteBytes")
+                .field("len", &bytes.len())
+                .finish(),
+            Self::ServerCertificate { certificate } => f
+                .debug_struct("ServerCertificate")
+                .field("certificate", certificate)
+                .finish(),
+            Self::StartTls { selected } => f
+                .debug_struct("StartTls")
+                .field("selected", selected)
+                .finish(),
+            Self::StartNla {
+                selected,
+                server_public_key,
+            } => f
+                .debug_struct("StartNla")
+                .field("selected", selected)
+                .field("server_public_key", server_public_key)
+                .finish(),
+            Self::AwaitEarlyUserAuth => f.write_str("AwaitEarlyUserAuth"),
+            Self::McsConnected { result } => f
+                .debug_struct("McsConnected")
+                .field("result", result)
+                .finish(),
+            Self::SessionActive { result } => f
+                .debug_struct("SessionActive")
+                .field("result", result)
+                .finish(),
+            Self::BandwidthMeasureStarted => f.write_str("BandwidthMeasureStarted"),
+            Self::BandwidthMeasureStopped => f.write_str("BandwidthMeasureStopped"),
+            Self::FailWith(error) => f.debug_tuple("FailWith").field(error).finish(),
+        }
+    }
+}
+
 /// What capability exchange + activation settled — everything the session loop needs beyond
-/// the earlier [`McsConnectResult`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// the earlier [`McsConnectResult`]. Its `Debug` prints the length of [`Self::leftover`], never the bytes.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ActivationResult {
     /// The server-assigned `shareID`, echoed in every Share Control PDU from here on.
     pub share_id: u32,
@@ -407,8 +458,9 @@ pub struct ActivationResult {
     pub server_capabilities: Vec<CapabilitySet>,
     /// Socket bytes that arrived after the Font Map in the same read — already consumed from
     /// the transport, so the session loop must process these **before** reading the socket
-    /// (servers start streaming graphics immediately).
-    pub leftover: Vec<u8>,
+    /// (servers start streaming graphics immediately). They may hold an auto-reconnect cookie, and
+    /// are zeroed when dropped.
+    pub leftover: Zeroizing<Vec<u8>>,
     /// Every Save Session Info (`[MS-RDPBCGR]` 2.2.10.1) the server sent before the Font Map,
     /// in arrival order (issue #304).
     ///
@@ -442,6 +494,35 @@ pub struct ActivationResult {
     /// which holds every value. A later one is [`crate::SessionOutput::Heartbeat`]. `None` when none
     /// came: WS2019 and Windows 11 sent their first as the session began (#773).
     pub heartbeat: Option<crate::Heartbeat>,
+}
+
+impl core::fmt::Debug for ActivationResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            share_id,
+            desktop_size,
+            server_capabilities,
+            leftover,
+            save_session_info,
+            monitor_layout,
+            persistent_bitmaps,
+            bandwidth_measuring,
+            network_characteristics,
+            heartbeat,
+        } = self;
+        f.debug_struct("ActivationResult")
+            .field("share_id", share_id)
+            .field("desktop_size", desktop_size)
+            .field("server_capabilities", server_capabilities)
+            .field("leftover", &format_args!("len: {}", leftover.len()))
+            .field("save_session_info", save_session_info)
+            .field("monitor_layout", monitor_layout)
+            .field("persistent_bitmaps", persistent_bitmaps)
+            .field("bandwidth_measuring", bandwidth_measuring)
+            .field("network_characteristics", network_characteristics)
+            .field("heartbeat", heartbeat)
+            .finish()
+    }
 }
 
 /// An input handed to the machine by the host adapter.
@@ -728,7 +809,7 @@ enum Inbound {
     /// No security layer is in force; the PDU's bytes are the data.
     Clear,
     /// The data after the security header, decrypted.
-    Decrypted(Vec<u8>),
+    Decrypted(Zeroizing<Vec<u8>>),
     /// A PDU the connect sequence does not read.
     Ignored,
 }
@@ -742,7 +823,7 @@ pub struct ConnectStateMachine {
     stage: Stage,
     /// Unprocessed socket bytes: TPKT frames are assembled here, so the adapter can deliver
     /// reads in arbitrary chunks.
-    inbox: Vec<u8>,
+    inbox: ReceiveBuffer,
     /// MCS results accumulated across the exchange (valid per the stage that filled them).
     user_channel_id: u16,
     io_channel_id: u16,
@@ -826,7 +907,7 @@ impl ConnectStateMachine {
         Ok(Self {
             config,
             stage: Stage::TcpConnect,
-            inbox: Vec::new(),
+            inbox: ReceiveBuffer::default(),
             security: None,
             encrypted_client_random: None,
             user_channel_id: 0,
@@ -905,12 +986,12 @@ impl ConnectStateMachine {
                 let frame = x224::encode_connection_request(&neg)
                     .and_then(|tpdu| tpkt::encode(&tpdu))
                     .expect("the core's RDP_NEG_REQ and correlation info are at most 44 bytes");
-                vec![Action::WriteBytes(frame)]
+                vec![write_bytes(frame)]
             }
             (stage, Event::Received(bytes))
                 if stage.accepts_received() && !self.bandwidth.awaits_elapsed() =>
             {
-                self.inbox.extend_from_slice(bytes);
+                self.inbox.append(bytes);
                 self.drain_frames()
             }
             (stage, Event::BandwidthElapsed { elapsed_ms })
@@ -925,7 +1006,7 @@ impl ConnectStateMachine {
                         self.security.as_mut(),
                     )
                 });
-                let mut actions: Vec<Action> = answer.into_iter().map(Action::WriteBytes).collect();
+                let mut actions: Vec<Action> = answer.into_iter().map(write_bytes).collect();
                 actions.extend(self.drain_frames());
                 actions
             }
@@ -1014,7 +1095,7 @@ impl ConnectStateMachine {
                  shorter or left without its terminator, the Client Core Data strings to their fields with no U+0000, and the Monitor Layout to 16 monitors, and the rest of the GCC blocks is fixed-size, \
                  within which the Conference Create Request fits 0x7FFF bytes",
             );
-        vec![Action::WriteBytes(frame)]
+        vec![write_bytes(frame)]
     }
 
     /// Process as many complete TPKT frames as the inbox holds. Stops on the first failure or
@@ -1038,7 +1119,7 @@ impl ConnectStateMachine {
             if self.inbox.len() < frame_len {
                 break; // partial frame: wait for more bytes
             }
-            let frame: Vec<u8> = self.inbox.drain(..frame_len).collect();
+            let frame = self.inbox.take_front(frame_len);
             actions.extend(self.on_frame(&frame));
         }
         actions
@@ -1181,7 +1262,7 @@ impl ConnectStateMachine {
             )?;
             return Ok(match received {
                 Received::Nothing => Vec::new(),
-                Received::Answer(frame) => vec![Action::WriteBytes(frame)],
+                Received::Answer(frame) => vec![write_bytes(frame)],
                 Received::BandwidthMeasureStarted => vec![Action::BandwidthMeasureStarted],
                 Received::BandwidthMeasureStopped => vec![Action::BandwidthMeasureStopped],
                 Received::NetworkCharacteristics(result) => {
@@ -1309,11 +1390,11 @@ impl ConnectStateMachine {
         certificate_action
             .into_iter()
             .chain([
-                Action::WriteBytes(
+                write_bytes(
                     tpkt::encode(&x224::encode_data(&mcs::encode_erect_domain_request()))
                         .expect("an Erect Domain Request is fixed-size"),
                 ),
-                Action::WriteBytes(
+                write_bytes(
                     tpkt::encode(&x224::encode_data(&mcs::encode_attach_user_request()))
                         .expect("an Attach User Request is fixed-size"),
                 ),
@@ -1402,9 +1483,9 @@ impl ConnectStateMachine {
                 Vec::with_capacity(client_info::BASIC_SECURITY_HEADER_LEN + pdu.payload.len());
             client_info::encode_basic_security_header(&mut out, pdu.flags);
             out.extend_from_slice(&pdu.payload);
-            return Ok(Inbound::Decrypted(out));
+            return Ok(Inbound::Decrypted(out.into()));
         }
-        Ok(Inbound::Decrypted(pdu.payload))
+        Ok(Inbound::Decrypted(pdu.payload.into()))
     }
 
     /// Whether the machine asked for Standard RDP Security and is waiting for the server's choice
@@ -1458,7 +1539,7 @@ impl ConnectStateMachine {
             .pending_joins
             .iter()
             .map(|&channel_id| {
-                Action::WriteBytes(
+                write_bytes(
                     mcs::encode_channel_join_request(self.user_channel_id, channel_id)
                         .and_then(|request| tpkt::encode(&x224::encode_data(&request)))
                         .expect(
@@ -1527,9 +1608,7 @@ impl ConnectStateMachine {
                 flags: self.config.client_info.flags,
                 domain: self.config.client_info.domain.clone(),
                 username: self.config.client_info.username.clone(),
-                // Never a secret here: NLA delegates the real credentials via CredSSP
-                // (ADR-0002 — no secrets in the sans-IO machine).
-                password: String::new(),
+                password: Zeroizing::default(),
                 alternate_shell: self.config.client_info.alternate_shell.clone(),
                 work_dir: self.config.client_info.work_dir.clone(),
                 extra: client_info::ExtendedClientInfo {
@@ -1560,9 +1639,10 @@ impl ConnectStateMachine {
             );
         }
         let payload = if let Some(security) = self.security.as_mut() {
-            let mut body = Vec::new();
-            info.encode_body_into(&mut body)
-                .map(|()| security.protect_slow_path(client_info::SEC_INFO_PKT, &body))
+            let mut body = Zeroizing::default();
+            info.encode_body_into(&mut body).map(|()| {
+                Zeroizing::new(security.protect_slow_path(client_info::SEC_INFO_PKT, &body))
+            })
         } else {
             info.encode()
         };
@@ -1608,7 +1688,8 @@ impl ConnectStateMachine {
     /// [`Self::send_io`] without the security layer. A licensing PDU carries its own basic
     /// security header, and its encryption is optional (`[MS-RDPBCGR]` 5.3.6).
     fn send_clear(&self, payload: &[u8]) -> Result<Action, EncodeError> {
-        send_data_frame(self.user_channel_id, self.io_channel_id, payload).map(Action::WriteBytes)
+        mcs::encode_send_data_request_frame(self.user_channel_id, self.io_channel_id, payload)
+            .map(write_bytes)
     }
 
     /// One licensing message arrived (MS-RDPELE 3.2.5). Advances to capability exchange on
@@ -1672,12 +1753,12 @@ impl ConnectStateMachine {
                 let key = self.server_license_key(request.certificate.as_ref())?;
                 let entropy = &self.config.license.entropy;
                 self.license_keys = Some(license_crypto::derive_license_keys(
-                    &entropy.premaster_secret,
+                    &entropy.premaster_secret[..],
                     &entropy.client_random,
                     &request.server_random,
                 ));
                 let encrypted_premaster = license_crypto::encrypt_premaster_secret(
-                    &entropy.premaster_secret,
+                    &entropy.premaster_secret[..],
                     &key.modulus,
                     key.exponent,
                 )
@@ -1713,7 +1794,8 @@ impl ConnectStateMachine {
                         reason: "platform challenge before a license request derived keys",
                     },
                 ))?;
-                let plain = license_crypto::rc4(&keys.license_key, &challenge.encrypted_challenge);
+                let plain =
+                    license_crypto::rc4(&keys.license_key[..], &challenge.encrypted_challenge);
                 if license_crypto::mac_data(&keys.mac_salt, &plain) != challenge.mac {
                     return Err(ConnectError::LicenseMacMismatch);
                 }
@@ -1734,8 +1816,8 @@ impl ConnectStateMachine {
                 let mac =
                     license_crypto::mac_data(&keys.mac_salt, &[&response[..], &hwid].concat());
                 let msg = license::encode_platform_challenge_response(
-                    &license_crypto::rc4(&keys.license_key, &response),
-                    &license_crypto::rc4(&keys.license_key, &hwid),
+                    &license_crypto::rc4(&keys.license_key[..], &response),
+                    &license_crypto::rc4(&keys.license_key[..], &hwid),
                     &mac,
                 );
                 let answer = msg.and_then(|msg| self.send_clear(&msg)).map_err(|_| {
@@ -1761,7 +1843,7 @@ impl ConnectStateMachine {
                     },
                 ))?;
                 let plain =
-                    license_crypto::rc4(&keys.license_key, &new_license.encrypted_license_info);
+                    license_crypto::rc4(&keys.license_key[..], &new_license.encrypted_license_info);
                 if license_crypto::mac_data(&keys.mac_salt, &plain) != new_license.mac {
                     return Err(ConnectError::LicenseMacMismatch);
                 }
@@ -2004,7 +2086,7 @@ impl ConnectStateMachine {
                                 share_id: self.share_id,
                                 desktop_size: self.negotiated_size,
                                 server_capabilities: std::mem::take(&mut self.server_capabilities),
-                                leftover: std::mem::take(&mut self.inbox),
+                                leftover: std::mem::take(&mut self.inbox).into_bytes(),
                                 save_session_info: std::mem::take(&mut self.save_session_info),
                                 monitor_layout: self.monitor_layout.take(),
                                 persistent_bitmaps: std::mem::take(&mut self.announced_bitmaps),
@@ -2123,20 +2205,15 @@ fn decode_mcs_frame(frame: &[u8]) -> Result<&[u8], justrdp_pdu::DecodeError> {
     x224::decode_data(tpdu)
 }
 
-/// A client PDU as a complete frame: MCS Send Data Request, X.224 Data, TPKT.
-pub(crate) fn send_data_frame(
-    initiator: u16,
-    channel_id: u16,
-    payload: &[u8],
-) -> Result<Vec<u8>, EncodeError> {
-    tpkt::encode(&x224::encode_data(&mcs::encode_send_data_request(
-        initiator, channel_id, payload,
-    )?))
+fn write_bytes(frame: Vec<u8>) -> Action {
+    Action::WriteBytes(Zeroizing::new(frame))
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+    use crate::logon_extended_body::{RANDOM_BITS, extended_body};
     use crate::monitor::tests::{at, wire_monitor};
     use justrdp_pdu::gcc::{
         CHANNEL_OPTION_INITIALIZED, COLOR_DEPTH_8BPP, CONNECTION_TYPE_LAN, ChannelDef,
@@ -2211,7 +2288,7 @@ pub(crate) mod tests {
             license: LicenseConfig {
                 entropy: LicenseEntropy {
                     client_random: [0x11; license::RANDOM_SIZE],
-                    premaster_secret: [0x22; license::PREMASTER_SECRET_SIZE],
+                    premaster_secret: Box::new([0x22; license::PREMASTER_SECRET_SIZE].into()),
                 },
                 platform_id: license::PLATFORM_ID_NT_POST_52_MICROSOFT,
                 hardware_id: [1, 2, 3, 4],
@@ -2271,7 +2348,7 @@ pub(crate) mod tests {
         // bytes are the observable contract.
         assert_eq!(
             actions,
-            vec![Action::WriteBytes(vec![
+            vec![write_bytes(vec![
                 0x03, 0x00, 0x00, 0x13, // TPKT: version, reserved, length = 19
                 0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00,
                 0x00, // X.224 CR: LI=14, code, refs, class
@@ -2306,10 +2383,7 @@ pub(crate) mod tests {
         ];
         expected.extend_from_slice(&id);
         expected.extend_from_slice(&[0; 16]);
-        assert_eq!(
-            sm.process(Event::Connected),
-            vec![Action::WriteBytes(expected)]
-        );
+        assert_eq!(sm.process(Event::Connected), vec![write_bytes(expected)]);
     }
 
     /// Wrap an 8-byte RDP negotiation structure in an X.224 Connection Confirm + TPKT, as a
@@ -2848,8 +2922,8 @@ pub(crate) mod tests {
         assert_eq!(
             actions,
             vec![
-                Action::WriteBytes(frame_mcs(&mcs::encode_erect_domain_request())),
-                Action::WriteBytes(frame_mcs(&mcs::encode_attach_user_request())),
+                write_bytes(frame_mcs(&mcs::encode_erect_domain_request())),
+                write_bytes(frame_mcs(&mcs::encode_attach_user_request())),
             ]
         );
         assert_eq!(sm.stage(), "capability-exchange");
@@ -2859,7 +2933,7 @@ pub(crate) mod tests {
         let expected_joins: Vec<Action> = [1007u16, 1003, 1004, 1005]
             .iter()
             .map(|&id| {
-                Action::WriteBytes(frame_mcs(
+                write_bytes(frame_mcs(
                     &mcs::encode_channel_join_request(1007, id).unwrap(),
                 ))
             })
@@ -3052,7 +3126,7 @@ pub(crate) mod tests {
         assert_eq!(info.credentials.domain.as_deref(), Some("WORKGROUP"));
         assert_eq!(
             info.credentials.password, "",
-            "no secret enters the sans-IO machine (ADR-0002)"
+            "no user password enters the sans-IO machine (ADR-0002)"
         );
         assert!(
             info.password_cookie.is_none(),
@@ -3082,6 +3156,188 @@ pub(crate) mod tests {
             None,
             "no cookie configured, none sent"
         );
+    }
+
+    pub(crate) fn save_session_info_with_a_cookie() -> Vec<u8> {
+        extended_body(Some((1, 48, RANDOM_BITS)), None)
+    }
+
+    pub(crate) fn carries_the_cookie(info: &justrdp_pdu::session_info::SaveSessionInfo) -> bool {
+        matches!(
+            info,
+            justrdp_pdu::session_info::SaveSessionInfo::Extended(extended)
+                if extended.auto_reconnect.as_ref().is_some_and(|c| c.random_bits[..] == RANDOM_BITS)
+        )
+    }
+
+    fn with_a_server_cookie(mut config: ConnectConfig) -> ConnectConfig {
+        config.client_info.reconnect_cookie =
+            Some(justrdp_pdu::session_info::ServerAutoReconnect {
+                version: 1,
+                logon_id: 48,
+                random_bits: Box::new(RANDOM_BITS.into()),
+            });
+        config
+    }
+
+    #[test]
+    fn a_client_info_with_a_reconnect_cookie_leaves_no_secret_in_freed_memory() {
+        let verifier = |client_random: Option<&ClientRandom>| {
+            crate::auto_reconnect::client_cookie(
+                with_a_server_cookie(config())
+                    .client_info
+                    .reconnect_cookie
+                    .as_ref()
+                    .unwrap(),
+                client_random.map(ClientRandom::as_bytes),
+            )
+            .security_verifier
+        };
+
+        let mut sm = awaiting_connect_response(with_a_server_cookie(config()));
+        sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
+        sm.process(Event::Received(&attach_user_confirm(1007)));
+        let mut batch = Vec::new();
+        for id in [1007u16, 1003, 1004, 1005] {
+            batch.extend_from_slice(&channel_join_confirm(1007, id, 0));
+        }
+        let enhanced = verifier(None);
+        let needles: [&[u8]; 2] = [&RANDOM_BITS, &enhanced[..]];
+        let freed = freed_holding(&needles, || {
+            let actions = sm.process(Event::Received(&batch));
+            assert_eq!(actions.len(), 2);
+            drop(actions);
+            drop(sm);
+        });
+        assert_eq!(freed, 0, "under Enhanced RDP Security");
+
+        let random = ClientRandom::new(core::array::from_fn(|i| (i * i * 3) as u8 ^ 0xA7));
+        let mut config = with_a_server_cookie(standard_config());
+        config.standard_security = Some(random.clone());
+        let standard = verifier(Some(&random));
+        let needles: [&[u8]; 3] = [&RANDOM_BITS, random.as_bytes(), &standard[..]];
+        let freed = freed_holding(&needles, || {
+            let (sm, actions) = standard_joined_with(config);
+            assert_eq!(actions.len(), 3);
+            drop(actions);
+            drop(sm);
+        });
+        assert_eq!(freed, 0, "under Standard RDP Security");
+    }
+
+    #[test]
+    fn licensing_leaves_no_secret_in_freed_memory() {
+        let premaster: [u8; 48] = core::array::from_fn(|i| (i * i) as u8 ^ 0x5B);
+        let mut config = config();
+        config.license.entropy.premaster_secret = Box::new(premaster.into());
+        let keys = license_crypto::derive_license_keys(
+            &premaster,
+            &config.license.entropy.client_random,
+            &SERVER_RANDOM,
+        );
+        let printed = format!("{config:?}");
+        assert!(
+            !printed.contains(&format!("{premaster:?}")[1..40]),
+            "{printed}"
+        );
+
+        let needles: [&[u8]; 3] = [&premaster, &keys.license_key[..], &keys.mac_salt[..]];
+        let freed = freed_holding(&needles, || {
+            let mut sm = awaiting_connect_response(config);
+            sm.process(Event::Received(&connect_response(false, vec![1004, 1005])));
+            sm.process(Event::Received(&attach_user_confirm(1007)));
+            for id in [1007u16, 1003, 1004, 1005] {
+                sm.process(Event::Received(&channel_join_confirm(1007, id, 0)));
+            }
+            let actions = sm.process(Event::Received(&server_io_frame(&server_license_request())));
+            assert!(
+                matches!(actions.as_slice(), [Action::WriteBytes(_)]),
+                "{actions:?}"
+            );
+            drop(*Box::new(sm));
+        });
+        assert_eq!(freed, 0);
+    }
+
+    #[test]
+    fn a_cookie_that_arrives_before_the_font_map_is_left_in_no_freed_memory() {
+        let info = server_io_frame(&server_share_data(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &save_session_info_with_a_cookie(),
+        ));
+        let split = info.len() - 300;
+        for chunks in [vec![&info[..]], vec![&info[..split], &info[split..]]] {
+            let mut sm = finalizing();
+            let freed = freed_holding(&[&RANDOM_BITS], || {
+                for chunk in &chunks {
+                    assert_eq!(sm.process(Event::Received(chunk)), []);
+                }
+                assert!(sm.save_session_info.iter().all(carries_the_cookie));
+                assert_eq!(sm.save_session_info.len(), 1);
+                drop(sm);
+            });
+            assert_eq!(freed, 0, "{} chunks", chunks.len());
+        }
+    }
+
+    #[test]
+    fn an_encrypted_cookie_that_arrives_before_the_font_map_is_left_in_no_freed_memory() {
+        let (mut sm, _) = standard_joined();
+        let mut peer = standard_peer();
+        let alert = license_alert(license::STATUS_VALID_CLIENT);
+        for pdu in [
+            peer.protect_slow_path(client_info::SEC_LICENSE_PKT, &alert[4..]),
+            peer.protect_slow_path(0, &server_demand_active(1920, 1080)),
+        ] {
+            sm.process(Event::Received(&server_io_frame(&pdu)));
+        }
+        let info = server_io_frame(&peer.protect_slow_path(
+            0,
+            &server_share_data(
+                share::PDU_TYPE2_SAVE_SESSION_INFO,
+                &save_session_info_with_a_cookie(),
+            ),
+        ));
+        let freed = freed_holding(&[&RANDOM_BITS], || {
+            assert_eq!(sm.process(Event::Received(&info)), []);
+            assert_eq!(sm.save_session_info.len(), 1);
+            assert!(carries_the_cookie(&sm.save_session_info[0]));
+            drop(sm);
+        });
+        assert_eq!(freed, 0);
+    }
+
+    #[test]
+    fn debug_prints_no_received_or_written_bytes() {
+        let cookie = format!("{RANDOM_BITS:?}");
+        let cookie = &cookie[1..cookie.len() - 1];
+        let mut sm = finalizing();
+        assert_eq!(
+            sm.process(Event::Received(&[&[3, 0, 9, 9][..], &RANDOM_BITS].concat())),
+            []
+        );
+        let mut received = session_active().1;
+        received.leftover = sm.inbox.to_vec().into();
+        for printed in [
+            format!("{sm:?}"),
+            format!("{:?}", write_bytes(RANDOM_BITS.to_vec())),
+            format!("{:?}", Action::SessionActive { result: received }),
+        ] {
+            assert!(!printed.contains(cookie), "{printed}");
+            assert!(printed.contains("len: "), "{printed}");
+        }
+    }
+
+    #[test]
+    fn a_cookie_left_over_after_the_font_map_is_zeroed_with_the_leftover() {
+        let info = server_io_frame(&server_share_data(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &save_session_info_with_a_cookie(),
+        ));
+        let mut sm = finalizing();
+        sm.inbox.append(&info);
+        let leftover = core::mem::take(&mut sm.inbox).into_bytes();
+        assert_eq!(freed_holding(&[&RANDOM_BITS], || drop(leftover)), 0);
     }
 
     /// The `autoReconnectCookie` the machine writes for `config`, read back by ironrdp.
@@ -3121,7 +3377,7 @@ pub(crate) mod tests {
             Some(justrdp_pdu::session_info::ServerAutoReconnect {
                 version: 1,
                 logon_id: 48,
-                random_bits: [0xA5; 16],
+                random_bits: Box::new([0xA5; 16].into()),
             });
         let cookie = sent_reconnect_cookie(config).expect("a cookie is sent");
         assert_eq!(&cookie[..4], &28u32.to_le_bytes(), "cbLen");
@@ -3257,7 +3513,7 @@ pub(crate) mod tests {
             panic!("expected the Connect-Initial write, got {actions:?}");
         };
         let blocks = mcs::decode_connect_initial(decode_mcs_frame(frame).unwrap()).unwrap();
-        (frame.clone(), blocks)
+        (frame.to_vec(), blocks)
     }
 
     /// #764: a layout of one monitor writes the Connect-Initial written before the Monitor
@@ -3588,7 +3844,7 @@ pub(crate) mod tests {
         channel_ids
             .iter()
             .map(|&id| {
-                Action::WriteBytes(frame_mcs(
+                write_bytes(frame_mcs(
                     &mcs::encode_channel_join_request(1007, id).unwrap(),
                 ))
             })
@@ -3676,7 +3932,7 @@ pub(crate) mod tests {
     }
 
     fn rtt_answer(sequence_number: u8) -> Action {
-        Action::WriteBytes(message_channel::rtt_answer_frame(
+        write_bytes(message_channel::rtt_answer_frame(
             1007,
             MESSAGE_CHANNEL,
             sequence_number,
@@ -3827,7 +4083,7 @@ pub(crate) mod tests {
         elapsed_ms: u32,
         byte_count: u32,
     ) -> Action {
-        Action::WriteBytes(message_channel::bandwidth_results_frame(
+        write_bytes(message_channel::bandwidth_results_frame(
             1007,
             MESSAGE_CHANNEL,
             message_channel::bandwidth_results(
@@ -4499,7 +4755,7 @@ pub(crate) mod tests {
             &capability::encode_confirm_active(1002, b"justrdp\0", &caps).unwrap(),
         )
         .unwrap();
-        let mut expected = vec![Action::WriteBytes(frame_io(&confirm))];
+        let mut expected = vec![write_bytes(frame_io(&confirm))];
         let batch = [
             (
                 share::PDU_TYPE2_SYNCHRONIZE,
@@ -4516,7 +4772,7 @@ pub(crate) mod tests {
             (share::PDU_TYPE2_FONT_LIST, finalization::encode_font_list()),
         ];
         for (pdu_type2, body) in batch {
-            expected.push(Action::WriteBytes(frame_io(
+            expected.push(write_bytes(frame_io(
                 &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, &body)
                     .unwrap(),
             )));
@@ -4577,7 +4833,7 @@ pub(crate) mod tests {
             rgba: vec![1, 2, 3, 255],
         };
         let data = |pdu_type2: u8, body: &[u8]| {
-            Action::WriteBytes(frame_io(
+            write_bytes(frame_io(
                 &share::encode_share_data(1007, SHARE_ID, share::STREAM_MED, pdu_type2, body)
                     .unwrap(),
             ))
@@ -4838,7 +5094,7 @@ pub(crate) mod tests {
             "sm-test",
         )
         .unwrap();
-        assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
+        assert_eq!(actions, vec![write_bytes(frame_io(&expected))]);
     }
 
     #[test]
@@ -4859,14 +5115,14 @@ pub(crate) mod tests {
             "sm-test",
         )
         .unwrap();
-        assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
+        assert_eq!(actions, vec![write_bytes(frame_io(&expected))]);
 
         // 2. Platform Challenge (RC4 + MAC under the derived keys) → byte-exact response.
         let keys = test_license_keys();
         let challenge_plain = b"TEST-CHALLENGE\0";
         let mut challenge_body = Vec::new();
         challenge_body.extend_from_slice(&0u32.to_le_bytes()); // ConnectFlags
-        let encrypted = license_crypto::rc4(&keys.license_key, challenge_plain);
+        let encrypted = license_crypto::rc4(&keys.license_key[..], challenge_plain);
         challenge_body.extend_from_slice(&0x0009u16.to_le_bytes());
         challenge_body.extend_from_slice(&(encrypted.len() as u16).to_le_bytes());
         challenge_body.extend_from_slice(&encrypted);
@@ -4889,18 +5145,18 @@ pub(crate) mod tests {
             hwid.extend_from_slice(&word.to_le_bytes());
         }
         let expected = license::encode_platform_challenge_response(
-            &license_crypto::rc4(&keys.license_key, &response),
-            &license_crypto::rc4(&keys.license_key, &hwid),
+            &license_crypto::rc4(&keys.license_key[..], &response),
+            &license_crypto::rc4(&keys.license_key[..], &hwid),
             &license_crypto::mac_data(&keys.mac_salt, &[&response[..], &hwid].concat()),
         )
         .unwrap();
-        assert_eq!(actions, vec![Action::WriteBytes(frame_io(&expected))]);
+        assert_eq!(actions, vec![write_bytes(frame_io(&expected))]);
 
         // 3. New License (MAC-verified) ends the exchange; the machine is now waiting for
         //    Demand Active and handles it normally.
         let license_plain = b"LICENSE-BLOB";
         let mut grant = Vec::new();
-        let encrypted = license_crypto::rc4(&keys.license_key, license_plain);
+        let encrypted = license_crypto::rc4(&keys.license_key[..], license_plain);
         grant.extend_from_slice(&0x0009u16.to_le_bytes());
         grant.extend_from_slice(&(encrypted.len() as u16).to_le_bytes());
         grant.extend_from_slice(&encrypted);
@@ -4935,7 +5191,7 @@ pub(crate) mod tests {
         let keys = test_license_keys();
         let mut challenge_body = Vec::new();
         challenge_body.extend_from_slice(&0u32.to_le_bytes());
-        let encrypted = license_crypto::rc4(&keys.license_key, b"TEST-CHALLENGE\0");
+        let encrypted = license_crypto::rc4(&keys.license_key[..], b"TEST-CHALLENGE\0");
         challenge_body.extend_from_slice(&0x0009u16.to_le_bytes());
         challenge_body.extend_from_slice(&(encrypted.len() as u16).to_le_bytes());
         challenge_body.extend_from_slice(&encrypted);
@@ -4957,7 +5213,7 @@ pub(crate) mod tests {
 
         let keys = test_license_keys();
         let challenge_plain = vec![0x5A; 32_730];
-        let encrypted = license_crypto::rc4(&keys.license_key, &challenge_plain);
+        let encrypted = license_crypto::rc4(&keys.license_key[..], &challenge_plain);
         let mut challenge_body = Vec::new();
         challenge_body.extend_from_slice(&0u32.to_le_bytes());
         challenge_body.extend_from_slice(&0x0009u16.to_le_bytes());
@@ -5036,7 +5292,7 @@ pub(crate) mod tests {
         chunk.extend_from_slice(&trailing);
         let actions = sm.process(Event::Received(&chunk));
         match actions.as_slice() {
-            [Action::SessionActive { result }] => assert_eq!(result.leftover, trailing),
+            [Action::SessionActive { result }] => assert_eq!(result.leftover[..], trailing),
             other => panic!("expected SessionActive, got {other:?}"),
         }
     }
@@ -6017,8 +6273,8 @@ pub(crate) mod tests {
         };
         let encrypted = encrypt_client_random(&ClientRandom::new(STANDARD_RANDOM), &key).unwrap();
         assert_eq!(
-            exchange,
-            &frame_io(&client_info::encode_security_exchange(&encrypted))
+            **exchange,
+            frame_io(&client_info::encode_security_exchange(&encrypted))
         );
 
         let pdu = standard_peer()
@@ -6071,7 +6327,7 @@ pub(crate) mod tests {
                 client_info::SEC_ENCRYPT,
                 "no salt was advertised"
             );
-            assert_eq!(&frame_io(&pdu.payload), want);
+            assert_eq!(frame_io(&pdu.payload), **want);
         }
 
         for (pdu_type2, body) in [

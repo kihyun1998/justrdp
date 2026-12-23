@@ -24,6 +24,7 @@ use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
 use tokio::time::{Instant, Interval, Sleep};
 use tokio_rustls::client::TlsStream;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::gateway_auth::{self, GatewaySignIn, GatewaySignInError, UpgradeExchange};
 use crate::trust::{TlsFailure, tls_handshake};
@@ -251,7 +252,7 @@ pub struct GatewayStream {
     readable: Vec<u8>,
     read_pos: usize,
     /// WebSocket frames not yet written; `out[out_pos..]` is what remains.
-    out: Vec<u8>,
+    out: Zeroizing<Vec<u8>>,
     out_pos: usize,
     /// The read buffer, kept between reads.
     chunk: Vec<u8>,
@@ -328,7 +329,7 @@ impl GatewayStream {
             channel: GatewayChannel::default(),
             readable: Vec::new(),
             read_pos: 0,
-            out: Vec::new(),
+            out: Zeroizing::default(),
             out_pos: 0,
             chunk: Vec::new(),
             question: None,
@@ -398,10 +399,19 @@ impl GatewayStream {
 
     /// Act on bytes read from the gateway: frames to packets, packets to the machine.
     fn ingest(&mut self, bytes: &[u8]) -> Result<(), GatewayFailureKind> {
-        let mut data = Vec::new();
+        let opening = !self.machine.is_open();
+        let mut data = Vec::with_capacity(bytes.len());
+        let ingested = self.ingest_into(&mut data, bytes);
+        if opening {
+            data.zeroize();
+        }
+        ingested
+    }
+
+    fn ingest_into(&mut self, data: &mut Vec<u8>, bytes: &[u8]) -> Result<(), GatewayFailureKind> {
         let mut control = Vec::new();
-        let fed = self.frames.feed(bytes, &mut data, &mut control);
-        crate::append_capture(GATEWAY_CAPTURE_FILE, &data);
+        let fed = self.frames.feed(bytes, data, &mut control);
+        crate::append_capture(GATEWAY_CAPTURE_FILE, data);
         for control in control {
             match control {
                 Control::Ping(payload) => self.queue_frame(OPCODE_PONG, &payload)?,
@@ -414,7 +424,7 @@ impl GatewayStream {
                 }
             }
         }
-        let actions = self.machine.receive(&data);
+        let actions = self.machine.receive(data);
         self.act(actions)?;
         fed.map_err(GatewayFailureKind::WebSocket)
     }
@@ -469,6 +479,7 @@ impl GatewayStream {
 
     /// Read once from the gateway and act on what arrived.
     fn poll_fill(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), GatewayFailureKind>> {
+        let opening = !self.machine.is_open();
         let mut chunk = std::mem::take(&mut self.chunk);
         chunk.resize(READ_CHUNK, 0);
         let mut buf = ReadBuf::new(&mut chunk);
@@ -483,6 +494,9 @@ impl GatewayStream {
             }
             Poll::Ready(Ok(())) => Poll::Ready(self.ingest(&chunk[..filled])),
         };
+        if opening {
+            chunk.zeroize();
+        }
         self.chunk = chunk;
         result
     }
@@ -542,6 +556,7 @@ impl GatewayStream {
     ) -> Poll<Result<(), GatewayFailureKind>> {
         loop {
             ready!(self.poll_drain(cx)).map_err(GatewayFailureKind::Io)?;
+            self.out.zeroize();
             if self.machine.stage() != stage {
                 return Poll::Ready(Ok(()));
             }
@@ -1181,6 +1196,7 @@ where
 pub(crate) mod tests {
     use super::*;
     use crate::SessionStream;
+    use crate::freed_blocks::freed_holding;
     use crate::gateway_auth::NeverAsked;
     use justrdp_pdu::tsgu::{
         self, ChannelResponse, HandshakeResponse, Packet, TunnelAuthResponse, TunnelResponse,
@@ -1413,6 +1429,156 @@ pub(crate) mod tests {
     }
 
     const TIMEOUT: Duration = Duration::from_secs(5);
+
+    fn server_frame(first_byte: u8, payload: &[u8]) -> Vec<u8> {
+        let len = (payload.len() as u16).to_be_bytes();
+        [&[first_byte, 126][..], &len, payload].concat()
+    }
+
+    struct Scripted {
+        responses: std::vec::IntoIter<&'static [u8]>,
+        accepts: usize,
+    }
+
+    impl Scripted {
+        fn new(accepts: usize) -> Self {
+            Self::ending_with(server_frame(0x82, &channel_response()), accepts)
+        }
+
+        fn ending_with(channel_response: Vec<u8>, accepts: usize) -> Self {
+            let responses = [
+                server_frame(0x82, &handshake_response(0)),
+                server_frame(0x82, &tunnel_response()),
+                server_frame(0x82, &tunnel_auth_response()),
+                channel_response,
+            ]
+            .map(|wire| &*wire.leak());
+            Self {
+                responses: Vec::from(responses).into_iter(),
+                accepts,
+            }
+        }
+    }
+
+    impl AsyncRead for Scripted {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            let Some(response) = self.responses.next() else {
+                return Poll::Pending;
+            };
+            buf.put_slice(response);
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for Scripted {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            let taken = bytes.len().min(self.accepts);
+            if taken == 0 {
+                return Poll::Pending;
+            }
+            self.accepts -= taken;
+            Poll::Ready(Ok(taken))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn the_cookie_is_left_in_no_buffer_the_stream_frees_or_keeps() {
+        const TOKEN: &str = "a-token-longer-than-one-growth-step-of-a-buffer";
+        let wire: Vec<u8> = TOKEN.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let needles: [&[u8]; 2] = [&wire[..32], &wire[wire.len() - 32..]];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let open = |accepts, stage_timeout| {
+            let mut opened = None;
+            let freed = freed_holding(&needles, || {
+                opened = Some(runtime.block_on(run_sequence(
+                    Scripted::new(accepts),
+                    &[],
+                    machine(),
+                    |_| {},
+                    gives(TOKEN),
+                    consent_never_asked,
+                    stage_timeout,
+                )));
+            });
+            (opened.unwrap(), freed)
+        };
+
+        let (opened, freed) = open(usize::MAX, TIMEOUT);
+        let mut stream = opened.unwrap();
+        assert_eq!(freed, 0, "while the tunnel opened");
+        let out: Vec<u8> = std::mem::take(&mut *stream.out);
+        assert!(
+            out.capacity() >= wire.len(),
+            "the buffer the cookie went through"
+        );
+        let freed = freed_holding(&needles, || drop(out));
+        assert_eq!(freed, 0, "the write buffer an open tunnel keeps");
+
+        let (refused, freed) = open(40, Duration::from_millis(50));
+        assert!(matches!(
+            refused.err().unwrap().kind,
+            GatewayFailureKind::Timeout
+        ));
+        assert_eq!(
+            freed, 0,
+            "a gateway that stopped reading before the cookie was sent"
+        );
+    }
+
+    #[test]
+    fn the_cookie_a_channel_response_carries_is_left_in_no_buffer_the_stream_frees_or_keeps() {
+        let authn_cookie: Vec<u8> = (0..1451u32).map(|i| (i * i) as u8 ^ 0x5B).collect();
+        let response = Packet::ChannelResponse(ChannelResponse {
+            error_code: 0,
+            channel_id: Some(9),
+            udp_port: None,
+            authn_cookie: Some(authn_cookie.clone().into()),
+        })
+        .encode()
+        .unwrap();
+        let (first, rest) = response.split_at(1000);
+        let fragmented = [server_frame(0x02, first), server_frame(0x80, rest)].concat();
+        let needles: [&[u8]; 2] = [&authn_cookie[..32], &authn_cookie[1419..]];
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut opened = None;
+        let freed = freed_holding(&needles, || {
+            opened = Some(runtime.block_on(run_sequence(
+                Scripted::ending_with(fragmented, usize::MAX),
+                &[],
+                machine(),
+                |_| {},
+                gives("tok"),
+                consent_never_asked,
+                TIMEOUT,
+            )));
+        });
+        assert_eq!(freed, 0, "while the tunnel opened");
+        let stream = opened.unwrap().unwrap();
+        let freed = freed_holding(&needles, || drop(stream));
+        assert_eq!(freed, 0, "the buffers an open tunnel keeps");
+    }
 
     /// Await `fut`, failing the test when it takes longer than any step here does.
     pub(crate) async fn within<T>(fut: impl Future<Output = T>) -> T {

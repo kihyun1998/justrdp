@@ -31,7 +31,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc
 rustls-platform-verifier = { version = "0.7", default-features = false }
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "prebuilt-nasm"] }
 # X.509 SubjectPublicKeyInfo extraction for CredSSP public-key binding, and the signature algorithm
-# for the RD Gateway's channel binding — a leaf ASN.1/encoding lib, not RDP protocol (ADR-0002). Lives in `justrdp` only; `justrdp-pdu` stays zero-dependency.
+# for the RD Gateway's channel binding — a leaf ASN.1/encoding lib, not RDP protocol (ADR-0002). Lives in `justrdp` only.
 x509-cert = "0.3"
 # NLA authentication (slice-3, ADR-0002): `sspi` owns CredSSP / SPNEGO / NTLM /
 # Kerberos verbatim — security-critical, non-RDP. Lives in the adapter (`justrdp-tokio`) only, the

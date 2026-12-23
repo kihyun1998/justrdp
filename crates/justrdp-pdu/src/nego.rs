@@ -8,8 +8,8 @@ use crate::cursor::ReadCursor;
 use crate::error::DecodeError;
 
 /// The set of transport security protocols a client advertises / a server selects, as the
-/// `requestedProtocols` / `selectedProtocol` bitmask. A hand-rolled bitflag newtype keeps
-/// `justrdp-pdu` dependency-free (ADR-0001 Amendment). `PROTOCOL_RDP`, Standard RDP Security, is
+/// `requestedProtocols` / `selectedProtocol` bitmask. A hand-rolled bitflag newtype needs
+/// no dependency (ADR-0001 Amendment). `PROTOCOL_RDP`, Standard RDP Security, is
 /// 0x0000 and so the empty set (ADR-0020).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SecurityProtocol(u32);

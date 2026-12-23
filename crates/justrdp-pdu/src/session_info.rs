@@ -8,6 +8,7 @@
 
 use crate::DecodeError;
 use crate::cursor::{ReadCursor, utf16_string};
+use zeroize::Zeroizing;
 
 /// `infoType`: the `infoData` that follows is a Logon Info Version 1 (2.2.10.1.1.1).
 pub const INFOTYPE_LOGON: u32 = 0x0000_0000;
@@ -318,8 +319,9 @@ pub struct ServerAutoReconnect {
     /// `LogonId` — the session this cookie resumes.
     pub logon_id: u32,
     /// `ArcRandomBits` — the HMAC key that proves, on reconnect, that this client was the one
-    /// last attached to the session.
-    pub random_bits: [u8; ARC_RANDOM_BITS_LEN],
+    /// last attached to the session. Zeroed when dropped, and boxed so that moving this struct
+    /// leaves no copy behind.
+    pub random_bits: Box<Zeroizing<[u8; ARC_RANDOM_BITS_LEN]>>,
 }
 
 /// `random_bits` is a live credential: `[MS-RDPBCGR]` 5.5 has the client hold the cookie
@@ -349,7 +351,7 @@ impl ServerAutoReconnect {
         }
         let version = cur.read_u32_le()?;
         let logon_id = cur.read_u32_le()?;
-        let mut random_bits = [0u8; ARC_RANDOM_BITS_LEN];
+        let mut random_bits = Box::new(Zeroizing::new([0u8; ARC_RANDOM_BITS_LEN]));
         random_bits.copy_from_slice(cur.read_slice(ARC_RANDOM_BITS_LEN)?);
         Ok(Self {
             version,
@@ -430,6 +432,19 @@ fn read_field_length(cur: &mut ReadCursor<'_>, field: &'static str) -> Result<u3
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+    use crate::logon_extended_body::{RANDOM_BITS, extended_body};
+
+    #[test]
+    fn an_auto_reconnect_cookie_leaves_no_copy_in_freed_memory() {
+        let body = extended_body(Some((1, 7, RANDOM_BITS)), None);
+        let freed = freed_holding(&[&RANDOM_BITS], || {
+            let moved = *Box::new(decode_fully(&body));
+            drop(moved.clone());
+            drop(moved);
+        });
+        assert_eq!(freed, 0, "decode, a move, a clone, and their drops");
+    }
     use proptest::prelude::*;
 
     /// A `u32` length weighted into `0..=max`, with an `any` arm.
@@ -562,33 +577,6 @@ mod tests {
         out
     }
 
-    /// `cookie` and `error` select which `LogonFields` are present; the flags follow from them,
-    /// so a body can never claim a field it does not carry by accident.
-    fn extended_body(cookie: Option<(u32, u32, [u8; 16])>, error: Option<(u32, u32)>) -> Vec<u8> {
-        let mut fields: Vec<u8> = Vec::new();
-        let mut flags = 0u32;
-        if let Some((version, logon_id, random_bits)) = cookie {
-            flags |= LOGON_EX_AUTORECONNECTCOOKIE;
-            fields.extend_from_slice(&ARC_SC_PACKET_LEN.to_le_bytes()); // cbFieldData
-            fields.extend_from_slice(&ARC_SC_PACKET_LEN.to_le_bytes()); // cbLen
-            fields.extend_from_slice(&version.to_le_bytes());
-            fields.extend_from_slice(&logon_id.to_le_bytes());
-            fields.extend_from_slice(&random_bits);
-        }
-        if let Some((notification_type, notification_data)) = error {
-            flags |= LOGON_EX_LOGONERRORS;
-            fields.extend_from_slice(&8u32.to_le_bytes()); // cbFieldData
-            fields.extend_from_slice(&notification_type.to_le_bytes());
-            fields.extend_from_slice(&notification_data.to_le_bytes());
-        }
-        let mut out = INFOTYPE_LOGON_EXTENDED_INFO.to_le_bytes().to_vec();
-        out.extend_from_slice(&((6 + fields.len()) as u16).to_le_bytes()); // Length
-        out.extend_from_slice(&flags.to_le_bytes());
-        out.extend_from_slice(&fields);
-        out.extend_from_slice(&[0u8; LOGON_EX_PAD_LEN]);
-        out
-    }
-
     /// Decode a whole body and assert the cursor is empty afterwards.
     ///
     /// The consumption half is the point, and it replaces what #304 asked for — *"assert the
@@ -667,7 +655,7 @@ mod tests {
             Some(ServerAutoReconnect {
                 version: 1,
                 logon_id: 0x0000_03EA,
-                random_bits: bits,
+                random_bits: Box::new(bits.into()),
             })
         );
         assert_eq!(
@@ -911,7 +899,7 @@ mod tests {
         let cookie = ServerAutoReconnect {
             version: 1,
             logon_id: 0x0000_03EA,
-            random_bits: [0xAB; 16],
+            random_bits: Box::new([0xAB; 16].into()),
         };
         let printed = format!("{cookie:?}");
         assert!(!printed.contains("171"), "random_bits leaked: {printed}");

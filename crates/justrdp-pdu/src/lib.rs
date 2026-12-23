@@ -25,10 +25,14 @@ pub mod errinfo;
 pub mod error;
 pub mod fastpath;
 pub mod finalization;
+#[cfg(test)]
+mod freed_blocks;
 pub mod gcc;
 pub mod heartbeat;
 pub mod input;
 pub mod license;
+#[cfg(test)]
+mod logon_extended_body;
 pub mod mcs;
 pub mod monitor_layout;
 pub mod nego;

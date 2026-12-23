@@ -1,6 +1,5 @@
 //! The legacy cryptography MS-RDPELE licensing mandates: MD5/SHA-1 key derivation, RC4 message
-//! encryption, and raw (textbook) RSA for the premaster secret. Hand-rolled because the
-//! RDP-protocol crates stay dependency-free (the ADR-0001 Amendment's tree rule), and ADR-0002
+//! encryption, and raw (textbook) RSA for the premaster secret. Hand-rolled because ADR-0002
 //! reserves external crypto dependencies for the *security-critical* layers (TLS/NLA) — which
 //! licensing is not: it rides **inside** the already-authenticated TLS session, and its algorithms
 //! are frozen by the spec (MS-RDPELE 5.1).
@@ -9,9 +8,58 @@
 //! modern standards; they exist here solely because the licensing wire format requires them.
 //! Nothing outside the licensing exchange, auto-reconnect (`[MS-RDPBCGR]` 5.5, whose verifier is
 //! HMAC-MD5 by the same frozen spec) and [`crate::standard`] may use this module.
+//!
+//! Every key and every value a key derives from is zeroed before its heap memory is freed. What a
+//! computation leaves on the stack and in registers is not.
+
+use zeroize::{Zeroize, Zeroizing};
+
+const HASH_BLOCK: usize = 64;
+
+fn for_each_block(
+    parts: &[&[u8]],
+    length: fn(u64) -> [u8; 8],
+    mut compress: impl FnMut(&[u8; HASH_BLOCK]),
+) {
+    let mut block = [0u8; HASH_BLOCK];
+    let mut held = 0;
+    let mut total = 0u64;
+    for part in parts {
+        total = total.wrapping_add(part.len() as u64);
+        let mut rest = *part;
+        if held > 0 {
+            let (head, tail) = rest.split_at(rest.len().min(HASH_BLOCK - held));
+            block[held..held + head.len()].copy_from_slice(head);
+            held += head.len();
+            rest = tail;
+            if held < HASH_BLOCK {
+                continue;
+            }
+            compress(&block);
+        }
+        let (whole, tail) = rest.as_chunks::<HASH_BLOCK>();
+        whole.iter().for_each(&mut compress);
+        block[..tail.len()].copy_from_slice(tail);
+        held = tail.len();
+    }
+    block[held] = 0x80;
+    block[held + 1..].fill(0);
+    if held + 1 > HASH_BLOCK - 8 {
+        compress(&block);
+        block.fill(0);
+    }
+    block[HASH_BLOCK - 8..].copy_from_slice(&length(total.wrapping_mul(8)));
+    compress(&block);
+}
 
 /// One MD5 digest (RFC 1321). Used by the licensing key derivation and MAC.
 pub fn md5(data: &[u8]) -> [u8; 16] {
+    md5_of(&[data])
+}
+
+/// [`md5`] of `parts` one after another. They are not joined in a buffer, so a key among them is
+/// copied nowhere on the heap.
+pub fn md5_of(parts: &[&[u8]]) -> [u8; 16] {
     // Per-round left-rotate amounts.
     const S: [u32; 64] = [
         7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, //
@@ -33,18 +81,10 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         0xeb86d391,
     ];
 
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_le_bytes());
-
     let (mut a0, mut b0, mut c0, mut d0) =
         (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
 
-    for block in msg.as_chunks::<64>().0 {
+    for_each_block(parts, u64::to_le_bytes, |block| {
         let mut m = [0u32; 16];
         for (i, w) in m.iter_mut().enumerate() {
             *w = u32::from_le_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -72,7 +112,7 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
         b0 = b0.wrapping_add(b);
         c0 = c0.wrapping_add(c);
         d0 = d0.wrapping_add(d);
-    }
+    });
 
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&a0.to_le_bytes());
@@ -84,17 +124,13 @@ pub fn md5(data: &[u8]) -> [u8; 16] {
 
 /// One SHA-1 digest (RFC 3174). Used by the licensing key derivation and MAC.
 pub fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
+    sha1_of(&[data])
+}
 
+pub(crate) fn sha1_of(parts: &[&[u8]]) -> [u8; 20] {
     let mut h: [u32; 5] = [0x67452301, 0xEFCDAB89, 0x98BADCFE, 0x10325476, 0xC3D2E1F0];
 
-    for block in msg.as_chunks::<64>().0 {
+    for_each_block(parts, u64::to_be_bytes, |block| {
         let mut w = [0u32; 80];
         for (i, word) in w.iter_mut().take(16).enumerate() {
             *word = u32::from_be_bytes(block[i * 4..i * 4 + 4].try_into().unwrap());
@@ -127,7 +163,7 @@ pub fn sha1(data: &[u8]) -> [u8; 20] {
         h[2] = h[2].wrapping_add(c);
         h[3] = h[3].wrapping_add(d);
         h[4] = h[4].wrapping_add(e);
-    }
+    });
 
     let mut out = [0u8; 20];
     for (i, word) in h.iter().enumerate() {
@@ -145,33 +181,48 @@ pub fn rc4(key: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
-/// An RC4 keystream that continues across calls. `key` must not be empty.
+/// An RC4 keystream that continues across calls. `key` must not be empty. Its state, which gives
+/// the rest of the keystream away, is zeroed when dropped, and boxed so that moving it leaves no
+/// copy behind.
 #[derive(Clone)]
 pub struct Rc4 {
-    s: [u8; 256],
+    s: Box<Zeroizing<[u8; 256]>>,
     i: usize,
     j: usize,
 }
 
+impl zeroize::ZeroizeOnDrop for Rc4 {}
+
 impl Rc4 {
     /// Run the key schedule.
     pub fn new(key: &[u8]) -> Self {
-        let mut s: [u8; 256] = core::array::from_fn(|i| i as u8);
+        let mut boxed = Box::new(Zeroizing::new(core::array::from_fn(|i| i as u8)));
+        let s: &mut [u8; 256] = &mut boxed;
         let mut j = 0usize;
         for i in 0..256 {
             j = (j + s[i] as usize + key[i % key.len()] as usize) % 256;
             s.swap(i, j);
         }
-        Self { s, i: 0, j: 0 }
+        Self {
+            s: boxed,
+            i: 0,
+            j: 0,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn state(&self) -> &[u8; 256] {
+        &self.s
     }
 
     /// XOR the next `data.len()` keystream bytes into `data`.
     pub fn apply(&mut self, data: &mut [u8]) {
+        let s: &mut [u8; 256] = &mut self.s;
         for byte in data {
             self.i = (self.i + 1) % 256;
-            self.j = (self.j + self.s[self.i] as usize) % 256;
-            self.s.swap(self.i, self.j);
-            *byte ^= self.s[(self.s[self.i] as usize + self.s[self.j] as usize) % 256];
+            self.j = (self.j + s[self.i] as usize) % 256;
+            s.swap(self.i, self.j);
+            *byte ^= s[(s[self.i] as usize + s[self.j] as usize) % 256];
         }
     }
 }
@@ -183,18 +234,46 @@ impl core::fmt::Debug for Rc4 {
 }
 
 /// `SaltedHash` (MS-RDPELE 5.1.2): `MD5(salt ‖ SHA1(input ‖ salt ‖ salt1 ‖ salt2))`.
-pub(crate) fn salted_hash(salt: &[u8], salt1: &[u8], salt2: &[u8], input: &[u8]) -> [u8; 16] {
-    let sha = sha1(&[input, salt, salt1, salt2].concat());
-    md5(&[salt, &sha].concat())
+pub(crate) fn salted_hash(
+    salt: &[u8],
+    salt1: &[u8],
+    salt2: &[u8],
+    input: &[u8],
+) -> Zeroizing<[u8; 16]> {
+    let sha = Zeroizing::new(sha1_of(&[input, salt, salt1, salt2]));
+    Zeroizing::new(md5_of(&[salt, &sha[..]]))
 }
 
-/// The licensing session keys derived from the three randoms (MS-RDPELE 5.1.2).
-#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) fn salted_hashes(
+    secret: &[u8],
+    salt1: &[u8],
+    salt2: &[u8],
+    inputs: [&[u8]; 3],
+) -> Zeroizing<[u8; 48]> {
+    let mut out = Zeroizing::new([0u8; 48]);
+    for (chunk, input) in out.as_chunks_mut::<16>().0.iter_mut().zip(inputs) {
+        chunk.copy_from_slice(&salted_hash(secret, salt1, salt2, input)[..]);
+    }
+    out
+}
+
+/// The licensing session keys derived from the three randoms (MS-RDPELE 5.1.2). Its
+/// [`Debug`](core::fmt::Debug) output holds neither; both are zeroed when dropped, and boxed so that
+/// moving this struct leaves no copy behind.
+#[derive(Clone, PartialEq, Eq)]
 pub struct LicenseKeys {
     /// The RC4 key for `EncryptedPlatformChallenge` / responses / license info.
-    pub license_key: [u8; 16],
+    pub license_key: Box<Zeroizing<[u8; 16]>>,
     /// The MAC salt for [`mac_data`].
-    pub mac_salt: [u8; 16],
+    pub mac_salt: Box<Zeroizing<[u8; 16]>>,
+}
+
+impl zeroize::ZeroizeOnDrop for LicenseKeys {}
+
+impl core::fmt::Debug for LicenseKeys {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("LicenseKeys(..)")
+    }
 }
 
 /// Derive [`LicenseKeys`] from the premaster secret and both randoms (MS-RDPELE 5.1.2):
@@ -206,20 +285,15 @@ pub fn derive_license_keys(
     client_random: &[u8],
     server_random: &[u8],
 ) -> LicenseKeys {
-    let master_secret: Vec<u8> = [&b"A"[..], b"BB", b"CCC"]
-        .iter()
-        .flat_map(|label| salted_hash(premaster_secret, client_random, server_random, label))
-        .collect();
-    let session_key_blob: Vec<u8> = [&b"A"[..], b"BB", b"CCC"]
-        .iter()
-        .flat_map(|label| salted_hash(&master_secret, server_random, client_random, label))
-        .collect();
+    const LABELS: [&[u8]; 3] = [b"A", b"BB", b"CCC"];
+    let master_secret = salted_hashes(premaster_secret, client_random, server_random, LABELS);
+    let session_key_blob = salted_hashes(&master_secret[..], server_random, client_random, LABELS);
 
-    let mut mac_salt = [0u8; 16];
+    let mut mac_salt = Box::new(Zeroizing::new([0u8; 16]));
     mac_salt.copy_from_slice(&session_key_blob[0..16]);
-    let license_key = md5(&[&session_key_blob[16..32], client_random, server_random].concat());
+    let license_key = md5_of(&[&session_key_blob[16..32], client_random, server_random]);
     LicenseKeys {
-        license_key,
+        license_key: Box::new(Zeroizing::new(license_key)),
         mac_salt,
     }
 }
@@ -231,8 +305,8 @@ pub fn mac_data(mac_salt: &[u8; 16], data: &[u8]) -> [u8; 16] {
     let pad1 = [0x36u8; 40];
     let pad2 = [0x5Cu8; 48];
     let len = (data.len() as u32).to_le_bytes();
-    let sha = sha1(&[&mac_salt[..], &pad1, &len, data].concat());
-    md5(&[&mac_salt[..], &pad2, &sha].concat())
+    let sha = sha1_of(&[&mac_salt[..], &pad1, &len, data]);
+    md5_of(&[&mac_salt[..], &pad2, &sha])
 }
 
 /// Textbook RSA for the premaster secret (MS-RDPELE 5.1.1.1): interpret the secret as a
@@ -269,7 +343,7 @@ pub(crate) fn usable_modulus(modulus_be: &[u8]) -> bool {
 /// `data^exponent mod modulus`, with `data` and the result little-endian and the result exactly
 /// `modulus_be.len()` bytes. `modulus_be` must not be zero.
 pub(crate) fn rsa_public_le(data: &[u8], modulus_be: &[u8], exponent: u32) -> Vec<u8> {
-    let m = BigUint::from_bytes_le(data);
+    let m = Zeroizing::new(BigUint::from_bytes_le(data));
     let n = BigUint::from_bytes_be(modulus_be);
     let mut out = m.modpow(exponent, &n).to_bytes_le();
     out.resize(modulus_be.len(), 0);
@@ -278,10 +352,16 @@ pub(crate) fn rsa_public_le(data: &[u8], modulus_be: &[u8], exponent: u32) -> Ve
 
 /// A minimal unsigned big integer — just enough for one RSA public-key operation per connect.
 /// Little-endian `u32` limbs; schoolbook multiply and binary (shift-subtract) reduction:
-/// O(n²) words, microseconds at 2048 bits, zero dependencies.
+/// O(n²) words.
 struct BigUint {
     /// Little-endian limbs, no trailing zeros.
     limbs: Vec<u32>,
+}
+
+impl Zeroize for BigUint {
+    fn zeroize(&mut self) {
+        self.limbs.zeroize();
+    }
 }
 
 impl BigUint {
@@ -393,11 +473,11 @@ impl BigUint {
     }
 
     /// Schoolbook multiplication.
-    fn mul(&self, other: &Self) -> Self {
+    fn mul(&self, other: &Self) -> Zeroizing<Self> {
         if self.is_zero() || other.is_zero() {
-            return Self { limbs: Vec::new() };
+            return Zeroizing::new(Self { limbs: Vec::new() });
         }
-        let mut acc = vec![0u64; self.limbs.len() + other.limbs.len()];
+        let mut acc = Zeroizing::new(vec![0u64; self.limbs.len() + other.limbs.len()]);
         for (i, &a) in self.limbs.iter().enumerate() {
             let mut carry = 0u64;
             for (j, &b) in other.limbs.iter().enumerate() {
@@ -415,13 +495,13 @@ impl BigUint {
                 k += 1;
             }
         }
-        Self::trim(acc.into_iter().map(|v| v as u32).collect())
+        Zeroizing::new(Self::trim(acc.iter().map(|&v| v as u32).collect()))
     }
 
-    /// `self mod m` by binary shift-subtract.
-    fn rem(mut self, m: &Self) -> Self {
+    /// `self` reduced modulo `m`, by binary shift-subtract.
+    fn reduce(&mut self, m: &Self) {
         if !self.ge(m) {
-            return self;
+            return;
         }
         let shift = self.bits() - m.bits();
         for s in (0..=shift).rev() {
@@ -430,22 +510,24 @@ impl BigUint {
                 self.sub_assign(&d);
             }
         }
-        self
     }
 
-    /// `self^exponent mod m` by square-and-multiply over the exponent's bits.
-    fn modpow(&self, exponent: u32, m: &Self) -> Self {
+    /// `self^exponent mod m` by square-and-multiply over the exponent's bits. Every value computed
+    /// from `self` is zeroed when dropped.
+    fn modpow(&self, exponent: u32, m: &Self) -> Zeroizing<Self> {
         let exp = Self::from_bytes_le(&exponent.to_le_bytes());
-        let mut result = Self { limbs: vec![1] };
-        let mut base = Self {
+        let mut result = Zeroizing::new(Self { limbs: vec![1] });
+        let mut base = Zeroizing::new(Self {
             limbs: self.limbs.clone(),
-        }
-        .rem(m);
+        });
+        base.reduce(m);
         for i in 0..exp.bits() {
             if exp.bit(i) {
-                result = result.mul(&base).rem(m);
+                result = result.mul(&base);
+                result.reduce(m);
             }
-            base = base.mul(&base).rem(m);
+            base = base.mul(&base);
+            base.reduce(m);
         }
         result
     }
@@ -454,6 +536,67 @@ impl BigUint {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+
+    #[test]
+    fn a_digest_is_the_same_however_its_input_is_split() {
+        let data: Vec<u8> = (0..200u32).map(|i| (i * 7) as u8).collect();
+        for len in [0, 1, 55, 56, 63, 64, 65, 119, 120, 128, 200] {
+            let whole = &data[..len];
+            for at in 0..=len {
+                let (head, tail) = whole.split_at(at);
+                let split: [&[u8]; 3] = [head, &[], tail];
+                assert_eq!(md5_of(&split), md5(whole), "md5, {len} bytes split at {at}");
+                assert_eq!(
+                    sha1_of(&split),
+                    sha1(whole),
+                    "sha1, {len} bytes split at {at}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn deriving_the_license_keys_leaves_no_secret_in_freed_memory() {
+        let premaster: [u8; 48] = core::array::from_fn(|i| (i * i) as u8 ^ 0x5B);
+        let (client, server) = ([2; 32], [3; 32]);
+        let twin = derive_license_keys(&premaster, &client, &server);
+        let master = salted_hash(&premaster, &client, &server, b"A");
+        let limbs: Vec<u8> = premaster[..16]
+            .chunks(4)
+            .flat_map(|limb| [limb, &[0; 4]].concat())
+            .collect();
+        let needles: [&[u8]; 5] = [
+            &premaster,
+            &master[..],
+            &limbs,
+            &twin.license_key[..],
+            &twin.mac_salt[..],
+        ];
+        let freed = freed_holding(&needles, || {
+            let keys = derive_license_keys(&premaster, &client, &server);
+            mac_data(&keys.mac_salt, b"data");
+            drop(*Box::new(keys));
+        });
+        assert_eq!(
+            freed, 0,
+            "derive_license_keys, mac_data, a move and the drop"
+        );
+        let freed = freed_holding(&needles, || {
+            encrypt_premaster_secret(&premaster, &[0xC3; 64], 65537).unwrap();
+        });
+        assert_eq!(freed, 0, "encrypt_premaster_secret");
+    }
+
+    #[test]
+    fn the_license_keys_are_not_printed_by_debug() {
+        let keys = derive_license_keys(&[1; 48], &[2; 32], &[3; 32]);
+        let printed = format!("{keys:?}");
+        for key in [&keys.license_key[..], &keys.mac_salt[..]] {
+            assert!(!printed.contains(&format!("{key:?}")[1..20]), "{printed}");
+        }
+        assert!(printed.contains("LicenseKeys"), "{printed}");
+    }
 
     fn hex(bytes: &[u8]) -> String {
         bytes.iter().map(|b| format!("{b:02x}")).collect()

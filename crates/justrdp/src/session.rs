@@ -9,13 +9,13 @@
 //! #461; the private `orders` module). The robustness policy is ADR-0009's: unknown-but-well-formed
 //! never kills the session, malformed input does.
 
-use crate::connect::send_data_frame;
 use crate::cursor::{CursorEvent, CursorImage};
 use crate::disconnect::{DisconnectReason, ServerDisconnectCause};
 use crate::dvc::{Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
 use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
+use crate::receive_buffer::ReceiveBuffer;
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
 use justrdp_pdu::capability::{self, CapabilitySet};
@@ -27,6 +27,7 @@ use justrdp_pdu::{
     EncodeError, displaycontrol, dvc, fastpath, finalization, input, mcs, output_control, pointer,
     session_info, share, sound, svc, tpkt, update, x224,
 };
+use zeroize::{Zeroize, Zeroizing};
 
 /// The server PDUs the session reads as neither share nor channel data: their bytes are not for
 /// the handlers behind them, encrypted or not.
@@ -651,7 +652,8 @@ pub struct SessionStateMachine {
     palette: Palette,
     phase: Phase,
     /// Unprocessed socket bytes (TPKT reassembly, same contract as the connect machine).
-    inbox: Vec<u8>,
+    inbox: ReceiveBuffer,
+    zeroize_received: bool,
     /// The decoded bytes the current call has bought, against one update's budget.
     call_spent: usize,
     /// The section of the inbox's first fast-path PDU a paused call resumes at.
@@ -714,7 +716,10 @@ impl SessionStateMachine {
     /// (ADR-0012 §1; the 32-bit overflow it prevents is reproduced in `framebuffer`'s tests).
     /// Fails too, with [`SessionError::Capabilities`], when [`SessionConfig::capabilities`] would
     /// not fit the Confirm Active a reactivation sends.
-    pub fn new(mut config: SessionConfig, leftover: Vec<u8>) -> Result<Self, SessionError> {
+    pub fn new(
+        mut config: SessionConfig,
+        leftover: impl Into<Zeroizing<Vec<u8>>>,
+    ) -> Result<Self, SessionError> {
         let framebuffer =
             Framebuffer::new(config.desktop_size.0, config.desktop_size.1).map_err(|error| {
                 SessionError::Framebuffer {
@@ -794,7 +799,8 @@ impl SessionStateMachine {
             framebuffer,
             palette: Palette::default(),
             phase: Phase::Active,
-            inbox: leftover,
+            inbox: leftover.into().into(),
+            zeroize_received: false,
             call_spent: 0,
             next_section: 0,
             security: None,
@@ -892,7 +898,7 @@ impl SessionStateMachine {
     /// update's paint budget, nor past a [`SessionOutput::BandwidthMeasureStopped`], and keeps the
     /// rest; [`Self::has_pending_input`] then says so, and a call with no bytes continues.
     pub fn process_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SessionOutput>, SessionError> {
-        self.inbox.extend_from_slice(bytes);
+        self.inbox.append(bytes);
         self.call_spent = 0;
         self.paused = false;
         let mut outputs = Vec::new();
@@ -978,7 +984,10 @@ impl SessionStateMachine {
                 break;
             }
         }
-        inbox.drain(..consumed);
+        inbox.discard_front(consumed);
+        if core::mem::take(&mut self.zeroize_received) {
+            inbox.zeroize_discarded();
+        }
         self.inbox = inbox;
         match error {
             Some(e) => Err(e),
@@ -1340,7 +1349,7 @@ impl SessionStateMachine {
             }
             return Ok(());
         }
-        let decrypted = match self.security.as_mut() {
+        let mut decrypted = match self.security.as_mut() {
             Some(security) => {
                 let pdu = security
                     .unprotect_slow_path(indication.user_data)
@@ -1362,11 +1371,26 @@ impl SessionStateMachine {
             }
         };
         let user_data = decrypted.as_deref().unwrap_or(indication.user_data);
-        if indication.channel_id != self.config.io_channel_id {
-            if Some(indication.channel_id) == self.config.drdynvc_channel_id {
-                return self.on_drdynvc(indication.channel_id, user_data, outputs);
+        let handled = self.on_user_data(indication.channel_id, user_data, outputs);
+        if self.zeroize_received
+            && let Some(decrypted) = &mut decrypted
+        {
+            decrypted.zeroize();
+        }
+        handled
+    }
+
+    fn on_user_data(
+        &mut self,
+        channel_id: u16,
+        user_data: &[u8],
+        outputs: &mut Vec<SessionOutput>,
+    ) -> Result<(), SessionError> {
+        if channel_id != self.config.io_channel_id {
+            if Some(channel_id) == self.config.drdynvc_channel_id {
+                return self.on_drdynvc(channel_id, user_data, outputs);
             }
-            return self.on_static_channel(indication.channel_id, user_data, outputs);
+            return self.on_static_channel(channel_id, user_data, outputs);
         }
         let mut cur = ReadCursor::new(user_data, "session share pdu");
         let header = share::ShareControlHeader::decode(&mut cur).map_err(SessionError::Decode)?;
@@ -1420,17 +1444,21 @@ impl SessionStateMachine {
                 },
             ))?;
         let src = cur.read_slice(len).map_err(SessionError::Decode)?;
-        let body = self
+        let mut body = self
             .bulk
             .decompress(src, data.compressed_type)
             .map_err(SessionError::Bulk)?
             .to_vec();
         self.call_spent += body.len();
-        self.on_share_data(
+        let handled = self.on_share_data(
             data,
             &mut ReadCursor::new(&body, "decompressed share data"),
             outputs,
-        )
+        );
+        if self.zeroize_received {
+            body.zeroize();
+        }
+        handled
     }
 
     fn tell_monitor_layout(
@@ -1574,6 +1602,7 @@ impl SessionStateMachine {
                 // Who logged on, into which session, and the cookie that would resume it
                 // (issue #304). No phase guard: 2.2.10.1 ties this PDU to the logon, not to
                 // the share, so it may arrive at any point a share is up.
+                self.zeroize_received = true;
                 let info =
                     session_info::SaveSessionInfo::decode(cur).map_err(SessionError::Decode)?;
                 log_save_session_info("session", &info);
@@ -2610,7 +2639,7 @@ impl SessionStateMachine {
             .security
             .as_mut()
             .map(|security| security.protect_slow_path(0, payload));
-        send_data_frame(
+        mcs::encode_send_data_request_frame(
             self.config.user_channel_id,
             channel_id,
             protected.as_deref().unwrap_or(payload),
@@ -2639,6 +2668,9 @@ impl SessionStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::connect::tests::{carries_the_cookie, save_session_info_with_a_cookie};
+    use crate::freed_blocks::freed_holding;
+    use crate::logon_extended_body::RANDOM_BITS;
     use crate::monitor::tests::{at, wire_monitor};
     use crate::{Monitor, MonitorLayoutError};
     use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
@@ -8753,6 +8785,117 @@ mod tests {
         ];
         frame.extend_from_slice(&protected.body);
         frame
+    }
+
+    fn takes_a_cookie(sm: &mut SessionStateMachine, chunks: &[&[u8]]) {
+        let mut told = 0;
+        for chunk in chunks {
+            for output in sm.process_bytes(chunk).unwrap() {
+                assert!(
+                    matches!(&output, SessionOutput::SaveSessionInfo(info) if carries_the_cookie(info)),
+                    "{output:?}"
+                );
+                told += 1;
+            }
+        }
+        assert_eq!(told, 1, "the cookie reached the host once");
+    }
+
+    fn keeps_no_cookie(sm: &mut SessionStateMachine) {
+        let inbox: Vec<u8> = core::mem::take(&mut *core::mem::take(&mut sm.inbox).into_bytes());
+        assert_eq!(
+            freed_holding(&[&RANDOM_BITS], || drop(inbox)),
+            0,
+            "the receive buffer"
+        );
+    }
+
+    #[test]
+    fn a_reconnect_cookie_is_left_in_no_buffer_the_machine_frees_or_keeps() {
+        let info = server_data_pdu(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &save_session_info_with_a_cookie(),
+        );
+        let ignored = server_data_pdu(share::PDU_TYPE2_SYNCHRONIZE, &[0; 4]);
+        let next_starts = [&info[..], &ignored[..5]].concat();
+        let follows = [&ignored[..], &info[..info.len() - 300]].concat();
+        let cases: [(&str, Vec<&[u8]>); 4] = [
+            ("whole", vec![&info]),
+            (
+                "split past the random",
+                vec![&info[..info.len() - 300], &info[info.len() - 300..]],
+            ),
+            ("before the start of a PDU", vec![&next_starts]),
+            (
+                "moved to the front of the buffer",
+                vec![&follows, &info[info.len() - 300..]],
+            ),
+        ];
+        for (case, chunks) in cases {
+            let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+            let freed = freed_holding(&[&RANDOM_BITS], || takes_a_cookie(&mut sm, &chunks));
+            assert_eq!(freed, 0, "{case}");
+            keeps_no_cookie(&mut sm);
+        }
+    }
+
+    #[test]
+    fn a_reconnect_cookie_a_dropped_machine_had_not_read_whole_is_zeroed() {
+        let info = server_data_pdu(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &save_session_info_with_a_cookie(),
+        );
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        sm.process_bytes(&info[..info.len() - 300]).unwrap();
+        assert_eq!(freed_holding(&[&RANDOM_BITS], || drop(sm)), 0);
+    }
+
+    #[test]
+    fn a_decrypted_or_decompressed_reconnect_cookie_is_left_in_no_freed_buffer() {
+        let body = save_session_info_with_a_cookie();
+        let (mut sm, mut server) = standard_machine();
+        let share_data = share::encode_share_data(
+            1002,
+            SHARE,
+            share::STREAM_MED,
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &body,
+        )
+        .unwrap();
+        let frame = server_io_frame(&server.protect_slow_path(0, &share_data));
+        let freed = freed_holding(&[&RANDOM_BITS], || takes_a_cookie(&mut sm, &[&frame]));
+        assert_eq!(freed, 0, "decrypted");
+
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        let frame = server_compressed_data_pdu(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            FIRST_64K,
+            &mppc_literals(&body),
+        );
+        let freed = freed_holding(&[&RANDOM_BITS], || takes_a_cookie(&mut sm, &[&frame]));
+        assert_eq!(freed, 0, "decompressed");
+    }
+
+    #[test]
+    fn a_save_session_info_that_does_not_decode_leaves_no_cookie_either() {
+        let mut body = save_session_info_with_a_cookie();
+        body.truncate(body.len() - 570);
+        let cb_len_at = 14;
+        body[cb_len_at] = 27;
+        let (mut sm, mut server) = standard_machine();
+        let share_data = share::encode_share_data(
+            1002,
+            SHARE,
+            share::STREAM_MED,
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &body,
+        )
+        .unwrap();
+        let frame = server_io_frame(&server.protect_slow_path(0, &share_data));
+        let freed = freed_holding(&[&RANDOM_BITS], || {
+            sm.process_bytes(&frame).unwrap_err();
+        });
+        assert_eq!(freed, 0);
     }
 
     fn one_bitmap_rectangle() -> Vec<u8> {

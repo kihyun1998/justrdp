@@ -380,7 +380,19 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 - **The cookie is written to the gateway and to nothing else.** `PaaCookie`,
   `GatewayStateMachine`, `GatewayAction` and `GatewayStream` print no cookie byte in `Debug`:
   an action prints the length of the bytes or the consent text it carries. No log line and no
-  error carries a packet's bytes. The cookie's memory is not zeroed when it is dropped.
+  error carries a packet's bytes.
+- **The cookie is zeroed before any memory it was in is freed** (#658). `PaaCookie::from_token` writes
+  into a buffer that never grows, `Packet::encode` writes the header and the body into one buffer
+  with the cookie last, and `GatewayAction::WriteBytes` and `GatewayStream`'s write buffer are
+  `Zeroizing`. `poll_leave_stage` zeroes the write buffer each time it has drained while the tunnel
+  opens, so an open tunnel's writes, one frame for each of the session's, zero nothing. The masked
+  frame counts as a copy: the mask is sent in front of it. The buffer never moves with the cookie in
+  it, since nothing else is queued until it has drained.
+- **The `authnCookie` a channel response carries is zeroed too** (#658; the maintainer's call at its
+  review, 2026-12-23): the decoded field, the machine's `inbox`, and the stream's read buffer and
+  unmasked bytes. The machine and the stream zero those buffers only in a call that began before the
+  channel opened, so reading from an open tunnel zeroes nothing. The stream's unmasked bytes go into
+  a buffer as long as the read, which a fragmented message cannot make grow.
 - **A string the gateway reads up to its NUL is refused when it holds one** (#708).
   `GatewayStateMachine::new` refuses a `client_name` or `target_host` holding U+0000 with
   `GatewayConfigError::Nul { field }` before it builds a packet; `PaaCookie::from_token` and
@@ -628,6 +640,8 @@ presents neither.
 
 ## Cross-cutting invariants
 
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the cookie, in clear and
+  masked.
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — five parsers
   read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
   `FrameDecoder::feed`, `parse_upgrade_response` and `parse_unauthorized`. Each has a property and a fuzz target.

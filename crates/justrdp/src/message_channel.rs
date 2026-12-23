@@ -14,9 +14,8 @@ use justrdp_pdu::client_info::{
 };
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::heartbeat::Heartbeat;
+use justrdp_pdu::mcs::encode_send_data_request_frame;
 use justrdp_security::standard::{StandardSecurity, StandardSecurityError};
-
-use crate::connect::send_data_frame;
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum MessageChannelError {
@@ -272,7 +271,7 @@ fn response_frame(
             out
         }
     };
-    send_data_frame(initiator, channel_id, &user_data).expect(
+    encode_send_data_request_frame(initiator, channel_id, &user_data).expect(
         "an auto-detect response is at most 14 bytes, and the server assigned the user channel id, \
          decoded at or above the 1001 base",
     )

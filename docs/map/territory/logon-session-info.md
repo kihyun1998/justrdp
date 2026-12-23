@@ -40,7 +40,16 @@ host's rather than the core's. Neither is about this PDU.
   `SessionOutput` that derives `Debug`; `log_save_session_info` has no field for it.
   `ClientAutoReconnect` redacts its `securityVerifier` the same way, and `ClientInfo` its
   `password`: the core writes an empty one, but a host that builds a `ClientInfo` with a
-  password and logs it would otherwise print it (#619).
+  password and logs it would otherwise print it (#619). `Action::WriteBytes`,
+  `ActivationResult::leftover` and `ReceiveBuffer` print a length, since a cookie or a verifier can be
+  among their bytes (#658).
+- **What held the cookie is zeroed** (#658). `random_bits` and `security_verifier` are zeroed when
+  dropped. On the way in the cookie passes the adapter's read buffer, the machine's `ReceiveBuffer`,
+  and, encrypted or compressed, a payload of its own. The session zeroes each in the call the Save
+  Session Info arrived in, decoded or not; the connect machine, when it frees them. A payload whose
+  signature does not match is zeroed before it is refused. On the way out the Client Info body, its
+  frame and the HMAC's pads are `Zeroizing`. The bulk decompressor's history is not reached
+  ([Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md)).
 - **Three declared lengths are read and deliberately decide nothing** — Logon Info V2's
   `Size`, Logon Info Extended's `Length`, and each `TS_LOGON_INFO_FIELD`'s `cbFieldData`.
   Each is recorded in its decoder's doc rather than enforced, which is way #2 of
@@ -72,9 +81,9 @@ host's rather than the core's. Neither is about this PDU.
   rather than fixed at 1 (FreeRDP's behaviour, IronRDP's differs); and
   **`AUTORECONNECT_SUPPORTED` is on in `default_client_capabilities`** (2026-09-22; the
   alternative shown was host opt-in), because it is what makes the server issue a cookie.
-- **HMAC-MD5 is built on `license_crypto::md5`**, whose use rule was widened in #306 from the
+- **HMAC-MD5 is built on `license_crypto::md5_of`**, whose use rule was widened in #306 from the
   licensing exchange to licensing plus 5.5: both are MD5 by a frozen spec, inside
-  authenticated TLS. No dependency entered (ADR-0002).
+  authenticated TLS. No crypto dependency entered (ADR-0002).
 - `clientSessionId` stays 0: 2.2.1.11.1.1.1 says the server ignores it and it SHOULD be zero.
 
 ## Code
@@ -85,7 +94,8 @@ host's rather than the core's. Neither is about this PDU.
   `INFOTYPE_LOGON`, `INFOTYPE_LOGON_LONG`, `INFOTYPE_LOGON_PLAINNOTIFY`,
   `INFOTYPE_LOGON_EXTENDED_INFO`, `LOGON_EX_AUTORECONNECTCOOKIE`, `LOGON_EX_LOGONERRORS`
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SAVE_SESSION_INFO`
-- `justrdp-pdu/src/cursor.rs` — `utf16_string`
+- `justrdp-pdu/src/cursor.rs` — `utf16_string`, `utf16_secret`
+- `justrdp/src/receive_buffer.rs` — `ReceiveBuffer`
 - `justrdp/src/session.rs` — `SessionOutput::SaveSessionInfo`, `log_save_session_info`
 - `justrdp/src/connect.rs` — `ActivationResult`, `ClientInfoConfig`
 - `justrdp/src/auto_reconnect.rs` — `client_cookie`, `security_verifier`, `hmac_md5`
@@ -170,6 +180,8 @@ server sends, never what servers send.
 
 ## Cross-cutting invariants
 
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the random this PDU brings and
+  the verifier sent from it.
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — every byte
   here came from the network, and the three pads (576, 570, 558) are the longest reads in the
   area and the easiest to truncate into.

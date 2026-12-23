@@ -126,7 +126,7 @@ pub const DATA: u8 = 0xF0;
 /// The end-of-TSDU mark in the DT TPDU's number field.
 const EOT: u8 = 0x80;
 /// A class-0 Data TPDU header: LI=2, code 0xF0, EOT.
-const DATA_HEADER: [u8; 3] = [0x02, DATA, EOT];
+pub(crate) const DATA_HEADER: [u8; 3] = [0x02, DATA, EOT];
 
 /// Encode an X.224 Data (DT) TPDU carrying `user_data` (e.g. an MCS PDU). Returns the raw TPDU
 /// bytes; the caller wraps them in TPKT.

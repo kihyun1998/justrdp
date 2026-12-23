@@ -131,12 +131,12 @@ dependency at all; the four crates depend only downward).
 
 | Path | Owns | Grounds |
 |---|---|---|
-| `crates/justrdp-pdu/src/*.rs` | one file per `[MS-*]` protocol area — bytes↔types only. **Zero external dependencies** | this record + ADR-0002, measured 0 violators |
+| `crates/justrdp-pdu/src/*.rs` | one file per `[MS-*]` protocol area — bytes↔types only. **No external dependency but `zeroize`** (2026-12-23 note) | this record + ADR-0002, measured 0 violators |
 | `crates/justrdp-pdu/src/<area>/` | a protocol area that outgrew one file. Module root is **`<area>.rs` beside it**, never `mod.rs` | spelling rule |
-| `crates/justrdp-security/src/*.rs` | the legacy RDP cryptography, for a host that needs it without the session or the codecs. Depends on `justrdp-pdu` and nothing else; no socket and no runtime | a consumer that needs the part alone, the crate-count rule below (#597) |
+| `crates/justrdp-security/src/*.rs` | the legacy RDP cryptography, for a host that needs it without the session or the codecs. Depends on `justrdp-pdu` and `zeroize`, and nothing else (2026-12-23 note); no socket and no runtime | a consumer that needs the part alone, the crate-count rule below (#597) |
 | `crates/justrdp-codecs/src/*.rs` | one codec per file — **pixel and sample math only**. Depends on `justrdp-pdu` and nothing else | ADR-0003 / ADR-0007, measured |
 | `crates/justrdp-codecs/src/<codec>/` | a codec that outgrew one file | spelling rule |
-| `crates/justrdp/src/*.rs` | the sans-IO state machines and the host-facing output types. **No `tokio`, no `rustls`, no `sspi`** | this record; measured: `x509-cert` + `tracing` only |
+| `crates/justrdp/src/*.rs` | the sans-IO state machines and the host-facing output types. **No `tokio`, no `rustls`, no `sspi`** | this record; measured: `x509-cert`, `tracing` and, since #658, `zeroize` |
 | `crates/justrdp-tokio/src/*.rs` | **the only place `tokio`, `rustls`, `sspi` or `ring` may appear.** Policy injection | ADR-0002, measured 0 violators |
 | `crates/*/tests/*.rs` | **differential-oracle and real-corpus tests only** | see the test-layout rule below |
 | `crates/*/benches/*.rs` | **criterion benchmarks only**, their inputs read from that crate's `tests/fixtures/`. `criterion` is a dev-dependency and never in `cargo tree -e normal` | #555 |
@@ -178,6 +178,13 @@ sends an X.509 chain. Its `README.md` says so and that the capture's origin is u
 by [ADR-0002's amendment](0002-dependency-boundary.md) of the same day. The frame reader and the
 upgrade response check in `websocket.rs` do no I/O; the fuzz crate reaches them through
 `justrdp-tokio`'s `fuzzing` feature. The MS-TSGU sequence is `crates/justrdp/src/gateway.rs`.
+
+**Note (2026-12-23, #658): the `justrdp-pdu` and `justrdp-security` rows allow `zeroize`.** They
+said "zero external dependencies" and "`justrdp-pdu` and nothing else" until
+[ADR-0002's amendment](0002-dependency-boundary.md) of that day. Nothing else may enter either
+crate by it. `freed_blocks.rs` and `logon_extended_body.rs` in `crates/justrdp-pdu/src/` are
+`#[cfg(test)]` support that other crates' unit tests include by path; the test-layout rule leaves `crates/*/tests/` to
+differential and corpus tests.
 
 **`fuzz/` is out of the workspace, by design.** `cargo <cmd> --workspace` does not build it,
 so it has its own gate: `test.yml` runs `cargo check --manifest-path fuzz/Cargo.toml` on every

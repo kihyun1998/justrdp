@@ -13,8 +13,11 @@
 //!
 //! Wire-format reference: ironrdp-pdu `rdp/client_info.rs` (the differential oracle).
 
-use crate::cursor::{ReadCursor, put_utf16_fixed, put_utf16_nul, read_utf16_fixed, utf16_string};
+use crate::cursor::{
+    ReadCursor, put_utf16_fixed, put_utf16_nul, read_utf16_fixed, utf16_secret, utf16_string,
+};
 use crate::error::{DecodeError, EncodeError, u16_length};
+use zeroize::{Zeroize, Zeroizing};
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Security Exchange PDU (`SEC_EXCHANGE_PKT`).
 pub const SEC_EXCHANGE_PKT: u16 = 0x0001;
@@ -262,8 +265,9 @@ pub struct ClientAutoReconnect {
     pub version: u32,
     /// `LogonId` — the session to resume.
     pub logon_id: u32,
-    /// `SecurityVerifier` — `HMAC-MD5(ArcRandomBits, ClientRandom)` (5.5).
-    pub security_verifier: [u8; 16],
+    /// `SecurityVerifier` — `HMAC-MD5(ArcRandomBits, ClientRandom)` (5.5). Zeroed when dropped, and
+    /// boxed so that moving this struct leaves no copy behind.
+    pub security_verifier: Box<Zeroizing<[u8; 16]>>,
 }
 
 impl ClientAutoReconnect {
@@ -286,7 +290,7 @@ impl core::fmt::Debug for ClientAutoReconnect {
 /// The Client Info PDU body (security header excluded — see [`ClientInfo::encode`] for the
 /// framed form). String fields are always encoded UTF-16; the password field exists because the
 /// wire demands one, and stays empty under NLA where CredSSP already delegated the real
-/// credentials (ADR-0002 keeps secrets out of the sans-IO machine entirely).
+/// credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientInfo {
     /// `CodePage` (0 with UTF-16 strings; carries the ANSI code page only for ANSI clients).
@@ -298,8 +302,9 @@ pub struct ClientInfo {
     pub domain: String,
     /// Logon user name (may be empty under NLA).
     pub username: String,
-    /// Logon password — empty under NLA (CredSSP delegates the real credentials).
-    pub password: String,
+    /// Logon password — empty under NLA (CredSSP delegates the real credentials). Zeroed when
+    /// dropped.
+    pub password: Zeroizing<String>,
     /// `AlternateShell` — program to run instead of explorer.
     pub alternate_shell: String,
     /// `WorkingDir` for the alternate shell.
@@ -346,16 +351,26 @@ impl ClientInfo {
     /// Encode the full Client Info PDU: basic security header ([`SEC_INFO_PKT`]) + `TS_INFO` +
     /// `TS_EXTENDED_INFO`. This is the byte blob carried by the MCS Send Data Request.
     ///
+    /// The bytes hold the password and the auto-reconnect verifier, and are zeroed when dropped.
+    ///
     /// Refused as [`ClientInfo::encode_body_into`] refuses.
-    pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        let mut out = Vec::with_capacity(Self::header_estimate(self));
+    pub fn encode(&self) -> Result<Zeroizing<Vec<u8>>, EncodeError> {
+        let mut out = Zeroizing::default();
         encode_basic_security_header(&mut out, SEC_INFO_PKT);
         self.encode_body_into(&mut out)?;
         Ok(out)
     }
 
-    fn header_estimate(&self) -> usize {
-        64 + TimezoneInfo::ENCODED_LEN
+    /// The most bytes the body takes: every fixed field and null terminator, and two bytes for
+    /// each UTF-8 byte of a string.
+    fn max_body_len(&self) -> usize {
+        const INFO_PACKET_FIXED: usize = 4 + 4 + 5 * 2 + 5 * 2;
+        const EXTENDED_INFO_FIXED: usize = 2 + (2 + 2) + (2 + 2) + 4 + 4;
+        INFO_PACKET_FIXED
+            + EXTENDED_INFO_FIXED
+            + TimezoneInfo::ENCODED_LEN
+            + 2
+            + ClientAutoReconnect::LEN as usize
             + (self.domain.len()
                 + self.username.len()
                 + self.password.len()
@@ -373,9 +388,16 @@ impl ClientInfo {
     /// length counts the null terminator), or a time zone name past [`MAX_TIME_ZONE_NAME_UNITS`],
     /// and with [`EncodeError::InvalidField`] when a string holds U+0000, which would end it
     /// early; `out` is left as it was then.
+    ///
+    /// `out` holds the password and the auto-reconnect verifier afterwards, and is the caller's to
+    /// clear. It grows once, before either is written, so no copy of them is left in freed memory.
     pub fn encode_body_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let start = out.len();
-        self.write_body(out).inspect_err(|_| out.truncate(start))
+        out.reserve(self.max_body_len());
+        self.write_body(out).inspect_err(|_| {
+            out[start..].zeroize();
+            out.truncate(start);
+        })
     }
 
     fn write_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
@@ -457,7 +479,7 @@ impl ClientInfo {
                 out.extend_from_slice(&ClientAutoReconnect::LEN.to_le_bytes());
                 out.extend_from_slice(&cookie.version.to_le_bytes());
                 out.extend_from_slice(&cookie.logon_id.to_le_bytes());
-                out.extend_from_slice(&cookie.security_verifier);
+                out.extend_from_slice(cookie.security_verifier.as_slice());
             }
         }
         Ok(())
@@ -490,12 +512,13 @@ impl ClientInfo {
         for cb in &mut cbs {
             *cb = cur.read_u16_le()? as usize;
         }
-        let mut strings: [String; 5] = Default::default();
-        for (i, s) in strings.iter_mut().enumerate() {
-            // cb excludes the null terminator; the field includes it.
-            *s = utf16_string(cur.read_slice(cbs[i] + 2)?);
-        }
-        let [domain, username, password, alternate_shell, work_dir] = strings;
+        // cb excludes the null terminator; the field includes it.
+        let [domain, username, password, alternate_shell, work_dir] = cbs.map(|cb| cb + 2);
+        let domain = utf16_string(cur.read_slice(domain)?);
+        let username = utf16_string(cur.read_slice(username)?);
+        let password = utf16_secret(cur.read_slice(password)?);
+        let alternate_shell = utf16_string(cur.read_slice(alternate_shell)?);
+        let work_dir = utf16_string(cur.read_slice(work_dir)?);
 
         let address_family = cur.read_u16_le()?;
         let n = cur.read_u16_le()? as usize; // includes the null terminator
@@ -517,7 +540,7 @@ impl ClientInfo {
                 }
                 let version = cur.read_u32_le()?;
                 let logon_id = cur.read_u32_le()?;
-                let mut security_verifier = [0u8; 16];
+                let mut security_verifier = Box::new(Zeroizing::new([0u8; 16]));
                 security_verifier.copy_from_slice(cur.read_slice(16)?);
                 Some(ClientAutoReconnect {
                     version,
@@ -557,6 +580,82 @@ impl ClientInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
+    use crate::logon_extended_body::RANDOM_BITS;
+
+    const PASSWORD: &str = "a pässword, long enough to outgrow a small buffer";
+
+    fn utf16(s: &str) -> Vec<u8> {
+        s.encode_utf16().flat_map(u16::to_le_bytes).collect()
+    }
+
+    fn info_with_secrets() -> ClientInfo {
+        let mut info = client_info();
+        info.password = PASSWORD.to_string().into();
+        info.extra.reconnect_cookie = Some(arc_cs());
+        info
+    }
+
+    #[test]
+    fn a_client_info_leaves_no_copy_of_its_secrets_in_freed_memory() {
+        let wire = utf16(PASSWORD);
+        let needles: [&[u8]; 3] = [&PASSWORD.as_bytes()[..24], &wire[..32], &RANDOM_BITS];
+        let info = info_with_secrets();
+
+        let mut encoded = Default::default();
+        let freed = freed_holding(&needles, || encoded = info.encode().unwrap());
+        assert_eq!(freed, 0, "encode");
+        let mut body = Vec::new();
+        let freed = freed_holding(&needles, || info.encode_body_into(&mut body).unwrap());
+        assert_eq!(freed, 0, "encode_body_into an empty buffer");
+        let freed = freed_holding(&needles, || drop(ClientInfo::decode(&encoded).unwrap()));
+        assert_eq!(freed, 0, "decode and drop");
+        let freed = freed_holding(&needles, || drop(info.clone()));
+        assert_eq!(freed, 0, "a clone");
+        let freed = freed_holding(&needles, || drop(info));
+        assert_eq!(freed, 0, "drop");
+        let freed = freed_holding(&needles, || drop(encoded));
+        assert_eq!(freed, 0, "the encoded PDU");
+    }
+
+    #[test]
+    fn decoding_a_password_of_three_byte_characters_leaves_no_copy_of_it() {
+        let password = "비밀번호는충분히길어야합니다그래야버퍼가커집니다";
+        let mut info = client_info();
+        info.password = password.to_string().into();
+        let encoded = info.encode().unwrap();
+        let freed = freed_holding(&[&password.as_bytes()[..24]], || {
+            let decoded = ClientInfo::decode(&encoded).unwrap();
+            assert_eq!(*decoded.password, password);
+        });
+        assert_eq!(freed, 0);
+    }
+
+    #[test]
+    fn a_refused_client_info_leaves_no_copy_of_its_password() {
+        let wire = utf16(PASSWORD);
+        let needles: [&[u8]; 2] = [&PASSWORD.as_bytes()[..24], &wire[..32]];
+        let mut info = info_with_secrets();
+        info.extra.dir = "a\0b".to_string();
+        let freed = freed_holding(&needles, || {
+            info.encode().unwrap_err();
+        });
+        assert_eq!(freed, 0, "encode");
+        let mut out = vec![0xEE];
+        info.encode_body_into(&mut out).unwrap_err();
+        assert_eq!(out, [0xEE]);
+        assert_eq!(
+            freed_holding(&needles, || drop(out)),
+            0,
+            "the caller's buffer"
+        );
+    }
+
+    #[test]
+    fn a_moved_client_info_leaves_no_verifier_behind() {
+        let boxed = Box::new(info_with_secrets());
+        assert_eq!(freed_holding(&[&RANDOM_BITS], || drop(*boxed)), 0);
+    }
     use proptest::prelude::*;
 
     proptest! {
@@ -616,7 +715,7 @@ mod tests {
                 flags: ClientInfoFlags::from_bits(flags) | ClientInfoFlags::UNICODE,
                 domain,
                 username,
-                password,
+                password: password.into(),
                 alternate_shell,
                 work_dir,
                 extra: ExtendedClientInfo {
@@ -633,7 +732,11 @@ mod tests {
                     session_id,
                     performance_flags,
                     reconnect_cookie: cookie.map(|(version, logon_id, security_verifier)| {
-                        ClientAutoReconnect { version, logon_id, security_verifier }
+                        ClientAutoReconnect {
+                            version,
+                            logon_id,
+                            security_verifier: Box::new(security_verifier.into()),
+                        }
                     }),
                 },
             };
@@ -817,7 +920,7 @@ mod tests {
                 | ClientInfoFlags::MOUSE_HAS_WHEEL,
             domain: "WORKGROUP".to_string(),
             username: "rdptest".to_string(),
-            password: String::new(),
+            password: Zeroizing::default(),
             alternate_shell: String::new(),
             work_dir: String::new(),
             extra: ExtendedClientInfo {
@@ -870,7 +973,7 @@ mod tests {
         let mut info = client_info();
         info.domain = String::new();
         info.username = String::new();
-        info.password = String::new();
+        info.password = Zeroizing::default();
         info.alternate_shell = String::new();
         info.work_dir = String::new();
         info.extra.address = "ab".to_string();
@@ -899,7 +1002,7 @@ mod tests {
         ClientAutoReconnect {
             version: 1,
             logon_id: 0x0102_0304,
-            security_verifier: core::array::from_fn(|i| 0xA0 + i as u8),
+            security_verifier: Box::new(RANDOM_BITS.into()),
         }
     }
 
@@ -912,7 +1015,7 @@ mod tests {
         let bytes = info.encode().unwrap();
         let tail = &bytes[bytes.len() - 30..];
         let mut want = vec![28, 0, 28, 0, 0, 0, 1, 0, 0, 0, 0x04, 0x03, 0x02, 0x01];
-        want.extend(0xA0u8..0xB0);
+        want.extend(RANDOM_BITS);
         assert_eq!(tail, &want[..]);
     }
 
@@ -960,7 +1063,7 @@ mod tests {
         // The derive's output for this value, with the placeholder in place of the password.
         let expected = r#"ClientInfo { code_page: 0, flags: ClientInfoFlags(196681), domain: "WORKGROUP", username: "rdptest", password: "<redacted>", alternate_shell: "shell.exe", work_dir: "C:\\work", extra: ExtendedClientInfo { address_family: 2, address: "192.168.0.10", dir: "C:\\justrdp", timezone: TimezoneInfo { bias: -540, standard_name: "Korea Standard Time", standard_bias: 0, daylight_name: "Korea Daylight Time", daylight_bias: -60 }, session_id: 0, performance_flags: 7, reconnect_cookie: None } }"#;
         assert_eq!(format!("{info:?}"), expected, "an empty password");
-        info.password = "Hunter2Secret".to_string();
+        info.password = "Hunter2Secret".to_string().into();
         assert_eq!(format!("{info:?}"), expected, "a set password");
         let pretty = format!("{info:#?}");
         assert!(!pretty.contains("Hunter2Secret"), "{pretty}");

@@ -12,7 +12,7 @@ repository.workspace = true
 
 [dependencies]
 # The TS_RFX message-set parser (issue #58): the self-owned RemoteFX decoder consumes the
-# typed blocks; justrdp-pdu stays zero-dep (ADR-0002), this edge is workspace-internal.
+# typed blocks; justrdp-pdu depends on `zeroize` alone (ADR-0002), this edge is workspace-internal.
 justrdp-pdu.workspace = true
 
 [dev-dependencies]

@@ -144,7 +144,8 @@ Invariants: [decoder-dimension-overflow-32bit](invariant/decoder-dimension-overf
 [capture-coverage-follows-what-we-advertise](invariant/capture-coverage-follows-what-we-advertise.md) ·
 [a-later-stage-can-hide-an-earlier-defect](invariant/a-later-stage-can-hide-an-earlier-defect.md) ·
 [a-decoded-field-with-no-reader-is-an-unstated-decision](invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md) ·
-[what-we-advertise-we-must-implement](invariant/what-we-advertise-we-must-implement.md)
+[what-we-advertise-we-must-implement](invariant/what-we-advertise-we-must-implement.md) ·
+[freed-memory-holds-no-secret](invariant/freed-memory-holds-no-secret.md)
 
 **The graph is gated.** `python .github/scripts/check_map.py` (CI: `test.yml` job
 `map`) checks that every link and `#anchor` resolves, that every path under `## Code`

@@ -34,6 +34,7 @@ pub mod monitor;
 mod orders;
 pub mod rdpdr;
 pub mod rdpsnd;
+mod receive_buffer;
 pub mod session;
 mod svc;
 pub mod tls;
@@ -106,6 +107,13 @@ pub mod fuzzing {
     pub use crate::dvc::{DvcProcessor, ProcessorOutput};
     pub use crate::egfx::GraphicsProcessor;
 }
+
+#[cfg(test)]
+#[path = "../../justrdp-pdu/src/freed_blocks.rs"]
+mod freed_blocks;
+#[cfg(test)]
+#[path = "../../justrdp-pdu/src/logon_extended_body.rs"]
+mod logon_extended_body;
 
 /// Installs tracing-test's log capture as the global subscriber before the test harness starts
 /// any test thread, so no callsite can be registered while it is half installed (#535).

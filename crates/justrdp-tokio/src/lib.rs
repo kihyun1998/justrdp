@@ -38,6 +38,7 @@ use sspi::{AuthIdentity, Credentials as SspiCredentials, Username};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
+use zeroize::{Zeroize, Zeroizing};
 // Re-exported so hosts cancel sessions without naming tokio-util themselves.
 pub use tokio_util::sync::CancellationToken;
 
@@ -224,11 +225,11 @@ impl AsyncWrite for SessionStream {
 /// from the same RNG as [`generate_license_entropy`].
 pub fn generate_client_random() -> io::Result<ClientRandom> {
     let rng = rustls::crypto::aws_lc_rs::default_provider().secure_random;
-    let mut bytes = [0u8; 32];
-    rng.fill(&mut bytes).map_err(|e| {
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    rng.fill(&mut bytes[..]).map_err(|e| {
         io::Error::other(format!("OS RNG failed generating a client random: {e:?}"))
     })?;
-    Ok(ClientRandom::new(bytes))
+    Ok(ClientRandom::new(*bytes))
 }
 
 /// Generate fresh per-connection licensing entropy ([`LicenseEntropy`]) from the process RNG. The
@@ -236,9 +237,9 @@ pub fn generate_client_random() -> io::Result<ClientRandom> {
 pub fn generate_license_entropy() -> io::Result<LicenseEntropy> {
     let rng = rustls::crypto::aws_lc_rs::default_provider().secure_random;
     let mut client_random = [0u8; 32];
-    let mut premaster_secret = [0u8; 48];
+    let mut premaster_secret = Box::new(Zeroizing::new([0u8; 48]));
     rng.fill(&mut client_random)
-        .and_then(|()| rng.fill(&mut premaster_secret))
+        .and_then(|()| rng.fill(&mut premaster_secret[..]))
         .map_err(|e| {
             io::Error::other(format!("OS RNG failed generating license entropy: {e:?}"))
         })?;
@@ -778,7 +779,7 @@ async fn connect_inner<W: ConnectWire>(
     let mut sm = ConnectStateMachine::new(config).map_err(ConnectFailure::Config)?;
     let mut transport = Transport::Absent;
     let mut dial = Some(dial);
-    let mut readbuf = [0u8; 8192];
+    let mut readbuf = Zeroizing::new([0u8; 8192]);
     let mut timer = BandwidthTimer::new();
     // Filled at the McsConnected milestone; consumed when SessionActive terminates the loop.
     let mut mcs: Option<McsConnectResult> = None;
@@ -996,7 +997,7 @@ async fn connect_inner<W: ConnectWire>(
         // plaintext socket during X.224, from the TLS stream during the MCS exchange. The
         // machine reassembles TPKT frames itself, so raw chunks are fine.
         let read =
-            with_stage_timeout(sm.stage(), timeouts.stage, transport.read(&mut readbuf)).await;
+            with_stage_timeout(sm.stage(), timeouts.stage, transport.read(&mut readbuf[..])).await;
         timer.bytes_arrived();
         let n = match read {
             Err(ConnectFailure::Io(e))
@@ -1344,7 +1345,7 @@ async fn drive_session_with_input(
     mut on_cursor: impl FnMut(&CursorEvent),
     input: &mut tokio::sync::mpsc::Receiver<Vec<InputEvent>>,
 ) -> Result<DisconnectReason, SessionFailure> {
-    let mut readbuf = [0u8; 16 * 1024];
+    let mut readbuf = Zeroizing::new([0u8; 16 * 1024]);
     let mut input_open = true;
     let mut open_frames = OpenFrameRelease::default();
     let mut timer = BandwidthTimer::new();
@@ -1394,6 +1395,7 @@ async fn drive_session_with_input(
                     tracing::debug!(target: "rdp_displaycontrol_caps", "display control ready");
                 }
                 SessionOutput::SaveSessionInfo(_) => {
+                    readbuf.zeroize();
                     // Same shape as the two above: no event sink here, and the core already
                     // emitted the `rdp_save_session_info` record, so re-logging it would only
                     // say it twice. A host that wants the session ID or the reconnect cookie
@@ -1450,7 +1452,7 @@ async fn drive_session_with_input(
             () = open_frames.due(), if open_frames.armed() => {
                 pending = open_frames.release(machine);
             }
-            received = stream.read(&mut readbuf), if !resume => {
+            received = stream.read(&mut readbuf[..]), if !resume => {
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
@@ -1707,7 +1709,7 @@ async fn drive_session_with_commands(
     commands: &mut tokio::sync::mpsc::Receiver<SessionCommand>,
     cancel: &CancellationToken,
 ) -> Result<DisconnectReason, SessionFailure> {
-    let mut readbuf = [0u8; 16 * 1024];
+    let mut readbuf = Zeroizing::new([0u8; 16 * 1024]);
     let mut commands_open = true;
     let mut open_frames = OpenFrameRelease::default();
     let mut timer = BandwidthTimer::new();
@@ -1739,6 +1741,7 @@ async fn drive_session_with_commands(
                     on_event(SessionEvent::ShutdownDenied);
                 }
                 SessionOutput::SaveSessionInfo(info) => {
+                    readbuf.zeroize();
                     on_event(SessionEvent::SaveSessionInfo(info));
                 }
                 SessionOutput::KeyboardIndicators(indicators) => {
@@ -1798,7 +1801,7 @@ async fn drive_session_with_commands(
             () = open_frames.due(), if open_frames.armed() => {
                 pending = open_frames.release(machine);
             }
-            received = stream.read(&mut readbuf), if !resume => {
+            received = stream.read(&mut readbuf[..]), if !resume => {
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
@@ -2206,9 +2209,18 @@ async fn read_ts_request(
 }
 
 #[cfg(test)]
+#[path = "../../justrdp-pdu/src/freed_blocks.rs"]
+mod freed_blocks;
+#[cfg(test)]
+#[path = "../../justrdp-pdu/src/logon_extended_body.rs"]
+mod logon_extended_body;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
     use crate::gateway::tests::{cookie_never_asked, gives};
+    use crate::logon_extended_body::{RANDOM_BITS, extended_body};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use tokio::net::TcpListener;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
@@ -17757,6 +17769,117 @@ mod tests {
     #[tokio::test]
     async fn run_session_with_commands_times_a_bandwidth_measurement() {
         a_bandwidth_measurement_is_timed_by("run_session_with_commands").await;
+    }
+
+    fn save_session_info_with_a_cookie(config: &justrdp::SessionConfig) -> Vec<u8> {
+        let share_data = justrdp_pdu::share::encode_share_data(
+            1002,
+            config.share_id,
+            justrdp_pdu::share::STREAM_MED,
+            justrdp_pdu::share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &extended_body(Some((1, 48, RANDOM_BITS)), None),
+        )
+        .unwrap();
+        let mcs =
+            justrdp_pdu::mcs::encode_send_data_indication(1002, config.io_channel_id, &share_data)
+                .unwrap();
+        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&mcs)).unwrap()
+    }
+
+    struct ReadTwice<'a> {
+        sent: &'a [u8],
+        reads: usize,
+    }
+
+    impl AsyncRead for ReadTwice<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            self.reads += 1;
+            if self.reads == 1 {
+                buf.put_slice(self.sent);
+            } else if self.sent.ends_with(&[0; 570]) {
+                let given = buf.initialize_unfilled();
+                assert!(!given.windows(RANDOM_BITS.len()).any(|w| w == RANDOM_BITS));
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for ReadTwice<'_> {
+        fn poll_write(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_session_runner_keeps_no_reconnect_cookie_in_its_read_buffer() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let info = save_session_info_with_a_cookie(&scrblt_session_config());
+        for (case, sent) in [
+            ("a whole PDU", &info[..]),
+            ("a PDU cut short", &info[..info.len() - 300]),
+        ] {
+            let mut machine = detecting_session();
+            let mut stream = ReadTwice { sent, reads: 0 };
+            let (_tx, mut input) = tokio::sync::mpsc::channel(1);
+            let freed = freed_holding(&[&RANDOM_BITS], || {
+                let session = Box::pin(run_session_with_input(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {},
+                    |_| {},
+                    &mut input,
+                ));
+                runtime.block_on(session).unwrap();
+            });
+            assert_eq!(freed, 0, "run_session_with_input, {case}");
+            assert_eq!(stream.reads, 2);
+
+            let mut machine = detecting_session();
+            let mut stream = ReadTwice { sent, reads: 0 };
+            let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let mut told = 0;
+            let freed = freed_holding(&[&RANDOM_BITS], || {
+                let session = Box::pin(run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {},
+                    |_| {},
+                    |event| told += usize::from(matches!(event, SessionEvent::SaveSessionInfo(_))),
+                    &mut commands,
+                    &cancel,
+                ));
+                runtime.block_on(session).unwrap();
+            });
+            assert_eq!(freed, 0, "run_session_with_commands, {case}");
+            assert_eq!(stream.reads, 2);
+            assert_eq!(told, usize::from(case == "a whole PDU"));
+        }
     }
 
     /// What the host's event sink gets of `sent` through `run_session_with_commands`, none of which

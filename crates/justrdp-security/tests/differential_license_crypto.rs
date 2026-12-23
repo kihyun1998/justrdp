@@ -147,7 +147,7 @@ fn platform_challenge_response_verifies_under_ironrdp_keys() {
 
     let ours = license_crypto::derive_license_keys(&PREMASTER, &CLIENT_RANDOM, &SERVER_RANDOM);
     let challenge_plain = b"TEST\0";
-    let encrypted = license_crypto::rc4(&ours.license_key, challenge_plain);
+    let encrypted = license_crypto::rc4(&ours.license_key[..], challenge_plain);
     let mac = license_crypto::mac_data(&ours.mac_salt, challenge_plain);
 
     let mut challenge_body = Vec::new();

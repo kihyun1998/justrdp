@@ -8,6 +8,7 @@
 //! needs them.
 
 use crate::error::{DecodeError, EncodeError};
+use zeroize::Zeroizing;
 
 /// A cursor reading forward through `buf`, tagging underflow errors with `context`.
 #[derive(Debug, Clone)]
@@ -118,10 +119,23 @@ impl<'a> ReadCursor<'a> {
 /// unpaired surrogate becomes U+FFFD — neither is a decode failure, because every caller is
 /// reading a name a server chose and no PDU's framing depends on the result.
 pub(crate) fn utf16_string(bytes: &[u8]) -> String {
+    utf16_chars(bytes).collect()
+}
+
+pub(crate) fn utf16_secret(bytes: &[u8]) -> Zeroizing<String> {
+    const MAX_UTF8_BYTES_PER_UNIT: usize = 3;
+    let mut text = Zeroizing::new(String::with_capacity(
+        bytes.len() / 2 * MAX_UTF8_BYTES_PER_UNIT,
+    ));
+    text.extend(utf16_chars(bytes));
+    text
+}
+
+fn utf16_chars(bytes: &[u8]) -> impl Iterator<Item = char> {
     let (pairs, _odd_trailing_byte) = bytes.as_chunks::<2>();
-    let units: Vec<u16> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-    let end = units.iter().position(|&u| u == 0).unwrap_or(units.len());
-    String::from_utf16_lossy(&units[..end])
+    let units = pairs.iter().copied().map(u16::from_le_bytes);
+    char::decode_utf16(units.take_while(|&unit| unit != 0))
+        .map(|unit| unit.unwrap_or(char::REPLACEMENT_CHARACTER))
 }
 
 pub(crate) fn read_utf16_fixed(

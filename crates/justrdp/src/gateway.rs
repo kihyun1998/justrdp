@@ -13,6 +13,9 @@ use justrdp_pdu::tsgu::{
     self, ChannelCreate, HandshakeRequest, Packet, PacketHeader, TunnelAuth, TunnelCreate,
     UnicodeString,
 };
+use zeroize::Zeroizing;
+
+use crate::receive_buffer::ReceiveBuffer;
 
 pub use justrdp_pdu::tsgu::PaaCookie;
 
@@ -198,8 +201,9 @@ impl core::error::Error for GatewayError {}
 /// content: the tunnel create among them carries the cookie.
 #[derive(Clone, PartialEq, Eq)]
 pub enum GatewayAction {
-    /// Send these packets to the gateway.
-    WriteBytes(Vec<u8>),
+    /// Send these packets to the gateway. They are zeroed when dropped: the tunnel create among
+    /// them carries the cookie.
+    WriteBytes(Zeroizing<Vec<u8>>),
     /// The gateway offered PAA and the tunnel create needs the cookie. The sequence waits until
     /// the host answers with [`GatewayStateMachine::supply_cookie`] or
     /// [`GatewayStateMachine::decline_cookie`].
@@ -278,7 +282,7 @@ pub struct GatewayStateMachine {
     tunnel_auth: Vec<u8>,
     channel_create: Vec<u8>,
     /// Received bytes that do not yet make a whole packet.
-    inbox: Vec<u8>,
+    inbox: ReceiveBuffer,
     channel: GatewayChannel,
     keep_alive_awaits_answer: bool,
 }
@@ -345,7 +349,7 @@ impl GatewayStateMachine {
             extended_auth,
             tunnel_auth,
             channel_create,
-            inbox: Vec::new(),
+            inbox: ReceiveBuffer::default(),
             channel: GatewayChannel::default(),
             keep_alive_awaits_answer: false,
         })
@@ -369,7 +373,7 @@ impl GatewayStateMachine {
             client_version: 0,
             extended_auth: self.extended_auth,
         });
-        vec![GatewayAction::WriteBytes(encode_fixed(&request))]
+        vec![write_bytes(encode_fixed(&request))]
     }
 
     /// Take bytes the gateway sent, in any split, and act on every whole packet in them.
@@ -378,8 +382,9 @@ impl GatewayStateMachine {
         if self.is_finished() {
             return actions;
         }
+        let opening = !matches!(self.state, State::Open | State::Closing);
         let mut inbox = core::mem::take(&mut self.inbox);
-        inbox.extend_from_slice(bytes);
+        inbox.append(bytes);
         let mut at = 0;
         while !self.is_finished() {
             let rest = &inbox[at..];
@@ -425,7 +430,10 @@ impl GatewayStateMachine {
             at += len;
         }
         if !self.is_finished() {
-            inbox.drain(..at);
+            inbox.discard_front(at);
+            if opening {
+                inbox.zeroize_discarded();
+            }
             self.inbox = inbox;
         }
         actions
@@ -454,9 +462,9 @@ impl GatewayStateMachine {
             return Vec::new();
         }
         self.state = State::Closing;
-        vec![GatewayAction::WriteBytes(encode_fixed(
-            &Packet::CloseChannel { status_code: 0 },
-        ))]
+        vec![write_bytes(encode_fixed(&Packet::CloseChannel {
+            status_code: 0,
+        }))]
     }
 
     /// The client's keep-alive timer expired (MS-TSGU 3.3.6.4): the keep-alive to send, or
@@ -474,7 +482,7 @@ impl GatewayStateMachine {
 
     fn send_keep_alive(&mut self) -> GatewayAction {
         self.keep_alive_awaits_answer = true;
-        GatewayAction::WriteBytes(encode_fixed(&Packet::KeepAlive))
+        write_bytes(encode_fixed(&Packet::KeepAlive))
     }
 
     /// The host gives the PAA cookie [`GatewayAction::CookieRequested`] asked for: the tunnel
@@ -489,7 +497,7 @@ impl GatewayStateMachine {
         match tunnel_create(Some(cookie)).encode() {
             Ok(request) => {
                 self.state = State::TunnelCreate;
-                actions.push(GatewayAction::WriteBytes(request));
+                actions.push(write_bytes(request));
             }
             Err(e) => self.fail(GatewayErrorKind::Cookie(e), &mut actions),
         }
@@ -533,7 +541,7 @@ impl GatewayStateMachine {
     /// Enter the tunnel authorization stage; the request to send.
     fn authorize_tunnel(&mut self) -> GatewayAction {
         self.enter(State::TunnelAuth, STAGE_TUNNEL_AUTH);
-        GatewayAction::WriteBytes(core::mem::take(&mut self.tunnel_auth))
+        write_bytes(core::mem::take(&mut self.tunnel_auth))
     }
 
     fn is_finished(&self) -> bool {
@@ -602,9 +610,7 @@ impl GatewayStateMachine {
                     actions.push(GatewayAction::CookieRequested);
                 } else {
                     self.enter(State::TunnelCreate, STAGE_TUNNEL_CREATE);
-                    actions.push(GatewayAction::WriteBytes(encode_fixed(&tunnel_create(
-                        None,
-                    ))));
+                    actions.push(write_bytes(encode_fixed(&tunnel_create(None))));
                 }
             }
             (State::TunnelCreate, Packet::TunnelResponse(response)) => {
@@ -647,9 +653,7 @@ impl GatewayStateMachine {
                 self.channel.idle_timeout_minutes =
                     response.idle_timeout.filter(|_| idle_negotiated);
                 self.enter(State::ChannelCreate, STAGE_CHANNEL_CREATE);
-                actions.push(GatewayAction::WriteBytes(core::mem::take(
-                    &mut self.channel_create,
-                )));
+                actions.push(write_bytes(core::mem::take(&mut self.channel_create)));
             }
             (State::ChannelCreate, Packet::ChannelResponse(response)) => {
                 if response.error_code != 0 {
@@ -661,9 +665,9 @@ impl GatewayStateMachine {
             }
             (State::Open, Packet::Data(data)) => actions.push(GatewayAction::Data(data.to_vec())),
             (State::Open | State::Closing, Packet::CloseChannel { status_code }) => {
-                actions.push(GatewayAction::WriteBytes(encode_fixed(
-                    &Packet::CloseChannelResponse { status_code: 0 },
-                )));
+                actions.push(write_bytes(encode_fixed(&Packet::CloseChannelResponse {
+                    status_code: 0,
+                })));
                 self.state = State::Closed;
                 actions.push(GatewayAction::Closed { status_code });
             }
@@ -700,14 +704,18 @@ fn tunnel_create(paa_cookie: Option<PaaCookie>) -> Packet<'static> {
 
 /// Encode a packet whose fields all fit their length prefixes by construction.
 fn encode_fixed(packet: &Packet<'_>) -> Vec<u8> {
-    packet
-        .encode()
-        .expect("every field of this packet fits its length prefix")
+    let encoded = packet.encode();
+    encoded.expect("every field of this packet fits its length prefix")
+}
+
+fn write_bytes(packet: Vec<u8>) -> GatewayAction {
+    GatewayAction::WriteBytes(packet.into())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::freed_blocks::freed_holding;
     use justrdp_pdu::tsgu::{
         ChannelResponse, HandshakeResponse, TunnelAuthResponse, TunnelResponse,
     };
@@ -880,7 +888,7 @@ mod tests {
     }
 
     fn write(bytes: &[u8]) -> GatewayAction {
-        GatewayAction::WriteBytes(bytes.to_vec())
+        GatewayAction::WriteBytes(bytes.to_vec().into())
     }
 
     fn granted() -> GatewayChannel {
@@ -890,6 +898,61 @@ mod tests {
             negotiated_caps: Some(tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT),
             redir_flags: Some(tsgu::HTTP_TUNNEL_REDIR_DISABLE_DRIVE),
             idle_timeout_minutes: Some(30),
+        }
+    }
+
+    #[test]
+    fn supplying_the_cookie_leaves_no_copy_in_freed_memory() {
+        const TOKEN: &str = "a-token-longer-than-one-growth-step-of-a-buffer";
+        let wire: Vec<u8> = TOKEN.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mut machine = machine_awaiting_cookie();
+        let supplied = PaaCookie::from_token(TOKEN).unwrap();
+        let mut late = Some(PaaCookie::from_token(TOKEN).unwrap());
+        let freed = freed_holding(&[&wire[..32]], || {
+            let actions = machine.supply_cookie(supplied);
+            assert!(matches!(actions.as_slice(), [GatewayAction::WriteBytes(_)]));
+            drop(actions);
+            assert_eq!(machine.supply_cookie(late.take().unwrap()), []);
+            drop(machine);
+        });
+        assert_eq!(freed, 0);
+    }
+
+    #[test]
+    fn the_cookie_a_channel_response_carries_is_left_in_no_buffer_the_machine_frees_or_keeps() {
+        let authn_cookie: Vec<u8> = (0..200u32).map(|i| (i * i) as u8 ^ 0x5B).collect();
+        let response = Packet::ChannelResponse(ChannelResponse {
+            error_code: 0,
+            channel_id: Some(9),
+            udp_port: None,
+            authn_cookie: Some(authn_cookie.clone().into()),
+        })
+        .encode()
+        .unwrap();
+        let refused = [&response[..], &[0xFF; 8]].concat();
+        for (case, chunks) in [
+            ("whole", vec![&response[..]]),
+            ("split", vec![&response[..150], &response[150..]]),
+            ("before a packet that ends the sequence", vec![&refused]),
+        ] {
+            let mut machine = machine_awaiting_tunnel_response();
+            machine.receive(&tunnel_response(0));
+            machine.receive(&tunnel_auth_response(0));
+            let mut actions = Vec::new();
+            let freed = freed_holding(&[&authn_cookie[..32]], || {
+                for chunk in &chunks {
+                    actions.extend(machine.receive(chunk));
+                }
+            });
+            assert_eq!(actions[0], GatewayAction::ChannelOpen(granted()), "{case}");
+            assert_eq!(freed, 0, "{case}");
+            let inbox: Vec<u8> =
+                core::mem::take(&mut *core::mem::take(&mut machine.inbox).into_bytes());
+            assert_eq!(
+                freed_holding(&[&authn_cookie[..32]], || drop(inbox)),
+                0,
+                "the receive buffer an open tunnel keeps, {case}"
+            );
         }
     }
 

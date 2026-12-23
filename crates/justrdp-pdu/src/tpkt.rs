@@ -15,11 +15,15 @@ pub const HEADER_LEN: usize = 4;
 /// length carries, so a payload of at most 65531 bytes.
 pub fn encode(payload: &[u8]) -> Result<Vec<u8>, EncodeError> {
     let total = HEADER_LEN + payload.len();
-    let [len_hi, len_lo] = u16_length("tpkt.length", total)?.to_be_bytes();
     let mut framed = Vec::with_capacity(total);
-    framed.extend_from_slice(&[VERSION, 0x00, len_hi, len_lo]);
+    framed.extend_from_slice(&header(total)?);
     framed.extend_from_slice(payload);
     Ok(framed)
+}
+
+pub(crate) fn header(total: usize) -> Result<[u8; HEADER_LEN], EncodeError> {
+    let [len_hi, len_lo] = u16_length("tpkt.length", total)?.to_be_bytes();
+    Ok([VERSION, 0x00, len_hi, len_lo])
 }
 
 /// Read one TPKT frame from the front of `buf` and return its payload (the bytes after the

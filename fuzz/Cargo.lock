@@ -908,6 +908,7 @@ dependencies = [
  "justrdp-security",
  "tracing",
  "x509-cert",
+ "zeroize",
 ]
 
 [[package]]
@@ -932,12 +933,16 @@ dependencies = [
 [[package]]
 name = "justrdp-pdu"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "justrdp-security"
 version = "0.1.0"
 dependencies = [
  "justrdp-pdu",
+ "zeroize",
 ]
 
 [[package]]
