@@ -31,6 +31,7 @@ pub mod gcc;
 pub mod heartbeat;
 pub mod input;
 pub mod license;
+pub mod location;
 #[cfg(test)]
 mod logon_extended_body;
 pub mod mcs;

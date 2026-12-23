@@ -39,6 +39,9 @@ property of the whole untrusted surface.
   proptest and a fuzz target that also drives the helper and the PCM conversion (#386).
 - [Audio input](../territory/audio-input.md) — every audio input message is server-supplied;
   `ServerPdu::decode` has a proptest and a fuzz target that also drives the helper (#401).
+- [Location redirection](../territory/location-redirection.md) — the Server Ready PDU is
+  server-supplied; `ServerPdu::decode` has a proptest and a fuzz target that also drives the
+  helper (#20).
 - [Device redirection](../territory/device-redirection.md) — every `rdpdr` message is
   server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest (#336).
 - [Virtual channels](../territory/virtual-channels.md) — chunk reassembly lengths.

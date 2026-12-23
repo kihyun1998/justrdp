@@ -57,7 +57,7 @@ a recurrence test.
 - **Only `.md` files in this repo are nodes.** Issues, epics and source files are
   *text inside* notes, never nodes — so the graph cannot show you the hottest things
   in this repo (epics #10–#29, #45, #158) as first-class objects.
-- **The verified external-fact store covers 16 territories of 24** (re-derived in #613). `## Reference
+- **The verified external-fact store covers 17 territories of 25** (re-derived in #20). `## Reference
   behaviour` reads `**None.**` in the other **8** — derived by the `rg` command under
   *Conventions*, not counted by hand. ADR-0003's byte-exactness ranking and ADR-0009's
   receive-path posture both depend on exactly that comparison, so this remains the map's
@@ -130,6 +130,7 @@ Territories: [x224-negotiation](territory/x224-negotiation.md) ·
 [device-redirection](territory/device-redirection.md) ·
 [audio-output](territory/audio-output.md) ·
 [audio-input](territory/audio-input.md) ·
+[location-redirection](territory/location-redirection.md) ·
 [wire-framing](territory/wire-framing.md) ·
 [pdu-constants](territory/pdu-constants.md) ·
 [adapter-drive-loop](territory/adapter-drive-loop.md) ·
@@ -178,9 +179,9 @@ ls docs/map/territory/ docs/map/invariant/                                     #
 
 ## Coverage
 
-**Complete for what is built**, as of 2026-11-16: 24 territories covering the
+**Complete for what is built**, as of 2026-12-23: 25 territories covering the
 connect sequence, the session loop, the logon notifications, the graphics path and its drawing
-orders, input, channels and redirection, audio, the wire layer, the adapter, RD Gateway,
+orders, input, channels and redirection, audio, location, the wire layer, the adapter, RD Gateway,
 verification and the supply chain. Unbuilt protocol areas
 (H.264…)
 have **no territory** — they live as `epic` issues in the tracker (the roster), and a

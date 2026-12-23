@@ -29,6 +29,7 @@ mod egfx;
 pub mod framebuffer;
 pub mod gateway;
 pub mod input;
+pub mod location;
 mod message_channel;
 pub mod monitor;
 mod orders;

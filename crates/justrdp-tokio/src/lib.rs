@@ -15232,8 +15232,12 @@ mod tests {
         }
 
         /// The DPI in a `dpi=` reading.
+        fn tagged(text: &str, tag: &str) -> Option<String> {
+            text.strip_prefix(tag).map(|said| said.trim().to_string())
+        }
+
         pub(super) fn dpi_of(text: String) -> Option<String> {
-            text.strip_prefix("dpi=").map(|dpi| dpi.trim().to_string())
+            tagged(&text, "dpi=")
         }
 
         /// Drop the readings an earlier copy left queued: one copy can be answered on both of its
@@ -15282,7 +15286,7 @@ mod tests {
             what: &'static str,
             pick: fn(String) -> Option<String>,
         ) -> Vec<String> {
-            probe_session(outcome, capabilities, resize, probe, what, pick)
+            probe_session(outcome, capabilities, None, resize, probe, what, pick)
                 .await
                 .readings
         }
@@ -15301,9 +15305,21 @@ mod tests {
             [Windows.Forms.Cursor]::Position=[Drawing.Point]::new(400+$k,300);Start-Sleep -m 100};\
             $f.Close()};Set-Clipboard 'pointers=shown'}";
 
+        pub(super) const LOCATION_PROBE: &str = "function d{\
+            Add-Type -AssemblyName System.Device;\
+            $w=[Device.Location.GeoCoordinateWatcher]::new('High');\
+            [void]$w.TryStart($true,[TimeSpan]::FromSeconds(10));\
+            for($n=0;$w.Position.Location.IsUnknown -and $n -lt 40;$n++){Start-Sleep -m 500};\
+            $p=$w.Position.Location;\
+            Set-Clipboard ('location='+(($w.Status,$w.Permission,$p.Latitude,$p.Longitude,\
+            $p.Altitude,$p.Speed,$p.Course,$p.HorizontalAccuracy) -join ';'))}";
+
+        pub(super) fn location_of(text: String) -> Option<String> {
+            tagged(&text, "location=")
+        }
+
         pub(super) fn pointers_of(text: String) -> Option<String> {
-            text.strip_prefix("pointers=")
-                .map(|said| said.trim().to_string())
+            tagged(&text, "pointers=")
         }
 
         /// A server's layout as [`screens_of`] gives a `screens=` reading, which measures from the
@@ -15331,18 +15347,21 @@ mod tests {
             pub(super) readings: Vec<String>,
             pub(super) layouts: Vec<justrdp::ServerMonitorLayout>,
             pub(super) shapes: Vec<justrdp::CursorImage>,
+            pub(super) location: Vec<justrdp::location::LocationEvent>,
         }
 
         /// [`probe_readings`], and what else the session handed the host.
         pub(super) async fn probe_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+            location: Option<justrdp::location::Position>,
             resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
             probe: &'static str,
             what: &'static str,
             pick: fn(String) -> Option<String>,
         ) -> ProbedSession {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
+            use justrdp::location::{LocationEvent, LocationRedirection};
             use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
             use std::sync::Mutex;
 
@@ -15353,7 +15372,11 @@ mod tests {
                 .find(|c| c.name == "cliprdr")
                 .expect("the VM grants cliprdr")
                 .id;
-            let session_config = session_config_from(&outcome, capabilities);
+            let mut session_config = session_config_from(&outcome, capabilities);
+            if location.is_some() {
+                session_config.dynamic_channels =
+                    vec![justrdp_pdu::location::CHANNEL_NAME.to_string()];
+            }
             let desktop = session_config.desktop_size;
             let target = resize.as_ref().map(|(_, size)| *size);
             if let Some(target) = target {
@@ -15467,6 +15490,8 @@ mod tests {
             let mut reader = ClipboardReader::new(CF_UNICODETEXT);
             let mut layouts = Vec::new();
             let mut shapes = Vec::new();
+            let mut redirection = LocationRedirection::new();
+            let mut location_events = Vec::new();
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -15488,6 +15513,24 @@ mod tests {
                             display_ready.store(true, Ordering::SeqCst);
                         }
                         SessionEvent::MonitorLayout(layout) => layouts.push(layout),
+                        SessionEvent::DynamicChannelData { channel, data } => {
+                            let send = |data| {
+                                commands_tx
+                                    .try_send(SessionCommand::DynamicChannelData { channel, data })
+                                    .expect("the command queue has room")
+                            };
+                            for event in redirection.process(&data) {
+                                match &event {
+                                    LocationEvent::Send(data) => send(data.clone()),
+                                    LocationEvent::Ready { .. } => {
+                                        let position = location.expect("the channel is registered");
+                                        let update = redirection.update(&position);
+                                        send(update.expect("the position is sendable"));
+                                    }
+                                }
+                                location_events.push(event);
+                            }
+                        }
                         SessionEvent::ChannelData { channel: on, data } => {
                             assert_eq!(on, channel, "only cliprdr is a host channel");
                             let mut clipboard = clipboard.lock().unwrap();
@@ -15536,6 +15579,7 @@ mod tests {
                 readings: driven.expect("the desktop was driven"),
                 layouts,
                 shapes,
+                location: location_events,
             }
         }
 
@@ -21601,6 +21645,7 @@ mod tests {
                 outcome,
                 capabilities,
                 None,
+                None,
                 vm::LARGE_POINTER_PROBE,
                 "end of the large pointer probe",
                 vm::pointers_of,
@@ -21626,6 +21671,72 @@ mod tests {
                     assert_eq!(*pixel, want, "({x}, {y}) of the {side}x{side} shape");
                 }
             }
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01) and JUSTRDP_TEST_* env vars"]
+    async fn the_hosts_position_is_where_windows_says_the_session_is_on_the_real_vm() {
+        use justrdp::location::{LocationEvent, LocationSource, Position, PositionDetails};
+
+        const POINT_NEMO: Position = Position {
+            latitude: -48.876667,
+            longitude: -123.393333,
+            altitude: 1234,
+            details: Some(PositionDetails {
+                speed: 1.5,
+                heading: 270.0,
+                horizontal_accuracy: 25.0,
+                source: LocationSource::Gnss,
+            }),
+        };
+
+        vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                justrdp::cliprdr::channel_def(),
+                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let probed = vm::probe_session(
+                outcome,
+                capabilities,
+                Some(POINT_NEMO),
+                None,
+                vm::LOCATION_PROBE,
+                "location",
+                vm::location_of,
+            )
+            .await;
+            eprintln!(
+                "#20: {:?}; Windows says {:?}",
+                probed.location, probed.readings
+            );
+            assert!(
+                probed.location.contains(&LocationEvent::Ready {
+                    takes_details: true
+                }),
+                "the server speaks version 2: {:?}",
+                probed.location
+            );
+            let mut reading: Vec<&str> = probed.readings[0].split(';').collect();
+            let speed: f64 = reading.remove(5).parse().expect("the speed is a number");
+            assert_eq!(
+                reading,
+                [
+                    "Ready",
+                    "Granted",
+                    "-48.876667",
+                    "-123.39333",
+                    "1234",
+                    "270",
+                    "25"
+                ]
+            );
+            assert!((speed - 1.5).abs() < 1e-5, "{speed} m/s");
         })
         .await
     }
@@ -21801,6 +21912,7 @@ mod tests {
             } = vm::probe_session(
                 outcome,
                 capabilities,
+                None,
                 Some((resize, (2080, 1024))),
                 vm::SCREENS_PROBE,
                 "screens",

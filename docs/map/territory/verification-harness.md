@@ -822,8 +822,8 @@ right (2026-11-09).
   not cold starts as such. The lane now seeds from committed fixtures where one exists,
   which is a **derivation, not a second corpus**: `.github/scripts/seed_fuzz_corpus.py`
   splits the fixture at run time rather than duplicating ~900 KB into `fuzz/`.
-- **One VM is one server, and there are three.** The audio input VM (#404) drives only the audio
-  input tests, and the GDI orders VM (#484) only the drawing-order tests; see their bullets among
+- **One VM is one server, and there are three.** The audio input VM (#404) drives the audio
+  input tests and the few others that need Windows 11, and the GDI orders VM (#484) only the drawing-order tests; see their bullets among
   the VM-configuration dependencies. The WS2019 box advertises a fixed cap set; paths it does
   not advertise have never been exercised against anything.
 - **A test can pass on pixels another test's session painted, and only a working teardown
@@ -913,6 +913,31 @@ right (2026-11-09).
     system-wide, kept as the VM's baseline; `Disable-TlsEccCurve -Name "X25519_MLKEM768"` reverts
     it. Without it `connect_negotiates_the_hybrid_group_against_the_real_win11_vm` fails
     ([TLS transport security](tls-transport-security.md)).
+  - Location on (#20, 2026-12-23, the maintainer's call), kept as the VM's baseline. Without it
+    `the_hosts_position_is_where_windows_says_the_session_is_on_the_real_vm` fails with
+    `NoData;Denied` ([Location redirection](location-redirection.md)).
+    - *What turned it on.* Settings > Privacy & security > Location, from `rdptest`'s session:
+      *Location services* and *Let apps access your location* were switched on. *Allow location
+      override* (use the location a remote connection gives) and *Let desktop apps access your
+      location* showed on once *Location services* was. All four had shown off, the last three
+      locked by the first. No consent prompt appeared, and no restart was needed after it.
+    - *The registry values alone did not*, on this build (26H2, 26300.10251), not after a restart
+      either, although Microsoft's guide for session hosts sets them: the page still showed
+      *Location services* off. Three were written first:
+
+      | value | before | written |
+      |---|---|---|
+      | `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\location`, `Value` | `Deny` | `Allow` |
+      | the same path under `HKCU\Software`, `Value` | `Deny` | `Allow` |
+      | `HKCU\Software\Microsoft\Windows\CurrentVersion\CPSS\Store\UserLocationOverridePrivacySetting`, `Value` (DWORD) | no such key | 1 |
+
+      Not known: whether the third one's parent key `CPSS\Store` existed before, whether that value
+      is why *Allow location override* showed on, and what the values are since the switches
+      were used.
+    - *To undo it*, turn off *Allow location override*, *Let apps access your location* and
+      *Location services* on that page, set the first two values back to `Deny` and delete the
+      `UserLocationOverridePrivacySetting` key. *Let desktop apps access your location* was already
+      allowed in the registry (`NonPackaged`, `Allow`), so it stays.
 
   What the harness does differently there, each measured on it:
   - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::command_launcher`

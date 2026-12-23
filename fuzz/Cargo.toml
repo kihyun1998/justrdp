@@ -465,3 +465,10 @@ path = "fuzz_targets/output_control.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "location"
+path = "fuzz_targets/location.rs"
+test = false
+doc = false
+bench = false
