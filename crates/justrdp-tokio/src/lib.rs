@@ -23833,6 +23833,7 @@ mod tests {
                 for word in 0..UPDATES * WORDS {
                     write.write_all(&word.to_be_bytes()).await.unwrap();
                 }
+                write.flush().await.unwrap();
             });
             let reader = tokio::spawn(async move {
                 for word in 0..UPDATES * WORDS {
@@ -23847,6 +23848,7 @@ mod tests {
                     for word in update * WORDS..(update + 1) * WORDS {
                         server.write_all(&word.to_be_bytes()).await.unwrap();
                     }
+                    server.flush().await.unwrap();
                     for word in update * WORDS..(update + 1) * WORDS {
                         let mut buf = [0u8; 4];
                         server.read_exact(&mut buf).await.unwrap();
@@ -23904,6 +23906,72 @@ mod tests {
             });
         }
 
+        #[test]
+        fn a_write_that_ends_a_key_update_wakes_the_read_that_waited_for_it() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            struct Wakes(AtomicUsize);
+            impl std::task::Wake for Wakes {
+                fn wake(self: Arc<Self>) {
+                    self.0.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut client, mut server) = loopback_session(&rustls::version::TLS13).await;
+                client.write_all(b"connected").await.unwrap();
+                read_through(&mut server, b"connected").await;
+
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                tokio::task::spawn_blocking(move || held.recv());
+                server.get_mut().1.refresh_traffic_keys().unwrap();
+                server.flush().await.unwrap();
+
+                let wakes = Arc::new(Wakes(AtomicUsize::new(0)));
+                let reading = std::task::Waker::from(wakes.clone());
+                let mut buf = [0u8; 64];
+                let mut poll_read = |client: &mut SessionStream| {
+                    let mut cx = std::task::Context::from_waker(&reading);
+                    let mut buf = tokio::io::ReadBuf::new(&mut buf);
+                    std::pin::Pin::new(client)
+                        .poll_read(&mut cx, &mut buf)
+                        .is_pending()
+                };
+                tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                    while !format!("{client:?}").contains("in_exchange: true") {
+                        assert!(poll_read(&mut client), "the server sent no data");
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the key update arrives");
+                let before = wakes.0.load(Ordering::SeqCst);
+                release.send(()).unwrap();
+                tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                    while wakes.0.load(Ordering::SeqCst) == before {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .expect("the answer wakes the read");
+
+                let answered = wakes.0.load(Ordering::SeqCst);
+                let mut writing = std::task::Context::from_waker(std::task::Waker::noop());
+                let written = std::pin::Pin::new(&mut client).poll_write(&mut writing, b"x");
+                assert!(
+                    matches!(written, std::task::Poll::Ready(Ok(1))),
+                    "{written:?}"
+                );
+                assert!(
+                    wakes.0.load(Ordering::SeqCst) > answered,
+                    "the write took the answer and left the read asleep"
+                );
+            });
+        }
+
         /// The package answers a key update with nothing to send, so it holds no read back while the
         /// client's write waits for a server that does not read.
         #[tokio::test]
@@ -23913,13 +23981,17 @@ mod tests {
             client.write_all(b"connected").await.unwrap();
             read_through(&mut server, b"connected").await;
             let (mut read, mut write) = tokio::io::split(client);
-            let writer = tokio::spawn(async move { write.write_all(&vec![7; LOAD]).await });
+            let writer = tokio::spawn(async move {
+                write.write_all(&vec![7; LOAD]).await?;
+                write.flush().await
+            });
             let reader = tokio::spawn(async move { read.read_exact(&mut vec![0; LOAD]).await });
             tokio::time::sleep(Duration::from_millis(200)).await;
 
             server.get_mut().1.refresh_traffic_keys().unwrap();
             tokio::time::timeout(LOOPBACK_DEADLINE, async {
                 server.write_all(&vec![7; LOAD]).await.unwrap();
+                server.flush().await.unwrap();
                 assert_eq!(reader.await.unwrap().unwrap(), LOAD);
             })
             .await

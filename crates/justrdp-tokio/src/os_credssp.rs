@@ -286,6 +286,9 @@ impl OsCredSspStream {
                 Ok(channel) => State::Ready(channel),
                 Err(ended) => State::Ended(ended),
             };
+            if let Some(other) = other {
+                other.wake_by_ref();
+            }
         }
         match &mut self.state {
             State::Ready(channel) => Poll::Ready(Ok(channel)),
