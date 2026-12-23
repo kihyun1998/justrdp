@@ -8,11 +8,13 @@
 # `coverage.yml` excludes it. Before this job, a change that broke the Windows branch passed every
 # gate and was caught only on the maintainer's Windows host.
 #
-# Clippy, not tests: the job holds that the code and its tests compile and lint clean. The tests
-# that reach the Windows code run on the maintainer's host: some need the real VM and are
-# `#[ignore]`d, the others run the OS CredSSP path against a loopback server (#733).
-# `--all-targets` is what brings the `cfg(windows)` tests in; without it only the library is
-# checked. `--all-features` matches `test.yml`'s clippy step.
+# The job holds that the code and its tests compile and lint clean, and runs the OS CredSSP path's
+# tests that need only a loopback server (#733). The path's other tests need the real VM and are
+# `#[ignore]`d. The rest of the crate's tests run in `test.yml`. One test runs at a time, since
+# Windows can fail connects that start together on a fresh runner
+# (docs/map/territory/nla-credssp.md, Known holes). `--all-targets` is what brings the
+# `cfg(windows)` tests in; without it only the library is checked. `--all-features` matches
+# `test.yml`'s clippy step.
 #
 # Path-filtered to what can change how `justrdp-tokio` compiles: every crate (it depends on the
 # rest of the workspace), the lockfile and manifest, and the toolchain pin.
@@ -59,3 +61,6 @@ jobs:
 
       - name: Clippy justrdp-tokio on Windows
         run: cargo clippy --locked -p justrdp-tokio --all-targets --all-features -- -D warnings
+
+      - name: Test the OS CredSSP path against a loopback server
+        run: cargo test --locked -p justrdp-tokio --lib os_credssp_path -- --test-threads=1

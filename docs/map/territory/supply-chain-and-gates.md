@@ -34,7 +34,7 @@ like any other.
   too); `fuzz.yml` (weekly libFuzzer); `supply-chain.yml`
   (`just-shield`); `overflow-32bit.yml` (the 32-bit target, below); `windows.yml` (clippy on
   `justrdp-tokio` on a Windows runner, the only gate that compiles its `cfg(windows)` code and
-  tests, #579). `coverage.yml` reports with no threshold and does not fail a build.
+  tests, #579, and the OS CredSSP path's loopback tests, #733). `coverage.yml` reports with no threshold and does not fail a build.
 - **One gate exists because the others structurally cannot fail.** On x86-64 a wrapping
   `width * height * bytes_per_pixel` is merely a large number, so the dimension-overflow
   guards ([the invariant](../invariant/decoder-dimension-overflow-32bit.md)) are green

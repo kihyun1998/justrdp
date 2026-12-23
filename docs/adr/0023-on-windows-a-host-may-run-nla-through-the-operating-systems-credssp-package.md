@@ -117,6 +117,6 @@ are; the versions are now bounded by the adapter.
   working. The alternative shown was no fallback. No such Windows was at hand to test it on.
 
 Consequences also says that CI's loopback CredSSP server has not been tried against the native
-client. It has now: the package completes CredSSP with it over TLS 1.2 and 1.3, in tests that run
-on a Windows host and not in CI. The measurements are in
+client. It has now: the package completes CredSSP with it over TLS 1.2 and 1.3, in tests that CI
+runs on Windows (`windows.yml`). The measurements are in
 [NLA / CredSSP](../map/territory/nla-credssp.md).

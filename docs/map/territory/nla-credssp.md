@@ -143,7 +143,11 @@ and binding the exchange to the server's public key.
     update has none, so it holds no read back while a write is blocked. The two directions may be
     polled by a task each (`tokio::io::split`) and a socket keeps one waker a direction, so the
     exchange is always polled with a waker for both (`waking_all`, shared with the RD Gateway): a
-    read that waits is woken even when a write polled last and was then given up. No timeout bounds
+    read that waits is woken even when a write polled last and was then given up. That is not enough
+    alone: a `JoinHandle` that completes while one poll replaces the waker of another returns to
+    that poll and wakes nobody, so the poll that takes the answer also wakes the other direction.
+    Without that, a session that kept writing stopped reading after 283 to 13,732 key updates, in 12
+    of 12 runs; with it, 12 of 12 read through 20,000 (2026-12-23, Windows 11 10.0.26300). No timeout bounds
     it, as none bounds the session's other reads and writes; shutting the stream down abandons one
     that waits for the server.
     - Over TLS 1.3 a key update, with and without `update_requested`, and a session ticket sent
@@ -396,10 +400,19 @@ defect), #689 (the maintainer's rework that fixed it).
   was closed against its own comment; Dependabot's "new release is the signal"
   tripwire cannot fire for a condition already met; and ADR-0004's earlier amendment
   asserted the bridge *did not exist*. Nothing greppable disagreed with anything.
-- **The OS CredSSP path's tests run on a Windows host only by hand.** CI lints its code and tests on
-  Windows (`windows.yml`) and does not run them. The loopback tests drive the package against rustls and
-  sspi's `CredSspServer` in `ServerMode::Ntlm`: to `127.0.0.1` the package sends NTLM without
-  SPNEGO, which a `ServerMode::Negotiate` server refuses.
+- **CI runs the OS CredSSP path's loopback tests and not its real-VM ones** (`windows.yml`, on
+  Windows Server 2025). The loopback tests drive the package against rustls and sspi's
+  `CredSspServer` in `ServerMode::Ntlm`: to `127.0.0.1` the package sends NTLM without SPNEGO,
+  which a `ServerMode::Negotiate` server refuses.
+- **Several connects at once can fail where the package is used for the first time on a machine**
+  (#794). On fresh GitHub runners (Windows Server 2025, 10.0.26100) the first `InitializeSecurityContextW` call
+  answered `SEC_E_INTERNAL_ERROR` (0x80090304), before anything was sent, for one to three of the
+  connects started together, over TLS 1.2 and 1.3: in the first test process on 6 of 18 machines,
+  and in no later process on any. Where the first connect ran alone, 16 of 16 machines had no
+  failure (2026-12-23). The cause is inside Windows and not known; whether it happens after an ordinary
+  restart, and whether the `SCHANNEL_CRED` of before #733 did it too, is not measured. The adapter
+  reports `ConnectFailure::TlsHandshake` and does not try again. CI runs the tests one at a time
+  for this.
 - **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
   rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
   out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both
