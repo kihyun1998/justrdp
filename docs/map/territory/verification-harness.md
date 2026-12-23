@@ -149,9 +149,10 @@ grep 'client_common_save_session_info' fr.log   # Logon Info, and whether a cook
   `keyboard_and_mouse_input_drive_the_real_vm` failed with *"typing into Notepad painted no
   frame"* until `reg delete HKCU\Software\Microsoft\Notepad /f`, run from the Start search, reset
   it. Maximize instead of moving, or reset the key afterwards.
-- **The Windows key does nothing in a harness session.** `test_config`'s Client Info flags leave
-  out `ENABLE_WINDOWS_KEY`, so Win+R opened nothing (#461); that is why every launch goes through
-  the Start button.
+- **The Windows key does nothing in a test's own session.** `test_config`'s Client Info flags leave
+  out `ENABLE_WINDOWS_KEY`, so Win+R opened nothing (#461); that is why every launch in a test goes
+  through the Start button. The Windows 11 teardown sets the flag on its own connection, and there
+  Win+R works, on a session it reattaches to as well (#781).
 - **`wsl.exe` re-parses its arguments, so `$` inside them is expanded by the WSL shell first.** A
   script written with `wsl -- bash -lc '… cat > f <<"EOF" … $tag …'` lost every `$` variable
   and wrote its log to `.log`. Write the script on the Windows side and `cp` it from `/mnt/c`, and
@@ -450,10 +451,10 @@ in-session query.
     without pause therefore left the session signed in: Win11 Paint with a floating paste, at
     about 300 frames a second. The next tests inherited the session, and its clipboard state
     broke later runs too (#539). `sign_out_drive` now tells the cases apart:
-    - a desktop that settles gets `start_menu_run`, as before;
+    - a desktop that settles gets the acknowledged steps of `start_menu_run`, as before;
     - one that never paints gets nothing;
     - one that paints but never settles gets the same keystrokes at `BLIND_STEP` (3 s)
-      intervals: Esc, a Start click, the command, Enter.
+      intervals: Esc, a Start click (Win+R on Windows 11, #781), the command, Enter.
 
     The session ending is still the proof that the sign-out took, so a blind step that misses
     shows up as the same 180 s failure. Measured on Win11 with the image test's Esc removed:
@@ -909,9 +910,35 @@ right (2026-11-09).
     ([TLS transport security](tls-transport-security.md)).
 
   What the harness does differently there, each measured on it:
-  - **It signs out with `logoff`, not `shutdown /l /f`.** Windows 11's Start search offers a
-    command with arguments as a "Run command" result that Enter does not run; a bare command
-    runs. `Target::sign_out` holds the difference.
+  - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::sign_out`
+    holds the difference, and the teardown's connection sets `ENABLE_WINDOWS_KEY` for it: without the
+    flag no dialog opened and the teardown timed out (1 run, 2026-12-23).
+    - *What failed.* `logoff` typed into the Start search sometimes opened an Edge search for
+      "logoff shutdown" instead of running. The session stayed signed in and the teardown timed out
+      after 180 s: once in #770's runs, once in #773's.
+    - *Why the search can do that.* While it resolves, the search first makes the web suggestion
+      "logoff shutdown" its Best match, the entry Enter opens, and replaces it with the command
+      `logoff` when the local result arrives. Screens saved after the last letter (2026-12-23, 12
+      searches over 4 logons) showed the web suggestion as Best match in 8, for up to about
+      0.5 s; the list was still changing 2.5 s after the last letter in one. That suggestion and the
+      web entry `logoff` carried a clock icon where the others had a magnifier, which reads as
+      this account's own search history, so the 8 of 12 holds for that state; whether the history
+      left by a failure makes the next one likelier was not measured. The harness pressed
+      Enter once the screen had been quiet for 2 s, which does not say which of the two is
+      highlighted.
+    - *What was not shown.* No failing sign-out was caught: 20 of 20 by the Start search signed out
+      on 2026-12-23, each with `logoff` as Best match just before Enter. That the two failures were
+      a local result later than the 2 s wait is inferred from the above and from their final
+      screens.
+    - *The Run dialog runs what is typed.* It opens with its last command selected, so typing
+      replaces it. Measured on 2026-12-23: 20 sign-outs in a row, each on a session
+      the teardown reattached to; 3 of 3 on a fresh logon; 3 of 3 typed blind.
+    - *The command is still `logoff`.* The Start search needed a bare command, because it offers one
+      with arguments as a "Run command" result that Enter does not run. The Run dialog would take
+      `shutdown /l /f`, but on this VM clipboard readings failed right after a forced sign-out (#539),
+      so the command was kept.
+    - *The tests still open programs through the Start search*, `logoff` and `tsdiscon` in the two
+      disconnect tests among them, so on Windows 11 they are exposed to the same race.
   - **It never leaves a terminal open.** Windows Terminal repaints continually, about 120 frames
     a second while a PowerShell window is up, so `await_desktop` never sees the desktop go quiet
     and both the test and the teardown time out, leaving a session the next run reattaches to.

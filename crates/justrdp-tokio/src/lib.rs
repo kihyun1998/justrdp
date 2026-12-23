@@ -5439,7 +5439,8 @@ mod tests {
                 "session active through the gateway: desktop {:?}",
                 outcome.activation.desktop_size
             );
-            let reason = vm::sign_out_session(outcome, session_capabilities, vm::SIGN_OUT).await;
+            let reason =
+                vm::sign_out_session(outcome, session_capabilities, vm::SignOut::FORCED).await;
             assert_eq!(
                 reason.class(),
                 justrdp::DisconnectClass::UserLogoff,
@@ -14153,11 +14154,13 @@ mod tests {
                 }
             }
 
-            /// The command the teardown types into the Start menu to sign the session out.
-            fn sign_out(self) -> &'static str {
+            fn sign_out(self) -> SignOut {
                 match self {
-                    Target::Main | Target::GdiOrders | Target::SecondMain => SIGN_OUT,
-                    Target::AudioInput => "logoff",
+                    Target::Main | Target::GdiOrders | Target::SecondMain => SignOut::FORCED,
+                    Target::AudioInput => SignOut {
+                        through: Launcher::RunDialog,
+                        command: "logoff",
+                    },
                 }
             }
         }
@@ -14560,7 +14563,7 @@ mod tests {
         const TEARDOWN_DESKTOP_DEADLINE: Duration = Duration::from_secs(90);
         /// How long one synthesised step gets to draw something before it is retried.
         const STEP_ACK: Duration = Duration::from_secs(5);
-        /// How many times the Start button is re-clicked before the shell is declared absent.
+        /// How many times the Start button or Win+R is tried before the shell is declared absent.
         const START_ATTEMPTS: usize = 6;
         /// How long a menu or a search result gets to *finish* drawing. Shorter than
         /// [`DESKTOP_DEADLINE`] because something is already known to be painting by then.
@@ -14859,6 +14862,59 @@ mod tests {
             pub(super) sent: usize,
         }
 
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Launcher {
+            StartSearch,
+            RunDialog,
+        }
+
+        impl Launcher {
+            fn name(self) -> &'static str {
+                match self {
+                    Launcher::StartSearch => "Start search",
+                    Launcher::RunDialog => "Run dialog",
+                }
+            }
+
+            fn opened_by(self) -> &'static str {
+                match self {
+                    Launcher::StartSearch => "Start button",
+                    Launcher::RunDialog => "Windows key + R",
+                }
+            }
+
+            fn open(self, desktop: (u16, u16)) -> Vec<InputEvent> {
+                match self {
+                    Launcher::StartSearch => [
+                        justrdp_pdu::input::PTRFLAGS_MOVE,
+                        justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                        justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                    ]
+                    .map(|flags| InputEvent::Mouse {
+                        flags,
+                        wheel_units: 0,
+                        x: 24,
+                        y: desktop.1.saturating_sub(20),
+                    })
+                    .to_vec(),
+                    Launcher::RunDialog => chord(0x5B, 0x52),
+                }
+            }
+        }
+
+        #[derive(Debug, Clone, Copy)]
+        pub(super) struct SignOut {
+            through: Launcher,
+            command: &'static str,
+        }
+
+        impl SignOut {
+            pub(super) const FORCED: SignOut = SignOut {
+                through: Launcher::StartSearch,
+                command: SIGN_OUT,
+            };
+        }
+
         /// Run `command` from the Start menu, **checking each step against the frame stream**
         /// instead of sleeping and hoping (issue #198).
         ///
@@ -14882,11 +14938,22 @@ mod tests {
             desktop: (u16, u16),
             command: &str,
         ) -> Result<StartMenuRun, String> {
+            launch(tx, frames, desktop, Launcher::StartSearch, command).await
+        }
+
+        async fn launch(
+            tx: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
+            frames: &Frames,
+            desktop: (u16, u16),
+            through: Launcher,
+            command: &str,
+        ) -> Result<StartMenuRun, String> {
+            let (name, opened_by) = (through.name(), through.opened_by());
             let closed = || "the session loop closed the input channel".to_string();
             let idle = await_desktop(frames, DESKTOP_DEADLINE).await?;
             let mut sent = 0usize;
 
-            // Esc first, so the click below always opens the Start menu rather than toggling
+            // Esc first, so a Start click below always opens the Start menu rather than toggling
             // shut one that is already open.
             let esc = tap(0x1B);
             sent += esc.len();
@@ -14895,41 +14962,23 @@ mod tests {
                 .await
                 .map_err(|why| format!("the desktop never settled after Esc: {why}"))?;
 
-            let (x, y) = (24u16, desktop.1.saturating_sub(20));
-            let click = vec![
-                InputEvent::Mouse {
-                    flags: justrdp_pdu::input::PTRFLAGS_MOVE,
-                    wheel_units: 0,
-                    x,
-                    y,
-                },
-                InputEvent::Mouse {
-                    flags: justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                    wheel_units: 0,
-                    x,
-                    y,
-                },
-                InputEvent::Mouse {
-                    flags: justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                    wheel_units: 0,
-                    x,
-                    y,
-                },
-            ];
+            let open = through.open(desktop);
             let mut after_click = None;
             for attempt in 1..=START_ATTEMPTS {
                 let before = frames.load();
-                sent += click.len();
-                tx.send(click.clone()).await.map_err(|_| closed())?;
+                sent += open.len();
+                tx.send(open.clone()).await.map_err(|_| closed())?;
                 if painted_since(frames, before, STEP_ACK).await {
                     after_click = Some(frames.load());
                     break;
                 }
-                eprintln!("vm harness: Start click {attempt} drew nothing — the shell is not up");
+                eprintln!(
+                    "vm harness: {opened_by}, attempt {attempt}, drew nothing — the shell is not up"
+                );
             }
             let Some(after_click) = after_click else {
                 return Err(format!(
-                    "the Start button drew nothing after {START_ATTEMPTS} clicks — the shell \
+                    "the {opened_by} drew nothing after {START_ATTEMPTS} attempts — the shell \
                      never came up"
                 ));
             };
@@ -14948,7 +14997,7 @@ mod tests {
             // it is waiting for.
             await_desktop(frames, MENU_DEADLINE)
                 .await
-                .map_err(|why| format!("the Start menu never finished opening: {why}"))?;
+                .map_err(|why| format!("the {name} never finished opening: {why}"))?;
 
             // Type the command into the search box. That it draws at all is the proof the
             // keystrokes reached a search box rather than the bare desktop.
@@ -14962,7 +15011,7 @@ mod tests {
             }
             if !painted_since(frames, before, STEP_ACK).await {
                 return Err(format!(
-                    "typing {command:?} drew nothing — the keystrokes reached no search box"
+                    "typing {command:?} drew nothing — the keystrokes did not reach the {name}"
                 ));
             }
             let after_typing = frames.load();
@@ -14971,7 +15020,7 @@ mod tests {
             // commits whatever the highlighted result happens to be at that instant.
             await_desktop(frames, MENU_DEADLINE)
                 .await
-                .map_err(|why| format!("the Start search never settled: {why}"))?;
+                .map_err(|why| format!("the {name} never settled: {why}"))?;
             let enter = tap(0x0D);
             sent += enter.len();
             tx.send(enter).await.map_err(|_| closed())?;
@@ -15013,7 +15062,7 @@ mod tests {
         /// reason this is knowable at all: the teardown dumps the desktop as a PPM on timeout,
         /// and it showed Notepad's save dialog rather than the *"close N apps and sign out"*
         /// screen #182 had trained everyone to expect.
-        pub(super) const SIGN_OUT: &str = "shutdown /l /f";
+        const SIGN_OUT: &str = "shutdown /l /f";
 
         /// PowerShell input that defines `d`, which copies `dpi=<x>` for the monitor at the
         /// origin: its effective DPI, read per-monitor aware.
@@ -15510,27 +15559,22 @@ mod tests {
         /// How [`sign_out_drive`] typed the sign-out.
         #[derive(Debug, PartialEq)]
         enum SignOutPath {
-            /// Through [`start_menu_run`], each step acknowledged by the frame stream.
+            /// Through [`launch`], each step acknowledged by the frame stream.
             Acknowledged,
             /// At [`BLIND_STEP`] intervals, because the desktop painted but never went quiet.
             Blind,
         }
 
-        /// Type `command` into the Start search and press Enter, so the session signs out.
-        ///
-        /// A desktop that settles within `deadline` gets [`start_menu_run`]. One that paints
-        /// but never goes quiet, such as an application that repaints without pause, gets the
-        /// same keystrokes at [`BLIND_STEP`] intervals: Esc, a Start click, the command, Enter.
-        /// One that never paints gets nothing.
         async fn sign_out_drive(
             tx: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
             frames: &Frames,
             desktop: (u16, u16),
-            command: &str,
+            sign_out: SignOut,
             deadline: Duration,
         ) -> Result<SignOutPath, String> {
+            let SignOut { through, command } = sign_out;
             match await_desktop(frames, deadline).await {
-                Ok(_) => start_menu_run(tx, frames, desktop, command)
+                Ok(_) => launch(tx, frames, desktop, through, command)
                     .await
                     .map(|_| SignOutPath::Acknowledged),
                 Err(why) if frames.load() == 0 => Err(why),
@@ -15539,19 +15583,7 @@ mod tests {
                     let closed = || "the session loop closed the input channel".to_string();
                     tx.send(tap(0x1B)).await.map_err(|_| closed())?;
                     tokio::time::sleep(BLIND_STEP).await;
-                    let (x, y) = (24u16, desktop.1.saturating_sub(20));
-                    let click = [
-                        justrdp_pdu::input::PTRFLAGS_MOVE,
-                        justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                        justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                    ]
-                    .map(|flags| InputEvent::Mouse {
-                        flags,
-                        wheel_units: 0,
-                        x,
-                        y,
-                    });
-                    tx.send(click.to_vec()).await.map_err(|_| closed())?;
+                    tx.send(through.open(desktop)).await.map_err(|_| closed())?;
                     tokio::time::sleep(BLIND_STEP).await;
                     for ch in command.chars() {
                         let vk = vk_for(ch).ok_or_else(|| format!("no VK mapping for {ch:?}"))?;
@@ -15570,22 +15602,25 @@ mod tests {
         /// Why a sign-out and not a sweep of the open windows: closing windows from the client
         /// side means synthesising keystrokes, and a reattached RDP session has focus on
         /// *nothing* — measured, twice: with no focus every keystroke is swallowed (Alt+F4 five
-        /// times over, zero repaint), and a click is the only input class that always lands.
-        /// A keyboard sweep therefore has to guess what is on screen, and guessing wrong is not
-        /// free: an Alt+F4 that reaches the bare desktop raises the *Shut Down Windows* dialog
-        /// on Server 2019, which a later stray Enter would act on.
+        /// times over, zero repaint). A click always lands, and so does Win+R on a connection that
+        /// enables the Windows key (Windows 11, #781). A keyboard sweep therefore has to guess
+        /// what is on screen, and guessing wrong is not free: an Alt+F4 that reaches the bare
+        /// desktop raises the *Shut Down Windows* dialog on Server 2019, which a later stray
+        /// Enter would act on.
         ///
         /// The sign-out costs the *connect* nothing — a cold logon reaches session-active in
         /// ~380 ms, indistinguishable from the ~350 ms reattach it replaces, because the connect
         /// returns at session-active and Windows finishes the profile work behind it. What it
         /// does cost is that everything after session-active now starts from a shell that is
-        /// still coming up, which is what [`start_menu_run`] exists to survive (#198).
-        ///
-        /// The command is the target's [`Target::sign_out`]: [`SIGN_OUT`] on the main VM and the
-        /// GDI orders VM.
+        /// still coming up, which is what [`launch`] exists to survive (#198).
         async fn tidy_session(target: Target) -> () {
             let vm = Vm { target };
-            let config = legacy_graphics_config();
+            let sign_out = target.sign_out();
+            let mut config = legacy_graphics_config();
+            if sign_out.through == Launcher::RunDialog {
+                config.client_info.flags =
+                    config.client_info.flags | client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
+            }
             let capabilities = config.capabilities.clone();
             let Ok(outcome) = vm.try_connect_through(vm.addr(), config, |_| {}).await else {
                 // Nothing to tidy that we can reach; say so rather than failing the test that
@@ -15593,13 +15628,13 @@ mod tests {
                 eprintln!("vm harness: teardown could not connect — session left as-is");
                 return;
             };
-            sign_out_session(outcome, capabilities, target.sign_out()).await;
+            sign_out_session(outcome, capabilities, sign_out).await;
         }
 
         pub(super) async fn sign_out_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            command: &'static str,
+            sign_out: SignOut,
         ) -> justrdp::DisconnectReason {
             let desktop = outcome.activation.desktop_size;
             let mut machine = SessionStateMachine::new(
@@ -15614,9 +15649,10 @@ mod tests {
             let driver = tokio::spawn(async move {
                 // A reattach can wait a long time for its first paint (Windows 11 sent nothing
                 // for 60 s after a session dropped 0.1 s into its logon, #540), so the teardown
-                // waits longer than a test does before `start_menu_run` waits its own way.
+                // waits longer than a test does before `launch` waits its own way.
                 let signed =
-                    sign_out_drive(&tx, &frames, desktop, command, TEARDOWN_DESKTOP_DEADLINE).await;
+                    sign_out_drive(&tx, &frames, desktop, sign_out, TEARDOWN_DESKTOP_DEADLINE)
+                        .await;
                 if let Err(why) = signed {
                     // Say it here rather than only failing below: this is the sentence that
                     // distinguishes "the sign-out was refused" from "the sign-out was never
@@ -15633,9 +15669,9 @@ mod tests {
             //
             // This budget must **exceed the driver's own worst case**, or the parent gives up
             // while the driver is still waiting and the sentence that says *why* — the one
-            // `start_menu_run` returns — is never printed, which is the failure mode this
+            // `launch` returns — is never printed, which is the failure mode this
             // whole change exists to remove. The driver's worst case is
-            // `TEARDOWN_DESKTOP_DEADLINE` (90 s) + the settled desktop `start_menu_run` sees
+            // `TEARDOWN_DESKTOP_DEADLINE` (90 s) + the settled desktop `launch` sees
             // again (~2 s) + `START_ATTEMPTS` x `STEP_ACK` (30 s) + the typing and its
             // acknowledgement (~8 s) = ~130 s, and Windows' own sign-out measures ~20 s on top
             // of a measured ~28 s happy path. A desktop that never settles takes the blind path
@@ -15705,10 +15741,9 @@ mod tests {
             frames
         }
 
-        /// A desktop that repaints without pause never settles, and the teardown still has to
-        /// sign it out: the sign-out is typed blind, Esc first and Enter last.
-        #[tokio::test(start_paused = true)]
-        async fn sign_out_drive_types_blind_on_a_desktop_that_never_settles() {
+        async fn blind_sign_out(
+            target: Target,
+        ) -> (Result<SignOutPath, String>, Vec<Vec<InputEvent>>) {
             let frames = Arc::new(Frames::default());
             let painting = frames.clone();
             let animation = tokio::spawn(async move {
@@ -15718,17 +15753,31 @@ mod tests {
                 }
             });
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            let path = sign_out_drive(&tx, &frames, (1280, 800), SIGN_OUT, Duration::from_secs(10))
-                .await
-                .expect("a painting desktop is signed out blind");
+            let sign_out = target.sign_out();
+            let path =
+                sign_out_drive(&tx, &frames, (1280, 800), sign_out, Duration::from_secs(10)).await;
             animation.abort();
             drop(tx);
             let mut sent = Vec::new();
             while let Some(events) = rx.recv().await {
                 sent.push(events);
             }
-            assert_eq!(path, SignOutPath::Blind);
-            assert_eq!(sent.first(), Some(&tap(0x1B)), "Esc first");
+            (path, sent)
+        }
+
+        fn typed_then_enter(command: &str) -> Vec<Vec<InputEvent>> {
+            let mut keys: Vec<_> = command.chars().map(|c| tap(vk_for(c).unwrap())).collect();
+            keys.push(tap(0x0D));
+            keys
+        }
+
+        /// A desktop that repaints without pause never settles, and the teardown still has to
+        /// sign it out: the sign-out is typed blind, Esc first and Enter last.
+        #[tokio::test(start_paused = true)]
+        async fn sign_out_drive_types_blind_on_a_desktop_that_never_settles() {
+            let (path, sent) = blind_sign_out(Target::Main).await;
+            assert_eq!(path, Ok(SignOutPath::Blind));
+            assert_eq!(sent[0], tap(0x1B), "Esc first");
             assert!(
                 sent[1]
                     .iter()
@@ -15736,8 +15785,86 @@ mod tests {
                 "then the Start click: {:?}",
                 sent[1]
             );
-            assert_eq!(sent.len(), 2 + SIGN_OUT.chars().count() + 1);
-            assert_eq!(sent.last(), Some(&tap(0x0D)), "Enter last");
+            assert_eq!(sent[2..], typed_then_enter(SIGN_OUT), "Enter last");
+        }
+
+        fn is_windows_r(events: &[InputEvent]) -> bool {
+            let win = justrdp::input::Scancode {
+                code: 0x5B,
+                extended: true,
+            };
+            let r = justrdp::input::Scancode {
+                code: 0x13,
+                extended: false,
+            };
+            events == [win.press(), r.press(), r.release(), win.release()]
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn sign_out_drive_on_windows_11_types_into_the_run_dialog_once_it_is_open() {
+            let frames = Arc::new(painted(1));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
+            let painting = frames.clone();
+            let shell = tokio::spawn(async move {
+                let open = Arc::new(AtomicBool::new(false));
+                let (mut asked, mut typed, mut other) = (0usize, Vec::new(), Vec::new());
+                while let Some(events) = rx.recv().await {
+                    if is_windows_r(&events) {
+                        asked += 1;
+                        if asked == 2 {
+                            let (painting, open) = (painting.clone(), open.clone());
+                            tokio::spawn(async move {
+                                for _ in 0..5 {
+                                    painting.count(&WHOLE);
+                                    tokio::time::sleep(Duration::from_millis(200)).await;
+                                }
+                                open.store(true, Ordering::SeqCst);
+                            });
+                        }
+                    } else if open.load(Ordering::SeqCst) {
+                        typed.push(events);
+                        painting.count(&WHOLE);
+                    } else {
+                        other.push(events);
+                    }
+                }
+                (asked, typed, other)
+            });
+
+            let sign_out = Target::AudioInput.sign_out();
+            let path =
+                sign_out_drive(&tx, &frames, (1280, 800), sign_out, Duration::from_secs(10)).await;
+            drop(tx);
+            let (asked, typed, other) = shell.await.expect("the fake shell");
+            assert_eq!(path, Ok(SignOutPath::Acknowledged));
+            assert_eq!(asked, 2, "Windows key + R again until the shell draws");
+            assert_eq!(
+                other,
+                [tap(0x1B)],
+                "only Esc is sent outside the open dialog"
+            );
+            assert_eq!(
+                typed,
+                typed_then_enter("logoff"),
+                "the command and its Enter, whole"
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn sign_out_drive_on_windows_11_uses_the_run_dialog_blind_too() {
+            let (path, sent) = blind_sign_out(Target::AudioInput).await;
+            assert_eq!(path, Ok(SignOutPath::Blind));
+            assert_eq!(sent[0], tap(0x1B), "Esc first");
+            assert!(
+                is_windows_r(&sent[1]),
+                "then Windows key + R: {:?}",
+                sent[1]
+            );
+            assert_eq!(
+                sent[2..],
+                typed_then_enter("logoff"),
+                "then the command and Enter"
+            );
         }
 
         /// A desktop that never paints gets no keystrokes at all.
@@ -15745,7 +15872,8 @@ mod tests {
         async fn sign_out_drive_types_nothing_into_a_desktop_that_never_painted() {
             let frames = Frames::default();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            let err = sign_out_drive(&tx, &frames, (1280, 800), SIGN_OUT, Duration::from_secs(10))
+            let sign_out = Target::Main.sign_out();
+            let err = sign_out_drive(&tx, &frames, (1280, 800), sign_out, Duration::from_secs(10))
                 .await
                 .expect_err("nothing painted, so nothing is typed");
             drop(tx);
@@ -20082,13 +20210,6 @@ mod tests {
                     }
                 });
             }
-            let chord = |modifier: u16, key: u16| {
-                let (m, k) = (
-                    justrdp::input::scancode_from_windows_vk(modifier).unwrap(),
-                    justrdp::input::scancode_from_windows_vk(key).unwrap(),
-                );
-                vec![m.press(), k.press(), k.release(), m.release()]
-            };
 
             let driver = {
                 let (frames, size, cancel) = (frames.clone(), size.clone(), cancel.clone());
@@ -21749,6 +21870,11 @@ mod tests {
         let sc = justrdp::input::scancode_from_windows_vk(vk)
             .unwrap_or_else(|| panic!("VK {vk:#04x} should map to a set-1 scancode"));
         vec![sc.press(), sc.release()]
+    }
+
+    fn chord(modifier: u16, key: u16) -> Vec<InputEvent> {
+        let (modifier, key) = (tap(modifier), tap(key));
+        vec![modifier[0], key[0], key[1], modifier[1]]
     }
 
     /// Real-VM acceptance (issue #228): the client asks the server to end
