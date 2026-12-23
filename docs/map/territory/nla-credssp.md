@@ -112,9 +112,9 @@ and binding the exchange to the server's public key.
     timeout) leaves the call to finish on that thread, which then releases the handles. The call
     blocks neither the runtime thread nor uses its stack, and the TLS part's stage timeout, which
     bounds the part as a whole, can fire while a call runs.
-  - Reads from the socket go straight into the stream's buffer: `receive` uses `read_buf`, and
-    `poll_read` grows the buffer, reads into its tail and truncates it to what arrived, `Pending`
-    included. A 16 KiB array on the stack in `receive` overflowed a 2 MiB test thread
+  - Reads from the socket go straight into the stream's buffer: `SessionBytes::poll_read_from`, which
+    `receive` and `poll_read` share, grows the buffer, reads into its tail and truncates it to what
+    arrived, `Pending` included. A 16 KiB array on the stack in `receive` overflowed a 2 MiB test thread
     (`STATUS_STACK_OVERFLOW`, the process ends) in a test whose one future held the connect, a
     session loop and a second connect. Measured 2026-12-16 against the WS2019 VM with
     `GetCurrentThreadStackLimits` (#729's check-it): 165 KiB was left at the TLS part's calls and
@@ -180,6 +180,25 @@ and binding the exchange to the server's public key.
       server that changed its certificate was refused. (The probe's three connections pass WSL's
       localhost relay, which delivered them out of order in 36 of 400 tries: a connect that times
       out there is the probe's.)
+  - **What the stream decrypted is zeroed where its memory is freed** (#792). `Channel::received`, which
+    `DecryptMessage` decrypts in place, and `Unread::data` are `SessionBytes`: the block a growing buffer
+    leaves is zeroed, and so is the whole capacity when the stream, an exchange or `State::Ended` is
+    dropped. The type hands out no `Vec`, so nothing outside it can grow one.
+    - It is not zeroed on each read, since every byte of the session passes here. The buffers keep
+      plaintext the host has read until later data overwrites it or the stream is dropped.
+    - A handshake call on the blocking pool gets the records as a slice and says how much of it the
+      package took, so nothing is copied or grown on that thread. The one thing freed there is the
+      buffer of an exchange dropped during the call. `freed_holding` does not see that thread, so no kept
+      test covers it. A throwaway run on 2026-12-23, with `freed_holding` counting every thread's frees,
+      found the secret in 0 blocks there, and in 1 before the change.
+    - Receive throughput, measured 2026-12-23 on Windows 11 10.0.26300: TLS 1.2 over loopback, records
+      sealed beforehand, a release build of the unit tests (their allocator included), 40 runs of each
+      build in turn, pinned to four cores, on a machine other sessions also use. The build before
+      the change ran as two of the three, and the gap between those two is the noise floor. Median
+      MiB/s, before, before again, after: 1399, 1606, 1442 in 16 KiB records (512 MiB a run); 969,
+      990, 967 in 1 KiB records (128 MiB a run). One run spreads from 690 to 2010 in 16 KiB records, so
+      this shows no slowdown larger than that floor and cannot rule out a smaller one. TLS 1.3 was not
+      timed.
   - **Against Windows servers** (#733, 2026-12-23, from Windows 11 10.0.26300): the path's five
     real-VM tests pass on WS2019 (.136) over TLS 1.2 and on Windows 11 (.163) over TLS 1.3. The
     version is read from what the client had sent when the trust policy was asked, by the
@@ -270,7 +289,7 @@ and binding the exchange to the server's public key.
   `Transport::read_exact_secured`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
   `complete_nla`, the sealed stream), `State`, `Channel` (`renegotiate`, `close`),
-  `Exchange`, `Unread`, `Handles`, `Identity`
+  `Exchange`, `SessionBytes`, `Unread`, `Handles`, `Identity`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
@@ -288,7 +307,7 @@ defect), #689 (the maintainer's rework that fixed it).
 ## Cross-cutting invariants
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — `Credentials::password` was
-  its first instance (#616).
+  its first instance (#616), and the OS CredSSP stream's receive buffers are one (#792).
 
 ## Blast radius
 

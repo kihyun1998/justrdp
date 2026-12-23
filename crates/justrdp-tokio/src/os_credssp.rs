@@ -5,13 +5,14 @@
 
 use std::ffi::c_void;
 use std::io;
+use std::ops::{Deref, DerefMut};
 use std::pin::Pin;
 use std::ptr;
 use std::sync::Arc;
 use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
     SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS, SEC_I_CONTEXT_EXPIRED,
@@ -89,7 +90,7 @@ struct Channel {
     target: Vec<u16>,
     certificate: Vec<u8>,
     /// Bytes read from `io` that the package has not consumed.
-    received: Vec<u8>,
+    received: SessionBytes,
     /// The first CredSSP message, held from the end of the TLS part until NLA starts.
     held: Option<Vec<u8>>,
     /// The record sizes, read once NLA completes.
@@ -128,8 +129,60 @@ impl Ended {
 }
 
 #[derive(Default)]
+struct SessionBytes(Zeroizing<Vec<u8>>);
+
+impl SessionBytes {
+    fn reserve(&mut self, additional: usize) {
+        let needed = self.0.len() + additional;
+        if needed > self.0.capacity() {
+            let mut grown = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity())));
+            grown.extend_from_slice(&self.0);
+            self.0 = grown;
+        }
+    }
+
+    fn append(&mut self, bytes: &[u8]) {
+        self.reserve(bytes.len());
+        self.0.extend_from_slice(bytes);
+    }
+
+    fn poll_read_from(
+        &mut self,
+        io: &mut dyn Wire,
+        cx: &mut Context<'_>,
+    ) -> Poll<io::Result<usize>> {
+        let start = self.0.len();
+        self.reserve(READ_CHUNK);
+        self.0.resize(start + READ_CHUNK, 0);
+        let mut read = ReadBuf::new(&mut self.0[start..]);
+        let polled = Pin::new(io).poll_read(cx, &mut read);
+        let n = read.filled().len();
+        self.0.truncate(start + n);
+        polled.map_ok(|()| n)
+    }
+
+    fn discard_front(&mut self, len: usize) {
+        self.0.drain(..len);
+    }
+}
+
+impl Deref for SessionBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+impl DerefMut for SessionBytes {
+    fn deref_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+}
+
+#[derive(Default)]
 struct Unread {
-    data: Vec<u8>,
+    data: SessionBytes,
     at: usize,
 }
 
@@ -139,9 +192,9 @@ impl Unread {
     }
 
     fn append(&mut self, data: &[u8]) {
-        self.data.drain(..self.at);
+        self.data.discard_front(self.at);
         self.at = 0;
-        self.data.extend_from_slice(data);
+        self.data.append(data);
     }
 
     fn read_into(&mut self, buf: &mut ReadBuf<'_>) {
@@ -188,7 +241,7 @@ impl OsCredSspStream {
             handles: Some(Handles::acquire(credentials, credential)?),
             target: wide(&credssp_spn(host)),
             certificate: Vec::new(),
-            received: Vec::new(),
+            received: SessionBytes::default(),
             held: None,
             sizes: None,
             unread: Unread::default(),
@@ -365,13 +418,11 @@ impl Channel {
     async fn continue_handshake(&mut self) -> io::Result<Progress> {
         let handshake = before_application_data(&self.received);
         let step = self
-            .on_blocking_pool(move |handles, target, input| {
-                let data = input.split_off(handshake);
-                let step = handles.initialize(target, input);
-                input.extend_from_slice(&data);
-                step
+            .on_blocking_pool(move |handles, target, received| {
+                handles.initialize(target, &mut received[..handshake])
             })
             .await??;
+        self.received.discard_front(step.consumed);
         match step.status {
             SEC_E_INCOMPLETE_MESSAGE if handshake == self.received.len() => Ok(Progress::Stalled),
             SEC_I_CONTINUE_NEEDED => {
@@ -467,7 +518,9 @@ impl Channel {
     }
 
     async fn initialize(&mut self) -> io::Result<Step> {
-        self.on_blocking_pool(Handles::initialize).await?
+        let step = self.on_blocking_pool(Handles::initialize).await??;
+        self.received.discard_front(step.consumed);
+        Ok(step)
     }
 
     /// The package's call blocks, and in CredSSP it needs more stack than the thread polling a
@@ -475,7 +528,7 @@ impl Channel {
     /// then releases the handles.
     async fn on_blocking_pool<T: Send + 'static>(
         &mut self,
-        call: impl FnOnce(&mut Handles, &[u16], &mut Vec<u8>) -> T + Send + 'static,
+        call: impl FnOnce(&mut Handles, &[u16], &mut [u8]) -> T + Send + 'static,
     ) -> io::Result<T> {
         let handles = self.handles.take().ok_or_else(Self::not_ready)?;
         let target = self.target.clone();
@@ -506,8 +559,7 @@ impl Channel {
     }
 
     async fn read_more(&mut self) -> io::Result<usize> {
-        self.received.reserve(READ_CHUNK);
-        self.io.read_buf(&mut self.received).await
+        std::future::poll_fn(|cx| self.received.poll_read_from(&mut *self.io, cx)).await
     }
 
     async fn receive(&mut self) -> io::Result<()> {
@@ -573,7 +625,7 @@ impl Channel {
             .iter()
             .find(|b| b.BufferType == SECBUFFER_EXTRA)
             .map_or(0, |b| b.cbBuffer as usize);
-        self.received.drain(..record.saturating_sub(extra));
+        self.received.discard_front(record.saturating_sub(extra));
         Ok(opened)
     }
 
@@ -688,13 +740,7 @@ impl AsyncRead for OsCredSspStream {
                     Opened::Incomplete => {}
                 }
             }
-            let start = channel.received.len();
-            channel.received.resize(start + READ_CHUNK, 0);
-            let mut read = ReadBuf::new(&mut channel.received[start..]);
-            let polled = Pin::new(&mut channel.io).poll_read(cx, &mut read);
-            let n = read.filled().len();
-            channel.received.truncate(start + n);
-            ready!(polled)?;
+            let n = ready!(channel.received.poll_read_from(&mut *channel.io, cx))?;
             if n == 0 {
                 channel.end_of_connection()?;
             }
@@ -773,6 +819,7 @@ impl Drop for Handles {
 struct Step {
     status: HRESULT,
     token: Vec<u8>,
+    consumed: usize,
 }
 
 impl Handles {
@@ -823,9 +870,9 @@ impl Handles {
         })
     }
 
-    /// One call, consuming what of `input` the package took: all of it, or all but the
-    /// `SECBUFFER_EXTRA` tail; nothing when it needs more (`SEC_E_INCOMPLETE_MESSAGE`).
-    fn initialize(&mut self, target: &[u16], input: &mut Vec<u8>) -> io::Result<Step> {
+    /// One call. The package takes all of `input`, or all but the `SECBUFFER_EXTRA` tail;
+    /// nothing when it needs more (`SEC_E_INCOMPLETE_MESSAGE`).
+    fn initialize(&mut self, target: &[u16], input: &mut [u8]) -> io::Result<Step> {
         let mut inputs = [
             SecBuffer {
                 cbBuffer: len_u32(input.len())?,
@@ -878,16 +925,18 @@ impl Handles {
             // SAFETY: the package allocated it; it is freed once.
             unsafe { FreeContextBuffer(out.pvBuffer) };
         }
-        if status != SEC_E_INCOMPLETE_MESSAGE {
-            let extra = if inputs[1].BufferType == SECBUFFER_EXTRA {
-                inputs[1].cbBuffer as usize
-            } else {
-                0
-            };
-            let consumed = input.len().saturating_sub(extra);
-            input.drain(..consumed);
-        }
-        Ok(Step { status, token })
+        let kept = if status == SEC_E_INCOMPLETE_MESSAGE {
+            input.len()
+        } else if inputs[1].BufferType == SECBUFFER_EXTRA {
+            inputs[1].cbBuffer as usize
+        } else {
+            0
+        };
+        Ok(Step {
+            status,
+            token,
+            consumed: input.len().saturating_sub(kept),
+        })
     }
 
     fn close(&mut self, target: &[u16]) -> io::Result<Vec<u8>> {
@@ -908,7 +957,7 @@ impl Handles {
                 hresult(status)
             )));
         }
-        let step = self.initialize(target, &mut Vec::new())?;
+        let step = self.initialize(target, &mut [])?;
         match step.status {
             SEC_E_OK | SEC_I_CONTEXT_EXPIRED => Ok(step.token),
             status => Err(io::Error::other(format!(

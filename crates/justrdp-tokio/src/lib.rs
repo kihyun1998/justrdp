@@ -24303,6 +24303,127 @@ mod tests {
             .expect("the shutdown, the read and the close_notify do not wait for the server");
         }
 
+        const NEEDLE: [u8; 16] =
+            *b"\x5B\xE1\x07\xC4\x92\x3A\xD8\x6F\x11\xB6\x4D\xF0\x28\x9C\x73\xA5";
+
+        fn needle_before_and_after_enough_to_grow_a_buffer() -> Vec<u8> {
+            [&NEEDLE[..], &[7; 3 * 16 * 1024], &NEEDLE].concat()
+        }
+
+        fn one_thread_runtime() -> tokio::runtime::Runtime {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+        }
+
+        #[test]
+        fn the_os_credssp_stream_frees_no_block_that_holds_what_it_decrypted() {
+            for version in TLS_VERSIONS {
+                let runtime = one_thread_runtime();
+                let (mut client, mut server) = runtime.block_on(async {
+                    let (mut client, mut server) = loopback_session(version).await;
+                    server.write_all(b"connected").await.unwrap();
+                    read_through(&mut client, b"connected").await;
+                    (client, server)
+                });
+                let load = needle_before_and_after_enough_to_grow_a_buffer();
+                runtime.block_on(async {
+                    server.write_all(&load[..NEEDLE.len()]).await.unwrap();
+                    server.write_all(&load[NEEDLE.len()..]).await.unwrap();
+                    server.flush().await.unwrap();
+                });
+                let mut read = vec![0; load.len()];
+                let freed = freed_holding(&[&NEEDLE], || {
+                    runtime.block_on(client.read_exact(&mut read)).unwrap();
+                });
+                assert!(read == load);
+                assert_eq!(freed, 0, "while the host reads, {version:?}");
+                let freed = freed_holding(&[&NEEDLE], || drop(client));
+                assert_eq!(freed, 0, "once the stream is dropped, {version:?}");
+            }
+        }
+
+        #[test]
+        fn a_record_cut_short_behind_another_frees_no_block_that_holds_what_was_decrypted() {
+            let runtime = one_thread_runtime();
+            let (mut client, mut server) = runtime.block_on(record_session());
+            let load = [&[7; 400][..], &NEEDLE, &[7; 40]].concat();
+            let mut sent = server.record(RecordServer::DATA, &load);
+            sent.extend(&server.record(RecordServer::DATA, &load)[..100]);
+            runtime.block_on(server.sock.write_all(&sent)).unwrap();
+            let mut read = vec![0; load.len()];
+            let mut waited = None;
+            let freed = freed_holding(&[&NEEDLE], || {
+                runtime.block_on(async {
+                    client.read_exact(&mut read).await.unwrap();
+                    let mut more = [0; 1];
+                    let rest = client.read(&mut more);
+                    waited = Some(tokio::time::timeout(Duration::from_millis(200), rest).await);
+                });
+            });
+            assert!(read == load);
+            waited
+                .unwrap()
+                .expect_err("the stream waits for the rest of the record");
+            assert_eq!(freed, 0, "while the host reads");
+            let freed = freed_holding(&[&NEEDLE], || drop(client));
+            assert_eq!(freed, 0, "once the stream is dropped");
+        }
+
+        #[test]
+        fn a_renegotiation_frees_no_block_that_holds_what_the_stream_decrypted() {
+            #[derive(Debug, PartialEq)]
+            enum Exchange {
+                Ends,
+                Fails,
+                IsDropped,
+            }
+            for exchange in [Exchange::Ends, Exchange::Fails, Exchange::IsDropped] {
+                let runtime = one_thread_runtime();
+                let (mut client, mut server) = runtime.block_on(record_session());
+                let load = needle_before_and_after_enough_to_grow_a_buffer();
+                let mut sent = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+                sent.extend(server.record(RecordServer::DATA, &load[..NEEDLE.len()]));
+                for chunk in load[NEEDLE.len()..].chunks(16 * 1024) {
+                    sent.extend(server.record(RecordServer::DATA, chunk));
+                }
+                match exchange {
+                    Exchange::Ends => {
+                        sent.extend(server.record(RecordServer::ALERT, &RecordServer::CLOSE_NOTIFY))
+                    }
+                    Exchange::Fails => sent.extend([RecordServer::DATA, 3, 3, 1, 0]),
+                    Exchange::IsDropped => {}
+                }
+                runtime.block_on(async {
+                    server.sock.write_all(&sent).await.unwrap();
+                    if exchange != Exchange::IsDropped {
+                        server.sock.shutdown().await.unwrap();
+                    }
+                });
+                let mut read = vec![0; load.len()];
+                let mut outcome = None;
+                let freed = freed_holding(&[&NEEDLE], || {
+                    let reading = client.read_exact(&mut read);
+                    outcome = Some(runtime.block_on(async {
+                        tokio::time::timeout(Duration::from_secs(1), reading).await
+                    }));
+                });
+                assert_eq!(freed, 0, "while the host reads, {exchange:?}");
+                if exchange == Exchange::IsDropped {
+                    outcome.unwrap().expect_err("the exchange waits");
+                    assert!(format!("{client:?}").contains("in_exchange: true"));
+                } else {
+                    outcome.unwrap().expect("the exchange ended").unwrap();
+                    assert!(read == load);
+                    let ended = format!("ended: {}", exchange == Exchange::Fails);
+                    assert!(format!("{client:?}").contains(&ended), "{client:?}");
+                }
+                let freed = freed_holding(&[&NEEDLE], || drop(client));
+                assert_eq!(freed, 0, "once the stream is dropped, {exchange:?}");
+            }
+        }
+
         /// The OS CredSSP path covers NLA only: a server that selects TLS without NLA gets the
         /// rustls handshake, which offers the hybrid group first and so negotiates it with a
         /// rustls server.
