@@ -6,11 +6,12 @@ The `rdpdr` static channel (`[MS-RDPEFS]`): the client announces devices, and th
 drives them with Device I/O Requests (IRPs) that the client completes. `justrdp-pdu::rdpdr`
 holds the PDUs and `justrdp::rdpdr::DeviceRedirection` is a sans-IO helper the host drives,
 as `cliprdr::Clipboard` is: the host feeds it each message received on the channel and sends
-what it returns. Only drives are redirected (#13); printers, smartcards, serial ports and USB
-are not. The helper completes the initialization sequence and announces the host's drives
+what it returns. Drives (#13) and printers (#420) are redirected; smartcards, serial ports and
+USB are not. The helper completes the initialization sequence and announces the host's drives
 (#336), the server can open, describe and list a drive's folders (#337), read its files
 (#338), and write, rename and delete them (#339), and the host adds and removes drives
-during a session (#340).
+during a session (#340). A printer (`[MS-RDPEPC]`) is a device of the same lifetime whose print
+jobs reach the host as an open, writes and a close (#783).
 
 ## Governing decisions
 
@@ -123,13 +124,17 @@ during a session (#340).
   RDP feature flag is. That was shown as a question for all channels, not decided here;
   [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) (#352) later decided it: all of
   this helper's General bits are implementation flags and stay the core's.
+- **The #420 grill (2026-12-23)**, recorded in #420's body: printers are added and removed
+  during a session, and Easy Print and its dialogs are in scope (#784 on); those are the
+  maintainer's calls. The driver name being the host's and required, and a job reaching the host
+  as requests it answers, are recorded there as derivations.
 
 ## Design model
 
 - **The sequence** (1.3.1). Server Announce is answered with Client Announce Reply and Client
-  Name. Server Core Capability Request is answered at once (3.2.5.1.8) with General and Drive
-  capability sets. Server Client ID Confirm must carry the reply's `ClientId` (3.2.5.1.6).
-  The drives held at User Logged On are announced then, as IronRDP and FreeRDP do; 3.2.5.1.9
+  Name. Server Core Capability Request is answered at once (3.2.5.1.8) with General, Printer and
+  Drive capability sets. Server Client ID Confirm must carry the reply's `ClientId` (3.2.5.1.6).
+  The devices held at User Logged On are announced then, as IronRDP and FreeRDP do; 3.2.5.1.9
   would also allow announcing earlier.
 - **Version and `ClientId`.** The client sends the highest version it knows (0x0D) not above
   the server's. From server version 12 it echoes the server's `ClientId`; below it, 3.2.5.1.3
@@ -141,7 +146,11 @@ during a session (#340).
   `ENABLE_ASYNCIO` is advertised (#349), as FreeRDP does and IronRDP does not, so the server
   may send several reads or writes on one file at once; the host may still answer them in
   arrival order.
-  No printer, port or smartcard set is sent, which 1.7 reads as not supported.
+  The Printer set (2.2.2.7.2) goes out whether or not a printer is held, as the Drive set does,
+  since a host may add its first printer later: 3.2.5.1.8 has the client list what it can
+  support, and 1.7 reads a missing set as not supported. Sending it always was the maintainer's
+  call (2026-12-23, #783); the alternative shown was sending it only with a printer held, which
+  WS2019 accepts too (measured below). No port or smartcard set is sent.
 - **Of the server's capability sets, only the General set's `extendedPDU` is read**: its
   `RDPDR_DEVICE_REMOVE_PDUS` is what allows a removal, and it is forgotten on a new Server
   Announce. `osType` and `osVersion` are ones 2.2.2.7.1 says to ignore; nothing else in them
@@ -155,16 +164,48 @@ during a session (#340).
   removing. A drive whose announcement the server has not answered is removed when the
   server accepts it, as IronRDP defers it, and forgotten if the server refuses; neither
   answer reaches the host. A drive never announced, or one the server refused, is dropped
-  with no message. **Removing an announced drive needs the server's
-  `RDPDR_DEVICE_REMOVE_PDUS`**: without it `remove_drive` returns
-  `RemoveError::NotSupported` and nothing changes, as FreeRDP sends a removal only when
-  both sides set the bit. A removed `device_id` may be announced again (2.2.3.2), and a new
-  Server Announce re-announces the drives held then.
+  with no removal message. **What was open on it ends at `remove_drive` whatever the server has
+  answered** (#783), since its requests are served from the announcement on: an IronRDP source
+  comment says Windows can send one before its answer. Not measured here.
+  **Removing an announced drive needs the server's `RDPDR_DEVICE_REMOVE_PDUS`**: without it
+  `remove_drive` returns `RemoveError::NotSupported` and nothing changes, as FreeRDP sends a
+  removal only when both sides set the bit. A removed `device_id` may be announced again
+  (2.2.3.2), and a new Server Announce re-announces the devices held then.
 - **A request for a removed drive is failed, not discarded.** The server can send one before
-  it reads the removal, and waits for its completion; the helper keeps the removed IDs until
+  it reads the removal, and waits for its completion; the helper keeps the removed IDs, those
+  the server had refused included, until
   their reuse or a new Server Announce and answers them `STATUS_UNSUCCESSFUL`, a Set
   Information repeating its `Length`. A request for a device never announced is still
   ignored (3.1.5.2).
+- **Drives and printers share one device lifetime**: one `device_id` space, the same announce,
+  accepted, refused and removed states, and one list of removed devices. `remove_drive` and
+  `remove_printer` each take only their own kind. One difference: between a removal and the
+  server's answer to the announcement, a printer's request is failed and a drive's is ignored.
+- **A printer is announced with `CodePage`, `PnPNameLen` and `CachedFieldsLen` zero**
+  (`[MS-RDPEPC]` 2.2.2.1), its names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
+  number no held printer has, one being removed included; the field's eight bytes with their NUL
+  leave four digits, so at most `MAX_PRINTERS` (9999) are held. The host names one default
+  printer at most, and a second is `PrinterError::SecondDefault` until the first is removed.
+  `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER` and `_TSPRINTER` are not sent.
+- **A name goes to the server as the host gave it.** One holding a `\` gets no queue on WS2019
+  (measured below), and the core does not replace it, since the name is the host's; the rustdoc
+  says so. FreeRDP sends `_` in its place.
+- **A print job is `PrinterRequest::Open`, `Write` and `Close`** under one `job_id`, drawn from
+  the files' IDs. `respond_job` answers the open and the close, `respond_write` a write. The
+  open's fields (2.2.2.7) and a write's `Offset` (2.2.2.9) are ignored, as the spec says, so a
+  job is its writes in the order they arrive. Any other known request is
+  `STATUS_NOT_SUPPORTED` without the host. **A failed Printer Create Response has no
+  `Information`**, four bytes where a drive's has five (4.1.10).
+- **A job's close reaches the host, unlike a file's**, because it is what tells the host that
+  the data is complete. It is handed over past `MAX_PENDING_REQUESTS`: refused there, the job
+  would never end. The writes the host still owes are answered `STATUS_CANCELLED` first
+  (3.2.5.2.5). Jobs count against `MAX_OPEN_FILES`, also while the host owes their open or close,
+  which is what bounds the closes.
+- **A job that ends without its close is `JobAborted`**: its printer was removed, or a new Server
+  Announce or the channel's end came. The host learns that the data may be cut short.
+- **The server's two printer messages are recognised and ignored**: Update Printer Cachedata
+  (2.2.2.3-6) and Printer Set XPS Mode (2.2.2.2). The first arrives unasked, and before #783 it
+  ended the channel as an unknown component. Any other `RDPDR_CTYP_PRN` packet still does.
 - **A drive's name** goes in full into `DeviceData` and cut to seven ASCII characters into
   `PreferredDosName`. **`DeviceData` is ASCII, not the UTF-16 2.2.3.1 names**: WS2019 reads
   it as 8-bit characters, so a UTF-16 name registers as its first letter (measured below).
@@ -295,7 +336,7 @@ during a session (#340).
   helper reports `Terminated` once and ignores everything after, a new Server Announce
   included; the session goes on, since a static channel cannot be closed alone. A message
   that arrives before Server Announce is skipped instead, which 3.1.5.2 allows.
-- **A later Server Announce starts over** (3.2.5.1.2): the drives held then are announced
+- **A later Server Announce starts over** (3.2.5.1.2): the devices held then are announced
   again after the next User Logged On.
 - **`rdpsnd` must be requested too.** `[MS-RDPEFS]` 2.1 footnote 1: the server does not use
   `rdpdr` unless the client advertises `RDPSND`. Which channels to request is the host's, so
@@ -311,23 +352,27 @@ during a session (#340).
   `encode_io_completion`,
   `encode_file_information`, `encode_volume_information`, `encode_directory_entry`,
   `length_prefixed`, `failure_body`, `is_known_major`, `IO_CODE1_ALWAYS_SET`,
-  `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`
+  `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`,
+  `encode_printer_data`, `RDPDR_CTYP_PRN`
 - `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
   `Drive`,
-  `DriveError`, `RemoveError`, `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,
+  `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `MAX_PRINTERS`, `RemoveError`,
+  `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,
   `drive_path`,
   `matches_pattern`
 - `fuzz/fuzz_targets/rdpdr.rs` — `RdpdrPdu`
 - `justrdp-tokio/src/lib.rs` — `the_device_redirection_handshake_accepts_a_drive_on_the_real_vm`,
   `the_server_lists_reads_and_writes_a_host_drive_on_the_real_vm`,
-  `a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm`, and `drive_host`,
+  `a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm`,
+  `printers_held_and_added_mid_session_take_jobs_on_the_real_vm`, and `drive_host`,
   the in-memory host both drive tests answer from
 - Spec sections cited inline: `[MS-RDPEFS]` 1.3.1, 1.7, 2.1, 2.2.1.3, 2.2.1.4, 2.2.1.5.1-5,
   2.2.1.4.3, 2.2.1.4.4, 2.2.1.5.3, 2.2.1.5.4, 2.2.2.3, 2.2.2.7.1, 2.2.3.1, 2.2.3.2, 2.2.3.3.6, 2.2.3.3.8, 2.2.3.3.9, 2.2.3.3.9.1, 2.2.3.3.10, 2.2.3.4, 2.2.3.4.9, 3.1.5.2, 3.2.5.1.2,
   3.2.5.1.3, 3.2.5.1.6, 3.2.5.1.8, 3.2.5.1.9, 3.2.5.2.2, 3.2.5.2.3, 3.2.5.2.5, 4.11; `[MS-FSA]` 2.1.4.4, 2.1.5.3, 2.1.5.4,
-  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7
+  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.2.1, 2.2.2.7, 2.2.2.9,
+  2.2.2.10, 4.1.1, 4.1.7-12
 
 ## Reference behaviour
 
@@ -447,11 +492,40 @@ per condition.
 - **Not covered**: a host that answers overlapping requests out of order (this one answered
   in arrival order), a real disk backend, a WAN link, and writes large enough to be split.
 
+**Measured against the WS2019 test VM (#420, 2026-12-23), a throwaway probe that sent no Printer
+capability set:**
+
+- Every printer was answered `ResultCode` 0. A queue appeared only where the server had the
+  announced driver; the others left event 1111 in
+  `Microsoft-Windows-TerminalServices-Printers/Admin`.
+- The driver decides the data: `Microsoft Print To PDF` sends PDF, `MS Publisher Imagesetter`
+  PostScript, `Microsoft XPS Document Writer v4` an XPS file, `Generic / Text Only` text.
+- Up to two requests waited at once, and no write was over 26,543 bytes.
+- Update Printer Cachedata came 32 to 35 s after the logon, 14 to 22 KB for each printer.
+- A refused open left the job in error, and the server tried again about every 10 s.
+- A printer added mid-session was usable after 1.3 s, and a removed one gone after 0.3 s (1 run).
+
+**Measured against the WS2019 test VM (#783, 2026-12-23), 3 sessions with the final helper:**
+
+- `Out-Printer` to a `Microsoft Print To PDF` printer announced at the logon, and to one added
+  once the desktop was up, each reached the host as one job of 21,713 bytes from `%PDF` to
+  `%%EOF`. The added one was gone from `Win32_Printer` at the first or second check after its
+  removal, half a second apart.
+- The queue is the announced name with the server's suffix, in its language: `held(리디렉션 4)`.
+  The printer announced as the default was the session's default.
+- **A name holding a `\` gets no queue.** `back\slash`, announced beside the first with the same
+  driver, was answered `ResultCode` 0 in all three sessions and appeared under no name in
+  `Win32_Printer`; no request came for it. In the one session that read the event log, no event
+  1111 named it. A network printer's form, `\\server\printer1`, did the same in a fourth session.
+  Both were announced without `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER`. `held_one` got its
+  queue in the third and fourth, so `_` is taken.
+
 ## Cross-cutting invariants
 
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md)
   — `extendedPDU`'s User Logged On bit is what makes the server send it, and so what makes
-  the drives be announced; Device List Remove is set since #340 implements it.
+  the drives be announced; Device List Remove is set since #340 implements it, and the Printer
+  set is what lets the server ask for print jobs, answered since #783.
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — every
   message here is server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest, and
   a path is decoded from a server-declared length.
@@ -468,4 +542,8 @@ per condition.
 
 - Set Information's end of file, allocation and basic classes have not been sent by this
   server; a copy that grows a file in place, or one that keeps its times, may send them.
-- Printer, smartcard, serial and USB redirection are outside #13.
+- A printer's cached settings are read by nobody: Update Printer Cachedata is dropped (#787).
+  Printer Set XPS Mode is dropped until Easy Print (#784).
+- Printing was measured on WS2019 only, with `Out-Printer` as the only application, and the
+  backslash name there only.
+- Smartcard, serial and USB redirection are outside #13.

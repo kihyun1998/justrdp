@@ -1038,12 +1038,12 @@ never arrived), so they are not runs after a forced sign-out; each was repeated 
 ## Known holes / open
 
 - **These redirection features are unopened channels**: RemoteApp (#14),
-  multitouch (#15), video (#17), camera (#19). The transport exists; the consumers do not. Drives have been redirected since #336–#340 (printers, smartcards, serial
-  ports and USB have not), audio output plays since #386, and audio input records on the
-  Windows 11 VM since #404; the client's location is sent since #20, and
-  WebAuthn requests reach the host since #746. The clipboard (#10) moves
-  text since #322, images since #323, server files to the host since #324, and host files to the
-  server since #325.
+  multitouch (#15), video (#17), camera (#19). The transport exists; the consumers do not. Drives
+  have been redirected since #336–#340 and printers since #783 (smartcards, serial ports and USB
+  have not), audio output plays since #386, and audio input records on the Windows 11 VM since
+  #404; the client's location is sent since #20, and WebAuthn requests reach the host since #746.
+  The clipboard (#10) moves text since #322, images since #323, server files to the host since
+  #324, and host files to the server since #325.
 - ~~Static channel 1004 traffic is ignored by the session loop with no record of what
   it contains.~~ **Closed in #307**: 1004 is `cliprdr`, and a granted channel's messages
   now reach the host. The multi-chunk live proofs it left open closed in #323.

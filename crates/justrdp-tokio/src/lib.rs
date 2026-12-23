@@ -10591,11 +10591,10 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm() {
         use drive_host::{Host, HostDrive, at};
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr;
         use justrdp::rdpdr::{
             self, DeviceRedirection, DeviceRedirectionOutput, Drive, VolumeInformation,
         };
-        use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -10621,16 +10620,10 @@ mod tests {
             ];
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let granted = |name: &str| {
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .find(|c| c.name == name)
-                    .unwrap_or_else(|| panic!("the VM grants {name}"))
-                    .id
-            };
-            let (drive_channel, clip_channel) = (granted("rdpdr"), granted("cliprdr"));
+            let (drive_channel, clip_channel) = (
+                vm::channel_id(&outcome, "rdpdr"),
+                vm::channel_id(&outcome, "cliprdr"),
+            );
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -10666,21 +10659,7 @@ mod tests {
                 },
             );
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard_ready, accepted) = (
@@ -10693,13 +10672,7 @@ mod tests {
                 tokio::spawn(async move {
                     let result = async {
                         vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
-                        let start = tokio::time::Instant::now();
-                        while !clipboard_ready.load(Ordering::SeqCst) {
-                            if start.elapsed() > Duration::from_secs(30) {
-                                return Err("the clipboard never became ready".to_string());
-                            }
-                            tokio::time::sleep(Duration::from_millis(100)).await;
-                        }
+                        vm::await_clipboard(&clipboard_ready).await?;
                         // The desktop is up: the drive arrives mid-session.
                         let outputs = redirection
                             .lock()
@@ -10721,33 +10694,10 @@ mod tests {
                                     .map_err(|_| "the session closed".to_string())?;
                             }
                         }
-                        let enter = {
-                            let key = justrdp::input::scancode_from_windows_vk(0x0D).unwrap();
-                            vec![key.press(), key.release()]
-                        };
-                        vm::start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
-                        vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        vm::type_ascii(&input_tx, &vm::console_line(SCRIPT)).await?;
-                        input_tx
-                            .send(enter)
-                            .await
-                            .map_err(|_| "the session closed".to_string())?;
-                        let mut seen = Vec::new();
-                        loop {
-                            let text = vm::next_reading(
-                                &mut verdict,
-                                Duration::from_secs(120),
-                                "verdict",
-                                |text: String| text.starts_with("late").then_some(text),
-                            )
-                            .await
-                            .map_err(|error| format!("{error}, saw {seen:?}"))?;
-                            let done = text.starts_with("late gone");
-                            seen.push(text);
-                            if done {
-                                break;
-                            }
-                        }
+                        vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
+                        let deadline = Duration::from_secs(120);
+                        let seen =
+                            vm::readings_until(&mut verdict, deadline, "late", "late gone").await?;
                         if !accepted.load(Ordering::SeqCst) {
                             return Err("the server never accepted the added drive".to_string());
                         }
@@ -10760,16 +10710,14 @@ mod tests {
             };
 
             let frames_in_sink = frames.clone();
-            let (terminated_in, clipboard_ready_in, accepted_in, removed_in, after_removal_in) = (
+            let (terminated_in, accepted_in, removed_in, after_removal_in) = (
                 terminated.clone(),
-                clipboard_ready.clone(),
                 accepted.clone(),
                 removed.clone(),
                 after_removal.clone(),
             );
             let (redirection_in, host_in) = (redirection.clone(), host.clone());
-            let mut clipboard = Clipboard::new(DeviceNames::Pass);
-            let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
+            let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
             let volume = VolumeInformation {
                 label: "late".to_string(),
                 ..VolumeInformation::default()
@@ -10796,47 +10744,17 @@ mod tests {
                         let mut host = host_in.lock().unwrap();
                         let mut drive_outputs = Vec::new();
                         if channel == clip_channel {
-                            for output in clipboard
-                                .process(&data)
-                                .expect("the VM's clipboard message decodes")
-                            {
-                                match output {
-                                    ClipboardOutput::Send(data) => send(clip_channel, data),
-                                    ClipboardOutput::FormatListResponse { .. } => {
-                                        clipboard_ready_in.store(true, Ordering::SeqCst);
-                                    }
-                                    ClipboardOutput::RemoteFormatList(formats) => {
-                                        eprintln!("clipboard: Format List {formats:?}");
-                                        let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
-                                        let ask = |request| send(clip_channel, request);
-                                        reader.listed(&mut clipboard, wanted, ask);
-                                    }
-                                    ClipboardOutput::FormatData { data, .. } => {
-                                        let text = data.map(|d| decode_unicode_text(&d));
-                                        eprintln!("clipboard: text {text:?}");
-                                        let ask = |request| send(clip_channel, request);
-                                        let Some(reading) =
-                                            reader.answered(&mut clipboard, text, ask)
-                                        else {
-                                            continue;
-                                        };
-                                        let _ = verdict_tx.send(reading.clone());
-                                        let Some(text) = reading else {
-                                            continue;
-                                        };
-                                        if text.starts_with("late seen")
-                                            && removed_in.lock().unwrap().is_none()
-                                        {
-                                            // The server saw the drive: the host removes it, once.
-                                            let outputs = redirection
-                                                .remove_drive(LATE)
-                                                .expect("the VM allows removing a drive");
-                                            eprintln!("removed the drive: {outputs:?}");
-                                            *removed_in.lock().unwrap() = Some(outputs.clone());
-                                            drive_outputs.extend(outputs);
-                                        }
-                                    }
-                                    other => eprintln!("clipboard: {other:?}"),
+                            for text in clipboard.process(&data, |data| send(clip_channel, data)) {
+                                if text.starts_with("late seen")
+                                    && removed_in.lock().unwrap().is_none()
+                                {
+                                    // The server saw the drive: the host removes it, once.
+                                    let outputs = redirection
+                                        .remove_drive(LATE)
+                                        .expect("the VM allows removing a drive");
+                                    eprintln!("removed the drive: {outputs:?}");
+                                    *removed_in.lock().unwrap() = Some(outputs.clone());
+                                    drive_outputs.extend(outputs);
                                 }
                             }
                         } else if channel == drive_channel {
@@ -10948,6 +10866,236 @@ mod tests {
             assert!(
                 gone_line.starts_with("late gone True"),
                 "the removed drive is gone from the server: {gone_line}"
+            );
+        })
+        .await
+    }
+
+    /// Real-VM acceptance for #783: a printer held at connect and one added once the desktop is up
+    /// each take a job in their driver's format, and a removed one is gone from the server. A
+    /// third one, whose name holds a backslash, is accepted and gets no queue.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn printers_held_and_added_mid_session_take_jobs_on_the_real_vm() {
+        use justrdp::cliprdr;
+        use justrdp::rdpdr::{
+            self, DeviceRedirection, DeviceRedirectionOutput, Printer, PrinterRequest,
+        };
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        const SCRIPT: &str = "function q($k){(gwmi Win32_Printer|?{$_.Name -like $k}).Name};\
+            function f($k){$n=0;while(!($p=q $k) -and $n -lt 60){sleep -m 500;$n++};\
+            if($p){'justrdp'|Out-Printer $p};$p};$h=f 'held*';$l=f 'late*';$b=q '*slash*';\
+            $d=(gwmi Win32_Printer|?{$_.Default}).Name;\
+            Set-Clipboard \"pr seen;$h;$l;$b;$d\";$n=0;\
+            while((q 'late*') -and $n -lt 60){sleep -m 500;$n++};\
+            Set-Clipboard \"pr gone $(!(q 'late*')) $n\"";
+        const HELD: u32 = 1;
+        const BACKSLASH: u32 = 2;
+        const LATE: u32 = 7;
+        let printer = |device_id, name: &str| Printer {
+            device_id,
+            name: name.to_string(),
+            driver_name: "Microsoft Print To PDF".to_string(),
+            default: device_id == HELD,
+        };
+        let late = printer(LATE, "late");
+
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                rdpdr::channel_def(),
+                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+                cliprdr::channel_def(),
+            ];
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let (device_channel, clip_channel) = (
+                vm::channel_id(&outcome, "rdpdr"),
+                vm::channel_id(&outcome, "cliprdr"),
+            );
+            let session_config = session_config_from(&outcome, session_capabilities);
+            let desktop = session_config.desktop_size;
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let cancel = CancellationToken::new();
+            let frames = Arc::new(vm::Frames::default());
+            let clipboard_ready = Arc::new(AtomicBool::new(false));
+            let (verdict_tx, mut verdict) =
+                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+            let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
+                .expect("no drive is valid");
+            for held in [printer(HELD, "held_one"), printer(BACKSLASH, "back\\slash")] {
+                redirection
+                    .add_printer(held)
+                    .expect("a printer held at connect");
+            }
+            let redirection = Arc::new(Mutex::new(redirection));
+
+            let input_tx = vm::forward_input(&commands_tx);
+
+            let driver = {
+                let (frames, cancel, clipboard_ready) =
+                    (frames.clone(), cancel.clone(), clipboard_ready.clone());
+                let (redirection, commands_tx) = (redirection.clone(), commands_tx.clone());
+                tokio::spawn(async move {
+                    let result = async {
+                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                        vm::await_clipboard(&clipboard_ready).await?;
+                        let outputs = redirection
+                            .lock()
+                            .unwrap()
+                            .add_printer(late)
+                            .map_err(|e| format!("add_printer: {e:?}"))?;
+                        for output in outputs {
+                            if let DeviceRedirectionOutput::Send(data) = output {
+                                commands_tx
+                                    .send(SessionCommand::ChannelData {
+                                        channel: device_channel,
+                                        data,
+                                    })
+                                    .await
+                                    .map_err(|_| "the session closed".to_string())?;
+                            }
+                        }
+                        vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
+                        let deadline = Duration::from_secs(150);
+                        vm::readings_until(&mut verdict, deadline, "pr ", "pr gone").await
+                    }
+                    .await;
+                    cancel.cancel();
+                    result
+                })
+            };
+
+            let frames_in_sink = frames.clone();
+            let redirection_in = redirection.clone();
+            let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
+            let mut accepted = Vec::new();
+            let mut open_jobs = HashMap::new();
+            let mut jobs: Vec<(u32, Vec<u8>)> = Vec::new();
+            let mut channel_failures = Vec::new();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(300),
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames_in_sink.count(frame);
+                    },
+                    |_| {},
+                    |event| {
+                        let SessionEvent::ChannelData { channel, data } = event else {
+                            return;
+                        };
+                        let send = |channel, data| {
+                            commands_tx
+                                .try_send(SessionCommand::ChannelData { channel, data })
+                                .expect("the command queue has room")
+                        };
+                        if channel == clip_channel {
+                            clipboard.process(&data, |data| send(clip_channel, data));
+                        }
+                        if channel != device_channel {
+                            return;
+                        }
+                        let mut redirection = redirection_in.lock().unwrap();
+                        let mut outputs =
+                            std::collections::VecDeque::from(redirection.process(&data));
+                        while let Some(output) = outputs.pop_front() {
+                            match output {
+                                DeviceRedirectionOutput::Send(data) => send(device_channel, data),
+                                DeviceRedirectionOutput::PrinterAccepted { device_id } => {
+                                    accepted.push(device_id);
+                                }
+                                DeviceRedirectionOutput::PrinterRequest {
+                                    completion_id,
+                                    device_id,
+                                    request,
+                                } => {
+                                    let mut finished = false;
+                                    let answer = match request {
+                                        PrinterRequest::Open { job_id } => {
+                                            open_jobs.insert(job_id, Vec::new());
+                                            redirection.respond_job(completion_id, Ok(()))
+                                        }
+                                        PrinterRequest::Write { job_id, data } => {
+                                            let written = data.len() as u32;
+                                            open_jobs
+                                                .get_mut(&job_id)
+                                                .expect("a write names an open job")
+                                                .extend(data);
+                                            redirection.respond_write(completion_id, Ok(written))
+                                        }
+                                        PrinterRequest::Close { job_id } => {
+                                            let job = open_jobs
+                                                .remove(&job_id)
+                                                .expect("a close names an open job");
+                                            eprintln!("printer {device_id}: {} bytes", job.len());
+                                            jobs.push((device_id, job));
+                                            finished = true;
+                                            redirection.respond_job(completion_id, Ok(()))
+                                        }
+                                    };
+                                    send(
+                                        device_channel,
+                                        answer.expect("the request waits for this answer"),
+                                    );
+                                    if finished && device_id == LATE {
+                                        outputs.extend(
+                                            redirection
+                                                .remove_printer(LATE)
+                                                .expect("the VM allows removing a printer"),
+                                        );
+                                    }
+                                }
+                                DeviceRedirectionOutput::PrinterRefused { .. }
+                                | DeviceRedirectionOutput::JobAborted { .. }
+                                | DeviceRedirectionOutput::Terminated(_) => {
+                                    channel_failures.push(output);
+                                }
+                                other => eprintln!("rdpdr: {other:?}"),
+                            }
+                        }
+                    },
+                    &mut commands,
+                    &cancel,
+                ),
+            )
+            .await;
+            let driven = driver.await.expect("the driver task");
+            let sizes: Vec<_> = jobs.iter().map(|(id, job)| (*id, job.len())).collect();
+            eprintln!("accepted {accepted:?}, jobs {sizes:?}, verdicts {driven:?}");
+            ended
+                .expect("the session ended within 300 s")
+                .expect("the session ran without a protocol failure");
+            let seen = driven.expect("the desktop was driven");
+            assert_eq!(channel_failures, Vec::new());
+            assert_eq!(accepted, [HELD, BACKSLASH, LATE]);
+            for id in [HELD, LATE] {
+                let printed: Vec<_> = jobs.iter().filter(|(device, _)| *device == id).collect();
+                let [(_, job)] = printed[..] else {
+                    panic!("printer {id} took {} jobs, not one", printed.len());
+                };
+                assert!(job.starts_with(b"%PDF"), "printer {id} was sent a PDF");
+                assert!(
+                    job.trim_ascii_end().ends_with(b"%%EOF"),
+                    "printer {id} was sent all of it"
+                );
+            }
+            let names: Vec<_> = seen[0].split(';').collect();
+            assert!(names[1].starts_with("held_one"), "{names:?}");
+            assert!(names[2].starts_with("late"), "{names:?}");
+            assert_eq!(names[3], "", "a name holding a backslash gets no queue");
+            assert_eq!(names[4], names[1], "the default printer is the default");
+            assert!(
+                seen.last().unwrap().starts_with("pr gone True"),
+                "the removed printer is gone from the server: {seen:?}"
             );
         })
         .await
@@ -15217,6 +15365,136 @@ mod tests {
                     Err(error) => {
                         tracing::debug!(?error, "vm harness: the clipboard refused the request");
                     }
+                }
+            }
+        }
+
+        pub(super) struct ClipboardText {
+            clipboard: justrdp::cliprdr::Clipboard,
+            reader: ClipboardReader,
+            ready: Arc<AtomicBool>,
+            readings: tokio::sync::mpsc::UnboundedSender<Option<String>>,
+        }
+
+        impl ClipboardText {
+            pub(super) fn new(
+                ready: Arc<AtomicBool>,
+                readings: tokio::sync::mpsc::UnboundedSender<Option<String>>,
+            ) -> Self {
+                Self {
+                    clipboard: justrdp::cliprdr::Clipboard::new(DeviceNames::Pass),
+                    reader: ClipboardReader::new(justrdp_pdu::cliprdr::CF_UNICODETEXT),
+                    ready,
+                    readings,
+                }
+            }
+
+            pub(super) fn process(&mut self, data: &[u8], send: impl Fn(Vec<u8>)) -> Vec<String> {
+                use justrdp::cliprdr::ClipboardOutput;
+                use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
+
+                let mut texts = Vec::new();
+                for output in self
+                    .clipboard
+                    .process(data)
+                    .expect("the VM's clipboard message decodes")
+                {
+                    match output {
+                        ClipboardOutput::Send(data) => send(data),
+                        ClipboardOutput::FormatListResponse { .. } => {
+                            self.ready.store(true, Ordering::SeqCst);
+                        }
+                        ClipboardOutput::RemoteFormatList(formats) => {
+                            eprintln!("clipboard: Format List {formats:?}");
+                            let wanted = formats.iter().any(|f| f.id == CF_UNICODETEXT);
+                            self.reader.listed(&mut self.clipboard, wanted, &send);
+                        }
+                        ClipboardOutput::FormatData { data, .. } => {
+                            let text = data.map(|d| decode_unicode_text(&d));
+                            eprintln!("clipboard: text {text:?}");
+                            if let Some(reading) =
+                                self.reader.answered(&mut self.clipboard, text, &send)
+                            {
+                                texts.extend(reading.clone());
+                                let _ = self.readings.send(reading);
+                            }
+                        }
+                        other => eprintln!("clipboard: {other:?}"),
+                    }
+                }
+                texts
+            }
+        }
+
+        pub(super) async fn await_clipboard(ready: &AtomicBool) -> Result<(), String> {
+            let start = tokio::time::Instant::now();
+            while !ready.load(Ordering::SeqCst) {
+                if start.elapsed() > Duration::from_secs(30) {
+                    return Err("the clipboard never became ready".to_string());
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Ok(())
+        }
+
+        pub(super) fn channel_id(outcome: &ConnectOutcome, name: &str) -> u16 {
+            outcome
+                .mcs
+                .static_channels
+                .iter()
+                .find(|c| c.name == name)
+                .unwrap_or_else(|| panic!("the VM grants {name}"))
+                .id
+        }
+
+        pub(super) fn forward_input(
+            commands: &tokio::sync::mpsc::Sender<SessionCommand>,
+        ) -> tokio::sync::mpsc::Sender<Vec<InputEvent>> {
+            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
+            let commands = commands.clone();
+            tokio::spawn(async move {
+                while let Some(events) = input_rx.recv().await {
+                    if commands.send(SessionCommand::Input(events)).await.is_err() {
+                        break;
+                    }
+                }
+            });
+            input_tx
+        }
+
+        pub(super) async fn type_in_powershell(
+            input: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
+            frames: &Frames,
+            desktop: (u16, u16),
+            script: &str,
+        ) -> Result<(), String> {
+            start_menu_run(input, frames, desktop, "powershell").await?;
+            await_desktop(frames, MENU_DEADLINE).await?;
+            type_ascii(input, &console_line(script)).await?;
+            let enter = justrdp::input::scancode_from_windows_vk(0x0D).unwrap();
+            input
+                .send(vec![enter.press(), enter.release()])
+                .await
+                .map_err(|_| "the session closed".to_string())
+        }
+
+        pub(super) async fn readings_until(
+            readings: &mut tokio::sync::mpsc::UnboundedReceiver<Option<String>>,
+            deadline: Duration,
+            prefix: &str,
+            last: &str,
+        ) -> Result<Vec<String>, String> {
+            let mut seen = Vec::new();
+            loop {
+                let text = next_reading(readings, deadline, "verdict", |text: String| {
+                    text.starts_with(prefix).then_some(text)
+                })
+                .await
+                .map_err(|error| format!("{error}, saw {seen:?}"))?;
+                let done = text.starts_with(last);
+                seen.push(text);
+                if done {
+                    return Ok(seen);
                 }
             }
         }

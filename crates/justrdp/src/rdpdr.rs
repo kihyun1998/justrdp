@@ -1,13 +1,15 @@
 //! The device redirection channel (MS-RDPEFS) as a sans-IO helper the host drives: the
-//! initialization sequence (1.3.1), the announcement of the host's drives, and the drive
-//! requests the server sends, which reach the host as [`DeviceRedirectionOutput::DriveRequest`]
-//! and are answered by `CompletionId`. The session never
+//! initialization sequence (1.3.1), the announcement of the host's drives and printers
+//! (MS-RDPEPC), and the requests the server sends, which reach the host as
+//! [`DeviceRedirectionOutput::DriveRequest`] and [`DeviceRedirectionOutput::PrinterRequest`] and
+//! are answered by `CompletionId`. The session never
 //! interprets `rdpdr` bytes: the host requests the channel with [`channel_def`], feeds each
 //! `SessionOutput::ChannelData` message on it to [`DeviceRedirection::process`], and passes
 //! every [`DeviceRedirectionOutput::Send`] to `SessionStateMachine::send_channel`.
 //!
 //! This server starts the channel only when `rdpsnd` is requested too (`[MS-RDPEFS]` 2.1,
-//! footnote 1), so a host that wants drives requests both. Nothing has to answer `rdpsnd`.
+//! footnote 1), so a host that wants drives or printers requests both. Nothing has to answer
+//! `rdpsnd`.
 
 use justrdp_pdu::DecodeError;
 
@@ -48,7 +50,7 @@ pub fn channel_def() -> ChannelDef {
 /// A drive the host redirects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drive {
-    /// The ID the server's requests for this drive name, unique among the host's drives.
+    /// The ID the server's requests for this drive name, unique among the host's devices.
     pub device_id: u32,
     /// The drive's name on the server, as in `\\tsclient\<name>`.
     pub name: String,
@@ -59,38 +61,83 @@ pub struct Drive {
     pub device_names: DeviceNames,
 }
 
+/// A printer the host redirects.
+///
+/// The server makes a queue only where it has a driver of exactly this name. It accepts a
+/// printer whose driver it lacks too, and then shows no queue, so
+/// [`DeviceRedirectionOutput::PrinterAccepted`] does not tell that the printer appeared.
+///
+/// A job's bytes are that driver's output. Of the drivers that come with Windows Server 2019,
+/// `Microsoft Print To PDF` sends PDF, `MS Publisher Imagesetter` PostScript, `Microsoft XPS
+/// Document Writer v4` an XPS file and `Generic / Text Only` plain text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Printer {
+    /// The ID the server's requests for this printer name, unique among the host's devices.
+    pub device_id: u32,
+    /// The printer's name, from which the server names its queue. Windows Server 2019 accepts a
+    /// name holding a `\`, as a network printer's does, and shows no queue for it.
+    pub name: String,
+    /// The driver the server prints with, by the name the server has it under.
+    pub driver_name: String,
+    /// Whether this is the user's default printer. One of the host's printers may be.
+    pub default: bool,
+}
+
+/// Why [`DeviceRedirection::add_printer`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrinterError {
+    /// The printer's name is empty or holds U+0000, which the server reads as its end.
+    InvalidName(String),
+    /// The driver's name is empty or holds U+0000, which the server reads as its end.
+    InvalidDriverName(String),
+    /// Another device the host redirects has this `device_id`.
+    DuplicateId(u32),
+    /// The host's printer with this `device_id` is already the default.
+    SecondDefault(u32),
+    /// [`MAX_PRINTERS`] are redirected already.
+    TooMany,
+}
+
 /// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveError {
     /// A name is empty, not ASCII, holds a NUL or one of `< > " / \ |`, or has a `:` before
     /// its end (2.2.1.3).
     InvalidName(String),
-    /// Two drives share a `device_id`.
+    /// Another device the host redirects has this `device_id`.
     DuplicateId(u32),
     /// The computer name holds U+0000, which the server reads as its end.
     ComputerName,
 }
 
-/// Why [`DeviceRedirection::remove_drive`] refused.
+/// Why [`DeviceRedirection::remove_drive`] or [`DeviceRedirection::remove_printer`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveError {
     /// No drive the host holds has that `device_id`.
     UnknownDrive,
-    /// The drive is announced and the server did not advertise `RDPDR_DEVICE_REMOVE_PDUS`,
+    /// No printer the host holds has that `device_id`.
+    UnknownPrinter,
+    /// The device is announced and the server did not advertise `RDPDR_DEVICE_REMOVE_PDUS`,
     /// so it cannot be removed; nothing changed.
     NotSupported,
 }
 
-/// A drive the host redirects, and where its announcement stands.
+/// A device the host redirects, and where its announcement stands.
 #[derive(Debug, Clone)]
-struct HeldDrive {
+struct HeldDevice {
     announce: DeviceAnnounce,
-    device_names: DeviceNames,
-    state: DriveState,
+    kind: DeviceKind,
+    state: DeviceState,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DriveState {
+enum DeviceKind {
+    Drive { device_names: DeviceNames },
+    Printer { default: bool, port: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DeviceState {
     /// Not announced yet: waiting for User Logged On.
     Unannounced,
     /// Announced, the server's answer not received. `removed`: the host removed it since, so
@@ -106,9 +153,13 @@ enum DriveState {
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const MAX_PENDING_REQUESTS: usize = 100;
 
-/// The most files kept open at once; a Create past it is answered with
+/// The most files and print jobs kept open at once; a Create past it is answered with
 /// `STATUS_TOO_MANY_OPENED_FILES`.
 pub const MAX_OPEN_FILES: usize = 1024;
+
+/// The most printers redirected at once: `PreferredDosName` holds `PRN` and four digits
+/// (`[MS-RDPEPC]` 2.2.2.1, `[MS-RDPEFS]` 2.2.1.3).
+pub const MAX_PRINTERS: u32 = 9999;
 
 /// What processing one device redirection message produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,6 +178,19 @@ pub enum DeviceRedirectionOutput {
         /// The server's `ResultCode`, an NTSTATUS.
         status: u32,
     },
+    /// The server accepted a printer: its jobs may now arrive. It accepts one whose driver it
+    /// lacks too, and shows no queue for it.
+    PrinterAccepted {
+        /// The printer's `device_id`.
+        device_id: u32,
+    },
+    /// The server refused a printer.
+    PrinterRefused {
+        /// The printer's `device_id`.
+        device_id: u32,
+        /// The server's `ResultCode`, an NTSTATUS.
+        status: u32,
+    },
     /// The server asks the host about a drive. The host answers with the `respond_*` method
     /// the request names, by `completion_id`, in any order. Several requests on one file may
     /// wait at once (`ENABLE_ASYNCIO` is advertised).
@@ -137,6 +201,26 @@ pub enum DeviceRedirectionOutput {
         device_id: u32,
         /// What the server asks.
         request: DriveRequest,
+    },
+    /// The server asks the host about a printer. The host answers with the `respond_*` method the
+    /// request names, by `completion_id`, in any order. Several writes of one job may wait at
+    /// once.
+    PrinterRequest {
+        /// The ID the answer is paired by.
+        completion_id: u32,
+        /// The printer's `device_id`.
+        device_id: u32,
+        /// What the server asks.
+        request: PrinterRequest,
+    },
+    /// A job the host opened ended without its [`PrinterRequest::Close`], so its data may be cut
+    /// short: its printer was removed, or the channel started over or ended. Requests about it
+    /// that the host still owes are no longer awaited.
+    JobAborted {
+        /// The printer's `device_id`.
+        device_id: u32,
+        /// The job's ID, from its [`PrinterRequest::Open`].
+        job_id: u32,
     },
     /// A file the host opened is closed: the server closed it, or the channel started over or
     /// ended. Requests about it that the host still owes are no longer awaited.
@@ -305,6 +389,31 @@ pub enum DriveRequest {
     },
 }
 
+/// What the server asks the host about a printer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrinterRequest {
+    /// Start a job as `job_id`. Answer with [`DeviceRedirection::respond_job`]. The server tries
+    /// a job whose start is refused again.
+    Open {
+        /// The ID later requests name the job by, chosen by the helper.
+        job_id: u32,
+    },
+    /// Append `data` to the job `job_id`: the writes of a job, in the order they arrive, are its
+    /// data. Answer with [`DeviceRedirection::respond_write`].
+    Write {
+        /// The job.
+        job_id: u32,
+        /// The bytes, as the server's driver made them.
+        data: Vec<u8>,
+    },
+    /// The job `job_id` is complete. Answer with [`DeviceRedirection::respond_job`]. Writes of
+    /// the job that the host still owes are no longer awaited.
+    Close {
+        /// The job.
+        job_id: u32,
+    },
+}
+
 /// Where a [`DriveRequest::Write`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOffset {
@@ -381,6 +490,8 @@ enum PendingKind {
         class: u32,
         pattern: Vec<char>,
     },
+    OpenJob,
+    CloseJob,
 }
 
 impl PendingKind {
@@ -395,9 +506,21 @@ impl PendingKind {
             Self::Volume { .. } => pdu::IRP_MJ_QUERY_VOLUME_INFORMATION,
             Self::Information { .. } => pdu::IRP_MJ_QUERY_INFORMATION,
             Self::Listing { .. } => pdu::IRP_MJ_DIRECTORY_CONTROL,
+            Self::OpenJob => return PRINT_CREATE_FAILED.to_vec(),
+            Self::CloseJob => pdu::IRP_MJ_CLOSE,
         };
         pdu::failure_body(major).to_vec()
     }
+}
+
+/// The body of a failed Printer Create Response, which has no `Information` (`[MS-RDPEPC]`
+/// 2.2.2.10).
+const PRINT_CREATE_FAILED: [u8; 4] = [0; 4];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Job {
+    device_id: u32,
+    job_id: u32,
 }
 
 /// A file the host opened.
@@ -416,22 +539,23 @@ struct OpenFile {
 #[derive(Debug, Clone)]
 pub struct DeviceRedirection {
     computer_name: String,
-    drives: Vec<HeldDrive>,
+    devices: Vec<HeldDevice>,
     /// The `ClientId` used when the server's version is below 12, from the host's randomness.
     random_client_id: u32,
     /// The `VersionMinor` and `ClientId` sent in the Client Announce Reply.
     announced_as: Option<(u16, u32)>,
-    /// Whether User Logged On arrived, so drives are announced as they are added.
+    /// Whether User Logged On arrived, so devices are announced as they are added.
     logged_on: bool,
     /// The `extendedPDU` of the server's General capability set, zero until it arrives.
     server_extended_pdu: u32,
-    /// The drives removed on the wire since the last Server Announce, whose requests are failed.
-    removed: Vec<u32>,
+    /// The devices removed on the wire since the last Server Announce, whose requests are failed.
+    removed: Vec<(u32, DeviceKind)>,
     terminated: bool,
     /// Requests waiting for the host.
     pending: Vec<Pending>,
     /// Files the host opened and the server has not closed.
     files: Vec<OpenFile>,
+    jobs: Vec<Job>,
     last_file_id: u32,
 }
 
@@ -453,7 +577,7 @@ impl DeviceRedirection {
         }
         let mut helper = Self {
             computer_name,
-            drives: Vec::with_capacity(drives.len()),
+            devices: Vec::with_capacity(drives.len()),
             random_client_id,
             announced_as: None,
             logged_on: false,
@@ -462,6 +586,7 @@ impl DeviceRedirection {
             terminated: false,
             pending: Vec::new(),
             files: Vec::new(),
+            jobs: Vec::new(),
             last_file_id: 0,
         };
         for drive in drives {
@@ -474,16 +599,68 @@ impl DeviceRedirection {
     /// (3.2.5.1.9); before it, with the others then. A `device_id` a removed drive used may be
     /// reused (2.2.3.2).
     pub fn add_drive(&mut self, drive: Drive) -> Result<Vec<DeviceRedirectionOutput>, DriveError> {
-        if self
-            .drives
-            .iter()
-            .any(|d| d.announce.device_id == drive.device_id)
-        {
+        if self.holds(drive.device_id) {
             return Err(DriveError::DuplicateId(drive.device_id));
         }
         let device_names = drive.device_names;
         let announce = drive_announce(drive)?;
-        self.removed.retain(|&id| id != announce.device_id);
+        Ok(self.add_device(announce, DeviceKind::Drive { device_names }))
+    }
+
+    /// Redirect one more printer, as [`DeviceRedirection::add_drive`] does a drive.
+    pub fn add_printer(
+        &mut self,
+        printer: Printer,
+    ) -> Result<Vec<DeviceRedirectionOutput>, PrinterError> {
+        if self.holds(printer.device_id) {
+            return Err(PrinterError::DuplicateId(printer.device_id));
+        }
+        let mut ports = Vec::new();
+        for device in &self.devices {
+            if let DeviceKind::Printer { default, port } = device.kind {
+                let removed = device.state == DeviceState::Waiting { removed: true };
+                if printer.default && default && !removed {
+                    return Err(PrinterError::SecondDefault(device.announce.device_id));
+                }
+                ports.push(port);
+            }
+        }
+        ports.sort_unstable();
+        let port = (1..=MAX_PRINTERS)
+            .find(|&port| ports.get(port as usize - 1) != Some(&port))
+            .ok_or(PrinterError::TooMany)?;
+        let kind = DeviceKind::Printer {
+            default: printer.default,
+            port,
+        };
+        let announce = printer_announce(printer, port)?;
+        Ok(self.add_device(announce, kind))
+    }
+
+    /// Stop redirecting the printer `device_id`, as [`DeviceRedirection::remove_drive`] does a
+    /// drive.
+    pub fn remove_printer(
+        &mut self,
+        device_id: u32,
+    ) -> Result<Vec<DeviceRedirectionOutput>, RemoveError> {
+        let at = self
+            .position(device_id, |kind| matches!(kind, DeviceKind::Printer { .. }))
+            .ok_or(RemoveError::UnknownPrinter)?;
+        self.remove_device(at)
+    }
+
+    fn holds(&self, device_id: u32) -> bool {
+        self.devices
+            .iter()
+            .any(|d| d.announce.device_id == device_id)
+    }
+
+    fn add_device(
+        &mut self,
+        announce: DeviceAnnounce,
+        kind: DeviceKind,
+    ) -> Vec<DeviceRedirectionOutput> {
+        self.removed.retain(|&(id, _)| id != announce.device_id);
         let announce_now = self.logged_on && !self.terminated;
         let outputs = if announce_now {
             vec![DeviceRedirectionOutput::Send(
@@ -492,21 +669,21 @@ impl DeviceRedirection {
         } else {
             Vec::new()
         };
-        self.drives.push(HeldDrive {
+        self.devices.push(HeldDevice {
             announce,
-            device_names,
+            kind,
             state: if announce_now {
-                DriveState::Waiting { removed: false }
+                DeviceState::Waiting { removed: false }
             } else {
-                DriveState::Unannounced
+                DeviceState::Unannounced
             },
         });
-        Ok(outputs)
+        outputs
     }
 
-    /// Stop redirecting the drive `device_id`. An accepted drive has what the host owes on it
-    /// answered `STATUS_CANCELLED`, its files closed for the host, and is removed (2.2.3.2);
-    /// one awaiting the server's answer is removed when the server accepts it. Removing an
+    /// Stop redirecting the drive `device_id`: what the host owes on it is answered
+    /// `STATUS_CANCELLED`, and its files are closed for the host. An accepted drive is removed at
+    /// once (2.2.3.2); one awaiting the server's answer, when the server accepts it. Removing an
     /// announced drive needs the server's `RDPDR_DEVICE_REMOVE_PDUS`; a drive never announced,
     /// or one the server refused, goes without it.
     pub fn remove_drive(
@@ -514,29 +691,35 @@ impl DeviceRedirection {
         device_id: u32,
     ) -> Result<Vec<DeviceRedirectionOutput>, RemoveError> {
         let at = self
-            .drives
-            .iter()
-            .position(|d| {
-                d.announce.device_id == device_id
-                    && d.state != DriveState::Waiting { removed: true }
-            })
+            .position(device_id, |kind| matches!(kind, DeviceKind::Drive { .. }))
             .ok_or(RemoveError::UnknownDrive)?;
-        let announced = matches!(
-            self.drives[at].state,
-            DriveState::Waiting { .. } | DriveState::Accepted
-        );
-        if !announced || self.terminated {
-            self.drives.remove(at);
+        self.remove_device(at)
+    }
+
+    fn position(&self, device_id: u32, is_kind: impl Fn(&DeviceKind) -> bool) -> Option<usize> {
+        self.devices.iter().position(|d| {
+            d.announce.device_id == device_id
+                && is_kind(&d.kind)
+                && d.state != DeviceState::Waiting { removed: true }
+        })
+    }
+
+    fn remove_device(&mut self, at: usize) -> Result<Vec<DeviceRedirectionOutput>, RemoveError> {
+        let HeldDevice {
+            ref announce,
+            kind,
+            state,
+        } = self.devices[at];
+        let device_id = announce.device_id;
+        if state == DeviceState::Unannounced || self.terminated {
+            self.devices.remove(at);
             return Ok(Vec::new());
         }
-        if self.server_extended_pdu & pdu::RDPDR_DEVICE_REMOVE_PDUS == 0 {
+        if state != DeviceState::Refused
+            && self.server_extended_pdu & pdu::RDPDR_DEVICE_REMOVE_PDUS == 0
+        {
             return Err(RemoveError::NotSupported);
         }
-        if self.drives[at].state == (DriveState::Waiting { removed: false }) {
-            self.drives[at].state = DriveState::Waiting { removed: true };
-            return Ok(Vec::new());
-        }
-        self.drives.remove(at);
         let mut outputs = self.cancel_pending(|p| p.device_id == device_id);
         let (closed, kept) = core::mem::take(&mut self.files)
             .into_iter()
@@ -551,10 +734,18 @@ impl DeviceRedirection {
                     delete: f.delete,
                 }),
         );
-        outputs.push(DeviceRedirectionOutput::Send(
-            pdu::encode_device_list_remove(&[device_id]),
-        ));
-        self.removed.push(device_id);
+        outputs.extend(self.abort_jobs(|job| job.device_id == device_id));
+        if state == (DeviceState::Waiting { removed: false }) {
+            self.devices[at].state = DeviceState::Waiting { removed: true };
+            return Ok(outputs);
+        }
+        self.devices.remove(at);
+        self.removed.push((device_id, kind));
+        if state == DeviceState::Accepted {
+            outputs.push(DeviceRedirectionOutput::Send(
+                pdu::encode_device_list_remove(&[device_id]),
+            ));
+        }
         Ok(outputs)
     }
 
@@ -633,8 +824,8 @@ impl DeviceRedirection {
         })
     }
 
-    /// The answer to [`DriveRequest::Write`]: how many bytes were written, at most the data's
-    /// length, or the NTSTATUS the host failed with.
+    /// The answer to [`DriveRequest::Write`] and [`PrinterRequest::Write`]: how many bytes were
+    /// written, at most the data's length, or the NTSTATUS the host failed with.
     pub fn respond_write(
         &mut self,
         completion_id: u32,
@@ -659,6 +850,29 @@ impl DeviceRedirection {
                 complete(&pending, STATUS_SUCCESS, &body)
             }
             Err(status) => complete(&pending, status, pdu::failure_body(pdu::IRP_MJ_WRITE)),
+        })
+    }
+
+    /// The answer to [`PrinterRequest::Open`] and [`PrinterRequest::Close`]: done, or the NTSTATUS
+    /// the host failed with. A job whose Close failed is over too.
+    pub fn respond_job(
+        &mut self,
+        completion_id: u32,
+        answer: Result<(), u32>,
+    ) -> Result<Vec<u8>, RespondError> {
+        let pending = self.take_pending(completion_id, |k| {
+            matches!(k, PendingKind::OpenJob | PendingKind::CloseJob)
+        })?;
+        Ok(match answer {
+            Ok(()) if matches!(pending.kind, PendingKind::OpenJob) => {
+                self.jobs.push(Job {
+                    device_id: pending.device_id,
+                    job_id: pending.file_id,
+                });
+                complete(&pending, STATUS_SUCCESS, &pending.file_id.to_le_bytes())
+            }
+            Ok(()) => complete(&pending, STATUS_SUCCESS, &pending.kind.failed_body()),
+            Err(status) => complete(&pending, status, &pending.kind.failed_body()),
         })
     }
 
@@ -806,10 +1020,10 @@ impl DeviceRedirection {
                 self.logged_on = false;
                 self.server_extended_pdu = 0;
                 self.removed.clear();
-                self.drives
-                    .retain(|d| d.state != DriveState::Waiting { removed: true });
-                for drive in &mut self.drives {
-                    drive.state = DriveState::Unannounced;
+                self.devices
+                    .retain(|d| d.state != DeviceState::Waiting { removed: true });
+                for device in &mut self.devices {
+                    device.state = DeviceState::Unannounced;
                 }
                 outputs.push(Send(pdu::encode_client_announce_reply(version, client_id)));
                 outputs.push(Send(pdu::encode_client_name(&self.computer_name).expect(
@@ -830,7 +1044,7 @@ impl DeviceRedirection {
                     .unwrap_or(0);
                 vec![Send(
                     pdu::encode_client_capabilities(&client_capabilities(version))
-                        .expect("client_capabilities builds two sets"),
+                        .expect("client_capabilities builds three sets"),
                 )]
             }
             RdpdrPdu::ClientIdConfirm { client_id, .. } => match self.announced_as {
@@ -850,10 +1064,10 @@ impl DeviceRedirection {
                 }
                 self.logged_on = true;
                 let mut announced = Vec::new();
-                for drive in &mut self.drives {
-                    if drive.state == DriveState::Unannounced {
-                        drive.state = DriveState::Waiting { removed: false };
-                        announced.push(drive.announce.clone());
+                for device in &mut self.devices {
+                    if device.state == DeviceState::Unannounced {
+                        device.state = DeviceState::Waiting { removed: false };
+                        announced.push(device.announce.clone());
                     }
                 }
                 if announced.is_empty() {
@@ -866,39 +1080,51 @@ impl DeviceRedirection {
                 result_code,
             } => {
                 let accepted = result_code == STATUS_SUCCESS;
-                if let Some(at) = self.drives.iter().position(|d| {
+                if let Some(at) = self.devices.iter().position(|d| {
                     d.announce.device_id == device_id
-                        && d.state == DriveState::Waiting { removed: true }
+                        && d.state == DeviceState::Waiting { removed: true }
                 }) {
-                    self.drives.remove(at);
+                    let device = self.devices.remove(at);
+                    self.removed.push((device_id, device.kind));
                     return if accepted {
-                        self.removed.push(device_id);
                         vec![Send(pdu::encode_device_list_remove(&[device_id]))]
                     } else {
                         Vec::new()
                     };
                 }
-                let Some(drive) = self.drives.iter_mut().find(|d| {
-                    d.announce.device_id == device_id && d.state != DriveState::Unannounced
+                let Some(device) = self.devices.iter_mut().find(|d| {
+                    d.announce.device_id == device_id && d.state != DeviceState::Unannounced
                 }) else {
                     tracing::warn!(target: "rdp_rdpdr", device_id, "Device Announce Response for no device");
                     return Vec::new();
                 };
-                drive.state = if accepted {
-                    DriveState::Accepted
+                device.state = if accepted {
+                    DeviceState::Accepted
                 } else {
-                    DriveState::Refused
+                    DeviceState::Refused
                 };
-                vec![if accepted {
-                    DeviceRedirectionOutput::DriveAccepted { device_id }
-                } else {
-                    DeviceRedirectionOutput::DriveRefused {
+                vec![match device.kind {
+                    DeviceKind::Drive { .. } if accepted => {
+                        DeviceRedirectionOutput::DriveAccepted { device_id }
+                    }
+                    DeviceKind::Drive { .. } => DeviceRedirectionOutput::DriveRefused {
                         device_id,
                         status: result_code,
+                    },
+                    DeviceKind::Printer { .. } if accepted => {
+                        DeviceRedirectionOutput::PrinterAccepted { device_id }
                     }
+                    DeviceKind::Printer { .. } => DeviceRedirectionOutput::PrinterRefused {
+                        device_id,
+                        status: result_code,
+                    },
                 }]
             }
             RdpdrPdu::IoRequest(request) => self.io_request(request),
+            RdpdrPdu::Printer { packet_id } => {
+                tracing::debug!(target: "rdp_rdpdr", packet_id, "printer message ignored");
+                Vec::new()
+            }
             RdpdrPdu::Unknown {
                 component,
                 packet_id,
@@ -912,39 +1138,41 @@ impl DeviceRedirection {
         }
     }
 
-    /// The [`DeviceNames`] of the drive `device_id` when the server may send requests for it:
-    /// it was announced and not removed.
-    fn announced(&self, device_id: u32) -> Option<DeviceNames> {
-        self.drives
+    /// The device `device_id` when the server may send requests for it: it was announced and not
+    /// removed.
+    fn announced(&self, device_id: u32) -> Option<DeviceKind> {
+        self.devices
             .iter()
             .find(|d| {
                 d.announce.device_id == device_id
                     && matches!(
                         d.state,
-                        DriveState::Waiting { removed: false }
-                            | DriveState::Accepted
-                            | DriveState::Refused
+                        DeviceState::Waiting { removed: false }
+                            | DeviceState::Accepted
+                            | DeviceState::Refused
                     )
             })
-            .map(|d| d.device_names)
+            .map(|d| d.kind)
     }
 
     /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
-    /// for a drive removed on the wire is `STATUS_UNSUCCESSFUL`.
+    /// for a device removed on the wire is `STATUS_UNSUCCESSFUL`.
     fn io_request(&mut self, request: IoRequest) -> Vec<DeviceRedirectionOutput> {
-        if self.removed.contains(&request.device_id) {
-            let body = match &request.body {
-                Ok(IoBody::SetInformation { length, .. }) => length.to_le_bytes().to_vec(),
-                _ => pdu::failure_body(request.major).to_vec(),
-            };
-            return vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
-                request.device_id,
-                request.completion_id,
-                STATUS_UNSUCCESSFUL,
-                &body,
-            ))];
+        let removed = self.removed.iter().find(|r| r.0 == request.device_id);
+        let removed_unanswered = || {
+            self.devices.iter().find(|d| {
+                d.announce.device_id == request.device_id
+                    && d.state == DeviceState::Waiting { removed: true }
+                    && matches!(d.kind, DeviceKind::Printer { .. })
+            })
+        };
+        if let Some(kind) = removed
+            .map(|r| r.1)
+            .or_else(|| removed_unanswered().map(|d| d.kind))
+        {
+            return refuse_on(kind, &request, STATUS_UNSUCCESSFUL);
         }
-        let Some(device_names) = self.announced(request.device_id) else {
+        let Some(kind) = self.announced(request.device_id) else {
             tracing::warn!(
                 target: "rdp_rdpdr",
                 device_id = request.device_id,
@@ -952,34 +1180,159 @@ impl DeviceRedirection {
             );
             return Vec::new();
         };
-        let reject = |status| refuse(&request, status);
         let body = match &request.body {
             Ok(body) => body.clone(),
             Err(error) => {
                 tracing::warn!(target: "rdp_rdpdr", %error, major = request.major, "Device I/O Request refused");
-                return reject(STATUS_UNSUCCESSFUL);
+                return refuse_on(kind, &request, STATUS_UNSUCCESSFUL);
             }
         };
+        match kind {
+            DeviceKind::Drive { device_names } => self.drive_request(&request, body, device_names),
+            DeviceKind::Printer { .. } => self.printer_request(kind, &request, body),
+        }
+    }
+
+    /// A printer's request: a job's open, writes and close reach the host, and every other known
+    /// one is `STATUS_NOT_SUPPORTED`. A Create's fields are ignored, and so is a Write's `Offset`
+    /// (`[MS-RDPEPC]` 2.2.2.7, 2.2.2.9).
+    fn printer_request(
+        &mut self,
+        kind: DeviceKind,
+        request: &IoRequest,
+        body: IoBody,
+    ) -> Vec<DeviceRedirectionOutput> {
+        let reject = |status| refuse_on(kind, request, status);
+        let job = Job {
+            device_id: request.device_id,
+            job_id: request.file_id,
+        };
+        match (request.major, body) {
+            (pdu::IRP_MJ_CREATE, _) => {
+                if self.open_count() >= MAX_OPEN_FILES {
+                    tracing::warn!(target: "rdp_rdpdr", "print job refused: too many files open");
+                    return reject(STATUS_TOO_MANY_OPENED_FILES);
+                }
+                self.open_job(request)
+            }
+            (pdu::IRP_MJ_WRITE | pdu::IRP_MJ_CLOSE, _) if !self.jobs.contains(&job) => {
+                reject(STATUS_UNSUCCESSFUL)
+            }
+            (pdu::IRP_MJ_WRITE, IoBody::Write { data, .. }) => self.ask_printer(
+                request,
+                PendingKind::Write {
+                    length: data.len() as u32,
+                },
+                PrinterRequest::Write {
+                    job_id: job.job_id,
+                    data,
+                },
+            ),
+            (pdu::IRP_MJ_CLOSE, _) if self.is_waiting(request.completion_id) => {
+                reject(STATUS_UNSUCCESSFUL)
+            }
+            (pdu::IRP_MJ_CLOSE, _) => self.close_job(request, job),
+            (major, _) if pdu::is_known_major(major) => reject(STATUS_NOT_SUPPORTED),
+            _ => reject(STATUS_UNSUCCESSFUL),
+        }
+    }
+
+    /// A job's Close answers the writes the host still owes `STATUS_CANCELLED` (3.2.5.2.5).
+    fn close_job(&mut self, request: &IoRequest, job: Job) -> Vec<DeviceRedirectionOutput> {
+        self.jobs.retain(|j| *j != job);
+        let mut outputs =
+            self.cancel_pending(|p| p.device_id == job.device_id && p.file_id == job.job_id);
+        self.pending.push(Pending {
+            completion_id: request.completion_id,
+            device_id: job.device_id,
+            file_id: job.job_id,
+            kind: PendingKind::CloseJob,
+        });
+        outputs.push(DeviceRedirectionOutput::PrinterRequest {
+            completion_id: request.completion_id,
+            device_id: job.device_id,
+            request: PrinterRequest::Close { job_id: job.job_id },
+        });
+        outputs
+    }
+
+    fn abort_jobs(&mut self, which: impl Fn(&Job) -> bool) -> Vec<DeviceRedirectionOutput> {
+        self.jobs
+            .extract_if(.., |job| which(job))
+            .map(|job| DeviceRedirectionOutput::JobAborted {
+                device_id: job.device_id,
+                job_id: job.job_id,
+            })
+            .collect()
+    }
+
+    fn open_count(&self) -> usize {
+        let waiting = self
+            .pending
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    PendingKind::Open { .. } | PendingKind::OpenJob | PendingKind::CloseJob
+                )
+            })
+            .count();
+        self.files.len() + self.jobs.len() + waiting
+    }
+
+    fn is_waiting(&self, completion_id: u32) -> bool {
+        self.pending
+            .iter()
+            .any(|p| p.completion_id == completion_id)
+    }
+
+    fn open_job(&mut self, request: &IoRequest) -> Vec<DeviceRedirectionOutput> {
+        let job_id = self.new_file_id();
+        let mut request = request.clone();
+        request.file_id = job_id;
+        self.ask_printer(
+            &request,
+            PendingKind::OpenJob,
+            PrinterRequest::Open { job_id },
+        )
+    }
+
+    fn new_file_id(&mut self) -> u32 {
+        let (files, jobs, pending) = (&self.files, &self.jobs, &self.pending);
+        next_id(&mut self.last_file_id, |id| {
+            files.iter().any(|f| f.file_id == id)
+                || jobs.iter().any(|j| j.job_id == id)
+                || pending.iter().any(|p| p.file_id == id)
+        })
+    }
+
+    fn drive_request(
+        &mut self,
+        request: &IoRequest,
+        body: IoBody,
+        device_names: DeviceNames,
+    ) -> Vec<DeviceRedirectionOutput> {
+        let reject = |status| refuse(request, status);
         match (request.major, body) {
             (pdu::IRP_MJ_CREATE, IoBody::Create(create)) => {
-                self.create(&request, create, device_names)
+                self.create(request, create, device_names)
             }
-            (pdu::IRP_MJ_CLOSE, _) => self.close(&request),
+            (pdu::IRP_MJ_CLOSE, _) => self.close(request),
             (pdu::IRP_MJ_READ, IoBody::Read { length, offset }) => {
-                self.read(&request, length, offset)
+                self.read(request, length, offset)
             }
             (pdu::IRP_MJ_WRITE, IoBody::Write { offset, data }) => {
-                self.write(&request, offset, data)
+                self.write(request, offset, data)
             }
             (pdu::IRP_MJ_SET_INFORMATION, IoBody::SetInformation { length, info }) => {
-                self.set_information(&request, length, info, device_names)
+                self.set_information(request, length, info, device_names)
             }
             (pdu::IRP_MJ_QUERY_VOLUME_INFORMATION, IoBody::QueryVolumeInformation { class }) => {
                 if pdu::encode_volume_information(class, &VolumeInformation::default()).is_none() {
                     return reject(STATUS_NOT_SUPPORTED);
                 }
                 self.ask(
-                    &request,
+                    request,
                     PendingKind::Volume { class },
                     DriveRequest::QueryVolume,
                 )
@@ -993,7 +1346,7 @@ impl DeviceRedirection {
                 }
                 let file_id = request.file_id;
                 self.ask(
-                    &request,
+                    request,
                     PendingKind::Information { class },
                     DriveRequest::QueryInformation { file_id },
                 )
@@ -1005,7 +1358,7 @@ impl DeviceRedirection {
                     initial,
                     path,
                 },
-            ) => self.query_directory(&request, class, initial, &path, device_names),
+            ) => self.query_directory(request, class, initial, &path, device_names),
             (major, _) if pdu::is_known_major(major) => reject(STATUS_NOT_SUPPORTED),
             _ => reject(STATUS_UNSUCCESSFUL),
         }
@@ -1029,12 +1382,7 @@ impl DeviceRedirection {
         let Some(disposition) = Disposition::from_wire(create.create_disposition) else {
             return refuse(request, STATUS_INVALID_PARAMETER);
         };
-        let opening = self
-            .pending
-            .iter()
-            .filter(|p| matches!(p.kind, PendingKind::Open { .. }))
-            .count();
-        if self.files.len() + opening >= MAX_OPEN_FILES {
+        if self.open_count() >= MAX_OPEN_FILES {
             tracing::warn!(target: "rdp_rdpdr", "Create refused: too many files open");
             return refuse(request, STATUS_TOO_MANY_OPENED_FILES);
         }
@@ -1045,10 +1393,7 @@ impl DeviceRedirection {
         } else {
             OpenKind::Any
         };
-        let (files, pending) = (&self.files, &self.pending);
-        let file_id = next_id(&mut self.last_file_id, |id| {
-            files.iter().any(|f| f.file_id == id) || pending.iter().any(|p| p.file_id == id)
-        });
+        let file_id = self.new_file_id();
         let delete_on_close = create.create_options & pdu::FILE_DELETE_ON_CLOSE != 0;
         let open = DriveRequest::Open {
             file_id,
@@ -1310,25 +1655,52 @@ impl DeviceRedirection {
         kind: PendingKind,
         drive_request: DriveRequest,
     ) -> Vec<DeviceRedirectionOutput> {
+        if let Err(refusal) = self.wait(request, kind) {
+            return vec![refusal];
+        }
+        vec![DeviceRedirectionOutput::DriveRequest {
+            completion_id: request.completion_id,
+            device_id: request.device_id,
+            request: drive_request,
+        }]
+    }
+
+    fn ask_printer(
+        &mut self,
+        request: &IoRequest,
+        kind: PendingKind,
+        printer_request: PrinterRequest,
+    ) -> Vec<DeviceRedirectionOutput> {
+        if let Err(refusal) = self.wait(request, kind) {
+            return vec![refusal];
+        }
+        vec![DeviceRedirectionOutput::PrinterRequest {
+            completion_id: request.completion_id,
+            device_id: request.device_id,
+            request: printer_request,
+        }]
+    }
+
+    fn wait(
+        &mut self,
+        request: &IoRequest,
+        kind: PendingKind,
+    ) -> Result<(), DeviceRedirectionOutput> {
         let status = if self.pending.len() >= MAX_PENDING_REQUESTS {
             tracing::warn!(target: "rdp_rdpdr", "Device I/O Request refused: too many waiting");
             STATUS_INSUFFICIENT_RESOURCES
-        } else if self
-            .pending
-            .iter()
-            .any(|p| p.completion_id == request.completion_id)
-        {
+        } else if self.is_waiting(request.completion_id) {
             STATUS_UNSUCCESSFUL
         } else {
             STATUS_SUCCESS
         };
         if status != STATUS_SUCCESS {
-            return vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
+            return Err(DeviceRedirectionOutput::Send(pdu::encode_io_completion(
                 request.device_id,
                 request.completion_id,
                 status,
                 &kind.failed_body(),
-            ))];
+            )));
         }
         self.pending.push(Pending {
             completion_id: request.completion_id,
@@ -1336,11 +1708,7 @@ impl DeviceRedirection {
             file_id: request.file_id,
             kind,
         });
-        vec![DeviceRedirectionOutput::DriveRequest {
-            completion_id: request.completion_id,
-            device_id: request.device_id,
-            request: drive_request,
-        }]
+        Ok(())
     }
 
     fn take_pending(
@@ -1373,17 +1741,20 @@ impl DeviceRedirection {
             .collect()
     }
 
-    /// Forget every file and waiting request, telling the host of each file.
+    /// Forget every file, job and waiting request, telling the host of each file and job.
     fn close_all(&mut self) -> Vec<DeviceRedirectionOutput> {
         self.pending.clear();
-        self.files
+        let mut outputs: Vec<_> = self
+            .files
             .drain(..)
             .map(|f| DeviceRedirectionOutput::FileClosed {
                 device_id: f.device_id,
                 file_id: f.file_id,
                 delete: f.delete,
             })
-            .collect()
+            .collect();
+        outputs.extend(self.abort_jobs(|_| true));
+        outputs
     }
 
     fn file_mut(&mut self, device_id: u32, file_id: u32) -> Option<&mut OpenFile> {
@@ -1408,6 +1779,24 @@ fn complete(pending: &Pending, status: u32, body: &[u8]) -> Vec<u8> {
 
 /// A failed response to `request`, its fields zeroed.
 fn refuse(request: &IoRequest, status: u32) -> Vec<DeviceRedirectionOutput> {
+    refuse_with(request, status, pdu::failure_body(request.major))
+}
+
+/// A failed response to `request` for a device of `kind`: its fields zeroed, a Set
+/// Information's `Length` repeated (2.2.3.4.9).
+fn refuse_on(kind: DeviceKind, request: &IoRequest, status: u32) -> Vec<DeviceRedirectionOutput> {
+    match (&request.body, request.major, kind) {
+        (Ok(IoBody::SetInformation { length, .. }), ..) => {
+            refuse_with(request, status, &length.to_le_bytes())
+        }
+        (_, pdu::IRP_MJ_CREATE, DeviceKind::Printer { .. }) => {
+            refuse_with(request, status, &PRINT_CREATE_FAILED)
+        }
+        _ => refuse(request, status),
+    }
+}
+
+fn refuse_with(request: &IoRequest, status: u32, body: &[u8]) -> Vec<DeviceRedirectionOutput> {
     tracing::debug!(
         target: "rdp_rdpdr",
         major = request.major,
@@ -1419,7 +1808,7 @@ fn refuse(request: &IoRequest, status: u32) -> Vec<DeviceRedirectionOutput> {
         request.device_id,
         request.completion_id,
         status,
-        pdu::failure_body(request.major),
+        body,
     ))]
 }
 
@@ -1552,8 +1941,8 @@ fn client_version(server: u16) -> u16 {
         .unwrap_or(CLIENT_VERSIONS[CLIENT_VERSIONS.len() - 1])
 }
 
-/// The General and Drive capability sets this client supports (2.2.2.8).
-fn client_capabilities(version: u16) -> [CapabilitySet; 2] {
+/// The General, Printer and Drive capability sets this client supports (2.2.2.8).
+fn client_capabilities(version: u16) -> [CapabilitySet; 3] {
     [
         CapabilitySet::General(GeneralCapability {
             version: GENERAL_CAPABILITY_VERSION_02,
@@ -1567,6 +1956,10 @@ fn client_capabilities(version: u16) -> [CapabilitySet; 2] {
             extra_flags1: pdu::ENABLE_ASYNCIO,
             special_type_device_cap: 0,
         }),
+        CapabilitySet::Other {
+            kind: pdu::CAP_PRINTER_TYPE,
+            version: pdu::PRINT_CAPABILITY_VERSION_01,
+        },
         CapabilitySet::Other {
             kind: CAP_DRIVE_TYPE,
             version: DRIVE_CAPABILITY_VERSION_02,
@@ -1595,6 +1988,32 @@ fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
         device_id: drive.device_id,
         preferred_dos_name,
         device_data,
+    })
+}
+
+/// A printer's announcement on the port `PRN<port>` (`[MS-RDPEPC]` 2.2.2.1).
+fn printer_announce(printer: Printer, port: u32) -> Result<DeviceAnnounce, PrinterError> {
+    let valid = |name: &str| !name.is_empty() && !name.contains('\0');
+    if !valid(&printer.name) {
+        return Err(PrinterError::InvalidName(printer.name));
+    }
+    if !valid(&printer.driver_name) {
+        return Err(PrinterError::InvalidDriverName(printer.driver_name));
+    }
+    let flags = if printer.default {
+        pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER
+    } else {
+        0
+    };
+    let mut preferred_dos_name = [0; DOS_NAME_SIZE];
+    let port = format!("PRN{port}");
+    preferred_dos_name[..port.len()].copy_from_slice(port.as_bytes());
+    Ok(DeviceAnnounce {
+        device_type: pdu::RDPDR_DTYP_PRINT,
+        device_id: printer.device_id,
+        preferred_dos_name,
+        device_data: pdu::encode_printer_data(flags, &printer.driver_name, &printer.name)
+            .expect("the names hold no U+0000 and fit a u32 length"),
     })
 }
 
@@ -1708,9 +2127,9 @@ mod tests {
     }
 
     /// The capability response carries General (always-set ioCode1, no security bits, no async
-    /// I/O, User Logged On) and Drive version 2, and nothing else.
+    /// I/O, User Logged On), Printer version 1 and Drive version 2, and nothing else.
     #[test]
-    fn capabilities_are_answered_with_general_and_drive() {
+    fn capabilities_are_answered_with_general_printer_and_drive() {
         let mut h = helper();
         h.process(&server_announce(0x0c, 7));
         let outputs = h.process(&SERVER_CAPABILITIES);
@@ -1722,7 +2141,7 @@ mod tests {
                     .as_slice()
             ]
         );
-        let [CapabilitySet::General(general), drive] = client_capabilities(0x0c) else {
+        let [CapabilitySet::General(general), _, drive] = client_capabilities(0x0c) else {
             unreachable!()
         };
         assert_eq!(general.io_code1, 0x3FFF);
@@ -3280,6 +3699,660 @@ mod tests {
         h.process(&SERVER_CAPABILITIES);
         h.process(&client_id_confirm(9));
         assert_eq!(sent(&h.process(&USER_LOGGED_ON)).len(), 1);
+    }
+
+    fn printer(device_id: u32, name: &str) -> Printer {
+        Printer {
+            device_id,
+            name: name.to_string(),
+            driver_name: "D".to_string(),
+            default: false,
+        }
+    }
+
+    /// A Client Device List Announce of printers whose driver is `D`: each `DeviceId`, port,
+    /// `Flags` and name, laid out by hand from `[MS-RDPEPC]` 2.2.2.1.
+    fn printers_announced(printers: &[(u8, &[u8; 8], u8, &str)]) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x41, 0x44, printers.len() as u8, 0, 0, 0];
+        for &(id, port, flags, name) in printers {
+            let name = utf16(name);
+            m.extend_from_slice(&[4, 0, 0, 0, id, 0, 0, 0]);
+            m.extend_from_slice(port);
+            m.extend_from_slice(&[24 + 4 + name.len() as u8, 0, 0, 0]);
+            m.extend_from_slice(&[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
+            m.extend_from_slice(&[name.len() as u8, 0, 0, 0, 0, 0, 0, 0]);
+            m.extend_from_slice(&[b'D', 0, 0, 0]);
+            m.extend_from_slice(&name);
+        }
+        m
+    }
+
+    fn logged_on_without_devices() -> DeviceRedirection {
+        let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
+        h.process(&server_announce(0x0d, 7));
+        h.process(&server_capabilities(7));
+        h.process(&client_id_confirm(7));
+        h.process(&USER_LOGGED_ON);
+        h
+    }
+
+    #[test]
+    fn printers_are_announced_and_their_answers_surfaced() {
+        let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
+        assert_eq!(h.add_printer(printer(3, "Office")), Ok(Vec::new()));
+        assert_eq!(
+            h.add_printer(Printer {
+                default: true,
+                ..printer(4, "홈")
+            }),
+            Ok(Vec::new())
+        );
+        h.process(&server_announce(0x0d, 7));
+        h.process(&client_id_confirm(7));
+        assert_eq!(
+            sent(&h.process(&USER_LOGGED_ON)),
+            vec![
+                printers_announced(&[
+                    (3, b"PRN1\0\0\0\0", 0, "Office"),
+                    (4, b"PRN2\0\0\0\0", 2, "홈"),
+                ])
+                .as_slice()
+            ]
+        );
+        assert_eq!(
+            h.process(&device_reply(3, STATUS_SUCCESS)),
+            vec![DeviceRedirectionOutput::PrinterAccepted { device_id: 3 }]
+        );
+        assert_eq!(
+            h.process(&device_reply(4, STATUS_NOT_SUPPORTED)),
+            vec![DeviceRedirectionOutput::PrinterRefused {
+                device_id: 4,
+                status: STATUS_NOT_SUPPORTED
+            }]
+        );
+        assert_eq!(
+            h.add_printer(printer(5, "late")),
+            Ok(vec![DeviceRedirectionOutput::Send(printers_announced(&[
+                (5, b"PRN3\0\0\0\0", 0, "late")
+            ]))])
+        );
+    }
+
+    #[test]
+    fn invalid_printers_are_refused() {
+        let mut h = ready();
+        for name in ["", "a\0b"] {
+            assert_eq!(
+                h.add_printer(printer(2, name)),
+                Err(PrinterError::InvalidName(name.to_string()))
+            );
+            assert_eq!(
+                h.add_printer(Printer {
+                    driver_name: name.to_string(),
+                    ..printer(2, "p")
+                }),
+                Err(PrinterError::InvalidDriverName(name.to_string()))
+            );
+        }
+        assert_eq!(
+            h.add_printer(printer(1, "p")),
+            Err(PrinterError::DuplicateId(1)),
+            "a drive has the ID"
+        );
+        assert_eq!(h.add_printer(printer(2, "p")).map(|o| o.len()), Ok(1));
+        assert_eq!(
+            h.add_printer(printer(2, "q")),
+            Err(PrinterError::DuplicateId(2))
+        );
+        assert_eq!(h.add_drive(drive(2, "d")), Err(DriveError::DuplicateId(2)));
+    }
+
+    /// `[MS-RDPEPC]` 2.2.2.1: one printer at most is the default. A removed one no longer is.
+    #[test]
+    fn a_second_default_printer_is_refused() {
+        let default = |device_id| Printer {
+            default: true,
+            ..printer(device_id, "p")
+        };
+        let mut h = logged_on_without_devices();
+        h.add_printer(printer(1, "p")).unwrap();
+        h.add_printer(default(2)).unwrap();
+        assert_eq!(
+            h.add_printer(default(3)),
+            Err(PrinterError::SecondDefault(2))
+        );
+        assert_eq!(h.add_printer(printer(3, "p")).map(|o| o.len()), Ok(1));
+        h.remove_printer(2).unwrap();
+        assert_eq!(
+            h.add_printer(default(4)),
+            Ok(vec![DeviceRedirectionOutput::Send(printers_announced(&[
+                (4, b"PRN4\0\0\0\0", 2, "p")
+            ]))]),
+            "the server still holds the port of the one being removed"
+        );
+    }
+
+    /// `PreferredDosName` is `PRN` and digits, NUL-terminated in 8 bytes, so 4 digits at most;
+    /// a removed printer's number is taken again.
+    #[test]
+    fn printers_take_free_port_numbers_up_to_four_digits() {
+        let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
+        for id in 1..=MAX_PRINTERS {
+            h.add_printer(printer(id, "p")).unwrap();
+        }
+        assert_eq!(
+            h.add_printer(printer(10_000, "p")),
+            Err(PrinterError::TooMany)
+        );
+        h.remove_printer(1234).unwrap();
+        h.add_printer(printer(10_000, "p")).unwrap();
+        h.process(&server_announce(0x0d, 7));
+        let announced = h.process(&USER_LOGGED_ON);
+        let announced = sent(&announced)[0];
+        let ports: Vec<&[u8]> = announced[8..]
+            .chunks(20 + 24 + 4 + 4)
+            .map(|device| &device[8..16])
+            .collect();
+        assert_eq!(ports.len(), 9999);
+        assert_eq!(ports[0], b"PRN1\0\0\0\0");
+        assert_eq!(ports[9997], b"PRN9999\0");
+        assert_eq!(ports[9998], b"PRN1234\0");
+    }
+
+    fn with_a_printer() -> DeviceRedirection {
+        let mut h = logged_on_without_devices();
+        h.add_printer(printer(2, "p")).unwrap();
+        h.process(&device_reply(2, STATUS_SUCCESS));
+        h
+    }
+
+    /// `[MS-RDPEPC]` 4.1.7, its `CompletionId` set.
+    fn print_create(completion_id: u8) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0, 0, 0, 0, 0];
+        m.extend_from_slice(&[completion_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&[0x9f, 0x01, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&[3, 0, 0, 0, 1, 0, 0, 0, 0x40, 0, 0, 0, 0, 0, 0, 0]);
+        m
+    }
+
+    /// `[MS-RDPEPC]` 4.1.9's layout, with its `Offset` and data.
+    fn print_write(completion_id: u8, job_id: u32, offset: u64, data: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0];
+        m.extend_from_slice(&job_id.to_le_bytes());
+        m.extend_from_slice(&[completion_id, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        m.extend_from_slice(&offset.to_le_bytes());
+        m.extend_from_slice(&[0; 20]);
+        m.extend_from_slice(data);
+        m
+    }
+
+    /// `[MS-RDPEPC]` 4.1.8.
+    fn print_close(completion_id: u8, job_id: u32) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0];
+        m.extend_from_slice(&job_id.to_le_bytes());
+        m.extend_from_slice(&[completion_id, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&[0; 32]);
+        m
+    }
+
+    /// A response from printer 2, laid out as `[MS-RDPEPC]` 4.1.10-12.
+    fn printed(completion_id: u8, status: u32, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x43, 0x49, 2, 0, 0, 0, completion_id, 0, 0, 0];
+        m.extend_from_slice(&status.to_le_bytes());
+        m.extend_from_slice(body);
+        m
+    }
+
+    fn print_request(completion_id: u32, request: PrinterRequest) -> Vec<DeviceRedirectionOutput> {
+        vec![DeviceRedirectionOutput::PrinterRequest {
+            completion_id,
+            device_id: 2,
+            request,
+        }]
+    }
+
+    fn open_job(h: &mut DeviceRedirection, completion_id: u8) -> u32 {
+        let outputs = h.process(&print_create(completion_id));
+        let [
+            DeviceRedirectionOutput::PrinterRequest {
+                request: PrinterRequest::Open { job_id },
+                ..
+            },
+        ] = outputs[..]
+        else {
+            panic!("the host is asked to open a job, got {outputs:?}");
+        };
+        h.respond_job(completion_id.into(), Ok(())).unwrap();
+        job_id
+    }
+
+    #[test]
+    fn a_print_job_reaches_the_host_in_order() {
+        let mut h = with_a_printer();
+        let outputs = h.process(&print_create(0));
+        let [
+            DeviceRedirectionOutput::PrinterRequest {
+                completion_id: 0,
+                device_id: 2,
+                request: PrinterRequest::Open { job_id },
+            },
+        ] = outputs[..]
+        else {
+            panic!("the host is asked to open a job, got {outputs:?}");
+        };
+        assert_ne!(job_id, 0);
+        assert_eq!(
+            h.respond_job(0, Ok(())),
+            Ok(printed(0, STATUS_SUCCESS, &job_id.to_le_bytes()))
+        );
+        for (completion_id, offset, data) in [
+            (0, 0, b"%PDF-".as_slice()),
+            (1, u64::MAX, b"\0\xff".as_slice()),
+            (2, i64::MAX as u64, b"".as_slice()),
+        ] {
+            assert_eq!(
+                h.process(&print_write(completion_id, job_id, offset, data)),
+                print_request(
+                    completion_id.into(),
+                    PrinterRequest::Write {
+                        job_id,
+                        data: data.to_vec()
+                    }
+                )
+            );
+        }
+        assert_eq!(
+            h.respond_write(1, Ok(2)),
+            Ok(printed(1, STATUS_SUCCESS, &[2, 0, 0, 0, 0]))
+        );
+        assert_eq!(h.respond_write(0, Ok(6)), Err(RespondError::TooLong));
+        assert_eq!(
+            h.respond_write(0, Ok(4)),
+            Ok(printed(0, STATUS_SUCCESS, &[4, 0, 0, 0, 0]))
+        );
+        assert_eq!(
+            h.respond_write(2, Err(STATUS_UNSUCCESSFUL)),
+            Ok(printed(2, STATUS_UNSUCCESSFUL, &[0; 5]))
+        );
+        assert_eq!(
+            h.process(&print_close(0, job_id)),
+            print_request(0, PrinterRequest::Close { job_id })
+        );
+        assert_eq!(
+            h.respond_job(0, Ok(())),
+            Ok(printed(0, STATUS_SUCCESS, &[0; 4]))
+        );
+        for request in [print_write(3, job_id, 0, b"x"), print_close(3, job_id)] {
+            let body = if request[16] == 4 { 5 } else { 4 };
+            assert_eq!(
+                sent(&h.process(&request)),
+                vec![printed(3, STATUS_UNSUCCESSFUL, &vec![0; body]).as_slice()],
+                "the job is over"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_open_starts_no_job() {
+        let mut h = with_a_printer();
+        let outputs = h.process(&print_create(1));
+        let [
+            DeviceRedirectionOutput::PrinterRequest {
+                request: PrinterRequest::Open { job_id },
+                ..
+            },
+        ] = outputs[..]
+        else {
+            panic!("the host is asked to open a job, got {outputs:?}");
+        };
+        assert_eq!(
+            h.respond_job(1, Err(STATUS_ACCESS_DENIED)),
+            Ok(printed(1, STATUS_ACCESS_DENIED, &[0; 4]))
+        );
+        assert_eq!(h.respond_job(1, Ok(())), Err(RespondError::NotRequested));
+        assert_eq!(
+            sent(&h.process(&print_write(2, job_id, 0, b"x"))),
+            vec![printed(2, STATUS_UNSUCCESSFUL, &[0; 5]).as_slice()]
+        );
+        assert_eq!(
+            h.remove_printer(2).unwrap().len(),
+            1,
+            "only the removal: no job to abort"
+        );
+    }
+
+    #[test]
+    fn removing_a_printer_ends_its_open_job() {
+        let mut h = with_a_printer();
+        let job_id = open_job(&mut h, 0);
+        h.process(&print_write(1, job_id, 0, b"half"));
+        h.process(&print_create(3));
+        assert_eq!(
+            h.remove_printer(2),
+            Ok(vec![
+                DeviceRedirectionOutput::Send(printed(1, STATUS_CANCELLED, &[0; 5])),
+                DeviceRedirectionOutput::Send(printed(3, STATUS_CANCELLED, &[0; 4])),
+                DeviceRedirectionOutput::JobAborted {
+                    device_id: 2,
+                    job_id
+                },
+                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2])),
+            ])
+        );
+        assert_eq!(h.respond_write(1, Ok(4)), Err(RespondError::NotRequested));
+        assert_eq!(h.respond_job(3, Ok(())), Err(RespondError::NotRequested));
+        assert_eq!(
+            sent(&h.process(&print_write(4, job_id, 0, b"x"))),
+            vec![printed(4, STATUS_UNSUCCESSFUL, &[0; 5]).as_slice()]
+        );
+        assert_eq!(
+            sent(&h.process(&print_create(5))),
+            vec![printed(5, STATUS_UNSUCCESSFUL, &[0; 4]).as_slice()]
+        );
+        assert_eq!(h.remove_printer(2), Err(RemoveError::UnknownPrinter));
+    }
+
+    #[test]
+    fn removing_a_printer_ends_a_job_opened_before_the_server_answered() {
+        let mut h = logged_on_without_devices();
+        h.add_printer(printer(2, "p")).unwrap();
+        let job_id = open_job(&mut h, 0);
+        h.process(&print_write(1, job_id, 0, b"half"));
+        assert_eq!(
+            h.remove_printer(2),
+            Ok(vec![
+                DeviceRedirectionOutput::Send(printed(1, STATUS_CANCELLED, &[0; 5])),
+                DeviceRedirectionOutput::JobAborted {
+                    device_id: 2,
+                    job_id
+                },
+            ])
+        );
+        let late_write = vec![DeviceRedirectionOutput::Send(printed(
+            3,
+            STATUS_UNSUCCESSFUL,
+            &[0; 5],
+        ))];
+        assert_eq!(h.process(&print_write(3, job_id, 0, b"x")), late_write);
+        h.add_printer(printer(3, "q")).unwrap();
+        let mut other = print_create(4);
+        other[4] = 3;
+        assert!(matches!(
+            h.process(&other)[..],
+            [DeviceRedirectionOutput::PrinterRequest { device_id: 3, .. }]
+        ));
+        assert_eq!(
+            h.process(&device_reply(2, STATUS_SUCCESS)),
+            vec![DeviceRedirectionOutput::Send(
+                pdu::encode_device_list_remove(&[2])
+            )]
+        );
+        h.add_printer(printer(2, "again")).unwrap();
+        assert_eq!(
+            h.process(&print_write(3, job_id, 0, b"x")),
+            late_write,
+            "the old job is not the new printer's"
+        );
+    }
+
+    #[test]
+    fn removing_a_refused_printer_ends_its_open_job() {
+        let mut h = logged_on_without_devices();
+        h.add_printer(printer(2, "p")).unwrap();
+        let job_id = open_job(&mut h, 0);
+        h.process(&device_reply(2, STATUS_UNSUCCESSFUL));
+        assert_eq!(
+            h.remove_printer(2),
+            Ok(vec![DeviceRedirectionOutput::JobAborted {
+                device_id: 2,
+                job_id
+            }])
+        );
+        let late_close = vec![DeviceRedirectionOutput::Send(printed(
+            3,
+            STATUS_UNSUCCESSFUL,
+            &[0; 4],
+        ))];
+        assert_eq!(h.process(&print_close(3, job_id)), late_close);
+
+        h.add_printer(printer(2, "p")).unwrap();
+        h.remove_printer(2).unwrap();
+        assert!(h.process(&device_reply(2, STATUS_UNSUCCESSFUL)).is_empty());
+        assert_eq!(h.process(&print_close(3, job_id)), late_close);
+    }
+
+    #[test]
+    fn removing_a_drive_closes_a_file_opened_before_the_server_answered() {
+        let mut h = logged_on_without_devices();
+        h.add_drive(drive(1, "d")).unwrap();
+        let file_id = open_file(&mut h, 1, "\\a.txt");
+        assert_eq!(
+            h.remove_drive(1),
+            Ok(vec![DeviceRedirectionOutput::FileClosed {
+                device_id: 1,
+                file_id,
+                delete: false
+            }])
+        );
+    }
+
+    #[test]
+    fn a_drive_and_a_printer_are_removed_apart() {
+        let mut h = accepted_with_removal();
+        h.add_printer(printer(2, "p")).unwrap();
+        h.process(&device_reply(2, STATUS_SUCCESS));
+        let file = open_file(&mut h, 1, "\\a.txt");
+        let job_id = open_job(&mut h, 0);
+        assert_ne!(file, job_id, "IDs are shared by files and jobs");
+        assert_eq!(h.remove_printer(1), Err(RemoveError::UnknownPrinter));
+        assert_eq!(h.remove_drive(2), Err(RemoveError::UnknownDrive));
+        assert_eq!(
+            sent(&h.process(&print_write(1, file, 0, b"x"))),
+            vec![printed(1, STATUS_UNSUCCESSFUL, &[0; 5]).as_slice()],
+            "a drive's file is no job"
+        );
+        h.remove_drive(1).unwrap();
+        assert_eq!(
+            h.process(&print_write(1, job_id, 0, b"x")),
+            print_request(
+                1,
+                PrinterRequest::Write {
+                    job_id,
+                    data: b"x".to_vec()
+                }
+            )
+        );
+    }
+
+    #[test]
+    fn a_job_id_in_use_is_not_given_again() {
+        let mut h = with_a_printer();
+        let first = open_job(&mut h, 0);
+        h.process(&print_create(1));
+        h.last_file_id = u32::MAX;
+        assert_eq!((first, open_job(&mut h, 2)), (1, 3));
+    }
+
+    #[test]
+    fn jobs_of_two_printers_are_kept_apart() {
+        let mut h = with_a_printer();
+        let job_id = open_job(&mut h, 0);
+        h.add_printer(printer(3, "q")).unwrap();
+        h.process(&device_reply(3, STATUS_SUCCESS));
+        let mut other = print_write(1, job_id, 0, b"x");
+        other[4] = 3;
+        assert_eq!(
+            sent(&h.process(&other)),
+            vec![pdu::encode_io_completion(3, 1, STATUS_UNSUCCESSFUL, &[0; 5]).as_slice()]
+        );
+        h.process(&print_write(1, job_id, 0, b"x"));
+        assert_eq!(
+            h.remove_printer(3),
+            Ok(vec![DeviceRedirectionOutput::Send(
+                pdu::encode_device_list_remove(&[3])
+            )])
+        );
+        assert_eq!(h.respond_write(1, Ok(1)).map(|_| ()), Ok(()));
+    }
+
+    #[test]
+    fn a_print_close_cancels_the_writes_still_owed() {
+        let mut h = with_a_printer();
+        let job_id = open_job(&mut h, 0);
+        let other = open_job(&mut h, 0);
+        h.process(&print_write(1, job_id, 0, b"a"));
+        h.process(&print_write(2, other, 0, b"b"));
+        let mut expected = vec![DeviceRedirectionOutput::Send(printed(
+            1,
+            STATUS_CANCELLED,
+            &[0; 5],
+        ))];
+        expected.extend(print_request(3, PrinterRequest::Close { job_id }));
+        assert_eq!(h.process(&print_close(3, job_id)), expected);
+        assert_eq!(
+            h.remove_printer(2).unwrap(),
+            vec![
+                DeviceRedirectionOutput::Send(printed(2, STATUS_CANCELLED, &[0; 5])),
+                DeviceRedirectionOutput::Send(printed(3, STATUS_CANCELLED, &[0; 4])),
+                DeviceRedirectionOutput::JobAborted {
+                    device_id: 2,
+                    job_id: other
+                },
+                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2])),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_print_close_is_never_turned_away_for_waiting_requests() {
+        let mut h = with_a_printer();
+        let job_id = open_job(&mut h, 0);
+        for completion_id in 0..MAX_PENDING_REQUESTS as u8 {
+            assert_eq!(h.process(&print_create(completion_id)).len(), 1);
+        }
+        assert_eq!(
+            sent(&h.process(&print_write(200, job_id, 0, b"x"))),
+            vec![printed(200, STATUS_INSUFFICIENT_RESOURCES, &[0; 5]).as_slice()]
+        );
+        assert_eq!(
+            sent(&h.process(&print_close(5, job_id))),
+            vec![printed(5, STATUS_UNSUCCESSFUL, &[0; 4]).as_slice()]
+        );
+        assert_eq!(
+            h.process(&print_close(201, job_id)),
+            print_request(201, PrinterRequest::Close { job_id })
+        );
+    }
+
+    #[test]
+    fn open_jobs_are_bounded_with_files() {
+        let mut h = with_a_printer();
+        let first = open_job(&mut h, 0);
+        for _ in 2..MAX_OPEN_FILES {
+            open_job(&mut h, 0);
+        }
+        let refused = printed(1, STATUS_TOO_MANY_OPENED_FILES, &[0; 4]);
+        h.process(&print_create(0));
+        assert_eq!(sent(&h.process(&print_create(1))), vec![refused.as_slice()]);
+        h.respond_job(0, Ok(())).unwrap();
+        assert_eq!(sent(&h.process(&print_create(1))), vec![refused.as_slice()]);
+        h.process(&print_close(2, first));
+        assert_eq!(sent(&h.process(&print_create(1))), vec![refused.as_slice()]);
+        h.respond_job(2, Ok(())).unwrap();
+        open_job(&mut h, 1);
+    }
+
+    #[test]
+    fn starting_over_or_ending_the_channel_aborts_open_jobs() {
+        for end in [server_announce(0x0d, 9), vec![0x72, 0x44, 0x99, 0x99]] {
+            let mut h = with_a_printer();
+            let job_id = open_job(&mut h, 0);
+            let aborted = DeviceRedirectionOutput::JobAborted {
+                device_id: 2,
+                job_id,
+            };
+            assert_eq!(h.process(&end)[0], aborted);
+        }
+    }
+
+    #[test]
+    fn a_request_no_job_makes_is_refused() {
+        let mut h = with_a_printer();
+        let job_id = open_job(&mut h, 0);
+        let refusal = |h: &mut DeviceRedirection, request: &[u8]| {
+            let outputs = h.process(request);
+            assert_eq!(outputs.len(), 1);
+            sent(&outputs)[0].to_vec()
+        };
+        for (major, body) in [
+            (pdu::IRP_MJ_READ, 4),
+            (pdu::IRP_MJ_QUERY_INFORMATION, 4),
+            (pdu::IRP_MJ_DEVICE_CONTROL, 4),
+            (pdu::IRP_MJ_LOCK_CONTROL, 5),
+        ] {
+            let mut request = print_close(1, job_id);
+            request[16] = major as u8;
+            assert_eq!(
+                refusal(&mut h, &request),
+                printed(1, STATUS_NOT_SUPPORTED, &vec![0; body]),
+                "major {major}"
+            );
+        }
+        let mut set = set_info(1, job_id, pdu::FILE_DISPOSITION_INFORMATION, &[1]);
+        set[4] = 2;
+        assert_eq!(
+            refusal(&mut h, &set),
+            printed(1, STATUS_NOT_SUPPORTED, &[1, 0, 0, 0]),
+            "2.2.3.4.9 repeats the Length"
+        );
+        let mut unknown = print_close(1, job_id);
+        unknown[16] = 1;
+        assert_eq!(
+            refusal(&mut h, &unknown),
+            printed(1, STATUS_UNSUCCESSFUL, &[])
+        );
+        let mut write = print_write(1, job_id, 0, b"abc");
+        write.pop();
+        assert_eq!(
+            refusal(&mut h, &write),
+            printed(1, STATUS_UNSUCCESSFUL, &[0; 5]),
+            "Length past the message"
+        );
+        assert_eq!(
+            refusal(&mut h, &print_create(1)[..40]),
+            printed(1, STATUS_UNSUCCESSFUL, &[0; 4])
+        );
+        assert_eq!(h.process(&print_write(1, job_id, 0, b"abc")).len(), 1);
+    }
+
+    #[test]
+    fn printer_messages_leave_the_channel_up() {
+        let mut h = with_a_printer();
+        let update = [
+            0x52, 0x50, 0x43, 0x50, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, b'p', 0, 0, 0, 9,
+        ];
+        let using_xps = [0x52, 0x50, 0x43, 0x55, 2, 0, 0, 0, 0, 0, 0, 0];
+        for message in [update.as_slice(), &using_xps] {
+            assert_eq!(h.process(message), Vec::new());
+        }
+        open_job(&mut h, 0);
+        assert!(matches!(
+            h.process(&[0x52, 0x50, 0x99, 0x99])[..],
+            [.., DeviceRedirectionOutput::Terminated(_)]
+        ));
+    }
+
+    /// `[MS-RDPEFS]` 3.2.5.1.8: the client lists what it can support, so the Printer capability
+    /// set (2.2.2.7.2) goes out before the host redirects any printer.
+    #[test]
+    fn the_printer_capability_set_is_sent_without_a_printer() {
+        let mut h = helper();
+        h.process(&server_announce(0x0d, 7));
+        let outputs = h.process(&SERVER_CAPABILITIES);
+        let sets = sent(&outputs)[0];
+        assert_eq!(sets[4], 3, "numCapabilities");
+        assert_eq!(&sets[52..60], &[2, 0, 8, 0, 1, 0, 0, 0]);
     }
 
     #[test]

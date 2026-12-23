@@ -62,7 +62,8 @@ about what we owe; both start at the same bytes.
 - [Audio input](../territory/audio-input.md) — the client format list names only formats the
   core encodes, and version 2 promises only that Format Change PDUs are taken (#401).
 - [Device redirection](../territory/device-redirection.md) — `extendedPDU`'s User Logged On
-  bit is what makes the server send it, and so what makes drives be announced (#336).
+  bit is what makes the server send it, and so what makes drives be announced (#336); the
+  Printer set promises print jobs, which reach the host (#783).
 - [Virtual channels](../territory/virtual-channels.md) — `VCCAPS_NO_COMPR`, the dynamic
   channel capability exchange, and the clipboard's `generalFlags` and initial Format List
   (#321): a format announced is a Format Data Request the server may send.

@@ -1,18 +1,20 @@
-//! Device redirection virtual channel PDUs (MS-RDPEFS), carried over the static channel
-//! [`CHANNEL_NAME`]. Every PDU is one whole channel message starting with an `RDPDR_HEADER`
+//! Device redirection virtual channel PDUs (MS-RDPEFS), and the printer ones MS-RDPEPC adds,
+//! carried over the static channel [`CHANNEL_NAME`]. Every PDU is one whole channel message starting with an `RDPDR_HEADER`
 //! (2.2.1.1). The initialization sequence (1.3.1) is Server Announce, then Client Announce
 //! Reply and Client Name, answered by Server Core Capability Request and Server Client ID
 //! Confirm, then Client Core Capability Response and, after User Logged On, Client Device List
 //! Announce.
 
 use crate::cursor::{ReadCursor, put_utf16_nul};
-use crate::error::{DecodeError, EncodeError, u16_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "rdpdr";
 
 /// `RDPDR_CTYP_CORE`: the component of every PDU but the printer ones (2.2.1.1).
 pub const RDPDR_CTYP_CORE: u16 = 0x4472;
+/// `RDPDR_CTYP_PRN`: the component of the printer messages the server sends (2.2.1.1).
+pub const RDPDR_CTYP_PRN: u16 = 0x5052;
 
 /// `PAKID_CORE_SERVER_ANNOUNCE` (2.2.2.2).
 pub const PAKID_CORE_SERVER_ANNOUNCE: u16 = 0x496E;
@@ -37,13 +39,22 @@ pub const PAKID_CORE_SERVER_CAPABILITY: u16 = 0x5350;
 pub const PAKID_CORE_CLIENT_CAPABILITY: u16 = 0x4350;
 /// `PAKID_CORE_USER_LOGGEDON` (2.2.2.5).
 pub const PAKID_CORE_USER_LOGGEDON: u16 = 0x554C;
+/// `PAKID_PRN_CACHE_DATA`: a printer's settings for the client to keep (`[MS-RDPEPC]`
+/// 2.2.2.3-6).
+pub const PAKID_PRN_CACHE_DATA: u16 = 0x5043;
+/// `PAKID_PRN_USING_XPS`: Server Printer Set XPS Mode (`[MS-RDPEPC]` 2.2.2.2).
+pub const PAKID_PRN_USING_XPS: u16 = 0x5543;
 
 /// `CAP_GENERAL_TYPE` (2.2.1.2).
 pub const CAP_GENERAL_TYPE: u16 = 0x0001;
+/// `CAP_PRINTER_TYPE` (2.2.1.2).
+pub const CAP_PRINTER_TYPE: u16 = 0x0002;
 /// `CAP_DRIVE_TYPE` (2.2.1.2).
 pub const CAP_DRIVE_TYPE: u16 = 0x0004;
 /// `GENERAL_CAPABILITY_VERSION_02`: the General set carries `SpecialTypeDeviceCap` (2.2.1.2).
 pub const GENERAL_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
+/// `PRINT_CAPABILITY_VERSION_01` (2.2.1.2).
+pub const PRINT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 /// `DRIVE_CAPABILITY_VERSION_02`: a drive's full name may travel in `DeviceData` (2.2.1.2).
 pub const DRIVE_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
 
@@ -58,8 +69,14 @@ pub const RDPDR_USER_LOGGEDON_PDU: u32 = 0x0000_0004;
 /// `extraFlags1`: the server may send several reads or writes on one file at once (2.2.2.7.1).
 pub const ENABLE_ASYNCIO: u32 = 0x0000_0001;
 
+/// `RDPDR_DTYP_PRINT` (2.2.1.3).
+pub const RDPDR_DTYP_PRINT: u32 = 0x0000_0004;
 /// `RDPDR_DTYP_FILESYSTEM` (2.2.1.3).
 pub const RDPDR_DTYP_FILESYSTEM: u32 = 0x0000_0008;
+
+/// `RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER`: the client's default printer, set on one
+/// printer at most (`[MS-RDPEPC]` 2.2.2.1).
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
 
 /// `IRP_MJ_CREATE` (2.2.1.4).
 pub const IRP_MJ_CREATE: u32 = 0x0000_0000;
@@ -230,7 +247,7 @@ pub struct IoRequest {
     pub body: Result<IoBody, DecodeError>,
 }
 
-/// The body of a Device I/O Request a drive answers (2.2.1.4, 2.2.3.3).
+/// The body of a Device I/O Request a drive or a printer answers (2.2.1.4, 2.2.3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoBody {
     /// Device Create Request (2.2.1.4.1).
@@ -389,6 +406,11 @@ pub enum RdpdrPdu {
     },
     /// Device I/O Request (2.2.1.4).
     IoRequest(IoRequest),
+    /// A printer message (`[MS-RDPEPC]` 2.2.2.2-6), whose body this decoder does not read.
+    Printer {
+        /// `PacketId`: [`PAKID_PRN_CACHE_DATA`] or [`PAKID_PRN_USING_XPS`].
+        packet_id: u16,
+    },
     /// A message this decoder does not handle.
     Unknown {
         /// `Component`.
@@ -404,6 +426,11 @@ impl RdpdrPdu {
         let mut cur = ReadCursor::new(message, "RDPDR_HEADER");
         let component = cur.read_u16_le()?;
         let packet_id = cur.read_u16_le()?;
+        if component == RDPDR_CTYP_PRN
+            && matches!(packet_id, PAKID_PRN_CACHE_DATA | PAKID_PRN_USING_XPS)
+        {
+            return Ok(RdpdrPdu::Printer { packet_id });
+        }
         if component != RDPDR_CTYP_CORE {
             return Ok(RdpdrPdu::Unknown {
                 component,
@@ -746,6 +773,32 @@ pub fn encode_device_list_announce(devices: &[DeviceAnnounce]) -> Vec<u8> {
         out.extend_from_slice(&device.device_data);
     }
     out
+}
+
+/// A printer's `DeviceData` (`[MS-RDPEPC]` 2.2.2.1): its `flags`, and its names as
+/// NUL-terminated UTF-16, with no `PnPName` and no `CachedPrinterConfigData`.
+///
+/// Refused with [`EncodeError::InvalidField`] when a name holds U+0000, which the server reads
+/// as its end, and with [`EncodeError::TooLong`] when one is longer than its length field
+/// carries.
+pub fn encode_printer_data(
+    flags: u32,
+    driver_name: &str,
+    printer_name: &str,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = Vec::with_capacity(24 + 2 * (driver_name.len() + printer_name.len() + 2));
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&[0; 8]);
+    let lengths_at = out.len();
+    out.extend_from_slice(&[0; 12]);
+    for (at, field, name) in [
+        (0, "DR_PRN_DEVICE_ANNOUNCE.DriverName", driver_name),
+        (4, "DR_PRN_DEVICE_ANNOUNCE.PrinterName", printer_name),
+    ] {
+        let length = u32_length(field, put_utf16_nul(&mut out, field, name)? + 2)?;
+        out[lengths_at + at..][..4].copy_from_slice(&length.to_le_bytes());
+    }
+    Ok(out)
 }
 
 /// A Device I/O Response (2.2.1.5): the completion header, then `body`, the fields the
@@ -1130,6 +1183,66 @@ mod tests {
         assert!(RdpdrPdu::decode(&message).is_err());
     }
 
+    /// `[MS-RDPEPC]` 4.1.1: two printers and a parallel port, byte for byte.
+    #[test]
+    fn the_spec_printer_announce_encodes() {
+        let printer = |id: u32, flags: u32, name: &str| DeviceAnnounce {
+            device_type: RDPDR_DTYP_PRINT,
+            device_id: id,
+            preferred_dos_name: [b'P', b'R', b'N', b'0' + id as u8, 0, 0, 0, 0],
+            device_data: encode_printer_data(flags, name, name).unwrap(),
+        };
+        let lpt1 = DeviceAnnounce {
+            device_type: 2,
+            device_id: 2,
+            preferred_dos_name: *b"LPT1\0\0\0\0",
+            device_data: Vec::new(),
+        };
+        let mut expected = vec![0x72, 0x44, 0x41, 0x44, 3, 0, 0, 0];
+        expected.extend_from_slice(&[4, 0, 0, 0, 4, 0, 0, 0]);
+        expected.extend_from_slice(b"PRN4\0\0\0\0");
+        expected.extend_from_slice(&[0x50, 0, 0, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x1c, 0, 0, 0, 0x1c, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(b"A\0p\0o\0l\0l\0o\0 \0P\0-\x001\x002\x000\x000\0\0\0");
+        expected.extend_from_slice(b"A\0p\0o\0l\0l\0o\0 \0P\0-\x001\x002\x000\x000\0\0\0");
+        expected.extend_from_slice(&[4, 0, 0, 0, 3, 0, 0, 0]);
+        expected.extend_from_slice(b"PRN3\0\0\0\0");
+        expected.extend_from_slice(&[0x74, 0, 0, 0, 0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        expected.extend_from_slice(&[0x2e, 0, 0, 0, 0x2e, 0, 0, 0, 0, 0, 0, 0]);
+        for _ in 0..2 {
+            expected.extend_from_slice(
+                b"C\0a\0n\0o\0n\0 \0B\0u\0b\0b\0l\0e\0-\0J\0e\0t\0 \0B\0J\0-\x003\x000\0\0\0",
+            );
+        }
+        expected.extend_from_slice(&[2, 0, 0, 0, 2, 0, 0, 0]);
+        expected.extend_from_slice(b"LPT1\0\0\0\0\0\0\0\0");
+        assert_eq!(expected.len(), 0x108, "the length the example gives");
+        assert_eq!(
+            encode_device_list_announce(&[
+                printer(4, 0x10, "Apollo P-1200"),
+                printer(3, 0x12, "Canon Bubble-Jet BJ-30"),
+                lpt1,
+            ]),
+            expected
+        );
+    }
+
+    #[test]
+    fn a_printer_or_driver_name_holding_u0000_is_refused() {
+        for (driver, name, field) in [
+            ("a\0b", "p", "DR_PRN_DEVICE_ANNOUNCE.DriverName"),
+            ("d", "\0", "DR_PRN_DEVICE_ANNOUNCE.PrinterName"),
+        ] {
+            assert_eq!(
+                encode_printer_data(0, driver, name),
+                Err(EncodeError::InvalidField {
+                    field,
+                    reason: "holds U+0000, which the decoder reads as the string's end",
+                })
+            );
+        }
+    }
+
     /// `[MS-RDPEFS]` 4.11.
     #[test]
     fn the_spec_device_list_remove_encodes() {
@@ -1228,15 +1341,33 @@ mod tests {
         assert!(!is_known_major(0x0000_0001));
     }
 
+    /// The two packets `[MS-RDPEPC]` defines for the printer component (its 4.1.2 and 4.1.5) are
+    /// recognised; any other packet or component is not.
     #[test]
-    fn a_printer_component_is_unknown_and_a_short_message_is_an_error() {
+    fn printer_messages_are_recognised_and_a_short_message_is_an_error() {
+        let using_xps = [
+            0x52, 0x50, 0x43, 0x55, 0x01, 0x00, 0x00, 0x00, 0xf8, 0x5b, 0xfa, 0x7f,
+        ];
         assert_eq!(
-            RdpdrPdu::decode(&[0x52, 0x50, 0x43, 0x50]),
-            Ok(RdpdrPdu::Unknown {
-                component: 0x5052,
-                packet_id: 0x5043
-            })
+            RdpdrPdu::decode(&using_xps),
+            Ok(RdpdrPdu::Printer { packet_id: 0x5543 })
         );
+        let mut deleted = vec![0x52, 0x50, 0x43, 0x50, 3, 0, 0, 0, 4, 0, 0, 0];
+        deleted.extend_from_slice(&utf16z("p"));
+        assert_eq!(
+            RdpdrPdu::decode(&deleted),
+            Ok(RdpdrPdu::Printer { packet_id: 0x5043 })
+        );
+        for (component, packet_id) in [(0x5052u16, 0x4952u16), (0x5053, 0x5043)] {
+            let header = [component.to_le_bytes(), packet_id.to_le_bytes()].concat();
+            assert_eq!(
+                RdpdrPdu::decode(&header),
+                Ok(RdpdrPdu::Unknown {
+                    component,
+                    packet_id
+                })
+            );
+        }
         assert!(RdpdrPdu::decode(&[0x72, 0x44, 0x6e]).is_err());
         assert!(RdpdrPdu::decode(&SERVER_ANNOUNCE[..11]).is_err());
     }

@@ -155,7 +155,7 @@ hand-rolled here, but it decides the dependency, not the encoders.
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
   none of the #704 refusals: `advertise::check` holds the Client Info and Client Core Data
   strings below their fields and the codecs to 255, the Graphics Pipeline advertises each honoured
-  version at most once, and device redirection sends two capability sets. Nor the #705 ones:
+  version at most once, and device redirection sends three capability sets. Nor the #705 ones:
   `Clipboard::announce_files` refuses a name past 259 units first,
   `advertise::check_persistent_bitmaps` holds each of the five caches' keys to 65535, and
   `advertise::check_confirm_active` refuses a revision 2 set past its fields. Nor the U+0000
