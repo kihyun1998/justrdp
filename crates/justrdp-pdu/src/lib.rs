@@ -15,6 +15,7 @@ pub mod audin;
 pub mod autodetect;
 pub mod ber;
 pub mod capability;
+mod cbor;
 pub mod client_info;
 pub mod cliprdr;
 pub mod cursor;
@@ -52,6 +53,7 @@ pub mod svc;
 pub mod tpkt;
 pub mod tsgu;
 pub mod update;
+pub mod webauthn;
 pub mod x224;
 
 pub use error::{DecodeError, EncodeError};

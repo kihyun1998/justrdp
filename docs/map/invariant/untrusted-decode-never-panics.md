@@ -42,6 +42,9 @@ property of the whole untrusted surface.
 - [Location redirection](../territory/location-redirection.md) — the Server Ready PDU is
   server-supplied; `ServerPdu::decode` has a proptest and a fuzz target that also drives the
   helper (#20).
+- [WebAuthn redirection](../territory/webauthn-redirection.md) — every request is server-supplied
+  CBOR; `Request::decode` has two proptests, one over captured requests with changed bytes, and a
+  fuzz target that also drives the helper (#746).
 - [Device redirection](../territory/device-redirection.md) — every `rdpdr` message is
   server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest (#336).
 - [Virtual channels](../territory/virtual-channels.md) — chunk reassembly lengths.

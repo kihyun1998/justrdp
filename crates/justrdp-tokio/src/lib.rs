@@ -15338,6 +15338,288 @@ mod tests {
             [Windows.Forms.Cursor]::Position=[Drawing.Point]::new(400+$k,300);Start-Sleep -m 100};\
             $f.Close()};Set-Clipboard 'pointers=shown'}";
 
+        pub(super) trait ChannelHost {
+            fn name(&self) -> &'static str;
+            fn message(
+                &mut self,
+                channel: justrdp::DynamicChannelHandle,
+                message: &[u8],
+            ) -> Vec<(justrdp::DynamicChannelHandle, Vec<u8>)>;
+            fn closed(&mut self, _channel: justrdp::DynamicChannelHandle) {}
+        }
+
+        pub(super) struct LocationHost {
+            position: justrdp::location::Position,
+            redirection: justrdp::location::LocationRedirection,
+            pub(super) events: Vec<justrdp::location::LocationEvent>,
+        }
+
+        impl LocationHost {
+            pub(super) fn at(position: justrdp::location::Position) -> Self {
+                Self {
+                    position,
+                    redirection: justrdp::location::LocationRedirection::new(),
+                    events: Vec::new(),
+                }
+            }
+        }
+
+        impl ChannelHost for LocationHost {
+            fn name(&self) -> &'static str {
+                justrdp_pdu::location::CHANNEL_NAME
+            }
+
+            fn message(
+                &mut self,
+                channel: justrdp::DynamicChannelHandle,
+                message: &[u8],
+            ) -> Vec<(justrdp::DynamicChannelHandle, Vec<u8>)> {
+                use justrdp::location::LocationEvent;
+
+                let events = self.redirection.process(message);
+                let answers = events
+                    .iter()
+                    .map(|event| match event {
+                        LocationEvent::Send(data) => (channel, data.clone()),
+                        LocationEvent::Ready { .. } => {
+                            let update = self.redirection.update(&self.position);
+                            (channel, update.expect("the position is sendable"))
+                        }
+                    })
+                    .collect();
+                self.events.extend(events);
+                answers
+            }
+        }
+
+        pub(super) fn hex(bytes: &[u8]) -> String {
+            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+        }
+
+        pub(super) struct AuthenticatorHost {
+            redirection: justrdp::webauthn::WebAuthnRedirection,
+            key: aws_lc_rs::signature::EcdsaKeyPair,
+            pub(super) asked: Vec<String>,
+            pub(super) credential_id: Vec<u8>,
+            pub(super) registered: Vec<u8>,
+            pub(super) signed: Vec<u8>,
+            pub(super) signature: Vec<u8>,
+        }
+
+        impl AuthenticatorHost {
+            pub(super) const API_VERSION: u32 = 7;
+            pub(super) const NAME: &str = "justrdp test authenticator";
+            const USER_PRESENT_AND_VERIFIED: u8 = 0x05;
+            const CREDENTIAL_INCLUDED: u8 = 0x40;
+            const NTE_EXISTS: u32 = 0x8009_000F;
+            const TRANSPORT_USB: u32 = 1;
+
+            pub(super) fn new() -> Self {
+                use aws_lc_rs::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair};
+
+                Self {
+                    redirection: justrdp::webauthn::WebAuthnRedirection::new(),
+                    key: EcdsaKeyPair::generate(&ECDSA_P256_SHA256_ASN1_SIGNING)
+                        .expect("a P-256 key"),
+                    asked: Vec::new(),
+                    credential_id: b"a test credential".to_vec(),
+                    registered: Vec::new(),
+                    signed: Vec::new(),
+                    signature: Vec::new(),
+                }
+            }
+
+            fn authenticator_data(site: &str, flags: u8) -> Vec<u8> {
+                let mut data = sha256(site.as_bytes());
+                data.push(flags);
+                data.extend_from_slice(&1u32.to_be_bytes());
+                data
+            }
+
+            fn register(&mut self, site: &str) -> justrdp_pdu::webauthn::Outcome {
+                use aws_lc_rs::signature::KeyPair;
+
+                let mut data = Self::authenticator_data(
+                    site,
+                    Self::USER_PRESENT_AND_VERIFIED | Self::CREDENTIAL_INCLUDED,
+                );
+                data.extend_from_slice(&[0; 16]);
+                data.extend_from_slice(&(self.credential_id.len() as u16).to_be_bytes());
+                data.extend_from_slice(&self.credential_id);
+                let point = self.key.public_key().as_ref();
+                data.extend_from_slice(b"\xA5\x01\x02\x03\x26\x20\x01\x21\x58\x20");
+                data.extend_from_slice(&point[1..33]);
+                data.extend_from_slice(b"\x22\x58\x20");
+                data.extend_from_slice(&point[33..]);
+                self.registered = data.clone();
+                justrdp_pdu::webauthn::Outcome::Attestation(justrdp_pdu::webauthn::Attestation {
+                    format: "none".into(),
+                    authenticator_data: data.into(),
+                    statement: vec![0xA0],
+                    large_blob_key: None,
+                })
+            }
+
+            fn sign_in(
+                &mut self,
+                get: &justrdp_pdu::webauthn::GetAssertion,
+            ) -> justrdp_pdu::webauthn::Outcome {
+                let data = Self::authenticator_data(
+                    &get.relying_party_id,
+                    Self::USER_PRESENT_AND_VERIFIED,
+                );
+                let signature = self
+                    .key
+                    .sign(
+                        &aws_lc_rs::rand::SystemRandom::new(),
+                        &[&data[..], &get.client_data_hash].concat(),
+                    )
+                    .expect("the key signs");
+                self.signed = data.clone();
+                self.signature = signature.as_ref().to_vec();
+                justrdp_pdu::webauthn::Outcome::Assertion(justrdp_pdu::webauthn::Assertion {
+                    credential_id: self.credential_id.clone(),
+                    authenticator_data: data.into(),
+                    signature: self.signature.clone(),
+                    user: None,
+                })
+            }
+
+            fn answer(
+                &mut self,
+                request: &justrdp_pdu::webauthn::Request,
+            ) -> Option<justrdp_pdu::webauthn::Response> {
+                use justrdp_pdu::webauthn::{
+                    AuthenticatorDetails, Ceremony, Command, CredentialDetails, DeviceInfo,
+                    ProviderType, RelyingParty, Response, User,
+                };
+
+                let hash = request.client_data_json.as_deref().map(sha256);
+                let outcome = match &request.command {
+                    Command::MakeCredential(make) => {
+                        assert_eq!(hash.as_ref(), Some(&make.client_data_hash));
+                        match make.user.name.as_deref() {
+                            Some("wait") => return None,
+                            Some("excluded") => return Some(Response::Failed(Self::NTE_EXISTS)),
+                            _ => self.register(&make.relying_party.id),
+                        }
+                    }
+                    Command::GetAssertion(get) => {
+                        assert_eq!(hash.as_ref(), Some(&get.client_data_hash));
+                        self.sign_in(get)
+                    }
+                    Command::IsUserVerifyingPlatformAuthenticatorAvailable => {
+                        return Some(Response::IsUserVerifyingPlatformAuthenticatorAvailable(
+                            true,
+                        ));
+                    }
+                    Command::ApiVersion => return Some(Response::ApiVersion(Self::API_VERSION)),
+                    Command::GetCredentials(site) => {
+                        return Some(Response::Credentials(vec![CredentialDetails {
+                            id: self.credential_id.clone(),
+                            relying_party: RelyingParty {
+                                id: site.clone().expect("the probe names a site"),
+                                name: Some("Example Site".into()),
+                            },
+                            user: User {
+                                id: vec![1],
+                                name: Some("someone".into()),
+                                display_name: Some("Some One".into()),
+                            },
+                            removable: true,
+                            backed_up: false,
+                            authenticator_name: Some(Self::NAME.into()),
+                            logo: None,
+                            third_party_payment: false,
+                            transports: Self::TRANSPORT_USB,
+                        }]));
+                    }
+                    Command::GetAuthenticatorList => {
+                        return Some(Response::Authenticators(vec![AuthenticatorDetails {
+                            id: vec![7; 16],
+                            name: Self::NAME.into(),
+                            logo: None,
+                            locked: false,
+                        }]));
+                    }
+                    Command::Cancel(_) | Command::Other(_) => {
+                        unreachable!("the helper answers these")
+                    }
+                };
+                Some(Response::Ceremony(Box::new(Ceremony {
+                    device: DeviceInfo {
+                        max_message_size: Some(1200),
+                        provider_type: Some(ProviderType::Hid),
+                        provider_name: "justrdp".into(),
+                        aaguid: Some([0; 16]),
+                        resident_key: Some(false),
+                        user_verification_status: Some(1),
+                        transports: Some(Self::TRANSPORT_USB),
+                        ..DeviceInfo::default()
+                    },
+                    outcome,
+                })))
+            }
+        }
+
+        fn sha256(bytes: &[u8]) -> Vec<u8> {
+            aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+                .as_ref()
+                .to_vec()
+        }
+
+        impl ChannelHost for AuthenticatorHost {
+            fn name(&self) -> &'static str {
+                justrdp_pdu::webauthn::CHANNEL_NAME
+            }
+
+            fn message(
+                &mut self,
+                channel: justrdp::DynamicChannelHandle,
+                message: &[u8],
+            ) -> Vec<(justrdp::DynamicChannelHandle, Vec<u8>)> {
+                use justrdp::webauthn::WebAuthnEvent;
+                use justrdp_pdu::webauthn::{HRESULT_CANCELLED, Response};
+
+                let mut answers = Vec::new();
+                for event in self.redirection.process(channel, message.to_vec()) {
+                    let (channel, response) = match event {
+                        WebAuthnEvent::Send { channel, data } => {
+                            answers.push((channel, data));
+                            continue;
+                        }
+                        WebAuthnEvent::Request {
+                            channel, request, ..
+                        } => {
+                            self.asked.push(format!("{:?}", request.command));
+                            match self.answer(&request) {
+                                Some(response) => (channel, response),
+                                None => continue,
+                            }
+                        }
+                        WebAuthnEvent::Cancelled { channel } => {
+                            self.asked.push("cancelled".into());
+                            (channel, Response::Failed(HRESULT_CANCELLED))
+                        }
+                    };
+                    let mut answer = self
+                        .redirection
+                        .respond(channel, &response)
+                        .expect("the answer fits its request");
+                    answers.push((channel, core::mem::take(&mut *answer)));
+                }
+                answers
+            }
+
+            fn closed(&mut self, channel: justrdp::DynamicChannelHandle) {
+                self.redirection.closed(channel);
+            }
+        }
+
+        pub(super) fn webauthn_of(text: String) -> Option<String> {
+            tagged(&text, "webauthn=")
+        }
+
         pub(super) const LOCATION_PROBE: &str = "function d{\
             Add-Type -AssemblyName System.Device;\
             $w=[Device.Location.GeoCoordinateWatcher]::new('High');\
@@ -15380,22 +15662,22 @@ mod tests {
             pub(super) readings: Vec<String>,
             pub(super) layouts: Vec<justrdp::ServerMonitorLayout>,
             pub(super) shapes: Vec<justrdp::CursorImage>,
-            pub(super) location: Vec<justrdp::location::LocationEvent>,
         }
 
         /// [`probe_readings`], and what else the session handed the host.
         pub(super) async fn probe_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            location: Option<justrdp::location::Position>,
+            mut host: Option<&mut dyn ChannelHost>,
             resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
             probe: &'static str,
             what: &'static str,
             pick: fn(String) -> Option<String>,
         ) -> ProbedSession {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
-            use justrdp::location::{LocationEvent, LocationRedirection};
-            use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
+            use justrdp_pdu::cliprdr::{
+                CF_UNICODETEXT, Format, decode_unicode_text, encode_unicode_text,
+            };
             use std::sync::Mutex;
 
             let channel = outcome
@@ -15406,9 +15688,8 @@ mod tests {
                 .expect("the VM grants cliprdr")
                 .id;
             let mut session_config = session_config_from(&outcome, capabilities);
-            if location.is_some() {
-                session_config.dynamic_channels =
-                    vec![justrdp_pdu::location::CHANNEL_NAME.to_string()];
+            if let Some(host) = &host {
+                session_config.dynamic_channels = vec![host.name().to_string()];
             }
             let desktop = session_config.desktop_size;
             let target = resize.as_ref().map(|(_, size)| *size);
@@ -15453,6 +15734,7 @@ mod tests {
                     resized.clone(),
                 );
                 let commands_tx = commands_tx.clone();
+                let clipboard_in_driver = clipboard.clone();
                 tokio::spawn(async move {
                     let result = async {
                         await_desktop(&frames, DESKTOP_DEADLINE).await?;
@@ -15484,7 +15766,25 @@ mod tests {
                         };
                         start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
-                        type_line(probe).await?;
+                        if probe.contains('\n') {
+                            let list = clipboard_in_driver
+                                .lock()
+                                .unwrap()
+                                .announce(vec![Format {
+                                    id: CF_UNICODETEXT,
+                                    name: String::new(),
+                                }])
+                                .expect("a standard format has no name");
+                            let data = list.message.expect("the handshake is done");
+                            commands_tx
+                                .send(SessionCommand::ChannelData { channel, data })
+                                .await
+                                .map_err(|_| "the session closed".to_string())?;
+                            tokio::time::sleep(Duration::from_secs(2)).await;
+                            type_line("iex(gcb -Raw)").await?;
+                        } else {
+                            type_line(probe).await?;
+                        }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         drain_stale(&mut texts);
                         type_line("d").await?;
@@ -15523,8 +15823,6 @@ mod tests {
             let mut reader = ClipboardReader::new(CF_UNICODETEXT);
             let mut layouts = Vec::new();
             let mut shapes = Vec::new();
-            let mut redirection = LocationRedirection::new();
-            let mut location_events = Vec::new();
             let ended = tokio::time::timeout(
                 Duration::from_secs(240),
                 run_session_with_commands(
@@ -15547,21 +15845,16 @@ mod tests {
                         }
                         SessionEvent::MonitorLayout(layout) => layouts.push(layout),
                         SessionEvent::DynamicChannelData { channel, data } => {
-                            let send = |data| {
+                            let host = host.as_mut().expect("the channel is registered");
+                            for (channel, data) in host.message(channel, &data) {
                                 commands_tx
                                     .try_send(SessionCommand::DynamicChannelData { channel, data })
-                                    .expect("the command queue has room")
-                            };
-                            for event in redirection.process(&data) {
-                                match &event {
-                                    LocationEvent::Send(data) => send(data.clone()),
-                                    LocationEvent::Ready { .. } => {
-                                        let position = location.expect("the channel is registered");
-                                        let update = redirection.update(&position);
-                                        send(update.expect("the position is sendable"));
-                                    }
-                                }
-                                location_events.push(event);
+                                    .expect("the command queue has room");
+                            }
+                        }
+                        SessionEvent::DynamicChannelClosed { channel } => {
+                            if let Some(host) = &mut host {
+                                host.closed(channel);
                             }
                         }
                         SessionEvent::ChannelData { channel: on, data } => {
@@ -15593,6 +15886,12 @@ mod tests {
                                             let _ = texts_tx.send(reading);
                                         }
                                     }
+                                    ClipboardOutput::DataRequested { .. } => {
+                                        let text = encode_unicode_text(probe);
+                                        for data in clipboard.respond(Some(&text)).unwrap() {
+                                            send(data);
+                                        }
+                                    }
                                     other => panic!("nothing else was asked for: {other:?}"),
                                 }
                             }
@@ -15604,6 +15903,7 @@ mod tests {
                 ),
             )
             .await;
+            drop(commands);
             let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 240 s")
@@ -15612,7 +15912,6 @@ mod tests {
                 readings: driven.expect("the desktop was driven"),
                 layouts,
                 shapes,
-                location: location_events,
             }
         }
 
@@ -21734,26 +22033,24 @@ mod tests {
             ];
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
+            let mut host = vm::LocationHost::at(POINT_NEMO);
             let probed = vm::probe_session(
                 outcome,
                 capabilities,
-                Some(POINT_NEMO),
+                Some(&mut host),
                 None,
                 vm::LOCATION_PROBE,
                 "location",
                 vm::location_of,
             )
             .await;
-            eprintln!(
-                "#20: {:?}; Windows says {:?}",
-                probed.location, probed.readings
-            );
+            eprintln!("#20: {:?}; Windows says {:?}", host.events, probed.readings);
             assert!(
-                probed.location.contains(&LocationEvent::Ready {
+                host.events.contains(&LocationEvent::Ready {
                     takes_details: true
                 }),
                 "the server speaks version 2: {:?}",
-                probed.location
+                host.events
             );
             let mut reading: Vec<&str> = probed.readings[0].split(';').collect();
             let speed: f64 = reading.remove(5).parse().expect("the speed is a number");
@@ -21770,6 +22067,72 @@ mod tests {
                 ]
             );
             assert!((speed - 1.5).abs() < 1e-5, "{speed} m/s");
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01) and JUSTRDP_TEST_* env vars"]
+    async fn an_application_on_the_server_uses_the_hosts_authenticator_on_the_real_vm() {
+        vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                justrdp::cliprdr::channel_def(),
+                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            let capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let mut host = vm::AuthenticatorHost::new();
+            let probed = vm::probe_session(
+                outcome,
+                capabilities,
+                Some(&mut host),
+                None,
+                include_str!("../tests/fixtures/webauthn-probe.ps1"),
+                "webauthn",
+                vm::webauthn_of,
+            )
+            .await;
+            eprintln!("#746: {:?}", host.asked);
+            assert_eq!(
+                host.asked,
+                [
+                    "ApiVersion",
+                    "IsUserVerifyingPlatformAuthenticatorAvailable",
+                    "GetCredentials",
+                    "GetAuthenticatorList",
+                    "MakeCredential",
+                    "GetAssertion",
+                    "MakeCredential",
+                    "MakeCredential",
+                    "cancelled",
+                ]
+            );
+            let reading: Vec<&str> = probed.readings[0].split(';').collect();
+            let hex = vm::hex;
+            assert_eq!(
+                reading,
+                [
+                    format!("version={}", vm::AuthenticatorHost::API_VERSION),
+                    "platform=0,1".into(),
+                    format!("credentials=0,1,{}", hex(&host.credential_id)),
+                    format!("authenticators=0,1,{}", vm::AuthenticatorHost::NAME),
+                    format!(
+                        "register=0,{},{}",
+                        hex(&host.registered),
+                        hex(&host.credential_id)
+                    ),
+                    format!(
+                        "sign-in=0,{},{},{}",
+                        hex(&host.signed),
+                        hex(&host.signature),
+                        hex(&host.credential_id)
+                    ),
+                    "excluded=8009000f".into(),
+                    "cancelled=800704c7,0".into(),
+                ]
+            );
         })
         .await
     }

@@ -39,6 +39,7 @@ mod receive_buffer;
 pub mod session;
 mod svc;
 pub mod tls;
+pub mod webauthn;
 
 pub use advertise::ConnectConfigError;
 pub use connect::{

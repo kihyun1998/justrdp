@@ -592,6 +592,12 @@ in-session query.
     In #745's probe (2026-12-21, a 1280×800 window) the typing missed three times in a row; clicking
     Start (24, 780), the user icon (24, 544) and *Sign out* (38, 488) signed out within seconds, so
     that menu route is the fallback when the typing keeps missing.
+- **A session that ended under a driver still typing hung the test** (#746, 2026-12-23). Another
+  run's connect displaced the session; the driver task went on sending input into a full queue nobody
+  read any more, and the test waited for the driver without a limit (stopped by hand after about
+  10 minutes). `probe_session` now drops the queue's receiver before it waits, so the next send
+  fails and the driver ends. The other VM tests that spawn a driver still hold the receiver while they
+  wait for it, and are unchanged.
 
 ## Cross-cutting invariants
 
@@ -988,6 +994,9 @@ right (2026-11-09).
     and both the test and the teardown time out, leaving a session the next run reattaches to.
     The audio input test opens the Run dialog from the Start menu (`run`, a bare command) and
     starts PowerShell hidden from it.
+  - **A probe of several lines is pasted, not typed** (#746, 2026-12-23). `probe_session` offers it
+    on the clipboard and types `iex(gcb -Raw)`. Typed as console lines, the WebAuthn probe took about
+    three of the four minutes a probed session may last on WS2019 and more than that here.
   - **No `performanceFlags` of its own.** `PERF_DISABLE_CURSORSETTINGS` (`[MS-RDPBCGR]`
     2.2.1.11.1.1.1, "Disable cursor blinking") did not stop the terminal's repaints, and with no
     terminal open the audio input test passes without it (measured, #404). A reattached session

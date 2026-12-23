@@ -164,7 +164,8 @@ glossary, which is vocabulary rather than a decision.
     name. It had been one pool of 4 per processor, so a server minting ids for one name could
     spend the others' slots; with host names in the pool that would have let a host channel get
     the Graphics Pipeline refused. A duplicated host name maps to its first entry and adds no
-    slots.
+    slots. Windows opens `WebAuthN_Channel` once per call, so there the cap also bounds how many
+    requests can wait ([WebAuthn redirection](webauthn-redirection.md)).
 
   **Not covered:** a host-terminated channel's protocol errors are the host's, as on a static
   channel, so ADR-0014's ladder does not reach them.
@@ -1010,13 +1011,16 @@ never arrived), so they are not runs after a forced sign-out; each was repeated 
 - [Audio input](audio-input.md) — the first helper that sends on the seam unprompted: a
   Data PDU for every packet the host's samples fill.
 - [Location redirection](location-redirection.md) — the location helper on the same seam.
+- [WebAuthn redirection](webauthn-redirection.md) — the first helper on the seam that serves several
+  openings of its channel at once.
 
 ## Known holes / open
 
 - **These redirection features are unopened channels**: RemoteApp (#14),
   multitouch (#15), video (#17), camera (#19). The transport exists; the consumers do not. Drives have been redirected since #336–#340 (printers, smartcards, serial
   ports and USB have not), audio output plays since #386, and audio input records on the
-  Windows 11 VM since #404; the client's location is sent since #20. The clipboard (#10) moves
+  Windows 11 VM since #404; the client's location is sent since #20, and
+  WebAuthn requests reach the host since #746. The clipboard (#10) moves
   text since #322, images since #323, server files to the host since #324, and host files to the
   server since #325.
 - ~~Static channel 1004 traffic is ignored by the session loop with no record of what

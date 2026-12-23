@@ -344,6 +344,31 @@ def seed_audin(out_dir):
     return written
 
 
+def seed_webauthn(out_dir):
+    """Seed `webauthn` with the channel's requests (#746).
+
+    The target reads its input whole as one request, and again as messages, each a channel byte, a
+    `u16` little-endian length and that many bytes. A request is a CBOR map under long text keys, so
+    each fixture is written as it is, and all of them as two sessions: on channels that are answered
+    at once, and on channels that wait, with the cancel last.
+    """
+    fixtures = REPO / "crates/justrdp-pdu/tests/fixtures/webauthn"
+    paths = sorted(fixtures.glob("*-request.bin"), key=lambda path: ("cancel" in path.name, path.name))
+    if not paths:
+        print(f"::error::seed fixtures missing: {fixtures.relative_to(REPO)}")
+        return None
+    requests = [path.read_bytes() for path in paths]
+    for path, request in zip(paths, requests):
+        (out_dir / f"seed-{path.stem}").write_bytes(request)
+    for name, first in [("answered", 0), ("waiting", 1)]:
+        session = b"".join(
+            struct.pack("<BH", first + 2 * index, len(request)) + request
+            for index, request in enumerate(requests)
+        )
+        (out_dir / f"seed-session-{name}").write_bytes(session)
+    return len(requests) + 2
+
+
 SEEDERS = {
     "audin": seed_audin,
     "progressive": seed_progressive,
@@ -352,6 +377,7 @@ SEEDERS = {
     "gcc": seed_gcc,
     "mcs": seed_mcs,
     "rdpsnd": seed_rdpsnd,
+    "webauthn": seed_webauthn,
 }
 
 

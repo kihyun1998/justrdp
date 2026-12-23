@@ -10,7 +10,9 @@ A block of heap memory justrdp frees holds none of these secrets (#658, and #616
   (`ServerAutoReconnect::random_bits`, `ClientAutoReconnect::security_verifier`);
 - Standard RDP Security's client random, pre-master and master secrets, session keys, MAC key and RC4
   state;
-- licensing's premaster secret, master secret and `LicenseKeys`.
+- licensing's premaster secret, master secret and `LicenseKeys`;
+- the salts a WebAuthn request gives a PRF (hmac-secret) and the PRF's output, in the codec and the
+  helper of that channel (#746).
 
 Two rules carry it. **A copy that need not be made is not made**: the hashes take their input in parts
 (`md5_of`), and an outbound frame is built in one buffer (`encode_send_data_request_frame`). **A copy
@@ -29,6 +31,9 @@ array keeps it in a `Box`, and moving the type moves a pointer.
 - the bulk decompressor's history (`justrdp-codecs`), which keeps the plaintext of a compressed Save
   Session Info until later data overwrites it or the session ends, and is freed as it is;
 - what a user types: input events and the PDUs made from them;
+- the buffers a host dynamic channel's message passes through between the socket and the host, and
+  back: the core does not know what such a message holds, so a WebAuthn salt or a PRF's output stays
+  in the freed receive, reassembly and send buffers (#746);
 - the capture files the `JUSTRDP_*_CAPTURE_FILE` variables ask for.
 
 ## Why it is cross-cutting
@@ -50,6 +55,8 @@ collecting an iterator, none of which a type at the other end can see.
 - [Licensing](../territory/licensing.md): the licensing secrets, and `justrdp-security`'s keys.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md): the receive buffer, the
   decrypted payload and the decompressed one a Save Session Info passes through.
+- [WebAuthn redirection](../territory/webauthn-redirection.md): the salts in a request, the PRF's
+  output in an answer.
 - [Adapter drive loop](../territory/adapter-drive-loop.md): the read buffers, and the randoms the
   adapter draws.
 
