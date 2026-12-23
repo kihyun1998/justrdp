@@ -9,9 +9,9 @@ PDUs and `justrdp::rdpexps::EasyPrint` is a sans-IO helper the host drives over 
 channel seam (ADR-0018), as it drives the audio input helper. The printer itself is announced by
 [device redirection](device-redirection.md): a host marks it with `Printer::takes_xps`.
 
-#784 builds the Printer Driver Interface (2.2.4) but for its user interface requests, so the queue
-appears. The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, and printing are
-#785; the driver's dialogs (2.2.4.3) are #786.
+The Printer Driver Interface (2.2.4), but for its user interface requests, makes the queue appear
+(#784). The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, makes a job arrive, and
+the host is told that its data is XPS (#785). The driver's dialogs (2.2.4.3) are #786.
 
 ## Governing decisions
 
@@ -31,9 +31,22 @@ appears. The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, 
 ## Design model
 
 - **The driver is the host's.** The helper parses a request, reports it as
-  `EasyPrintOutput::Request`, and encodes the host's answer. A devmode, a capability's elements and a
-  device adjustment's properties are carried unread; none of their contents is interpreted.
-- **One channel, one printer.** Initialize Printer names the printer by its `device_id`, and later
+  `EasyPrintOutput::Request`, or `EasyPrintOutput::TicketRequest` on `TSVCTKT`, and encodes the host's
+  answer. A devmode, a capability's elements, a device adjustment's properties, a print ticket and the
+  print capabilities are carried unread; none of their contents is interpreted.
+- **A ticket request is one call of Windows' `IPrintTicketProvider`**, the interface a printer driver
+  offers. A document the driver gave none of is sent as absent (`is_null_flag` 1), an empty one as
+  present.
+- **A ticket answer's `Result` is the driver's own `HRESULT`** (3.2.5.2), where `XPSRD` wraps a Win32
+  error. `respond_ticket_document` takes the code beside the document because a validation succeeds
+  with `S_PT_NO_CONFLICT` (0x40001) or `S_PT_CONFLICT_RESOLVED` (0x40002). The other ticket answers are
+  `S_OK` or a failure, and a failure given as a Win32 code is wrapped, so it never reads as a success.
+- **Bind Printer ties a `TSVCTKT` channel to a printer** (3.2.5.2.1.3), as Initialize Printer does on
+  `XPSRD`. Get Supported Versions comes before it and names its own printer, so it ties nothing; the
+  channel is still closed when that printer is removed. A ticket request before Bind Printer, or after
+  one that failed, is failed with `HRESULT_FROM_WIN32(ERROR_INVALID_HANDLE)`. **Derivation**: the
+  specification does not cover it, and closes a channel for that on `XPSRD` only (3.2.5.3.1).
+- **One `XPSRD` channel, one printer.** Initialize Printer names the printer by its `device_id`, and later
   requests on that channel mean it. The server opens a channel for each printer, closes one and
   opens another for the same printer, and may send Initialize Printer again. A request before it, or
   after one that failed, closes the channel (3.2.5.3.1).
@@ -45,18 +58,20 @@ appears. The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, 
   awaited. A removed printer's channels are closed by `EasyPrint::printer_removed`, since 3.1.1 has
   the client deactivate them before the ID is used again.
 - **What is answered without the host**: Interface Query and an unlisted function with the bare
-  header (3.1.5.2.1.2, 3.1.5.1); the user interface requests with `E_NOTIMPL` until #786; every
-  request but a Release on `TSVCTKT` with the bare header until #785.
+  header (3.1.5.2.1.2, 3.1.5.1), on both channels; the user interface requests with `E_NOTIMPL` until
+  #786. An Interface Query's GUID is not kept, since the client implements no interface to be asked
+  for, but one too short to hold it does not parse.
 - **An answer past the size the server stated is not cut.** Convert Devmode gives the size needed
   with `ERROR_INSUFFICIENT_BUFFER` (3.2.5.3.2.4), Get Device Capability fails its return value, and
   Document Properties does the same unless `fMode` is 0, where its return value is the size
   (2.2.4.2.8). A Get Device Capability with no room asks for the count alone.
 - **At most `MAX_PENDING_REQUESTS` (16) of a channel's requests wait for the host**; one past them is
-  failed with `ERROR_NO_SYSTEM_RESOURCES`, and one that is an Initialize Printer leaves the channel
-  without a printer, as any failed one does. **Derivation**: the server waits for each answer before it
+  failed with `ERROR_NO_SYSTEM_RESOURCES`, and one that is an Initialize Printer or a Bind Printer
+  leaves the channel without a printer, as any failed one does. **Derivation**: the server waits for each answer before it
   asks again on a channel, in every run measured.
-- **The helper keeps no clock.** The server gives an answer 60 seconds (3.1.2); the rustdoc tells the
-  host.
+- **The helper keeps no clock.** The server gives an answer 60 seconds (3.1.2), except Windows 7,
+  Windows Server 2008 R2 and older, which have no such timer (its product note 1); the rustdoc tells
+  the host.
 - **`takes_xps` is refused without both channels.** `DeviceRedirection::register_dynamic_channels`
   is given the list the host puts in `SessionConfig::dynamic_channels`, and
   `PrinterError::EasyPrintChannelsMissing` is the answer when either name is not in it. The announced
@@ -84,28 +99,31 @@ appears. The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, 
 ## Code
 
 - `crates/justrdp-pdu/src/rdpexps.rs` — `CHANNEL_NAME`, `TICKET_CHANNEL_NAME`, `RequestHeader`,
-  `DriverRequest`, `ConvertDevmode`, `GetDeviceCapability`, `DocumentProperties`,
+  `TicketRequest`, `PrintTicketToDevmode`, `DevmodeToPrintTicket`, `BindPrinterReply`,
+  `encode_supported_versions`, `encode_device_namespace`, `encode_print_ticket_devmode`,
+  `encode_ticket_document`, `DriverRequest`, `ConvertDevmode`, `GetDeviceCapability`, `DocumentProperties`,
   `GetDeviceAdjustment`, `DeviceCapabilities`, `PrinterProperty`, `encode_unsupported`,
   `encode_result`, `encode_all_device_capabilities`, `encode_device_adjustment`,
   `ConvertDevmodeReply`, `DeviceCapabilityReply`, `DocumentPropertiesReply`
 - `crates/justrdp/src/rdpexps.rs` — `EasyPrint`, `EasyPrintOutput`, `PrinterDriverRequest`,
-  `DeviceCapability`, `DocumentPropertiesAnswer`, `EasyPrintRespondError`, `MAX_PENDING_REQUESTS`
+  `DeviceCapability`, `DocumentPropertiesAnswer`, `PrintTicketRequest`, `PrintTicketBinding`,
+  `EasyPrintRespondError`, `MAX_PENDING_REQUESTS`
 - `crates/justrdp/src/rdpdr.rs` — `takes_xps`, `register_dynamic_channels`, `PrinterUsesXps`,
-  `EasyPrintChannelsMissing`
+  `EasyPrintChannelsMissing`, `uses_xps`
 - `crates/justrdp/src/dvc.rs` — `MAX_OPEN_CHANNELS_PER_HOST_NAME`
-- `crates/justrdp-tokio/src/lib.rs` — `printers_without_a_server_driver_appear_through_easy_print_on_the_real_vm`,
-  `RecordedDriver`
+- `crates/justrdp-tokio/src/lib.rs` — `printers_without_a_server_driver_print_through_easy_print_on_the_real_vm`,
+  `RecordedDriver`, `xps_text`
 - `crates/justrdp-tokio/tests/fixtures/easy_print/` — the driver's recorded answers, the script that
   records them, and the README that says how
-- `fuzz/fuzz_targets/rdpexps.rs` — the request parser and the helper over split input, the host's side
+- `fuzz/fuzz_targets/rdpexps.rs` — both request parsers and the helper over split input, the host's side
   played
-- Spec sections cited inline: `[MS-RDPEXPS]` 2.2.3, 2.2.4.3, 2.2.6, 3.1.1, 3.1.2, 3.1.5.1,
-  3.1.5.2.2.2, 3.2.5.3.1, 3.2.5.3.2.3; `[MS-ERREF]` 2.1.2; `[MS-RDPEPC]` 2.2.2.2
+- Spec sections cited inline: `[MS-RDPEXPS]` 2.2.3.1.1 to 2.2.3.2.12, 2.2.4.3, 2.2.6, 3.1.1, 3.1.2, 3.1.5.1,
+  3.1.5.2.1, 3.1.5.2.2.2, 3.2.5.3.1, 3.2.5.3.2.3; `[MS-ERREF]` 2.1.2; `[MS-RDPEPC]` 2.2.2.2
 
 ## Reference behaviour
 
-**Measured against the Windows 11 VM (`192.168.136.163`, #784, 2026-12-23)**, in sessions of the test
-above with two printers whose driver the server does not have, answered from the recorded answers of
+**Measured against the Windows 11 VM (`192.168.136.163`, #784, 2026-12-23)**, in sessions that made the
+queues and printed nothing, with two printers whose driver the server does not have, answered from the recorded answers of
 `Microsoft Print to PDF`:
 
 - **The queue needs `XPSRD` only. `TSVCTKT` was not opened in any session**, before or after the queues
@@ -138,14 +156,40 @@ above with two printers whose driver the server does not have, answered from the
 - **With everything after Initialize Printer answered `E_NOTIMPL` no queue appears**, also for a driver
   that works without the flag (#420's probe).
 
+**Measured against the Windows 11 VM (#785, 2026-12-23)**, printing to one of those queues with the
+ticket answers of `Microsoft Print to PDF` recorded beside the others:
+
+- **An ordinary print opens `TSVCTKT`.** `Out-Printer`, which prints through GDI, asked some 70 Document
+  Properties and two Get Device Adjustments on `XPSRD`, then opened `TSVCTKT` three times, twice before
+  `Out-Printer` returned and once from the spooler after it. Each time it sent Get Supported Versions,
+  Bind Printer with version 1, Query Device Namespace and Devmode to Print Ticket, whose ticket was the
+  server's own, 8,760 bytes, and closed the channel with no Interface Release. `MessageId` was 0 here
+  too.
+- **The job arrives as an XPS document** once those are answered, in 6 of 6 sessions: 44 to 45 KB for a
+  line of text through GDI, 73 KB through WPF's `XpsDocumentWriter`. Windows' own reader opens both and
+  finds the text. The GDI one carries the ticket the client answered with as its job ticket.
+- **With `TSVCTKT` answered by the bare header no job arrives** (3 of 3 sessions). The server closes the
+  channel after the first request, and WPF reports that the "PrintTicket provider failed to bind to
+  printer".
+- **The other four requests come from WPF**: `GetPrintCapabilities` with and without a ticket,
+  `MergeAndValidatePrintTicket` and `PrintTicketConverter`. They read the answers: 35 papers, ISO A4,
+  no conflict and a devmode of 5,428 bytes. Bind Printer was answered with `Options` 0, `DevModeFlags` 0
+  and the driver's namespace; no other value was tried.
+- **The application waits for a slow answer, and the server gives up at 60 s**, as 3.1.2 says. An answer
+  held for 20 s made `Out-Printer` take 21 s on `TSVCTKT` and 20 s on `XPSRD`, and the job arrived. One
+  never sent made it fail after 60 s: the server closed that channel, no job arrived, and the
+  application was told "The operation completed successfully" for a Devmode to Print Ticket and
+  "Settings to access printer '…' are not valid" for a Document Properties. The next print worked, in
+  the same session. Two sessions, each case once.
+
 **WS2019 without the RD Session Host role ignores the flag** (#420's probe): Printer Set XPS Mode was
 not sent and neither channel was opened. Windows Server with the role is not verified.
 
 ## Cross-cutting invariants
 
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — every message here
-  is server-supplied, with lengths the server declares; `DriverRequest::decode` has a proptest and a
-  fuzz target that also drives the helper.
+  is server-supplied, with lengths the server declares; `DriverRequest::decode` and `TicketRequest::decode` have
+  a proptest and a fuzz target that also drives the helper.
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) —
   `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` is what makes the server ask, and a printer that is not
   answered for gets no queue.
@@ -153,7 +197,7 @@ not sent and neither channel was opened. Windows Server with the role is not ver
 ## Blast radius
 
 - [Device redirection](device-redirection.md) — announces the printer with the XPS flag, hands Printer
-  Set XPS Mode over, and owns the `device_id` a channel names; a printer removed there has its
+  Set XPS Mode over, carries the jobs and marks their data XPS, and owns the `device_id` a channel names; a printer removed there has its
   channels closed here, by the host.
 - [Virtual channels](virtual-channels.md) — the host dynamic channel seam this rides on, and the first
   name with more than one channel open at once, which set its limit for each name.
@@ -162,8 +206,9 @@ not sent and neither channel was opened. Windows Server with the role is not ver
 
 ## Known holes / open
 
-- **Printing is not proven**: `TSVCTKT` is answered as not supported and no XPS job was sent (#785).
-  The dialogs are `E_NOTIMPL` (#786).
+- The dialogs are `E_NOTIMPL` (#786).
+- An absent document, a ticket request before Bind Printer and an Interface Query on `TSVCTKT` are proven
+  by unit tests alone: the VM sent no such request, and the recorded driver has every document.
 - **One server.** The Windows 11 VM's evaluation ends about 2027-01-06; after that Easy Print cannot be
   measured until it is renewed.
 - Get Device Adjustment was answered with a failure only, so its property list is proven by unit tests

@@ -201,6 +201,11 @@ jobs reach the host as an open, writes and a close (#783).
   would never end. The writes the host still owes are answered `STATUS_CANCELLED` first
   (3.2.5.2.5). Jobs count against `MAX_OPEN_FILES`, also while the host owes their open or close,
   which is what bounds the closes.
+- **`PrinterRequest::Write` says whether the data is XPS** (#785). A printer's data is XPS from Printer
+  Set XPS Mode on (`[MS-RDPEPC]` 3.2.5.1.2), and from its driver before that and after a new Server
+  Announce, which announces the printer again. The write carries it and the open does not, because
+  3.3.5.1.2 has the server send the mode before a job's data, not before its Create. A host need not
+  keep `PrinterUsesXps` itself.
 - **A job that ends without its close is `JobAborted`**: its printer was removed, or a new Server
   Announce or the channel's end came. The host learns that the data may be cut short.
 - **Update Printer Cachedata (2.2.2.3-6) is recognised and ignored.** It arrives unasked, and before
@@ -377,7 +382,7 @@ jobs reach the host as an open, writes and a close (#783).
   2.2.1.4.3, 2.2.1.4.4, 2.2.1.5.3, 2.2.1.5.4, 2.2.2.3, 2.2.2.7.1, 2.2.3.1, 2.2.3.2, 2.2.3.3.6, 2.2.3.3.8, 2.2.3.3.9, 2.2.3.3.9.1, 2.2.3.3.10, 2.2.3.4, 2.2.3.4.9, 3.1.5.2, 3.2.5.1.2,
   3.2.5.1.3, 3.2.5.1.6, 3.2.5.1.8, 3.2.5.1.9, 3.2.5.2.2, 3.2.5.2.3, 3.2.5.2.5, 4.11; `[MS-FSA]` 2.1.4.4, 2.1.5.3, 2.1.5.4,
   2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.2.1, 2.2.2.2,
-  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.2.5.1.2, 4.1.1, 4.1.7-12
+  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.2.5.1.2, 3.3.5.1.2, 4.1.1, 4.1.7-12
 
 ## Reference behaviour
 

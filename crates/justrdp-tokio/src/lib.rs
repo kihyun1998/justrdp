@@ -11025,7 +11025,7 @@ mod tests {
                                             open_jobs.insert(job_id, Vec::new());
                                             redirection.respond_job(completion_id, Ok(()))
                                         }
-                                        PrinterRequest::Write { job_id, data } => {
+                                        PrinterRequest::Write { job_id, data, .. } => {
                                             let written = data.len() as u32;
                                             open_jobs
                                                 .get_mut(&job_id)
@@ -11108,6 +11108,8 @@ mod tests {
         devmode: &'static [u8],
         /// Capability 0 and on, in order.
         capabilities: Vec<justrdp::rdpexps::DeviceCapabilities>,
+        print_ticket: &'static [u8],
+        print_capabilities: &'static [u8],
     }
 
     impl RecordedDriver {
@@ -11128,6 +11130,10 @@ mod tests {
             Self {
                 devmode: include_bytes!("../tests/fixtures/easy_print/devmode.bin"),
                 capabilities,
+                print_ticket: include_bytes!("../tests/fixtures/easy_print/print_ticket.xml"),
+                print_capabilities: include_bytes!(
+                    "../tests/fixtures/easy_print/print_capabilities.xml"
+                ),
             }
         }
 
@@ -11174,28 +11180,116 @@ mod tests {
             }
             .expect("the request waits for this answer")
         }
+
+        fn answer_ticket(
+            &self,
+            easy_print: &mut justrdp::rdpexps::EasyPrint,
+            request_id: u64,
+            request: &justrdp::rdpexps::PrintTicketRequest,
+        ) -> justrdp::rdpexps::EasyPrintOutput {
+            use justrdp::rdpexps::{PrintTicketBinding, PrintTicketRequest};
+            const NAMESPACE: &str = "http://schemas.microsoft.com/windows/printing/oemdriverpt/\
+                Microsoft_Print To PDF/10.0.26100.10248/";
+            const S_OK: u32 = 0;
+            const S_PT_NO_CONFLICT: u32 = 0x0004_0001;
+            match request {
+                PrintTicketRequest::SupportedVersions => {
+                    easy_print.respond_supported_versions(request_id, Ok(&[1]))
+                }
+                PrintTicketRequest::Bind { .. } => easy_print.respond_bind(
+                    request_id,
+                    Ok(PrintTicketBinding {
+                        options: 0,
+                        devmode_flags: 0,
+                        namespaces: vec![NAMESPACE.to_string()],
+                    }),
+                ),
+                PrintTicketRequest::DeviceNamespace => {
+                    easy_print.respond_device_namespace(request_id, Ok(Some(NAMESPACE)))
+                }
+                PrintTicketRequest::ToDevmode(_) => {
+                    easy_print.respond_print_ticket_devmode(request_id, Ok(self.devmode))
+                }
+                PrintTicketRequest::FromDevmode(_) => {
+                    easy_print.respond_ticket_document(request_id, Some(self.print_ticket), S_OK)
+                }
+                PrintTicketRequest::Capabilities | PrintTicketRequest::CapabilitiesFor { .. } => {
+                    easy_print.respond_ticket_document(
+                        request_id,
+                        Some(self.print_capabilities),
+                        S_OK,
+                    )
+                }
+                PrintTicketRequest::Validate { .. } => easy_print.respond_ticket_document(
+                    request_id,
+                    Some(self.print_ticket),
+                    S_PT_NO_CONFLICT,
+                ),
+            }
+            .expect("the request waits for this answer")
+        }
     }
 
-    /// Real-VM acceptance for #784: two printers the host takes XPS for, whose driver the server
-    /// does not have, get queues with the server's Easy Print driver, which lists the papers the
-    /// host answered with.
+    fn xps_text(package: &[u8]) -> String {
+        const SCRIPT: &str = "Add-Type -A ReachFramework,PresentationCore,WindowsBase;\
+            $d=New-Object Windows.Xps.Packaging.XpsDocument $env:XPS_PACKAGE,'Read';\
+            foreach($f in $d.FixedDocumentSequenceReader.FixedDocuments){\
+            foreach($p in $f.FixedPages){$r=$p.XmlReader;while($r.Read()){\
+            if($r.LocalName -eq 'Glyphs'){$r.GetAttribute('UnicodeString')}}}};$d.Close()";
+        let path = std::env::temp_dir().join(format!("justrdp-{}.xps", std::process::id()));
+        std::fs::write(&path, package).expect("the package is written");
+        let read = std::process::Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", SCRIPT])
+            .env("XPS_PACKAGE", &path)
+            .output();
+        std::fs::remove_file(&path).expect("the package is deleted");
+        let read = read.expect("Windows PowerShell runs");
+        assert!(
+            read.status.success() && read.stderr.is_empty(),
+            "not an XPS document: {}",
+            String::from_utf8_lossy(&read.stderr)
+        );
+        String::from_utf8_lossy(&read.stdout).trim().to_string()
+    }
+
+    /// Real-VM acceptance for #784 and #785: two printers the host takes XPS for, whose driver the
+    /// server does not have, get queues with the server's Easy Print driver, which lists the papers
+    /// the host answered with; a job printed through GDI and one printed through WPF arrive as XPS
+    /// documents that hold the printed text.
     #[tokio::test]
     #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
                 expires around 2027-01; WS2019 ignores the XPS flag) and JUSTRDP_TEST_* env vars"]
-    async fn printers_without_a_server_driver_appear_through_easy_print_on_the_real_vm() {
+    async fn printers_without_a_server_driver_print_through_easy_print_on_the_real_vm() {
         use justrdp::cliprdr;
-        use justrdp::rdpdr::{self, DeviceRedirection, DeviceRedirectionOutput, Printer};
+        use justrdp::rdpdr::{
+            self, DeviceRedirection, DeviceRedirectionOutput, Printer, PrinterRequest,
+        };
         use justrdp::rdpexps::{self, EasyPrint, EasyPrintOutput};
         use std::sync::Arc;
         use std::sync::atomic::AtomicBool;
 
-        const SCRIPT: &str = "$n=0;while(@($p=gwmi Win32_Printer|?{$_.Name -like 'easy*'}).Count \
+        const SCRIPT: &str = "$n=0;while(@(($p=gwmi Win32_Printer|?{$_.Name -like 'easy*'})).Count \
             -lt 2 -and $n -lt 120){sleep -m 500;$n++};\
             $k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\';\
             $s=$p|sort Name|%{$_.Name;$_.DriverName;$_.PrinterPaperNames.Count;\
             $_.PrinterPaperNames[0];$d=gp ($k+$_.Name+'\\DsDriver');\
             $d.printMediaSupported.Count;$d.printMediaReady};\
-            Set-Clipboard \"ep seen;$($s -join ';')\"";
+            Set-Clipboard \"ep seen;$($s -join ';')\";sleep 3;\
+            $q=($p|sort Name)[0].Name;'justrdp gdi'|Out-Printer $q;\
+            Add-Type -A System.Printing,ReachFramework,PresentationFramework;\
+            $u=(New-Object Printing.LocalPrintServer).GetPrintQueue($q);$t=$u.UserPrintTicket;\
+            $r=$t.PageMediaSize.PageMediaSizeName,\
+            $u.GetPrintCapabilities().PageMediaSizeCapability.Count,\
+            $u.GetPrintCapabilities($t).PageMediaSizeCapability.Count,\
+            $u.MergeAndValidatePrintTicket($t,$t).ConflictStatus,\
+            (New-Object Printing.Interop.PrintTicketConverter $q,1).\
+            ConvertPrintTicketToDevMode($t,'UserDefault').Length;\
+            $b=New-Object Windows.Controls.TextBlock;$b.Text='justrdp wpf';\
+            $z=New-Object Windows.Size 500,500;$b.Measure($z);\
+            $b.Arrange((New-Object Windows.Rect $z));\
+            [Printing.PrintQueue]::CreateXpsDocumentWriter($u).Write($b);\
+            $n=0;while((gwmi Win32_PrintJob|?{$_.Name -like 'easy*'}) -and $n -lt 60)\
+            {sleep -m 500;$n++};Set-Clipboard \"ep printed;$($r -join ';')\"";
 
         let printer = |device_id, name: &str| Printer {
             device_id,
@@ -11253,8 +11347,8 @@ mod tests {
                         vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
                         vm::await_clipboard(&clipboard_ready).await?;
                         vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
-                        let deadline = Duration::from_secs(120);
-                        vm::readings_until(&mut verdict, deadline, "ep ", "ep seen").await
+                        let deadline = Duration::from_secs(180);
+                        vm::readings_until(&mut verdict, deadline, "ep ", "ep printed").await
                     }
                     .await;
                     cancel.cancel();
@@ -11269,6 +11363,9 @@ mod tests {
             let mut accepted = Vec::new();
             let mut use_xps = Vec::new();
             let mut asked: Vec<(u32, String)> = Vec::new();
+            let mut ticket_requests: Vec<String> = Vec::new();
+            let mut open_jobs = std::collections::HashMap::new();
+            let mut jobs = Vec::new();
             let mut failures = Vec::new();
             let started = std::time::Instant::now();
             let ended = tokio::time::timeout(
@@ -11304,6 +11401,37 @@ mod tests {
                                     DeviceRedirectionOutput::PrinterUsesXps { device_id } => {
                                         use_xps.push(device_id);
                                     }
+                                    DeviceRedirectionOutput::PrinterRequest {
+                                        completion_id,
+                                        device_id,
+                                        request,
+                                    } => {
+                                        let answer = match request {
+                                            PrinterRequest::Open { job_id } => {
+                                                open_jobs.insert(job_id, (false, Vec::new()));
+                                                redirection.respond_job(completion_id, Ok(()))
+                                            }
+                                            PrinterRequest::Write { job_id, data, xps } => {
+                                                let written = data.len() as u32;
+                                                let job = open_jobs
+                                                    .get_mut(&job_id)
+                                                    .expect("a write names an open job");
+                                                job.0 = xps;
+                                                job.1.extend(data);
+                                                redirection
+                                                    .respond_write(completion_id, Ok(written))
+                                            }
+                                            PrinterRequest::Close { job_id } => {
+                                                let (xps, job) = open_jobs
+                                                    .remove(&job_id)
+                                                    .expect("a close names an open job");
+                                                jobs.push((device_id, xps, job));
+                                                redirection.respond_job(completion_id, Ok(()))
+                                            }
+                                        };
+                                        let answer = answer.expect("the request waits");
+                                        send(device_channel, answer);
+                                    }
                                     other => failures.push(format!("{other:?}")),
                                 }
                             }
@@ -11332,6 +11460,24 @@ mod tests {
                                         );
                                         asked.push((device_id, kind));
                                         recorded.answer(&mut easy_print, request_id, &request)
+                                    }
+                                    EasyPrintOutput::TicketRequest {
+                                        request_id,
+                                        device_id,
+                                        request,
+                                    } => {
+                                        let kind = format!("{request:?}");
+                                        let kind = kind.split([' ', '(']).next().unwrap();
+                                        eprintln!(
+                                            "{:?} {channel}: printer {device_id} ticket {kind}",
+                                            started.elapsed()
+                                        );
+                                        ticket_requests.push(kind.to_string());
+                                        recorded.answer_ticket(
+                                            &mut easy_print,
+                                            request_id,
+                                            &request,
+                                        )
                                     }
                                     other => other,
                                 };
@@ -11363,7 +11509,12 @@ mod tests {
             assert_eq!(accepted, [1, 2]);
             use_xps.sort_unstable();
             assert_eq!(use_xps, [1, 2]);
-            let fields: Vec<_> = seen.last().expect("a reading").split(';').collect();
+            let fields: Vec<_> = seen
+                .iter()
+                .find(|reading| reading.starts_with("ep seen"))
+                .expect("the queues' reading")
+                .split(';')
+                .collect();
             assert_eq!(fields.len(), 13, "two queues of six fields: {fields:?}");
             for (queue, name) in fields[1..].chunks(6).zip(["easy_one", "easy_two"]) {
                 assert!(queue[0].starts_with(name), "{name}: {fields:?}");
@@ -11393,6 +11544,38 @@ mod tests {
                     "printer {device_id}"
                 );
             }
+
+            assert_eq!(
+                seen.last().expect("a reading"),
+                "ep printed;ISOA4;35;35;NoConflict;5428",
+                "what WPF reads from the ticket answers"
+            );
+            for kind in [
+                "SupportedVersions",
+                "Bind",
+                "DeviceNamespace",
+                "ToDevmode",
+                "FromDevmode",
+                "Capabilities",
+                "CapabilitiesFor",
+                "Validate",
+            ] {
+                assert!(
+                    ticket_requests.iter().any(|asked| asked == kind),
+                    "{kind} not asked: {ticket_requests:?}"
+                );
+            }
+            let printed: Vec<_> = jobs
+                .iter()
+                .map(|(device_id, xps, job)| (*device_id, *xps, xps_text(job)))
+                .collect();
+            assert_eq!(
+                printed,
+                [
+                    (1, true, "justrdp gdi".to_string()),
+                    (1, true, "justrdp wpf".to_string())
+                ]
+            );
         })
         .await
     }

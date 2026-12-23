@@ -1,6 +1,6 @@
 #![no_main]
-//! Fuzz the Easy Print channels (#784): the `[MS-RDPEXPS]` request parser and the helper that
-//! drives it. Sibling of rdpexps' `decode_never_panics` proptest.
+//! Fuzz the Easy Print channels (#784, #785): the `[MS-RDPEXPS]` request parsers and the helper that
+//! drives them. Sibling of rdpexps' `decode_never_panics` proptest.
 //!
 //! The input is read as a run of messages, each a little-endian `u16` length and that many
 //! bytes. The length's top two bits choose the channel, one of two printers' or the ticket
@@ -10,10 +10,11 @@
 
 use justrdp::rdpexps::{
     DeviceCapabilities, DeviceCapability, DocumentPropertiesAnswer, EasyPrint, EasyPrintOutput,
-    PrinterDriverRequest, PrinterProperty, CHANNEL_NAME, TICKET_CHANNEL_NAME,
+    EasyPrintRespondError, PrintTicketBinding, PrintTicketRequest, PrinterDriverRequest,
+    PrinterProperty, CHANNEL_NAME, TICKET_CHANNEL_NAME,
 };
 use justrdp::DynamicChannelHandle;
-use justrdp_pdu::rdpexps::{DriverRequest, RequestHeader};
+use justrdp_pdu::rdpexps::{DriverRequest, RequestHeader, TicketRequest};
 use libfuzzer_sys::fuzz_target;
 
 const NAMES: [&str; 3] = [CHANNEL_NAME, CHANNEL_NAME, TICKET_CHANNEL_NAME];
@@ -21,6 +22,7 @@ const NAMES: [&str; 3] = [CHANNEL_NAME, CHANNEL_NAME, TICKET_CHANNEL_NAME];
 fuzz_target!(|data: &[u8]| {
     if let Ok((header, payload)) = RequestHeader::decode(data) {
         let _ = DriverRequest::decode(header.function_id, payload);
+        let _ = TicketRequest::decode(header.function_id, payload);
     }
     let channels = [0, 1, 2].map(|id| DynamicChannelHandle::with_generation(id, 0));
     let mut easy_print = EasyPrint::default();
@@ -51,6 +53,14 @@ fuzz_target!(|data: &[u8]| {
                     answer(&mut easy_print, request_id, &request, message)
                         .expect("a request waits for its own kind of answer");
                 }
+                EasyPrintOutput::TicketRequest {
+                    request_id,
+                    request,
+                    ..
+                } => {
+                    answer_ticket(&mut easy_print, request_id, &request, message)
+                        .expect("a ticket request waits for its own kind of answer");
+                }
             }
         }
     }
@@ -61,7 +71,7 @@ fn answer(
     request_id: u64,
     request: &PrinterDriverRequest,
     message: &[u8],
-) -> Result<EasyPrintOutput, justrdp::rdpexps::EasyPrintRespondError> {
+) -> Result<EasyPrintOutput, EasyPrintRespondError> {
     let bytes = message.to_vec();
     let failed = (message.len() % 2 == 1).then_some(u32::from(message[0]));
     match request {
@@ -104,6 +114,43 @@ fn answer(
             }];
             easy_print
                 .respond_device_adjustment(request_id, failed.map_or(Ok(&properties[..]), Err))
+        }
+    }
+}
+
+fn answer_ticket(
+    easy_print: &mut EasyPrint,
+    request_id: u64,
+    request: &PrintTicketRequest,
+    message: &[u8],
+) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+    let failed = (message.len() % 2 == 1).then_some(u32::from(message[0]));
+    let text: String = message.iter().map(|&b| char::from(b.max(1))).collect();
+    match request {
+        PrintTicketRequest::SupportedVersions => {
+            let versions: Vec<u32> = message.iter().map(|&b| u32::from(b)).collect();
+            easy_print.respond_supported_versions(request_id, failed.map_or(Ok(&versions[..]), Err))
+        }
+        PrintTicketRequest::Bind { version } => {
+            let binding = PrintTicketBinding {
+                options: 0,
+                devmode_flags: *version,
+                namespaces: vec![text],
+            };
+            easy_print.respond_bind(request_id, failed.map_or(Ok(binding), Err))
+        }
+        PrintTicketRequest::DeviceNamespace => {
+            easy_print.respond_device_namespace(request_id, failed.map_or(Ok(Some(&text)), Err))
+        }
+        PrintTicketRequest::ToDevmode(_) => {
+            easy_print.respond_print_ticket_devmode(request_id, failed.map_or(Ok(message), Err))
+        }
+        PrintTicketRequest::FromDevmode(_)
+        | PrintTicketRequest::Capabilities
+        | PrintTicketRequest::CapabilitiesFor { .. }
+        | PrintTicketRequest::Validate { .. } => {
+            let document = failed.is_none().then_some(message);
+            easy_print.respond_ticket_document(request_id, document, failed.unwrap_or(0))
         }
     }
 }

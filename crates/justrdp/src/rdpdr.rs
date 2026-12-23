@@ -68,7 +68,8 @@ pub struct Drive {
 /// Easy Print for a printer that takes XPS. It accepts any other printer too, and then shows no
 /// queue, so [`DeviceRedirectionOutput::PrinterAccepted`] does not tell that the printer appeared.
 ///
-/// A job's bytes are that driver's output. Of the drivers that come with Windows Server 2019,
+/// A job's bytes are that driver's output, or an XPS document where the server uses Easy Print
+/// ([`PrinterRequest::Write`] says which). Of the drivers that come with Windows Server 2019,
 /// `Microsoft Print To PDF` sends PDF, `MS Publisher Imagesetter` PostScript, `Microsoft XPS
 /// Document Writer v4` an XPS file and `Generic / Text Only` plain text.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -150,6 +151,7 @@ enum DeviceKind {
         default: bool,
         port: u32,
         takes_xps: bool,
+        uses_xps: bool,
     },
 }
 
@@ -428,6 +430,11 @@ pub enum PrinterRequest {
         job_id: u32,
         /// The bytes, as the server's driver made them.
         data: Vec<u8>,
+        /// Whether they are of an XPS document, the server having said
+        /// [`DeviceRedirectionOutput::PrinterUsesXps`] of the printer; otherwise they are the output
+        /// of the driver the printer was announced with. The server says so before a job's first
+        /// data, which may be after the job is opened (`[MS-RDPEPC]` 3.3.5.1.2).
+        xps: bool,
     },
     /// The job `job_id` is complete. Answer with [`DeviceRedirection::respond_job`]. Writes of
     /// the job that the host still owes are no longer awaited.
@@ -672,6 +679,7 @@ impl DeviceRedirection {
             default: printer.default,
             port,
             takes_xps: printer.takes_xps,
+            uses_xps: false,
         };
         let announce = printer_announce(printer, port)?;
         Ok(self.add_device(announce, kind))
@@ -1065,6 +1073,9 @@ impl DeviceRedirection {
                     .retain(|d| d.state != DeviceState::Waiting { removed: true });
                 for device in &mut self.devices {
                     device.state = DeviceState::Unannounced;
+                    if let DeviceKind::Printer { uses_xps, .. } = &mut device.kind {
+                        *uses_xps = false;
+                    }
                 }
                 outputs.push(Send(pdu::encode_client_announce_reply(version, client_id)));
                 outputs.push(Send(pdu::encode_client_name(&self.computer_name).expect(
@@ -1163,10 +1174,17 @@ impl DeviceRedirection {
             }
             RdpdrPdu::IoRequest(request) => self.io_request(request),
             RdpdrPdu::PrinterUsesXps { printer_id } => {
-                if let Some(DeviceKind::Printer {
-                    takes_xps: true, ..
+                if let Some(HeldDevice {
+                    kind:
+                        DeviceKind::Printer {
+                            takes_xps: true,
+                            uses_xps,
+                            ..
+                        },
+                    ..
                 }) = self.announced(printer_id)
                 {
+                    *uses_xps = true;
                     return vec![DeviceRedirectionOutput::PrinterUsesXps {
                         device_id: printer_id,
                     }];
@@ -1197,19 +1215,16 @@ impl DeviceRedirection {
 
     /// The device `device_id` when the server may send requests for it: it was announced and not
     /// removed.
-    fn announced(&self, device_id: u32) -> Option<DeviceKind> {
-        self.devices
-            .iter()
-            .find(|d| {
-                d.announce.device_id == device_id
-                    && matches!(
-                        d.state,
-                        DeviceState::Waiting { removed: false }
-                            | DeviceState::Accepted
-                            | DeviceState::Refused
-                    )
-            })
-            .map(|d| d.kind)
+    fn announced(&mut self, device_id: u32) -> Option<&mut HeldDevice> {
+        self.devices.iter_mut().find(|d| {
+            d.announce.device_id == device_id
+                && matches!(
+                    d.state,
+                    DeviceState::Waiting { removed: false }
+                        | DeviceState::Accepted
+                        | DeviceState::Refused
+                )
+        })
     }
 
     /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
@@ -1229,7 +1244,7 @@ impl DeviceRedirection {
         {
             return refuse_on(kind, &request, STATUS_UNSUCCESSFUL);
         }
-        let Some(kind) = self.announced(request.device_id) else {
+        let Some(kind) = self.announced(request.device_id).map(|d| d.kind) else {
             tracing::warn!(
                 target: "rdp_rdpdr",
                 device_id = request.device_id,
@@ -1283,6 +1298,7 @@ impl DeviceRedirection {
                 PrinterRequest::Write {
                     job_id: job.job_id,
                     data,
+                    xps: matches!(kind, DeviceKind::Printer { uses_xps: true, .. }),
                 },
             ),
             (pdu::IRP_MJ_CLOSE, _) if self.is_waiting(request.completion_id) => {
@@ -4079,6 +4095,86 @@ mod tests {
         job_id
     }
 
+    fn open_job_on(h: &mut DeviceRedirection, device_id: u8) -> u32 {
+        let mut create = print_create(0);
+        create[4] = device_id;
+        let outputs = h.process(&create);
+        let [
+            DeviceRedirectionOutput::PrinterRequest {
+                request: PrinterRequest::Open { job_id },
+                ..
+            },
+        ] = outputs[..]
+        else {
+            panic!("the host is asked to open a job, got {outputs:?}");
+        };
+        h.respond_job(0, Ok(())).unwrap();
+        job_id
+    }
+
+    fn is_written_as_xps(h: &mut DeviceRedirection, device_id: u8, job_id: u32) -> bool {
+        let mut write = print_write(1, job_id, 0, b"x");
+        write[4] = device_id;
+        let outputs = h.process(&write);
+        let [
+            DeviceRedirectionOutput::PrinterRequest {
+                request: PrinterRequest::Write { xps, .. },
+                ..
+            },
+        ] = outputs[..]
+        else {
+            panic!("the host is asked to write, got {outputs:?}");
+        };
+        h.respond_write(1, Ok(1)).unwrap();
+        xps
+    }
+
+    fn prints_xps(h: &mut DeviceRedirection, device_id: u8) -> bool {
+        let job_id = open_job_on(h, device_id);
+        is_written_as_xps(h, device_id, job_id)
+    }
+
+    /// `[MS-RDPEPC]` 3.2.5.1.2: a printer's data is XPS from the server's Printer Set XPS Mode on,
+    /// and only then, whether or not the printer takes XPS.
+    #[test]
+    fn a_job_is_xps_once_the_server_uses_xps_for_its_printer() {
+        let mut h = with_a_printer();
+        h.register_dynamic_channels(&easy_print_channels());
+        h.add_printer(takes_xps(3)).unwrap();
+        h.add_printer(takes_xps(4)).unwrap();
+        assert!(!prints_xps(&mut h, 3), "the server has not said so");
+        h.process(&using_xps(3));
+        assert!(prints_xps(&mut h, 3));
+        assert!(!prints_xps(&mut h, 4), "another printer");
+        h.process(&device_reply(3, STATUS_SUCCESS));
+        assert!(
+            prints_xps(&mut h, 3),
+            "said before the printer was accepted"
+        );
+        h.process(&using_xps(2));
+        assert!(!prints_xps(&mut h, 2), "does not take XPS");
+
+        h.process(&server_announce(0x0d, 7));
+        h.process(&server_capabilities(7));
+        h.process(&client_id_confirm(7));
+        h.process(&USER_LOGGED_ON);
+        assert!(!prints_xps(&mut h, 3), "the channel started over");
+        h.process(&using_xps(3));
+        assert!(prints_xps(&mut h, 3));
+    }
+
+    /// `[MS-RDPEPC]` 3.3.5.1.2: the server sends Printer Set XPS Mode before the data, not before the
+    /// Create.
+    #[test]
+    fn an_open_job_becomes_xps_when_the_server_says_so_before_its_data() {
+        let mut h = with_a_printer();
+        h.register_dynamic_channels(&easy_print_channels());
+        h.add_printer(takes_xps(3)).unwrap();
+        let job_id = open_job_on(&mut h, 3);
+        h.process(&using_xps(3));
+        assert!(is_written_as_xps(&mut h, 3, job_id));
+    }
+
     #[test]
     fn a_print_job_reaches_the_host_in_order() {
         let mut h = with_a_printer();
@@ -4109,7 +4205,8 @@ mod tests {
                     completion_id.into(),
                     PrinterRequest::Write {
                         job_id,
-                        data: data.to_vec()
+                        data: data.to_vec(),
+                        xps: false,
                     }
                 )
             );
@@ -4311,7 +4408,8 @@ mod tests {
                 1,
                 PrinterRequest::Write {
                     job_id,
-                    data: b"x".to_vec()
+                    data: b"x".to_vec(),
+                    xps: false,
                 }
             )
         );

@@ -3,6 +3,11 @@
 #   device_capabilities.bin   DeviceCapabilitiesW for each capability from 0, which is none, to
 #                             DC_MEDIATYPES (35), in order, each laid out as a
 #                             TSDEVICE_CAPABILITIES ([MS-RDPEXPS] 2.2.6)
+#   print_ticket.xml          the print ticket of devmode.bin, validated, from
+#                             PTConvertDevModeToPrintTicket and PTMergeAndValidatePrintTicket
+#   print_capabilities.xml    PTGetPrintCapabilities with no ticket
+# It also turns print_ticket.xml back with PTConvertPrintTicketToDevMode and says whether that is
+# devmode.bin again.
 Add-Type -TypeDefinition @'
 using System;
 using System.Runtime.InteropServices;
@@ -64,3 +69,74 @@ foreach ($capability in 0..35) {
     "$capability $count $failure $($data.Length)"
 }
 [IO.File]::WriteAllBytes("$PSScriptRoot\device_capabilities.bin", $out.ToArray())
+
+Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+public static class PrintTicket {
+    const int JobScope = 2;
+    const int PrinterDefaultDevmode = 1;
+    [DllImport("prntvpt.dll", CharSet = CharSet.Unicode)]
+    static extern int PTQuerySchemaVersionSupport(string printer, out uint version);
+    [DllImport("prntvpt.dll", CharSet = CharSet.Unicode)]
+    static extern int PTOpenProvider(string printer, uint version, out IntPtr provider);
+    [DllImport("prntvpt.dll")]
+    static extern int PTCloseProvider(IntPtr provider);
+    [DllImport("prntvpt.dll")]
+    static extern int PTReleaseMemory(IntPtr buffer);
+    [DllImport("prntvpt.dll")]
+    static extern int PTGetPrintCapabilities(IntPtr provider, IStream ticket, IStream capabilities, IntPtr error);
+    [DllImport("prntvpt.dll")]
+    static extern int PTConvertDevModeToPrintTicket(IntPtr provider, uint size, byte[] devmode, int scope, IStream ticket);
+    [DllImport("prntvpt.dll")]
+    static extern int PTMergeAndValidatePrintTicket(IntPtr provider, IStream ticket, IStream delta, int scope, IStream result, IntPtr error);
+    [DllImport("prntvpt.dll")]
+    static extern int PTConvertPrintTicketToDevMode(IntPtr provider, IStream ticket, int defaults, int scope, out uint size, out IntPtr devmode, IntPtr error);
+    [DllImport("ole32.dll")]
+    static extern int CreateStreamOnHGlobal(IntPtr memory, bool release, out IStream stream);
+
+    static void Check(string call, int result) {
+        Console.WriteLine("{0} 0x{1:X8}", call, result);
+        Marshal.ThrowExceptionForHR(result);
+    }
+    static IStream Empty() {
+        IStream stream;
+        Marshal.ThrowExceptionForHR(CreateStreamOnHGlobal(IntPtr.Zero, true, out stream));
+        return stream;
+    }
+    static IStream Rewound(IStream stream) {
+        stream.Seek(0, 0, IntPtr.Zero);
+        return stream;
+    }
+    static byte[] Bytes(IStream stream) {
+        System.Runtime.InteropServices.ComTypes.STATSTG stat;
+        stream.Stat(out stat, 1);
+        var bytes = new byte[stat.cbSize];
+        Rewound(stream).Read(bytes, bytes.Length, IntPtr.Zero);
+        return bytes;
+    }
+    public static void Record(string printer, byte[] devmode, string folder) {
+        uint version;
+        Check("PTQuerySchemaVersionSupport", PTQuerySchemaVersionSupport(printer, out version));
+        Console.WriteLine("version {0}", version);
+        IntPtr provider;
+        Check("PTOpenProvider", PTOpenProvider(printer, version, out provider));
+        IStream capabilities = Empty(), converted = Empty(), ticket = Empty();
+        Check("PTGetPrintCapabilities", PTGetPrintCapabilities(provider, null, capabilities, IntPtr.Zero));
+        Check("PTConvertDevModeToPrintTicket", PTConvertDevModeToPrintTicket(provider, (uint)devmode.Length, devmode, JobScope, converted));
+        Check("PTMergeAndValidatePrintTicket", PTMergeAndValidatePrintTicket(provider, Rewound(converted), null, JobScope, ticket, IntPtr.Zero));
+        uint size;
+        IntPtr buffer;
+        Check("PTConvertPrintTicketToDevMode", PTConvertPrintTicketToDevMode(provider, Rewound(ticket), PrinterDefaultDevmode, JobScope, out size, out buffer, IntPtr.Zero));
+        var back = new byte[size];
+        Marshal.Copy(buffer, back, 0, back.Length);
+        PTReleaseMemory(buffer);
+        PTCloseProvider(provider);
+        System.IO.File.WriteAllBytes(folder + "\\print_capabilities.xml", Bytes(capabilities));
+        System.IO.File.WriteAllBytes(folder + "\\print_ticket.xml", Bytes(ticket));
+        Console.WriteLine("the ticket's devmode is devmode.bin: {0}", Convert.ToBase64String(back) == Convert.ToBase64String(devmode));
+    }
+}
+'@
+[PrintTicket]::Record($name, $devmode, $PSScriptRoot)

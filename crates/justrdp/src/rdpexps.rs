@@ -7,21 +7,28 @@
 //! It then passes each `SessionOutput::DynamicChannelOpened`, `DynamicChannelData` and
 //! `DynamicChannelClosed` to [`EasyPrint::opened`], [`EasyPrint::process`] and
 //! [`EasyPrint::closed`], sends every [`EasyPrintOutput::Send`] on its channel, closes the channel of
-//! every [`EasyPrintOutput::Close`], and answers every [`EasyPrintOutput::Request`] from the
-//! printer's driver. After `DeviceRedirection::remove_printer`, and before the printer's
-//! `device_id` is given to another, it calls [`EasyPrint::printer_removed`].
+//! every [`EasyPrintOutput::Close`], and answers every [`EasyPrintOutput::Request`] and
+//! [`EasyPrintOutput::TicketRequest`] from the printer's driver. A job then arrives as a
+//! `rdpdr::PrinterRequest`, its data an XPS document. After `DeviceRedirection::remove_printer`, and
+//! before the printer's `device_id` is given to another, it calls [`EasyPrint::printer_removed`].
 //!
-//! The Printer Ticket Interface (2.2.3) and the user interface requests (2.2.4.3) are answered as
-//! not supported.
+//! The user interface requests (2.2.4.3) are answered as not implemented.
+//!
+//! **An application on the server waits while the host answers.** The server asks in the middle of
+//! the application's own printing calls, one request after another and dozens for one job, so a slow
+//! answer holds the application up each time. Without one, Windows 11 closes the channel after 60
+//! seconds and the application's call fails; Windows 7, Windows Server 2008 R2 and older have no such
+//! timer (3.1.2).
 
 use crate::DynamicChannelHandle;
 use justrdp_pdu::rdpexps::{
-    self as pdu, ConvertDevmodeReply, DeviceCapabilityReply, DocumentPropertiesReply,
-    DriverRequest, RequestHeader,
+    self as pdu, BindPrinterReply, ConvertDevmodeReply, DeviceCapabilityReply,
+    DocumentPropertiesReply, DriverRequest, RequestHeader, TicketRequest,
 };
 pub use justrdp_pdu::rdpexps::{
-    CHANNEL_NAME, ConvertDevmode, DeviceCapabilities, DocumentProperties, GetDeviceAdjustment,
-    GetDeviceCapability, PrinterProperty, TICKET_CHANNEL_NAME,
+    CHANNEL_NAME, ConvertDevmode, DeviceCapabilities, DevmodeToPrintTicket, DocumentProperties,
+    GetDeviceAdjustment, GetDeviceCapability, PrintTicketToDevmode, PrinterProperty,
+    TICKET_CHANNEL_NAME,
 };
 use justrdp_pdu::{DecodeError, EncodeError};
 
@@ -32,6 +39,7 @@ pub const MAX_PENDING_REQUESTS: usize = 16;
 const S_OK: u32 = 0;
 const E_NOTIMPL: u32 = 0x8000_4001;
 const E_FAIL: u32 = 0x8000_4005;
+const ERROR_INVALID_HANDLE: u32 = 0x0000_0006;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 0x0000_007A;
 const ERROR_NO_SYSTEM_RESOURCES: u32 = 0x0000_05AA;
 /// The return value of a failed `DeviceCapabilities` or `DocumentProperties`.
@@ -48,7 +56,8 @@ pub enum EasyPrintOutput {
         data: Vec<u8>,
     },
     /// The server asks about a printer. The host answers with the `respond_*` method the request
-    /// names, by `request_id`, in any order. The server gives an answer 60 seconds (3.1.2).
+    /// names, by `request_id`, in any order. What a late answer costs is in the
+    /// module's documentation.
     Request {
         /// The ID the answer is paired by.
         request_id: u64,
@@ -57,6 +66,17 @@ pub enum EasyPrintOutput {
         device_id: u32,
         /// What the server asks.
         request: PrinterDriverRequest,
+    },
+    /// The server asks about a printer's print tickets, answered as a
+    /// [`EasyPrintOutput::Request`] is.
+    TicketRequest {
+        /// The ID the answer is paired by.
+        request_id: u64,
+        /// The `device_id` the printer was announced with, as the server names it: the host
+        /// refuses one it does not redirect.
+        device_id: u32,
+        /// What the server asks.
+        request: PrintTicketRequest,
     },
     /// The server broke the protocol on this channel, or the host removed its printer: the host
     /// closes it. Requests from it that the host still owes are no longer awaited.
@@ -87,6 +107,59 @@ pub enum PrinterDriverRequest {
     DocumentProperties(DocumentProperties),
     /// A device adjustment, answered with [`EasyPrint::respond_device_adjustment`].
     DeviceAdjustment(GetDeviceAdjustment),
+}
+
+/// What the server asks about a printer's print tickets, the XML form of its settings
+/// (`TSVCTKT`, 2.2.3).
+///
+/// The requests are the calls of Windows' `IPrintTicketProvider`. Tickets, capabilities and
+/// devmodes are carried unread, a document the server sends none of as an empty one. A failure is
+/// answered with the driver call's `HRESULT`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintTicketRequest {
+    /// The Print Schema versions the driver supports, answered with
+    /// [`EasyPrint::respond_supported_versions`]. It comes before [`PrintTicketRequest::Bind`].
+    SupportedVersions,
+    /// Open the printer's driver for tickets, answered with [`EasyPrint::respond_bind`]. The
+    /// server's next requests on this channel are about this printer.
+    Bind {
+        /// The Print Schema version the server asks for.
+        version: u32,
+    },
+    /// The driver's default namespace, answered with [`EasyPrint::respond_device_namespace`].
+    DeviceNamespace,
+    /// The devmode with the ticket's settings, answered with
+    /// [`EasyPrint::respond_print_ticket_devmode`].
+    ToDevmode(PrintTicketToDevmode),
+    /// The ticket with the devmode's settings, answered with
+    /// [`EasyPrint::respond_ticket_document`].
+    FromDevmode(DevmodeToPrintTicket),
+    /// The printer's capabilities, answered with [`EasyPrint::respond_ticket_document`].
+    Capabilities,
+    /// The printer's capabilities under a ticket, answered with
+    /// [`EasyPrint::respond_ticket_document`].
+    CapabilitiesFor {
+        /// The ticket.
+        ticket: Vec<u8>,
+    },
+    /// The ticket made valid for the printer, answered with
+    /// [`EasyPrint::respond_ticket_document`].
+    Validate {
+        /// The ticket.
+        ticket: Vec<u8>,
+    },
+}
+
+/// What the driver answered to a [`PrintTicketRequest::Bind`]: the output of
+/// `IPrintTicketProvider::BindPrinter`, which the server's printing system reads.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintTicketBinding {
+    /// `pOptions`, a `SHIMOPTS`.
+    pub options: u32,
+    /// `pDevModeFlags`: the `DM_*` bits of the devmode fields the driver takes care of.
+    pub devmode_flags: u32,
+    /// `ppNamespaces`: the driver's private namespaces.
+    pub namespaces: Vec<String>,
 }
 
 /// What the driver answered to a [`PrinterDriverRequest::DeviceCapability`].
@@ -148,7 +221,8 @@ enum Interface {
 struct Channel {
     handle: DynamicChannelHandle,
     interface: Interface,
-    /// The printer the last Initialize Printer named, unless that failed.
+    /// The printer the last Initialize Printer or Bind Printer named, unless that failed, or on a
+    /// ticket channel not bound the one Get Supported Versions named.
     printer: Option<NamedPrinter>,
     /// Whether the server released the channel's interface.
     released: bool,
@@ -157,8 +231,9 @@ struct Channel {
 #[derive(Debug, Clone, Copy)]
 struct NamedPrinter {
     device_id: u32,
-    /// The Initialize Printer that named it.
+    /// The request that named it.
     request_id: u64,
+    bound: bool,
 }
 
 /// A request waiting for the host, and what its answer needs.
@@ -178,6 +253,16 @@ enum PendingKind {
     DeviceCapability { provided: u32 },
     DocumentProperties { mode: u32, provided: u32 },
     DeviceAdjustment,
+    Ticket(TicketAnswer),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TicketAnswer {
+    SupportedVersions,
+    Binding,
+    DeviceNamespace,
+    Devmode,
+    Document,
 }
 
 /// The client side of a session's Easy Print channels.
@@ -256,41 +341,41 @@ impl EasyPrint {
         message: &[u8],
     ) -> Result<Option<EasyPrintOutput>, DecodeError> {
         let (header, payload) = RequestHeader::decode(message)?;
-        let channel = &mut self.channels[at];
+        let channel = &self.channels[at];
         if header.interface_id != pdu::DEFAULT_INTERFACE_ID || channel.released {
             return Err(DecodeError::InvalidField {
                 field: "SHARED_MSG_HEADER.InterfaceId",
                 reason: "names an interface that was never issued or was released",
             });
         }
-        let handle = channel.handle;
-        let send = |data| {
-            Ok(Some(EasyPrintOutput::Send {
-                channel: handle,
-                data,
-            }))
-        };
-        if channel.interface == Interface::PrinterTicket {
-            if header.function_id == pdu::RIMCALL_RELEASE {
-                channel.released = true;
-                return Ok(None);
+        match channel.interface {
+            Interface::PrinterDriver => {
+                let request = DriverRequest::decode(header.function_id, payload)?;
+                self.driver_request(at, &header, request)
             }
-            return send(pdu::encode_unsupported(&header));
+            Interface::PrinterTicket => {
+                let request = TicketRequest::decode(header.function_id, payload)?;
+                Ok(self.ticket_request(at, &header, request))
+            }
         }
-        let (kind, request) = match DriverRequest::decode(header.function_id, payload)? {
+    }
+
+    fn driver_request(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        request: DriverRequest,
+    ) -> Result<Option<EasyPrintOutput>, DecodeError> {
+        let (kind, request) = match request {
             DriverRequest::Release => {
-                channel.released = true;
-                self.pending.retain(|p| p.channel != handle);
+                self.release(at);
                 return Ok(None);
             }
-            DriverRequest::QueryInterface { .. } | DriverRequest::Unlisted => {
-                return send(pdu::encode_unsupported(&header));
+            DriverRequest::QueryInterface | DriverRequest::Unlisted => {
+                return Ok(Some(self.send(at, pdu::encode_unsupported(header))));
             }
             DriverRequest::InitializePrinter { client_printer_id } => {
-                channel.printer = Some(NamedPrinter {
-                    device_id: client_printer_id,
-                    request_id: self.next_request_id,
-                });
+                self.name_printer(at, client_printer_id, true);
                 (PendingKind::Initialize, PrinterDriverRequest::Initialize)
             }
             DriverRequest::GetAllDeviceCapabilities => (
@@ -320,32 +405,144 @@ impl EasyPrint {
                 PendingKind::DeviceAdjustment,
                 PrinterDriverRequest::DeviceAdjustment(request),
             ),
-            DriverRequest::UserInterface if channel.printer.is_some() => {
-                return send(pdu::encode_result(&header, E_NOTIMPL));
+            DriverRequest::UserInterface if self.channels[at].printer.is_some() => {
+                let data = pdu::encode_result(header, E_NOTIMPL);
+                return Ok(Some(self.send(at, data)));
             }
             DriverRequest::UserInterface => return Err(before_initialize()),
         };
-        let device_id = channel.printer.ok_or_else(before_initialize)?.device_id;
-        if self.pending.iter().filter(|p| p.channel == handle).count() >= MAX_PENDING_REQUESTS {
-            tracing::warn!(target: "rdp_rdpexps", channel = %handle, "too many requests wait");
-            if kind == PendingKind::Initialize {
-                channel.printer = None;
+        let printer = self.channels[at].printer.ok_or_else(before_initialize)?;
+        Ok(Some(self.ask(at, header, kind, |request_id| {
+            EasyPrintOutput::Request {
+                request_id,
+                device_id: printer.device_id,
+                request,
             }
-            return send(failure(&header, kind, ERROR_NO_SYSTEM_RESOURCES));
+        })))
+    }
+
+    fn ticket_request(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        request: TicketRequest,
+    ) -> Option<EasyPrintOutput> {
+        let bound = self.channels[at].printer.filter(|p| p.bound);
+        let mut asked_about = bound.map(|p| p.device_id);
+        let (answer, request) = match request {
+            TicketRequest::Release => {
+                self.release(at);
+                return None;
+            }
+            TicketRequest::QueryInterface | TicketRequest::Unlisted => {
+                return Some(self.send(at, pdu::encode_unsupported(header)));
+            }
+            TicketRequest::GetSupportedVersions { client_printer_id } => {
+                asked_about = Some(client_printer_id);
+                if bound.is_none() {
+                    self.name_printer(at, client_printer_id, false);
+                }
+                (
+                    TicketAnswer::SupportedVersions,
+                    PrintTicketRequest::SupportedVersions,
+                )
+            }
+            TicketRequest::BindPrinter {
+                client_printer_id,
+                version,
+            } => {
+                asked_about = Some(client_printer_id);
+                self.name_printer(at, client_printer_id, true);
+                (TicketAnswer::Binding, PrintTicketRequest::Bind { version })
+            }
+            TicketRequest::QueryDeviceNamespace => (
+                TicketAnswer::DeviceNamespace,
+                PrintTicketRequest::DeviceNamespace,
+            ),
+            TicketRequest::PrintTicketToDevmode(request) => (
+                TicketAnswer::Devmode,
+                PrintTicketRequest::ToDevmode(request),
+            ),
+            TicketRequest::DevmodeToPrintTicket(request) => (
+                TicketAnswer::Document,
+                PrintTicketRequest::FromDevmode(request),
+            ),
+            TicketRequest::PrintCapabilities => {
+                (TicketAnswer::Document, PrintTicketRequest::Capabilities)
+            }
+            TicketRequest::PrintCapabilitiesFromPrintTicket { ticket } => (
+                TicketAnswer::Document,
+                PrintTicketRequest::CapabilitiesFor { ticket },
+            ),
+            TicketRequest::ValidatePrintTicket { ticket } => (
+                TicketAnswer::Document,
+                PrintTicketRequest::Validate { ticket },
+            ),
+        };
+        let kind = PendingKind::Ticket(answer);
+        let Some(device_id) = asked_about else {
+            return Some(self.send(at, failure(header, kind, ERROR_INVALID_HANDLE)));
+        };
+        Some(self.ask(at, header, kind, |request_id| {
+            EasyPrintOutput::TicketRequest {
+                request_id,
+                device_id,
+                request,
+            }
+        }))
+    }
+
+    fn send(&self, at: usize, data: Vec<u8>) -> EasyPrintOutput {
+        EasyPrintOutput::Send {
+            channel: self.channels[at].handle,
+            data,
+        }
+    }
+
+    fn release(&mut self, at: usize) {
+        let channel = &mut self.channels[at];
+        channel.released = true;
+        let handle = channel.handle;
+        self.pending.retain(|p| p.channel != handle);
+    }
+
+    fn name_printer(&mut self, at: usize, device_id: u32, bound: bool) {
+        self.channels[at].printer = Some(NamedPrinter {
+            device_id,
+            request_id: self.next_request_id,
+            bound,
+        });
+    }
+
+    fn ask(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        kind: PendingKind,
+        output: impl FnOnce(u64) -> EasyPrintOutput,
+    ) -> EasyPrintOutput {
+        let channel = self.channels[at].handle;
+        let waiting = self.pending.iter().filter(|p| p.channel == channel).count();
+        if waiting >= MAX_PENDING_REQUESTS {
+            tracing::warn!(target: "rdp_rdpexps", %channel, "too many requests wait");
+            self.forget_printer_named_by(self.next_request_id);
+            return self.send(at, failure(header, kind, ERROR_NO_SYSTEM_RESOURCES));
         }
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         self.pending.push(Pending {
             request_id,
-            channel: handle,
-            header,
+            channel,
+            header: *header,
             kind,
         });
-        Ok(Some(EasyPrintOutput::Request {
-            request_id,
-            device_id,
-            request,
-        }))
+        output(request_id)
+    }
+
+    fn forget_printer_named_by(&mut self, request_id: u64) {
+        for channel in &mut self.channels {
+            channel.printer = channel.printer.filter(|p| p.request_id != request_id);
+        }
     }
 
     /// The answer to [`PrinterDriverRequest::Initialize`]: whether the host opened the printer's
@@ -358,9 +555,7 @@ impl EasyPrint {
     ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
         let pending = self.waiting(request_id, |kind| kind == PendingKind::Initialize)?;
         if answer.is_err() {
-            for channel in &mut self.channels {
-                channel.printer = channel.printer.filter(|p| p.request_id != request_id);
-            }
+            self.forget_printer_named_by(request_id);
         }
         self.answer(pending, answer, |header, ()| {
             Ok(pdu::encode_result(header, S_OK))
@@ -488,6 +683,91 @@ impl EasyPrint {
         })
     }
 
+    /// The answer to [`PrintTicketRequest::SupportedVersions`]: the versions, in any order, or the
+    /// `HRESULT` the driver failed with.
+    pub fn respond_supported_versions(
+        &mut self,
+        request_id: u64,
+        answer: Result<&[u32], u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        let pending = self.waiting_ticket(request_id, TicketAnswer::SupportedVersions)?;
+        self.answer(pending, answer, |header, versions| {
+            pdu::encode_supported_versions(header, versions, S_OK)
+        })
+    }
+
+    /// The answer to [`PrintTicketRequest::Bind`], or the `HRESULT` the driver failed with. After a
+    /// failure the channel has no printer until the server binds it again. Refused when a
+    /// namespace holds U+0000.
+    pub fn respond_bind(
+        &mut self,
+        request_id: u64,
+        answer: Result<PrintTicketBinding, u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        let pending = self.waiting_ticket(request_id, TicketAnswer::Binding)?;
+        if answer.is_err() {
+            self.forget_printer_named_by(request_id);
+        }
+        self.answer(pending, answer, |header, binding| {
+            BindPrinterReply {
+                options: binding.options,
+                devmode_flags: binding.devmode_flags,
+                namespaces: binding.namespaces,
+                result: S_OK,
+            }
+            .encode(header)
+        })
+    }
+
+    /// The answer to [`PrintTicketRequest::DeviceNamespace`]: the namespace, `None` where the driver
+    /// has none, or the `HRESULT` it failed with. Refused when the namespace holds U+0000.
+    pub fn respond_device_namespace(
+        &mut self,
+        request_id: u64,
+        answer: Result<Option<&str>, u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        let pending = self.waiting_ticket(request_id, TicketAnswer::DeviceNamespace)?;
+        self.answer(pending, answer, |header, namespace| {
+            pdu::encode_device_namespace(header, namespace, S_OK)
+        })
+    }
+
+    /// The answer to [`PrintTicketRequest::ToDevmode`]: the driver's devmode, or the `HRESULT` it
+    /// failed with.
+    pub fn respond_print_ticket_devmode(
+        &mut self,
+        request_id: u64,
+        answer: Result<&[u8], u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        let pending = self.waiting_ticket(request_id, TicketAnswer::Devmode)?;
+        self.answer(pending, answer, |header, devmode| {
+            pdu::encode_print_ticket_devmode(header, devmode, S_OK)
+        })
+    }
+
+    /// The answer to a [`PrintTicketRequest`] for a ticket or the capabilities: the document,
+    /// `None` where the driver gave none, and the call's `HRESULT`, sent as it is. A validation
+    /// succeeds with `S_PT_NO_CONFLICT` or `S_PT_CONFLICT_RESOLVED`, not `S_OK`.
+    pub fn respond_ticket_document(
+        &mut self,
+        request_id: u64,
+        document: Option<&[u8]>,
+        result: u32,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        let pending = self.waiting_ticket(request_id, TicketAnswer::Document)?;
+        self.answer(pending, Ok(document), |header, document| {
+            pdu::encode_ticket_document(header, document, result)
+        })
+    }
+
+    fn waiting_ticket(
+        &self,
+        request_id: u64,
+        answer: TicketAnswer,
+    ) -> Result<Pending, EasyPrintRespondError> {
+        self.waiting(request_id, |kind| kind == PendingKind::Ticket(answer))
+    }
+
     fn waiting(
         &self,
         request_id: u64,
@@ -533,7 +813,8 @@ impl PendingKind {
             }
             PendingKind::Initialize
             | PendingKind::AllDeviceCapabilities
-            | PendingKind::DeviceAdjustment => true,
+            | PendingKind::DeviceAdjustment
+            | PendingKind::Ticket(_) => true,
         }
     }
 }
@@ -545,15 +826,18 @@ fn before_initialize() -> DecodeError {
     }
 }
 
-/// `HRESULT_FROM_WIN32` (`[MS-ERREF]` 2.1.2), and `E_FAIL` for a failure without a code.
+/// `HRESULT_FROM_WIN32` (`[MS-ERREF]` 2.1.2), which leaves a failed `HRESULT` as it is, and
+/// `E_FAIL` for a failure without a code.
 fn hresult(error_code: u32) -> u32 {
     match error_code {
         0 => E_FAIL,
+        0x8000_0000.. => error_code,
         code => 0x8007_0000 | (code & 0xFFFF),
     }
 }
 
-/// The reply that says a request of this kind failed with the Win32 error `error_code`.
+/// The reply that says a request of this kind failed with `error_code`, a Win32 error or a failed
+/// `HRESULT`.
 fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8> {
     let result = hresult(error_code);
     match kind {
@@ -583,6 +867,19 @@ fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8
         }
         .encode(header),
         PendingKind::DeviceAdjustment => pdu::encode_device_adjustment(header, &[], result),
+        PendingKind::Ticket(answer) => match answer {
+            TicketAnswer::SupportedVersions => pdu::encode_supported_versions(header, &[], result),
+            TicketAnswer::Binding => BindPrinterReply {
+                options: 0,
+                devmode_flags: 0,
+                namespaces: Vec::new(),
+                result,
+            }
+            .encode(header),
+            TicketAnswer::DeviceNamespace => pdu::encode_device_namespace(header, None, result),
+            TicketAnswer::Devmode => pdu::encode_print_ticket_devmode(header, &[], result),
+            TicketAnswer::Document => pdu::encode_ticket_document(header, None, result),
+        },
     }
     .expect("a failure carries no variable-length field")
 }
@@ -612,6 +909,20 @@ mod tests {
 
     fn close(channel: DynamicChannelHandle) -> Vec<EasyPrintOutput> {
         vec![EasyPrintOutput::Close { channel }]
+    }
+
+    fn ticket_requested(outputs: &[EasyPrintOutput]) -> (u64, u32, PrintTicketRequest) {
+        let [
+            EasyPrintOutput::TicketRequest {
+                request_id,
+                device_id,
+                request,
+            },
+        ] = outputs
+        else {
+            panic!("one ticket request expected: {outputs:?}");
+        };
+        (*request_id, *device_id, request.clone())
     }
 
     fn requested(outputs: &[EasyPrintOutput]) -> (u64, u32, PrinterDriverRequest) {
@@ -647,6 +958,35 @@ mod tests {
         initialize(&mut h, channel, 5);
         (h, channel)
     }
+
+    const NO_BINDING: PrintTicketBinding = PrintTicketBinding {
+        options: 0,
+        devmode_flags: 0,
+        namespaces: Vec::new(),
+    };
+
+    fn bind(h: &mut EasyPrint, channel: DynamicChannelHandle, device_id: u8) {
+        let (request_id, asked_about, request) = ticket_requested(&h.process(
+            channel,
+            &message(1, 0x101, &[device_id, 0, 0, 0, 1, 0, 0, 0]),
+        ));
+        assert_eq!(asked_about, u32::from(device_id));
+        assert_eq!(request, PrintTicketRequest::Bind { version: 1 });
+        h.respond_bind(request_id, Ok(NO_BINDING)).unwrap();
+    }
+
+    fn bound() -> (EasyPrint, DynamicChannelHandle) {
+        let mut h = EasyPrint::default();
+        let channel = handle(9);
+        assert!(h.opened("TSVCTKT", channel));
+        bind(&mut h, channel, 5);
+        (h, channel)
+    }
+
+    const EMPTY: [u8; 8] = [0; 8];
+    const E_ACCESSDENIED: u32 = 0x8007_0005;
+    const E_ACCESSDENIED_BYTES: [u8; 4] = [5, 0, 7, 0x80];
+    const E_HANDLE_BYTES: [u8; 4] = [6, 0, 7, 0x80];
 
     const CONVERT_DEVMODE_4: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0];
 
@@ -1011,19 +1351,327 @@ mod tests {
     }
 
     #[test]
-    fn every_request_on_the_ticket_channel_is_unsupported() {
+    fn an_interface_query_and_an_unlisted_function_on_the_ticket_channel_are_unsupported() {
         let mut h = EasyPrint::default();
         let channel = handle(9);
         h.opened("TSVCTKT", channel);
-        for function_id in [0x002, 0x100, 0x101, 0x107, 0x200] {
+        for (id, function_id, payload) in [(1, 0x002, &[0; 16][..]), (2, 0x108, &[])] {
             assert_eq!(
-                h.process(channel, &message(2, function_id, &[])),
-                [send(channel, 2, &[])],
+                h.process(channel, &message(id, function_id, payload)),
+                [send(channel, id, &[])],
                 "{function_id:#x}"
             );
         }
+    }
+
+    #[test]
+    fn supported_versions_are_asked_before_the_printer_is_bound() {
+        let mut h = EasyPrint::default();
+        let channel = handle(9);
+        h.opened("TSVCTKT", channel);
+        let ask = |h: &mut EasyPrint, id| {
+            let (request_id, device_id, request) =
+                ticket_requested(&h.process(channel, &message(id, 0x100, &[5, 0, 0, 0])));
+            assert_eq!(
+                (device_id, request),
+                (5, PrintTicketRequest::SupportedVersions)
+            );
+            request_id
+        };
+        let id = ask(&mut h, 1);
+        assert_eq!(
+            h.respond_supported_versions(id, Ok(&[1, 2])),
+            Ok(send(
+                channel,
+                1,
+                &[&[2, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0], &S_OK_BYTES]
+            ))
+        );
+        let id = ask(&mut h, 2);
+        assert_eq!(
+            h.respond_supported_versions(id, Err(E_ACCESSDENIED)),
+            Ok(send(channel, 2, &[&[0; 4], &E_ACCESSDENIED_BYTES]))
+        );
+        assert_eq!(
+            h.process(channel, &message(3, 0x105, &[])),
+            [send(channel, 3, &[&[1], &E_HANDLE_BYTES])],
+            "the versions bind nothing"
+        );
+    }
+
+    #[test]
+    fn a_bound_printer_is_what_its_channel_asks_about() {
+        let mut h = EasyPrint::default();
+        let channel = handle(9);
+        h.opened("TSVCTKT", channel);
+        let (request_id, device_id, request) =
+            ticket_requested(&h.process(channel, &message(1, 0x101, &[5, 0, 0, 0, 1, 0, 0, 0])));
+        assert_eq!(
+            (device_id, request),
+            (5, PrintTicketRequest::Bind { version: 1 })
+        );
+        let binding = |namespace: &str| PrintTicketBinding {
+            options: 1,
+            devmode_flags: 0x0102,
+            namespaces: vec![namespace.to_string()],
+        };
+        assert!(matches!(
+            h.respond_bind(request_id, Ok(binding("n\0"))),
+            Err(EasyPrintRespondError::Encode(
+                EncodeError::InvalidField { .. }
+            ))
+        ));
+        assert_eq!(
+            h.respond_bind(request_id, Ok(binding("n"))),
+            Ok(send(
+                channel,
+                1,
+                &[
+                    &[1, 0, 0, 0, 2, 1, 0, 0, 1, 0, 0, 0],
+                    &[b'n', 0, 0, 0],
+                    &S_OK_BYTES
+                ]
+            )),
+            "the refused answer left the request waiting"
+        );
+        let (_, device_id, _) = ticket_requested(&h.process(channel, &message(2, 0x105, &[])));
+        assert_eq!(device_id, 5);
+        ticket_requested(&h.process(channel, &message(3, 0x100, &[6, 0, 0, 0])));
+        let (_, device_id, _) = ticket_requested(&h.process(channel, &message(4, 0x105, &[])));
+        assert_eq!(device_id, 5, "another printer's versions bind nothing");
+    }
+
+    #[test]
+    fn a_printer_that_cannot_be_bound_leaves_its_channel_without_one() {
+        let (mut h, channel) = bound();
+        let (request_id, ..) =
+            ticket_requested(&h.process(channel, &message(2, 0x101, &[6, 0, 0, 0, 1, 0, 0, 0])));
+        assert_eq!(
+            h.respond_bind(request_id, Err(E_ACCESSDENIED)),
+            Ok(send(channel, 2, &[&[0; 12], &E_ACCESSDENIED_BYTES]))
+        );
+        assert_eq!(
+            h.process(channel, &message(3, 0x102, &[])),
+            [send(channel, 3, &[&[1], &E_HANDLE_BYTES])]
+        );
+        bind(&mut h, channel, 5);
+    }
+
+    #[test]
+    fn a_bind_past_the_limit_leaves_its_channel_without_a_printer() {
+        let (mut h, channel) = bound();
+        for id in 0..16 {
+            ticket_requested(&h.process(channel, &message(id, 0x105, &[])));
+        }
+        let no_resources = [0xAA, 0x05, 0x07, 0x80];
+        assert_eq!(
+            h.process(channel, &message(16, 0x105, &[])),
+            [send(channel, 16, &[&[1], &no_resources])]
+        );
+        assert_eq!(
+            h.process(channel, &message(17, 0x101, &[6, 0, 0, 0, 1, 0, 0, 0])),
+            [send(channel, 17, &[&[0; 12], &no_resources])]
+        );
+        assert_eq!(
+            h.process(channel, &message(18, 0x105, &[])),
+            [send(channel, 18, &[&[1], &E_HANDLE_BYTES])]
+        );
+    }
+
+    #[test]
+    fn a_device_namespace_is_answered() {
+        let (mut h, channel) = bound();
+        for (id, answer, reply) in [
+            (2, Ok(Some("n")), &[&[0, b'n', 0, 0, 0][..], &S_OK_BYTES]),
+            (3, Ok(None), &[&[1], &S_OK_BYTES]),
+            (4, Err(E_ACCESSDENIED), &[&[1], &E_ACCESSDENIED_BYTES]),
+        ] {
+            let (request_id, _, request) =
+                ticket_requested(&h.process(channel, &message(id, 0x102, &[])));
+            assert_eq!(request, PrintTicketRequest::DeviceNamespace);
+            assert_eq!(
+                h.respond_device_namespace(request_id, answer),
+                Ok(send(channel, id, reply))
+            );
+        }
+    }
+
+    #[test]
+    fn a_print_ticket_is_turned_into_a_devmode() {
+        let (mut h, channel) = bound();
+        for (id, answer, reply) in [
+            (
+                2,
+                Ok(&b"dm"[..]),
+                &[&[2, 0, 0, 0, b'd', b'm'][..], &S_OK_BYTES],
+            ),
+            (3, Err(E_ACCESSDENIED), &[&[0; 4], &E_ACCESSDENIED_BYTES]),
+        ] {
+            let asked = h.process(channel, &message(id, 0x103, b"\x01\0\0\0t\x01\0\0\0d"));
+            let (request_id, _, request) = ticket_requested(&asked);
+            assert_eq!(
+                request,
+                PrintTicketRequest::ToDevmode(PrintTicketToDevmode {
+                    ticket: b"t".to_vec(),
+                    devmode: b"d".to_vec(),
+                })
+            );
+            assert_eq!(
+                h.respond_print_ticket_devmode(request_id, answer),
+                Ok(send(channel, id, reply))
+            );
+        }
+    }
+
+    /// An absent document is `is_null_flag` 1, an empty one is present, and the driver's own success
+    /// code (`S_PT_NO_CONFLICT` here) is not replaced.
+    #[test]
+    fn a_ticket_document_is_answered_as_the_driver_gave_it() {
+        const S_PT_NO_CONFLICT: u32 = 0x0004_0001;
+        let (mut h, channel) = bound();
+        let ticket = || b"t".to_vec();
+        for (function_id, payload, expected) in [
+            (
+                0x104,
+                &b"\x01\0\0\0d\x01\0\0\0t"[..],
+                PrintTicketRequest::FromDevmode(DevmodeToPrintTicket {
+                    devmode: b"d".to_vec(),
+                    ticket: ticket(),
+                }),
+            ),
+            (0x105, b"", PrintTicketRequest::Capabilities),
+            (
+                0x106,
+                b"\x01\0\0\0t",
+                PrintTicketRequest::CapabilitiesFor { ticket: ticket() },
+            ),
+            (
+                0x107,
+                b"\x01\0\0\0t",
+                PrintTicketRequest::Validate { ticket: ticket() },
+            ),
+        ] {
+            for (document, result, reply) in [
+                (
+                    Some(&b"<x/>"[..]),
+                    S_PT_NO_CONFLICT,
+                    [&b"\0\x04\0\0\0<x/>"[..], &[1, 0, 4, 0]],
+                ),
+                (Some(b""), S_OK, [&[0; 5], &S_OK_BYTES]),
+                (None, E_ACCESSDENIED, [&[1], &E_ACCESSDENIED_BYTES]),
+            ] {
+                let asked = h.process(channel, &message(2, function_id, payload));
+                let (request_id, device_id, request) = ticket_requested(&asked);
+                assert_eq!((device_id, &request), (5, &expected));
+                assert_eq!(
+                    h.respond_ticket_document(request_id, document, result),
+                    Ok(send(channel, 2, &reply)),
+                    "{function_id:#x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_ticket_request_before_bind_printer_fails() {
+        let mut h = EasyPrint::default();
+        let channel = handle(9);
+        h.opened("TSVCTKT", channel);
+        for (function_id, payload, empty) in [
+            (0x102, &[][..], &[1][..]),
+            (0x103, &EMPTY, &[0; 4]),
+            (0x104, &EMPTY, &[1]),
+            (0x105, &[], &[1]),
+            (0x106, &EMPTY[..4], &[1]),
+            (0x107, &EMPTY[..4], &[1]),
+        ] {
+            assert_eq!(
+                h.process(channel, &message(1, function_id, payload)),
+                [send(channel, 1, &[empty, &E_HANDLE_BYTES])],
+                "{function_id:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_failure_is_a_failed_hresult() {
+        let (mut h, channel) = bound();
+        for (error_code, result) in [
+            (0x8004_0003, [3, 0, 4, 0x80]),
+            (0x8000_0000, [0, 0, 0, 0x80]),
+            (5, E_ACCESSDENIED_BYTES),
+            (0x7FFF_FFFF, [0xFF, 0xFF, 7, 0x80]),
+            (0, [5, 0x40, 0, 0x80]),
+        ] {
+            let (request_id, ..) = ticket_requested(&h.process(channel, &message(2, 0x102, &[])));
+            assert_eq!(
+                h.respond_device_namespace(request_id, Err(error_code)),
+                Ok(send(channel, 2, &[&[1], &result])),
+                "{error_code:#x}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_malformed_ticket_message_closes_its_channel() {
+        for malformed in [
+            message(2, 0x002, &[0; 15]),
+            message(2, 0x103, &EMPTY[..7]),
+            vec![0; 11],
+        ] {
+            let (mut h, channel) = bound();
+            let (owed, ..) = ticket_requested(&h.process(channel, &message(2, 0x105, &[])));
+            assert_eq!(h.process(channel, &malformed), close(channel));
+            assert_eq!(
+                h.respond_ticket_document(owed, None, S_OK),
+                Err(EasyPrintRespondError::NotRequested)
+            );
+        }
+    }
+
+    #[test]
+    fn a_released_ticket_interface_takes_no_more_messages() {
+        let (mut h, channel) = bound();
+        let (owed, ..) = ticket_requested(&h.process(channel, &message(2, 0x105, &[])));
         assert_eq!(h.process(channel, &message(3, 1, &[])), []);
-        assert_eq!(h.process(channel, &message(4, 0x100, &[])), close(channel));
+        assert_eq!(
+            h.respond_ticket_document(owed, None, S_OK),
+            Err(EasyPrintRespondError::NotRequested)
+        );
+        assert_eq!(h.process(channel, &message(4, 0x105, &[])), close(channel));
+    }
+
+    /// 3.1.1: a removed printer's channels are closed, one bound to it and one where the server has
+    /// only asked for its versions too.
+    #[test]
+    fn a_removed_printers_ticket_channels_are_closed() {
+        let (mut h, channel) = bound();
+        let (asked, other) = (handle(10), handle(11));
+        h.opened("TSVCTKT", asked);
+        ticket_requested(&h.process(asked, &message(1, 0x100, &[5, 0, 0, 0])));
+        h.opened("TSVCTKT", other);
+        bind(&mut h, other, 6);
+        assert_eq!(
+            h.printer_removed(5),
+            [
+                EasyPrintOutput::Close { channel },
+                EasyPrintOutput::Close { channel: asked }
+            ]
+        );
+        assert_eq!(h.printer_removed(6), close(other));
+    }
+
+    #[test]
+    fn a_ticket_answer_is_only_of_its_kind() {
+        let (mut h, channel) = bound();
+        let (request_id, ..) = ticket_requested(&h.process(channel, &message(2, 0x102, &[])));
+        let wrong = Err(EasyPrintRespondError::WrongKind);
+        assert_eq!(h.respond_supported_versions(request_id, Ok(&[1])), wrong);
+        assert_eq!(h.respond_bind(request_id, Ok(NO_BINDING)), wrong);
+        assert_eq!(h.respond_print_ticket_devmode(request_id, Ok(b"")), wrong);
+        assert_eq!(h.respond_ticket_document(request_id, None, S_OK), wrong);
+        assert_eq!(h.respond_initialize(request_id, Ok(())), wrong);
+        assert!(h.respond_device_namespace(request_id, Ok(None)).is_ok());
     }
 
     /// 3.2.5.3.1: such a request is ignored and the channel closed.

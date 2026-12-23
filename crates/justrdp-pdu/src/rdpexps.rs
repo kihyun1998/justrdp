@@ -3,9 +3,10 @@
 //! opens with the shared header (2.2.1), whose `FunctionId` only a request carries; multi-byte
 //! fields are little-endian.
 //!
-//! The Printer Ticket Interface (2.2.3) shares the header and runs on [`TICKET_CHANNEL_NAME`].
+//! The Printer Ticket Interface (2.2.3) shares the header and runs on [`TICKET_CHANNEL_NAME`], where
+//! the same `FunctionId` values mean other requests.
 
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, put_utf16_nul};
 use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 
 /// The Printer Driver Interface's dynamic channel name (2.1).
@@ -42,6 +43,23 @@ pub const CANCEL_ASYNC_PRINTER_PROPS_REQ: u32 = 0x0000_010A;
 pub const MOVE_DOC_PROPERTIES_REQ: u32 = 0x0000_010B;
 /// `MXDC_GETPDEV_ADJUSTMENT_REQ`, Get Device Adjustment (2.2.4.2.9).
 pub const MXDC_GETPDEV_ADJUSTMENT_REQ: u32 = 0x0000_010C;
+
+/// `GET_SUPPORTED_VERSIONS_REQ`, Get Supported Versions (2.2.3.1.1).
+pub const GET_SUPPORTED_VERSIONS_REQ: u32 = 0x0000_0100;
+/// `BIND_PRINTER_REQ`, Bind Printer (2.2.3.1.3).
+pub const BIND_PRINTER_REQ: u32 = 0x0000_0101;
+/// `QUERY_DEV_NS_REQ`, Query Device Namespace (2.2.3.2.1).
+pub const QUERY_DEV_NS_REQ: u32 = 0x0000_0102;
+/// `PRINT_TKT_TO_DEVMODE_REQ`, Print Ticket to Devmode (2.2.3.2.3).
+pub const PRINT_TKT_TO_DEVMODE_REQ: u32 = 0x0000_0103;
+/// `DEVMODE_TO_PRINT_TKT_REQ`, Devmode to Print Ticket (2.2.3.2.5).
+pub const DEVMODE_TO_PRINT_TKT_REQ: u32 = 0x0000_0104;
+/// `PRINT_CAPS_REQ`, Print Caps (2.2.3.2.7).
+pub const PRINT_CAPS_REQ: u32 = 0x0000_0105;
+/// `PRINT_CAPS_FROM_PRINT_TKT_REQ`, Print Caps From Print Ticket (2.2.3.2.9).
+pub const PRINT_CAPS_FROM_PRINT_TKT_REQ: u32 = 0x0000_0106;
+/// `VALIDATE_PRINT_TKT_REQ`, Validate Print Ticket (2.2.3.2.11).
+pub const VALIDATE_PRINT_TKT_REQ: u32 = 0x0000_0107;
 
 /// The shared header of a request (2.2.1). A reply repeats the first two fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,11 +178,9 @@ pub struct DeviceCapabilities {
 pub enum DriverRequest {
     /// Interface Release (2.2.2.2), which has no reply.
     Release,
-    /// Interface Query (2.2.2.1.1).
-    QueryInterface {
-        /// `NewInterfaceGUID`, as sent.
-        guid: [u8; 16],
-    },
+    /// Interface Query (2.2.2.1.1), its GUID not kept: the protocol does not implement the
+    /// message (3.1.5.2.1).
+    QueryInterface,
     /// Initialize Printer (2.2.4.1.1).
     InitializePrinter {
         /// `ClientPrinterId`: the device ID the printer was announced with.
@@ -194,9 +210,8 @@ impl DriverRequest {
         Ok(match function_id {
             RIMCALL_RELEASE => DriverRequest::Release,
             RIMCALL_QUERYINTERFACE => {
-                let mut guid = [0; 16];
-                guid.copy_from_slice(cur.read_slice(16)?);
-                DriverRequest::QueryInterface { guid }
+                read_interface_guid(&mut cur)?;
+                DriverRequest::QueryInterface
             }
             INIT_PRINTER_REQ => DriverRequest::InitializePrinter {
                 client_printer_id: cur.read_u32_le()?,
@@ -241,6 +256,108 @@ impl DriverRequest {
             _ => DriverRequest::Unlisted,
         })
     }
+}
+
+/// A Print Ticket to Devmode request (2.2.3.2.3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrintTicketToDevmode {
+    /// `PrintTicket`: the XML document.
+    pub ticket: Vec<u8>,
+    /// `pDevmodeIn`.
+    pub devmode: Vec<u8>,
+}
+
+/// A Devmode to Print Ticket request (2.2.3.2.5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevmodeToPrintTicket {
+    /// `pDevmodeIn`.
+    pub devmode: Vec<u8>,
+    /// `PrintTicket`: the XML document to update.
+    pub ticket: Vec<u8>,
+}
+
+/// What a request on the Printer Ticket Interface asks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TicketRequest {
+    /// Interface Release (2.2.2.2), which has no reply.
+    Release,
+    /// Interface Query (2.2.2.1.1), as [`DriverRequest::QueryInterface`].
+    QueryInterface,
+    /// Get Supported Versions (2.2.3.1.1).
+    GetSupportedVersions {
+        /// `ClientPrinterId`: the device ID the printer was announced with.
+        client_printer_id: u32,
+    },
+    /// Bind Printer (2.2.3.1.3).
+    BindPrinter {
+        /// `ClientPrinterId`: the device ID the printer was announced with.
+        client_printer_id: u32,
+        /// `Version`.
+        version: u32,
+    },
+    /// Query Device Namespace (2.2.3.2.1).
+    QueryDeviceNamespace,
+    /// Print Ticket to Devmode (2.2.3.2.3).
+    PrintTicketToDevmode(PrintTicketToDevmode),
+    /// Devmode to Print Ticket (2.2.3.2.5).
+    DevmodeToPrintTicket(DevmodeToPrintTicket),
+    /// Print Caps (2.2.3.2.7).
+    PrintCapabilities,
+    /// Print Caps From Print Ticket (2.2.3.2.9).
+    PrintCapabilitiesFromPrintTicket {
+        /// `PrintTicket`: the XML document.
+        ticket: Vec<u8>,
+    },
+    /// Validate Print Ticket (2.2.3.2.11).
+    ValidatePrintTicket {
+        /// `PrintTicket`: the XML document.
+        ticket: Vec<u8>,
+    },
+    /// A `FunctionId` the interface does not define.
+    Unlisted,
+}
+
+impl TicketRequest {
+    /// Decode the payload of a request that names `function_id`. Bytes past the fields are
+    /// ignored.
+    pub fn decode(function_id: u32, payload: &[u8]) -> Result<Self, DecodeError> {
+        let mut cur = ReadCursor::new(payload, "MS-RDPEXPS request");
+        Ok(match function_id {
+            RIMCALL_RELEASE => TicketRequest::Release,
+            RIMCALL_QUERYINTERFACE => {
+                read_interface_guid(&mut cur)?;
+                TicketRequest::QueryInterface
+            }
+            GET_SUPPORTED_VERSIONS_REQ => TicketRequest::GetSupportedVersions {
+                client_printer_id: cur.read_u32_le()?,
+            },
+            BIND_PRINTER_REQ => TicketRequest::BindPrinter {
+                client_printer_id: cur.read_u32_le()?,
+                version: cur.read_u32_le()?,
+            },
+            QUERY_DEV_NS_REQ => TicketRequest::QueryDeviceNamespace,
+            PRINT_TKT_TO_DEVMODE_REQ => TicketRequest::PrintTicketToDevmode(PrintTicketToDevmode {
+                ticket: read_counted(&mut cur)?.to_vec(),
+                devmode: read_counted(&mut cur)?.to_vec(),
+            }),
+            DEVMODE_TO_PRINT_TKT_REQ => TicketRequest::DevmodeToPrintTicket(DevmodeToPrintTicket {
+                devmode: read_counted(&mut cur)?.to_vec(),
+                ticket: read_counted(&mut cur)?.to_vec(),
+            }),
+            PRINT_CAPS_REQ => TicketRequest::PrintCapabilities,
+            PRINT_CAPS_FROM_PRINT_TKT_REQ => TicketRequest::PrintCapabilitiesFromPrintTicket {
+                ticket: read_counted(&mut cur)?.to_vec(),
+            },
+            VALIDATE_PRINT_TKT_REQ => TicketRequest::ValidatePrintTicket {
+                ticket: read_counted(&mut cur)?.to_vec(),
+            },
+            _ => TicketRequest::Unlisted,
+        })
+    }
+}
+
+fn read_interface_guid(cur: &mut ReadCursor<'_>) -> Result<(), DecodeError> {
+    cur.read_slice(16).map(|_| ())
 }
 
 /// The next field: a 32-bit byte count and that many bytes.
@@ -392,6 +509,95 @@ pub fn encode_device_adjustment(
     Ok(out)
 }
 
+/// The Get Supported Versions reply (2.2.3.1.2).
+pub fn encode_supported_versions(
+    request: &RequestHeader,
+    versions: &[u32],
+    result: u32,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = encode_unsupported(request);
+    let count = u32_length("GET_SUPPORTED_VERSIONS_RSP.NumVersions", versions.len())?;
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend(versions.iter().flat_map(|version| version.to_le_bytes()));
+    out.extend_from_slice(&result.to_le_bytes());
+    Ok(out)
+}
+
+/// The Bind Printer reply (2.2.3.1.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BindPrinterReply {
+    /// `Options`.
+    pub options: u32,
+    /// `DevModeFlags`.
+    pub devmode_flags: u32,
+    /// `Namespaces`.
+    pub namespaces: Vec<String>,
+    /// `Result`, an `HRESULT`.
+    pub result: u32,
+}
+
+impl BindPrinterReply {
+    /// The reply to `request`. Refused with [`EncodeError::InvalidField`] when a namespace holds
+    /// U+0000.
+    pub fn encode(&self, request: &RequestHeader) -> Result<Vec<u8>, EncodeError> {
+        let mut out = encode_unsupported(request);
+        let count = u32_length("BIND_PRINTER_RSP.NumNamespaces", self.namespaces.len())?;
+        out.extend_from_slice(&self.options.to_le_bytes());
+        out.extend_from_slice(&self.devmode_flags.to_le_bytes());
+        out.extend_from_slice(&count.to_le_bytes());
+        for namespace in &self.namespaces {
+            put_utf16_nul(&mut out, "BIND_PRINTER_RSP.Namespaces", namespace)?;
+        }
+        out.extend_from_slice(&self.result.to_le_bytes());
+        Ok(out)
+    }
+}
+
+/// The Query Device Namespace reply (2.2.3.2.2). Refused with [`EncodeError::InvalidField`] when the
+/// namespace holds U+0000.
+pub fn encode_device_namespace(
+    request: &RequestHeader,
+    namespace: Option<&str>,
+    result: u32,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = encode_unsupported(request);
+    out.push(u8::from(namespace.is_none()));
+    if let Some(namespace) = namespace {
+        put_utf16_nul(&mut out, "QUERY_DEV_NS_RSP.DefaultNamespace", namespace)?;
+    }
+    out.extend_from_slice(&result.to_le_bytes());
+    Ok(out)
+}
+
+/// The Print Ticket to Devmode reply (2.2.3.2.4).
+pub fn encode_print_ticket_devmode(
+    request: &RequestHeader,
+    devmode: &[u8],
+    result: u32,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = encode_unsupported(request);
+    put_counted(&mut out, "PRINT_TKT_TO_DEVMODE_RSP.pDevmodeOut", devmode)?;
+    out.extend_from_slice(&result.to_le_bytes());
+    Ok(out)
+}
+
+/// A reply that carries an XML document, or says there is none: Devmode to Print Ticket's
+/// (2.2.3.2.6), Print Caps' (2.2.3.2.8), Print Caps From Print Ticket's (2.2.3.2.10) and Validate
+/// Print Ticket's (2.2.3.2.12).
+pub fn encode_ticket_document(
+    request: &RequestHeader,
+    document: Option<&[u8]>,
+    result: u32,
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = encode_unsupported(request);
+    out.push(u8::from(document.is_none()));
+    if let Some(document) = document {
+        put_counted(&mut out, "XML_DOCUMENT.XMLDocument", document)?;
+    }
+    out.extend_from_slice(&result.to_le_bytes());
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -452,10 +658,9 @@ mod tests {
             Ok(DriverRequest::GetAllDeviceCapabilities)
         );
         assert_eq!(DriverRequest::decode(1, &[]), Ok(DriverRequest::Release));
-        let guid: [u8; 16] = core::array::from_fn(|i| i as u8);
         assert_eq!(
-            DriverRequest::decode(2, &guid),
-            Ok(DriverRequest::QueryInterface { guid })
+            DriverRequest::decode(2, &[0; 16]),
+            Ok(DriverRequest::QueryInterface)
         );
     }
 
@@ -599,6 +804,184 @@ mod tests {
                     "{function_id:#x} cut at {len}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn ticket_requests_without_a_document_decode() {
+        let decode = TicketRequest::decode;
+        assert_eq!(decode(1, &[]), Ok(TicketRequest::Release));
+        assert_eq!(decode(2, &[0; 16]), Ok(TicketRequest::QueryInterface));
+        assert_eq!(
+            decode(0x100, &[5, 0, 0, 1]),
+            Ok(TicketRequest::GetSupportedVersions {
+                client_printer_id: 0x0100_0005
+            })
+        );
+        assert_eq!(
+            decode(0x101, &[5, 0, 0, 1, 2, 0, 0, 3]),
+            Ok(TicketRequest::BindPrinter {
+                client_printer_id: 0x0100_0005,
+                version: 0x0300_0002,
+            })
+        );
+        assert_eq!(decode(0x102, &[]), Ok(TicketRequest::QueryDeviceNamespace));
+        assert_eq!(decode(0x105, &[]), Ok(TicketRequest::PrintCapabilities));
+        for function_id in [0, 3, 0xFF, 0x108, 0x10C, 0x1_0100] {
+            assert_eq!(
+                decode(function_id, &[]),
+                Ok(TicketRequest::Unlisted),
+                "{function_id:#x}"
+            );
+        }
+    }
+
+    /// 2.2.3.2.3 puts the ticket before the devmode, and 2.2.3.2.5 the devmode before the ticket.
+    #[test]
+    fn ticket_requests_with_a_document_decode() {
+        let xml_then_devmode = [&[4, 0, 0, 0][..], b"<t/>", &[2, 0, 0, 0], b"dm"].concat();
+        assert_eq!(
+            TicketRequest::decode(0x103, &xml_then_devmode),
+            Ok(TicketRequest::PrintTicketToDevmode(PrintTicketToDevmode {
+                ticket: b"<t/>".to_vec(),
+                devmode: b"dm".to_vec(),
+            }))
+        );
+        let devmode_then_xml = [&[2, 0, 0, 0][..], b"dm", &[4, 0, 0, 0], b"<t/>"].concat();
+        assert_eq!(
+            TicketRequest::decode(0x104, &devmode_then_xml),
+            Ok(TicketRequest::DevmodeToPrintTicket(DevmodeToPrintTicket {
+                devmode: b"dm".to_vec(),
+                ticket: b"<t/>".to_vec(),
+            }))
+        );
+        for (payload, ticket) in [
+            (&[4, 0, 0, 0, b'<', b't', b'/', b'>'][..], &b"<t/>"[..]),
+            (&[0, 0, 0, 0], b""),
+        ] {
+            let ticket = ticket.to_vec();
+            assert_eq!(
+                TicketRequest::decode(0x106, payload),
+                Ok(TicketRequest::PrintCapabilitiesFromPrintTicket {
+                    ticket: ticket.clone()
+                })
+            );
+            assert_eq!(
+                TicketRequest::decode(0x107, payload),
+                Ok(TicketRequest::ValidatePrintTicket { ticket })
+            );
+        }
+    }
+
+    #[test]
+    fn a_ticket_request_cut_anywhere_is_an_error() {
+        let counted_twice = vec![1, 0, 0, 0, 9, 1, 0, 0, 0, 8];
+        for (function_id, payload) in [
+            (0x002, vec![0; 16]),
+            (0x100, vec![0; 4]),
+            (0x101, vec![0; 8]),
+            (0x103, counted_twice.clone()),
+            (0x104, counted_twice),
+            (0x106, vec![1, 0, 0, 0, 9]),
+            (0x107, vec![1, 0, 0, 0, 9]),
+        ] {
+            assert!(TicketRequest::decode(function_id, &payload).is_ok());
+            for len in 0..payload.len() {
+                assert!(
+                    matches!(
+                        TicketRequest::decode(function_id, &payload[..len]),
+                        Err(DecodeError::NotEnoughBytes { .. })
+                    ),
+                    "{function_id:#x} cut at {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_supported_versions_reply_encodes() {
+        assert_eq!(
+            encode_supported_versions(&HEADER, &[1, 0x0203], 0x8000_4001),
+            Ok(reply(&[
+                2, 0, 0, 0, 1, 0, 0, 0, 3, 2, 0, 0, 0x01, 0x40, 0x00, 0x80
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_bind_printer_reply_encodes() {
+        let answer = BindPrinterReply {
+            options: 0x0102,
+            devmode_flags: 0x0304,
+            namespaces: vec!["n\u{AC00}".to_string(), String::new()],
+            result: 0x8000_4001,
+        };
+        assert_eq!(
+            answer.encode(&HEADER),
+            Ok(reply(&[
+                2, 1, 0, 0, 4, 3, 0, 0, 2, 0, 0, 0, b'n', 0, 0x00, 0xAC, 0, 0, 0, 0, 0x01, 0x40,
+                0x00, 0x80
+            ]))
+        );
+    }
+
+    #[test]
+    fn a_device_namespace_reply_encodes() {
+        assert_eq!(
+            encode_device_namespace(&HEADER, Some("ns"), 0),
+            Ok(reply(&[0, b'n', 0, b's', 0, 0, 0, 0, 0, 0, 0]))
+        );
+        assert_eq!(
+            encode_device_namespace(&HEADER, None, 0x8000_4001),
+            Ok(reply(&[1, 0x01, 0x40, 0x00, 0x80]))
+        );
+    }
+
+    #[test]
+    fn a_namespace_holding_its_terminator_is_refused() {
+        assert!(matches!(
+            encode_device_namespace(&HEADER, Some("n\0s"), 0),
+            Err(EncodeError::InvalidField {
+                field: "QUERY_DEV_NS_RSP.DefaultNamespace",
+                ..
+            })
+        ));
+        let answer = BindPrinterReply {
+            options: 0,
+            devmode_flags: 0,
+            namespaces: vec!["\0".to_string()],
+            result: 0,
+        };
+        assert!(matches!(
+            answer.encode(&HEADER),
+            Err(EncodeError::InvalidField {
+                field: "BIND_PRINTER_RSP.Namespaces",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn a_print_ticket_devmode_reply_encodes() {
+        assert_eq!(
+            encode_print_ticket_devmode(&HEADER, b"dm", 0x8000_4001),
+            Ok(reply(&[2, 0, 0, 0, b'd', b'm', 0x01, 0x40, 0x00, 0x80]))
+        );
+    }
+
+    /// An empty document is present: only `is_null_flag` says there is none.
+    #[test]
+    fn a_ticket_document_reply_encodes() {
+        let ok = [0x01, 0, 0x04, 0];
+        for (document, payload) in [
+            (Some(&b"<t/>"[..]), &b"\0\x04\0\0\0<t/>"[..]),
+            (Some(b""), &[0; 5]),
+            (None, &[1]),
+        ] {
+            assert_eq!(
+                encode_ticket_document(&HEADER, document, 0x0004_0001),
+                Ok(reply(&[payload, &ok].concat()))
+            );
         }
     }
 
@@ -779,6 +1162,7 @@ mod tests {
             let lead = if function_id == MXDC_GETPDEV_ADJUSTMENT_REQ { &[][..] } else { &lead };
             let payload = [lead, &fields.concat(), &count.to_le_bytes(), &tail].concat();
             let _ = DriverRequest::decode(function_id, &payload);
+            let _ = TicketRequest::decode(function_id, &payload);
             let _ = RequestHeader::decode(&payload);
         }
     }
