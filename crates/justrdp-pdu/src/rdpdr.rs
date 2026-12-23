@@ -5,7 +5,7 @@
 //! Confirm, then Client Core Capability Response and, after User Logged On, Client Device List
 //! Announce.
 
-use crate::cursor::{ReadCursor, put_utf16_nul};
+use crate::cursor::{ReadCursor, put_utf16_nul, read_utf16_fixed};
 use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 
 /// The static channel name (2.1).
@@ -42,6 +42,14 @@ pub const PAKID_CORE_USER_LOGGEDON: u16 = 0x554C;
 /// `PAKID_PRN_CACHE_DATA`: a printer's settings for the client to keep (`[MS-RDPEPC]`
 /// 2.2.2.3-6).
 pub const PAKID_PRN_CACHE_DATA: u16 = 0x5043;
+/// `RDPDR_ADD_PRINTER_EVENT` (`[MS-RDPEPC]` 2.2.1.1).
+pub const RDPDR_ADD_PRINTER_EVENT: u32 = 0x0000_0001;
+/// `RDPDR_UPDATE_PRINTER_EVENT` (`[MS-RDPEPC]` 2.2.1.1).
+pub const RDPDR_UPDATE_PRINTER_EVENT: u32 = 0x0000_0002;
+/// `RDPDR_DELETE_PRINTER_EVENT` (`[MS-RDPEPC]` 2.2.1.1).
+pub const RDPDR_DELETE_PRINTER_EVENT: u32 = 0x0000_0003;
+/// `RDPDR_RENAME_PRINTER_EVENT` (`[MS-RDPEPC]` 2.2.1.1).
+pub const RDPDR_RENAME_PRINTER_EVENT: u32 = 0x0000_0004;
 /// `PAKID_PRN_USING_XPS`: Server Printer Set XPS Mode (`[MS-RDPEPC]` 2.2.2.2).
 pub const PAKID_PRN_USING_XPS: u16 = 0x5543;
 
@@ -379,6 +387,42 @@ pub struct DeviceAnnounce {
     pub device_data: Vec<u8>,
 }
 
+/// A change to the printer settings the client keeps, one record for each printer name
+/// (`[MS-RDPEPC]` 3.1.1.1). `config` is `CachedPrinterConfigData`, whose format is the driver's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrinterCacheData {
+    /// Add Printer Cachedata (`[MS-RDPEPC]` 2.2.2.3).
+    Add {
+        /// `PortDosName`: the client's port, NUL-terminated where it is shorter than the field.
+        port_dos_name: [u8; DOS_NAME_SIZE],
+        /// `DriverName`.
+        driver_name: String,
+        /// `PrinterName`.
+        printer_name: String,
+        /// `CachedPrinterConfigData`.
+        config: Vec<u8>,
+    },
+    /// Update Printer Cachedata (`[MS-RDPEPC]` 2.2.2.4).
+    Update {
+        /// `PrinterName`.
+        printer_name: String,
+        /// `CachedPrinterConfigData`.
+        config: Vec<u8>,
+    },
+    /// Delete Printer Cachedata (`[MS-RDPEPC]` 2.2.2.5).
+    Delete {
+        /// `PrinterName`.
+        printer_name: String,
+    },
+    /// Rename Printer Cachedata (`[MS-RDPEPC]` 2.2.2.6).
+    Rename {
+        /// `OldPrinterName`.
+        old_name: String,
+        /// `NewPrinterName`.
+        new_name: String,
+    },
+}
+
 /// A device redirection message the server sends.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RdpdrPdu {
@@ -414,9 +458,8 @@ pub enum RdpdrPdu {
         /// `PrinterId`: the device ID the printer was announced with.
         printer_id: u32,
     },
-    /// A printer's settings for the client to keep (`[MS-RDPEPC]` 2.2.2.3-6), whose body this
-    /// decoder does not read.
-    PrinterCacheData,
+    /// A change to the printer settings the client keeps (`[MS-RDPEPC]` 2.2.2.3-6).
+    PrinterCacheData(PrinterCacheData),
     /// A message this decoder does not handle.
     Unknown {
         /// `Component`.
@@ -433,7 +476,7 @@ impl RdpdrPdu {
         let component = cur.read_u16_le()?;
         let packet_id = cur.read_u16_le()?;
         if component == RDPDR_CTYP_PRN && packet_id == PAKID_PRN_CACHE_DATA {
-            return Ok(RdpdrPdu::PrinterCacheData);
+            return decode_cache_data(&message[4..]).map(RdpdrPdu::PrinterCacheData);
         }
         if component == RDPDR_CTYP_PRN && packet_id == PAKID_PRN_USING_XPS {
             return Ok(RdpdrPdu::PrinterUsesXps {
@@ -494,6 +537,53 @@ impl RdpdrPdu {
                 packet_id,
             }),
         }
+    }
+}
+
+fn decode_cache_data(body: &[u8]) -> Result<PrinterCacheData, DecodeError> {
+    let mut cur = ReadCursor::new(body, "PAKID_PRN_CACHE_DATA");
+    match cur.read_u32_le()? {
+        RDPDR_ADD_PRINTER_EVENT => {
+            let mut port_dos_name = [0; DOS_NAME_SIZE];
+            port_dos_name.copy_from_slice(cur.read_slice(DOS_NAME_SIZE)?);
+            let pnp_name_len = cur.read_u32_le()? as usize;
+            let driver_name_len = cur.read_u32_le()? as usize;
+            let printer_name_len = cur.read_u32_le()? as usize;
+            let config_len = cur.read_u32_le()? as usize;
+            let _pnp_name = cur.read_slice(pnp_name_len)?;
+            Ok(PrinterCacheData::Add {
+                port_dos_name,
+                driver_name: read_utf16_fixed(&mut cur, driver_name_len)?,
+                printer_name: read_utf16_fixed(&mut cur, printer_name_len)?,
+                config: cur.read_slice(config_len)?.to_vec(),
+            })
+        }
+        RDPDR_UPDATE_PRINTER_EVENT => {
+            let printer_name_len = cur.read_u32_le()? as usize;
+            let config_len = cur.read_u32_le()? as usize;
+            Ok(PrinterCacheData::Update {
+                printer_name: read_utf16_fixed(&mut cur, printer_name_len)?,
+                config: cur.read_slice(config_len)?.to_vec(),
+            })
+        }
+        RDPDR_DELETE_PRINTER_EVENT => {
+            let printer_name_len = cur.read_u32_le()? as usize;
+            Ok(PrinterCacheData::Delete {
+                printer_name: read_utf16_fixed(&mut cur, printer_name_len)?,
+            })
+        }
+        RDPDR_RENAME_PRINTER_EVENT => {
+            let old_name_len = cur.read_u32_le()? as usize;
+            let new_name_len = cur.read_u32_le()? as usize;
+            Ok(PrinterCacheData::Rename {
+                old_name: read_utf16_fixed(&mut cur, old_name_len)?,
+                new_name: read_utf16_fixed(&mut cur, new_name_len)?,
+            })
+        }
+        _ => Err(DecodeError::InvalidField {
+            field: "SERVER_PRINTER_CACHE_EVENT.cachedata",
+            reason: "is none of the four events",
+        }),
     }
 }
 
@@ -785,17 +875,24 @@ pub fn encode_device_list_announce(devices: &[DeviceAnnounce]) -> Vec<u8> {
 }
 
 /// A printer's `DeviceData` (`[MS-RDPEPC]` 2.2.2.1): its `flags`, and its names as
-/// NUL-terminated UTF-16, with no `PnPName` and no `CachedPrinterConfigData`.
+/// NUL-terminated UTF-16, with no `PnPName`. `config` is its `CachedPrinterConfigData`, empty
+/// where the client keeps none.
 ///
 /// Refused with [`EncodeError::InvalidField`] when a name holds U+0000, which the server reads
-/// as its end, and with [`EncodeError::TooLong`] when one is longer than its length field
-/// carries.
+/// as its end, and with [`EncodeError::TooLong`] when a name or `config` is longer than its
+/// length field carries.
 pub fn encode_printer_data(
     flags: u32,
     driver_name: &str,
     printer_name: &str,
+    config: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = Vec::with_capacity(24 + 2 * (driver_name.len() + printer_name.len() + 2));
+    let config_len = u32_length(
+        "DR_PRN_DEVICE_ANNOUNCE.CachedPrinterConfigData",
+        config.len(),
+    )?;
+    let mut out =
+        Vec::with_capacity(24 + 2 * (driver_name.len() + printer_name.len() + 2) + config.len());
     out.extend_from_slice(&flags.to_le_bytes());
     out.extend_from_slice(&[0; 8]);
     let lengths_at = out.len();
@@ -807,6 +904,8 @@ pub fn encode_printer_data(
         let length = u32_length(field, put_utf16_nul(&mut out, field, name)? + 2)?;
         out[lengths_at + at..][..4].copy_from_slice(&length.to_le_bytes());
     }
+    out[lengths_at + 8..][..4].copy_from_slice(&config_len.to_le_bytes());
+    out.extend_from_slice(config);
     Ok(out)
 }
 
@@ -1199,7 +1298,7 @@ mod tests {
             device_type: RDPDR_DTYP_PRINT,
             device_id: id,
             preferred_dos_name: [b'P', b'R', b'N', b'0' + id as u8, 0, 0, 0, 0],
-            device_data: encode_printer_data(flags, name, name).unwrap(),
+            device_data: encode_printer_data(flags, name, name, &[]).unwrap(),
         };
         let lpt1 = DeviceAnnounce {
             device_type: 2,
@@ -1236,6 +1335,21 @@ mod tests {
         );
     }
 
+    /// `[MS-RDPEPC]` 2.2.2.1: `CachedFieldsLen` and, after the names, `CachedPrinterConfigData`.
+    #[test]
+    fn a_printer_is_announced_with_the_settings_kept_for_it() {
+        assert_eq!(
+            encode_printer_data(2, "dr", "p", &[9, 0, 7]).unwrap(),
+            [
+                &[2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0][..],
+                &[6, 0, 0, 0, 4, 0, 0, 0, 3, 0, 0, 0],
+                b"d\0r\0\0\0p\0\0\0",
+                &[9, 0, 7],
+            ]
+            .concat()
+        );
+    }
+
     #[test]
     fn a_printer_or_driver_name_holding_u0000_is_refused() {
         for (driver, name, field) in [
@@ -1243,7 +1357,7 @@ mod tests {
             ("d", "\0", "DR_PRN_DEVICE_ANNOUNCE.PrinterName"),
         ] {
             assert_eq!(
-                encode_printer_data(0, driver, name),
+                encode_printer_data(0, driver, name, &[]),
                 Err(EncodeError::InvalidField {
                     field,
                     reason: "holds U+0000, which the decoder reads as the string's end",
@@ -1350,8 +1464,8 @@ mod tests {
         assert!(!is_known_major(0x0000_0001));
     }
 
-    /// The two packets `[MS-RDPEPC]` defines for the printer component (its 4.1.2 and 4.1.5) are
-    /// recognised; any other packet or component is not.
+    /// `[MS-RDPEPC]` 4.1.2. A packet or component `[MS-RDPEPC]` does not define is not a printer
+    /// message.
     #[test]
     fn printer_messages_are_recognised_and_a_short_message_is_an_error() {
         let using_xps = [
@@ -1367,9 +1481,6 @@ mod tests {
             "Flags is ignored, so its absence is too"
         );
         assert!(RdpdrPdu::decode(&using_xps[..7]).is_err());
-        let mut deleted = vec![0x52, 0x50, 0x43, 0x50, 3, 0, 0, 0, 4, 0, 0, 0];
-        deleted.extend_from_slice(&utf16z("p"));
-        assert_eq!(RdpdrPdu::decode(&deleted), Ok(RdpdrPdu::PrinterCacheData));
         for (component, packet_id) in [(0x5052u16, 0x4952u16), (0x5053, 0x5043), (0x5053, 0x5543)] {
             let header = [component.to_le_bytes(), packet_id.to_le_bytes()].concat();
             assert_eq!(
@@ -1382,6 +1493,166 @@ mod tests {
         }
         assert!(RdpdrPdu::decode(&[0x72, 0x44, 0x6e]).is_err());
         assert!(RdpdrPdu::decode(&SERVER_ANNOUNCE[..11]).is_err());
+    }
+
+    const BROTHER: &[u8] =
+        b"B\0r\0o\0t\0h\0e\0r\0 \0D\0C\0P\0-\x001\x000\x000\x000\0 \0U\0S\0B\0\0\0";
+
+    fn cache_data(message: &[u8]) -> PrinterCacheData {
+        match RdpdrPdu::decode(message) {
+            Ok(RdpdrPdu::PrinterCacheData(change)) => change,
+            other => panic!("not a Printer Cachedata message: {other:?}"),
+        }
+    }
+
+    /// `[MS-RDPEPC]` 4.1.3.
+    #[test]
+    fn the_spec_add_printer_cachedata_decodes() {
+        let mut message = vec![
+            0x52, 0x50, 0x43, 0x50, 1, 0, 0, 0, 0x43, 0x4f, 0x4d, 0x32, 0, 0, 0x3a, 0, 0, 0, 0, 0,
+            0x2a, 0, 0, 0, 0x2a, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        message.extend_from_slice(BROTHER);
+        message.extend_from_slice(BROTHER);
+        assert_eq!(message.len(), 116, "the length the example gives");
+        assert_eq!(
+            cache_data(&message),
+            PrinterCacheData::Add {
+                port_dos_name: *b"COM2\0\0:\0",
+                driver_name: "Brother DCP-1000 USB".to_string(),
+                printer_name: "Brother DCP-1000 USB".to_string(),
+                config: Vec::new(),
+            }
+        );
+    }
+
+    /// `[MS-RDPEPC]` 2.2.2.3: the four variable fields in the order of their lengths, `PnPName`
+    /// ignored.
+    #[test]
+    fn an_add_printer_cachedata_with_every_field_decodes() {
+        let message = [
+            &[0x52, 0x50, 0x43, 0x50, 1, 0, 0, 0][..],
+            b"PRN12345",
+            &[4, 0, 0, 0, 6, 0, 0, 0, 8, 0, 0, 0, 3, 0, 0, 0],
+            b"x\0\0\0d\0r\0\0\0p\0r\0n\0\0\0",
+            &[9, 0, 7],
+        ]
+        .concat();
+        assert_eq!(
+            cache_data(&message),
+            PrinterCacheData::Add {
+                port_dos_name: *b"PRN12345",
+                driver_name: "dr".to_string(),
+                printer_name: "prn".to_string(),
+                config: vec![9, 0, 7],
+            }
+        );
+    }
+
+    /// `[MS-RDPEPC]` 4.1.4, its settings cut to the first 17 of the bytes the example shows.
+    #[test]
+    fn the_spec_update_printer_cachedata_decodes() {
+        let config = [
+            0x48, 0, 0, 0, 0, 0, 0, 0, 0x94, 0x20, 0, 0, 0, 0, 0, 0, 0x37,
+        ];
+        let message = [
+            &[
+                0x52, 0x50, 0x43, 0x50, 2, 0, 0, 0, 0x2a, 0, 0, 0, 17, 0, 0, 0,
+            ][..],
+            BROTHER,
+            &config,
+        ]
+        .concat();
+        assert_eq!(
+            cache_data(&message),
+            PrinterCacheData::Update {
+                printer_name: "Brother DCP-1000 USB".to_string(),
+                config: config.to_vec(),
+            }
+        );
+    }
+
+    /// `[MS-RDPEPC]` 4.1.5.
+    #[test]
+    fn the_spec_delete_printer_cachedata_decodes() {
+        let message = [
+            &[0x52, 0x50, 0x43, 0x50, 3, 0, 0, 0, 0x2a, 0, 0, 0][..],
+            BROTHER,
+        ]
+        .concat();
+        assert_eq!(message.len(), 54, "the length the example gives");
+        assert_eq!(
+            cache_data(&message),
+            PrinterCacheData::Delete {
+                printer_name: "Brother DCP-1000 USB".to_string(),
+            }
+        );
+    }
+
+    /// `[MS-RDPEPC]` 4.1.6.
+    #[test]
+    fn the_spec_rename_printer_cachedata_decodes() {
+        let message = [
+            &[
+                0x52, 0x50, 0x43, 0x50, 4, 0, 0, 0, 0x2a, 0, 0, 0, 0x3e, 0, 0, 0,
+            ][..],
+            BROTHER,
+            &BROTHER[..40],
+            b" \0(\0r\0e\0n\0a\0m\0e\0d\0)\0\0\0",
+        ]
+        .concat();
+        assert_eq!(message.len(), 120, "the length the example gives");
+        assert_eq!(
+            cache_data(&message),
+            PrinterCacheData::Rename {
+                old_name: "Brother DCP-1000 USB".to_string(),
+                new_name: "Brother DCP-1000 USB (renamed)".to_string(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_printer_cachedata_whose_lengths_do_not_fit_is_an_error() {
+        const ADD: &[u8] = b"\x01\0\0\0PRN1\0\0\0\0\x02\0\0\0\x04\0\0\0\x04\0\0\0\x01\0\0\0\
+            \0\0d\0\0\0p\0\0\0\x09";
+        const UPDATE: &[u8] = b"\x02\0\0\0\x04\0\0\0\x01\0\0\0p\0\0\0\x09";
+        const DELETE: &[u8] = b"\x03\0\0\0\x04\0\0\0p\0\0\0";
+        const RENAME: &[u8] = b"\x04\0\0\0\x04\0\0\0\x04\0\0\0p\0\0\0q\0\0\0";
+        for (body, lengths_at) in [
+            (ADD, &[12, 16, 20, 24][..]),
+            (UPDATE, &[4, 8]),
+            (DELETE, &[4]),
+            (RENAME, &[4, 8]),
+        ] {
+            let whole = [&[0x52, 0x50, 0x43, 0x50], body].concat();
+            cache_data(&whole);
+            cache_data(&[&whole[..], &[0xff]].concat());
+            for cut in 4..whole.len() {
+                assert!(
+                    RdpdrPdu::decode(&whole[..cut]).is_err(),
+                    "{cut} of {whole:?}"
+                );
+            }
+            for &at in lengths_at {
+                let mut longer = whole.clone();
+                longer[4 + at..][..4].copy_from_slice(&u32::MAX.to_le_bytes());
+                assert!(RdpdrPdu::decode(&longer).is_err(), "the length at {at}");
+            }
+        }
+    }
+
+    /// `[MS-RDPEPC]` 2.2.1.1.
+    #[test]
+    fn a_printer_cache_event_the_specification_does_not_have_is_an_error() {
+        for event in [0u8, 5] {
+            assert_eq!(
+                RdpdrPdu::decode(&[0x52, 0x50, 0x43, 0x50, event, 0, 0, 0, 0, 0, 0, 0]),
+                Err(DecodeError::InvalidField {
+                    field: "SERVER_PRINTER_CACHE_EVENT.cachedata",
+                    reason: "is none of the four events",
+                })
+            );
+        }
     }
 
     fn utf16z(text: &str) -> Vec<u8> {
@@ -1726,6 +1997,41 @@ mod tests {
         #[test]
         fn decode_never_panics_on_arbitrary_input(bytes in proptest::collection::vec(0u8.., 0..256)) {
             let _ = RdpdrPdu::decode(&bytes);
+        }
+
+        #[test]
+        fn a_printer_cachedata_message_never_panics_and_yields_no_more_than_it_holds(
+            event in proptest::prop_oneof![8 => 1u32..=4, 1 => 0u32..],
+            lengths in proptest::collection::vec(
+                proptest::prop_oneof![8 => 0u32..24, 1 => 0u32..],
+                4,
+            ),
+            tail in proptest::collection::vec(0u8.., 0..96),
+        ) {
+            let mut message = vec![0x52, 0x50, 0x43, 0x50];
+            message.extend_from_slice(&event.to_le_bytes());
+            let count = match event {
+                RDPDR_ADD_PRINTER_EVENT => {
+                    message.extend_from_slice(b"PRN1\0\0\0\0");
+                    4
+                }
+                RDPDR_DELETE_PRINTER_EVENT => 1,
+                _ => 2,
+            };
+            for length in &lengths[..count] {
+                message.extend_from_slice(&length.to_le_bytes());
+            }
+            message.extend_from_slice(&tail);
+            let fits = lengths[..count].iter().map(|&l| u64::from(l)).sum::<u64>() <= tail.len() as u64;
+            let known = (1..=4).contains(&event);
+            let decoded = RdpdrPdu::decode(&message);
+            proptest::prop_assert_eq!(decoded.is_ok(), fits && known);
+            if let Ok(RdpdrPdu::PrinterCacheData(
+                PrinterCacheData::Add { config, .. } | PrinterCacheData::Update { config, .. },
+            )) = decoded
+            {
+                proptest::prop_assert_eq!(config.len(), lengths[count - 1] as usize);
+            }
         }
     }
 }

@@ -11,7 +11,8 @@ USB are not. The helper completes the initialization sequence and announces the 
 (#336), the server can open, describe and list a drive's folders (#337), read its files
 (#338), and write, rename and delete them (#339), and the host adds and removes drives
 during a session (#340). A printer (`[MS-RDPEPC]`) is a device of the same lifetime whose print
-jobs reach the host as an open, writes and a close (#783).
+jobs reach the host as an open, writes and a close (#783), and whose settings the server has the
+host keep from one connect to the next (#787).
 
 ## Governing decisions
 
@@ -181,8 +182,8 @@ jobs reach the host as an open, writes and a close (#783).
   accepted, refused and removed states, and one list of removed devices. `remove_drive` and
   `remove_printer` each take only their own kind. One difference: between a removal and the
   server's answer to the announcement, a printer's request is failed and a drive's is ignored.
-- **A printer is announced with `CodePage`, `PnPNameLen` and `CachedFieldsLen` zero**
-  (`[MS-RDPEPC]` 2.2.2.1), its names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
+- **A printer is announced with `CodePage` and `PnPNameLen` zero** (`[MS-RDPEPC]` 2.2.2.1), its
+  names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
   number no held printer has, one being removed included; the field's eight bytes with their NUL
   leave four digits, so at most `MAX_PRINTERS` (9999) are held. The host names one default
   printer at most, and a second is `PrinterError::SecondDefault` until the first is removed.
@@ -208,9 +209,29 @@ jobs reach the host as an open, writes and a close (#783).
   keep `PrinterUsesXps` itself.
 - **A job that ends without its close is `JobAborted`**: its printer was removed, or a new Server
   Announce or the channel's end came. The host learns that the data may be cut short.
-- **Update Printer Cachedata (2.2.2.3-6) is recognised and ignored.** It arrives unasked, and before
-  #783 it ended the channel as an unknown component. Any `RDPDR_CTYP_PRN` packet but it and Printer
-  Set XPS Mode still does.
+- **A printer's settings are the host's to keep** (#787). `CachedPrinterConfigData` is in the driver's
+  own format, and the core neither reads nor stores it past the connection. Add, Update, Delete and
+  Rename Printer Cachedata (2.2.2.3-6) reach the host as `PrinterSettings` with the server's names,
+  and `Printer::settings` goes into the announcement. The messages carry no `DeviceId`, so the name
+  is what pairs a change with a printer, and two printers announced under one name cannot be told
+  apart. Any `RDPDR_CTYP_PRN` packet but these and Printer Set XPS Mode ends the channel.
+- **An Add names the printer whose port the queue was installed on**: its `PortDosName`, read to its
+  first NUL since 4.1.3's example has bytes after it, is compared with the ports of the printers
+  announced. The host gets the `device_id`, or `None` for any other port.
+- **An unknown `EventId`, or a length past the message's end, ends the channel**, as any message the
+  helper cannot read does. FreeRDP and IronRDP return an error for both too. Bytes after the last
+  field are ignored, as both do.
+- **What the references do with a Rename and a Delete**: FreeRDP moves the stored settings to the new
+  name and removes them, and drops a message whose printer it did not redirect in the session. IronRDP
+  records the server's new name beside the local printer's and deletes the entry. Neither renames the
+  client's own printer, which 3.2.5.1.6 asks for; here that is the host's.
+- **A re-announcement carries what the server changed.** After a new Server Announce the helper
+  announces its printers again without asking the host, so it applies an Update, Delete or Rename to
+  the printer it holds under that name; otherwise it would announce the settings from the connect,
+  which the server would apply over the change. A rename to an empty name is handed over and not
+  applied, since an announcement cannot carry one. An Add is not applied: its queue prints to a printer
+  the helper already announces, and announcing one more printer is the host's to ask for. IronRDP builds
+  a re-announcement from its store too.
 - **A printer the host marks `takes_xps` is announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`**
   (#784), and Printer Set XPS Mode (2.2.2.2) for it reaches the host as `PrinterUsesXps`. One for a
   printer not marked, or not announced, is ignored with a warning: the message answers a flag that
@@ -363,12 +384,14 @@ jobs reach the host as an open, writes and a close (#783).
   `encode_file_information`, `encode_volume_information`, `encode_directory_entry`,
   `length_prefixed`, `failure_body`, `is_known_major`, `IO_CODE1_ALWAYS_SET`,
   `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`,
-  `encode_printer_data`, `RDPDR_CTYP_PRN`, `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`
+  `encode_printer_data`, `PrinterCacheData`, `RDPDR_CTYP_PRN`,
+  `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`
 - `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
   `Drive`, `register_dynamic_channels`,
-  `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `MAX_PRINTERS`, `RemoveError`,
+  `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `PrinterSettingsChange`,
+  `MAX_PRINTERS`, `RemoveError`,
   `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,
   `drive_path`,
   `matches_pattern`
@@ -376,13 +399,14 @@ jobs reach the host as an open, writes and a close (#783).
 - `justrdp-tokio/src/lib.rs` — `the_device_redirection_handshake_accepts_a_drive_on_the_real_vm`,
   `the_server_lists_reads_and_writes_a_host_drive_on_the_real_vm`,
   `a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm`,
-  `printers_held_and_added_mid_session_take_jobs_on_the_real_vm`, and `drive_host`,
-  the in-memory host both drive tests answer from
+  `printers_held_and_added_mid_session_take_jobs_on_the_real_vm`,
+  `a_printers_settings_go_back_on_the_next_connect_on_the_real_vm`, `printer_run`, the host both
+  printer tests answer from, and `drive_host`, the in-memory host both drive tests answer from
 - Spec sections cited inline: `[MS-RDPEFS]` 1.3.1, 1.7, 2.1, 2.2.1.3, 2.2.1.4, 2.2.1.5.1-5,
   2.2.1.4.3, 2.2.1.4.4, 2.2.1.5.3, 2.2.1.5.4, 2.2.2.3, 2.2.2.7.1, 2.2.3.1, 2.2.3.2, 2.2.3.3.6, 2.2.3.3.8, 2.2.3.3.9, 2.2.3.3.9.1, 2.2.3.3.10, 2.2.3.4, 2.2.3.4.9, 3.1.5.2, 3.2.5.1.2,
   3.2.5.1.3, 3.2.5.1.6, 3.2.5.1.8, 3.2.5.1.9, 3.2.5.2.2, 3.2.5.2.3, 3.2.5.2.5, 4.11; `[MS-FSA]` 2.1.4.4, 2.1.5.3, 2.1.5.4,
-  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.2.1, 2.2.2.2,
-  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.2.5.1.2, 3.3.5.1.2, 4.1.1, 4.1.7-12
+  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.1.1, 2.2.2.1-6,
+  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.1.1.1, 3.2.5.1.2-6, 3.3.5.1.1, 3.3.5.1.2, 4.1.1-12
 
 ## Reference behaviour
 
@@ -530,6 +554,30 @@ capability set:**
   Both were announced without `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER`. `held_one` got its
   queue in the third and fourth, so `_` is taken.
 
+**Measured against the WS2019 test VM and the Windows 11 VM (#787, 2026-12-23)**, with
+`Microsoft Print To PDF` printers:
+
+- **An Update comes for each printer announced without settings**, 31 to 36 s after the connect in
+  every session: 21,736 bytes on WS2019 (21,752 for one named `held_one`) and 24,056 on Windows 11. It
+  names the printer as the host announced it, without the server's suffix. None came for a printer
+  announced with settings, in 5 sessions, nor for two [Easy Print](easy-print.md) printers in a
+  session of about 100 s.
+- **A setting the user changes comes as another Update.** The orientation set in the user's print
+  ticket came 30 to 57 s after the first one, as 32,604 bytes on WS2019 and 34,940 on Windows 11. A
+  change made just before the first Update is due can cross it, 0.4 s apart in one run, so the test
+  makes its change after the first one has come.
+- **The server applies the settings it is given back.** On WS2019 a printer announced with the changed
+  block read `Landscape` and printed an 841.92 x 595.32 page, while one announced without settings
+  beside it read `Portrait` and printed 595.32 x 841.92, in 4 runs of two connects. The server had not
+  kept the setting by itself: each later run's first connect announced the same name without settings
+  and read `Portrait`. On Windows 11 the printer given settings read `Landscape` and the one without
+  `Portrait`, in one session with no such control and no print.
+- **Add, Delete and Rename were not seen from a server.** On Windows 11 an elevated user added a queue
+  on a redirected printer's port, renamed it and removed it, 45 to 50 s apart, and no message came.
+  Renaming or removing the redirected queue itself was refused there with "Access was denied", also
+  when elevated. On WS2019, whose test user is no administrator, adding, renaming and
+  removing were all refused. The three are proven by unit tests alone.
+
 ## Cross-cutting invariants
 
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md)
@@ -554,7 +602,8 @@ capability set:**
 
 - Set Information's end of file, allocation and basic classes have not been sent by this
   server; a copy that grows a file in place, or one that keeps its times, may send them.
-- A printer's cached settings are read by nobody: Update Printer Cachedata is dropped (#787).
+- What makes a server send Add, Delete or Rename Printer Cachedata is not known: the ways tried are
+  above. Whether it ever sends settings for an Easy Print printer is not known either.
 - Printing was measured on WS2019 only, with `Out-Printer` as the only application, and the
   backslash name there only.
 - Smartcard, serial and USB redirection are outside #13.

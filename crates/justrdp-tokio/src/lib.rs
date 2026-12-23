@@ -10871,20 +10871,294 @@ mod tests {
         .await
     }
 
+    struct PrinterRun {
+        readings: Vec<String>,
+        accepted: Vec<u32>,
+        jobs: Vec<(u32, Vec<u8>)>,
+        settings: Vec<justrdp::rdpdr::PrinterSettingsChange>,
+    }
+
+    impl PrinterRun {
+        /// The one PDF `Microsoft Print To PDF` sent the printer `device_id`, whole.
+        fn assert_printed_a_pdf(&self, device_id: u32) -> &[u8] {
+            let printed: Vec<_> = self
+                .jobs
+                .iter()
+                .filter(|(device, _)| *device == device_id)
+                .collect();
+            let [(_, job)] = printed[..] else {
+                panic!("printer {device_id} took {} jobs, not one", printed.len());
+            };
+            assert!(
+                job.starts_with(b"%PDF"),
+                "printer {device_id} was sent a PDF"
+            );
+            assert!(
+                job.trim_ascii_end().ends_with(b"%%EOF"),
+                "printer {device_id} was sent all of it"
+            );
+            job
+        }
+    }
+
+    /// Runs `script` in a session that redirects `held`, and `late` once the desktop is up, which is
+    /// removed when it has taken a job. The session ends once the script's reading `last` has come. With
+    /// `settings_within`, the script starts after the first settings the server sends unasked, and the
+    /// session ends at the next ones after `last`; each has to come within that time.
+    async fn printer_run(
+        vm: &vm::Vm,
+        held: Vec<justrdp::rdpdr::Printer>,
+        late: Option<justrdp::rdpdr::Printer>,
+        script: String,
+        last: &'static str,
+        settings_within: Option<Duration>,
+    ) -> PrinterRun {
+        use justrdp::cliprdr;
+        use justrdp::rdpdr::{self, DeviceRedirection, DeviceRedirectionOutput, PrinterRequest};
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Mutex};
+
+        let late_id = late.as_ref().map(|printer| printer.device_id);
+        let mut config = legacy_graphics_config();
+        config.channels = vec![
+            rdpdr::channel_def(),
+            gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            cliprdr::channel_def(),
+        ];
+        let session_capabilities = config.capabilities.clone();
+        let outcome = vm.connect(config).await;
+        let (device_channel, clip_channel) = (
+            vm::channel_id(&outcome, "rdpdr"),
+            vm::channel_id(&outcome, "cliprdr"),
+        );
+        let session_config = session_config_from(&outcome, session_capabilities);
+        let desktop = session_config.desktop_size;
+        let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+            .expect("the test desktop size is within MAX_DESKTOP_DIM");
+        let mut stream = outcome.stream;
+
+        let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+        let cancel = CancellationToken::new();
+        let frames = Arc::new(vm::Frames::default());
+        let clipboard_ready = Arc::new(AtomicBool::new(false));
+        let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+        let (settings_tx, mut settings_seen) = tokio::sync::watch::channel(0);
+        let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
+            .expect("no drive is valid");
+        for printer in held {
+            redirection
+                .add_printer(printer)
+                .expect("a printer held at connect");
+        }
+        let redirection = Arc::new(Mutex::new(redirection));
+
+        let input_tx = vm::forward_input(&commands_tx);
+        let started = std::time::Instant::now();
+
+        let driver = {
+            let (frames, cancel, clipboard_ready) =
+                (frames.clone(), cancel.clone(), clipboard_ready.clone());
+            let (redirection, commands_tx) = (redirection.clone(), commands_tx.clone());
+            tokio::spawn(async move {
+                let result: Result<Vec<String>, String> = async {
+                    vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                    vm::await_clipboard(&clipboard_ready).await?;
+                    let outputs = match late {
+                        Some(late) => redirection
+                            .lock()
+                            .unwrap()
+                            .add_printer(late)
+                            .map_err(|e| format!("add_printer: {e:?}"))?,
+                        None => Vec::new(),
+                    };
+                    for output in outputs {
+                        if let DeviceRedirectionOutput::Send(data) = output {
+                            commands_tx
+                                .send(SessionCommand::ChannelData {
+                                    channel: device_channel,
+                                    data,
+                                })
+                                .await
+                                .map_err(|_| "the session closed".to_string())?;
+                        }
+                    }
+                    let mut next_settings = async || match settings_within {
+                        Some(limit) => {
+                            match tokio::time::timeout(limit, settings_seen.changed()).await {
+                                Ok(Ok(())) => Ok(()),
+                                ended => Err(format!("no settings came: {ended:?}")),
+                            }
+                        }
+                        None => Ok(()),
+                    };
+                    next_settings().await?;
+                    vm::type_in_powershell(&input_tx, &frames, desktop, &script).await?;
+                    let deadline = Duration::from_secs(150);
+                    let readings = vm::readings_until(&mut verdict, deadline, "pr ", last).await?;
+                    eprintln!("{:?} read {last:?}", started.elapsed());
+                    next_settings().await?;
+                    Ok(readings)
+                }
+                .await;
+                cancel.cancel();
+                result
+            })
+        };
+
+        let frames_in_sink = frames.clone();
+        let redirection_in = redirection.clone();
+        let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
+        let mut accepted = Vec::new();
+        let mut open_jobs = HashMap::new();
+        let mut jobs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut settings = Vec::new();
+        let mut channel_failures = Vec::new();
+        let ended = tokio::time::timeout(
+            Duration::from_secs(300),
+            run_session_with_commands(
+                &mut stream,
+                &mut machine,
+                |frame, _| {
+                    frames_in_sink.count(frame);
+                },
+                |_| {},
+                |event| {
+                    let SessionEvent::ChannelData { channel, data } = event else {
+                        return;
+                    };
+                    let send = |channel, data| {
+                        commands_tx
+                            .try_send(SessionCommand::ChannelData { channel, data })
+                            .expect("the command queue has room")
+                    };
+                    if channel == clip_channel {
+                        clipboard.process(&data, |data| send(clip_channel, data));
+                    }
+                    if channel != device_channel {
+                        return;
+                    }
+                    let mut redirection = redirection_in.lock().unwrap();
+                    let mut outputs = std::collections::VecDeque::from(redirection.process(&data));
+                    while let Some(output) = outputs.pop_front() {
+                        match output {
+                            DeviceRedirectionOutput::Send(data) => send(device_channel, data),
+                            DeviceRedirectionOutput::PrinterAccepted { device_id } => {
+                                accepted.push(device_id);
+                            }
+                            DeviceRedirectionOutput::PrinterRequest {
+                                completion_id,
+                                device_id,
+                                request,
+                            } => {
+                                let mut finished = false;
+                                let answer = match request {
+                                    PrinterRequest::Open { job_id } => {
+                                        open_jobs.insert(job_id, Vec::new());
+                                        redirection.respond_job(completion_id, Ok(()))
+                                    }
+                                    PrinterRequest::Write { job_id, data, .. } => {
+                                        let written = data.len() as u32;
+                                        open_jobs
+                                            .get_mut(&job_id)
+                                            .expect("a write names an open job")
+                                            .extend(data);
+                                        redirection.respond_write(completion_id, Ok(written))
+                                    }
+                                    PrinterRequest::Close { job_id } => {
+                                        let job = open_jobs
+                                            .remove(&job_id)
+                                            .expect("a close names an open job");
+                                        eprintln!("printer {device_id}: {} bytes", job.len());
+                                        jobs.push((device_id, job));
+                                        finished = true;
+                                        redirection.respond_job(completion_id, Ok(()))
+                                    }
+                                };
+                                send(
+                                    device_channel,
+                                    answer.expect("the request waits for this answer"),
+                                );
+                                if finished && Some(device_id) == late_id {
+                                    outputs.extend(
+                                        redirection
+                                            .remove_printer(device_id)
+                                            .expect("the VM allows removing a printer"),
+                                    );
+                                }
+                            }
+                            DeviceRedirectionOutput::PrinterSettings(change) => {
+                                eprintln!("{:?} {}", started.elapsed(), settings_line(&change));
+                                settings.push(change);
+                                settings_tx.send_replace(settings.len());
+                            }
+                            DeviceRedirectionOutput::PrinterRefused { .. }
+                            | DeviceRedirectionOutput::JobAborted { .. }
+                            | DeviceRedirectionOutput::Terminated(_) => {
+                                channel_failures.push(output);
+                            }
+                            other => eprintln!("rdpdr: {other:?}"),
+                        }
+                    }
+                },
+                &mut commands,
+                &cancel,
+            ),
+        )
+        .await;
+        let driven = driver.await.expect("the driver task");
+        let sizes: Vec<_> = jobs.iter().map(|(id, job)| (*id, job.len())).collect();
+        eprintln!("accepted {accepted:?}, jobs {sizes:?}, verdicts {driven:?}");
+        ended
+            .expect("the session ended within 300 s")
+            .expect("the session ran without a protocol failure");
+        let readings = driven.expect("the desktop was driven");
+        assert_eq!(channel_failures, Vec::new());
+        PrinterRun {
+            readings,
+            accepted,
+            jobs,
+            settings,
+        }
+    }
+
+    /// `change` with the length of its settings in place of them.
+    fn settings_line(change: &justrdp::rdpdr::PrinterSettingsChange) -> String {
+        use justrdp::rdpdr::PrinterSettingsChange;
+        match change {
+            PrinterSettingsChange::Added {
+                device_id,
+                name,
+                driver_name,
+                settings,
+            } => format!(
+                "added {name:?} of {driver_name:?} on {device_id:?}: {} bytes",
+                settings.len()
+            ),
+            PrinterSettingsChange::Updated { name, settings } => {
+                format!("updated {name:?}: {} bytes", settings.len())
+            }
+            other => format!("{other:?}"),
+        }
+    }
+
+    fn pdf_printer(device_id: u32, name: &str) -> justrdp::rdpdr::Printer {
+        justrdp::rdpdr::Printer {
+            device_id,
+            name: name.to_string(),
+            driver_name: "Microsoft Print To PDF".to_string(),
+            default: false,
+            takes_xps: false,
+            settings: Vec::new(),
+        }
+    }
+
     /// Real-VM acceptance for #783: a printer held at connect and one added once the desktop is up
     /// each take a job in their driver's format, and a removed one is gone from the server. A
     /// third one, whose name holds a backslash, is accepted and gets no queue.
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn printers_held_and_added_mid_session_take_jobs_on_the_real_vm() {
-        use justrdp::cliprdr;
-        use justrdp::rdpdr::{
-            self, DeviceRedirection, DeviceRedirectionOutput, Printer, PrinterRequest,
-        };
-        use std::collections::HashMap;
-        use std::sync::atomic::AtomicBool;
-        use std::sync::{Arc, Mutex};
-
         const SCRIPT: &str = "function q($k){(gwmi Win32_Printer|?{$_.Name -like $k}).Name};\
             function f($k){$n=0;while(!($p=q $k) -and $n -lt 60){sleep -m 500;$n++};\
             if($p){'justrdp'|Out-Printer $p};$p};$h=f 'held*';$l=f 'late*';$b=q '*slash*';\
@@ -10895,211 +11169,115 @@ mod tests {
         const HELD: u32 = 1;
         const BACKSLASH: u32 = 2;
         const LATE: u32 = 7;
-        let printer = |device_id, name: &str| Printer {
-            device_id,
-            name: name.to_string(),
-            driver_name: "Microsoft Print To PDF".to_string(),
-            default: device_id == HELD,
-            takes_xps: false,
-        };
-        let late = printer(LATE, "late");
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![
-                rdpdr::channel_def(),
-                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-                cliprdr::channel_def(),
+            let held = vec![
+                justrdp::rdpdr::Printer {
+                    default: true,
+                    ..pdf_printer(HELD, "held_one")
+                },
+                pdf_printer(BACKSLASH, "back\\slash"),
             ];
-            let session_capabilities = config.capabilities.clone();
-            let outcome = vm.connect(config).await;
-            let (device_channel, clip_channel) = (
-                vm::channel_id(&outcome, "rdpdr"),
-                vm::channel_id(&outcome, "cliprdr"),
-            );
-            let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
-            let clipboard_ready = Arc::new(AtomicBool::new(false));
-            let (verdict_tx, mut verdict) =
-                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
-            let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
-                .expect("no drive is valid");
-            for held in [printer(HELD, "held_one"), printer(BACKSLASH, "back\\slash")] {
-                redirection
-                    .add_printer(held)
-                    .expect("a printer held at connect");
-            }
-            let redirection = Arc::new(Mutex::new(redirection));
-
-            let input_tx = vm::forward_input(&commands_tx);
-
-            let driver = {
-                let (frames, cancel, clipboard_ready) =
-                    (frames.clone(), cancel.clone(), clipboard_ready.clone());
-                let (redirection, commands_tx) = (redirection.clone(), commands_tx.clone());
-                tokio::spawn(async move {
-                    let result = async {
-                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
-                        vm::await_clipboard(&clipboard_ready).await?;
-                        let outputs = redirection
-                            .lock()
-                            .unwrap()
-                            .add_printer(late)
-                            .map_err(|e| format!("add_printer: {e:?}"))?;
-                        for output in outputs {
-                            if let DeviceRedirectionOutput::Send(data) = output {
-                                commands_tx
-                                    .send(SessionCommand::ChannelData {
-                                        channel: device_channel,
-                                        data,
-                                    })
-                                    .await
-                                    .map_err(|_| "the session closed".to_string())?;
-                            }
-                        }
-                        vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
-                        let deadline = Duration::from_secs(150);
-                        vm::readings_until(&mut verdict, deadline, "pr ", "pr gone").await
-                    }
-                    .await;
-                    cancel.cancel();
-                    result
-                })
-            };
-
-            let frames_in_sink = frames.clone();
-            let redirection_in = redirection.clone();
-            let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
-            let mut accepted = Vec::new();
-            let mut open_jobs = HashMap::new();
-            let mut jobs: Vec<(u32, Vec<u8>)> = Vec::new();
-            let mut channel_failures = Vec::new();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    |event| {
-                        let SessionEvent::ChannelData { channel, data } = event else {
-                            return;
-                        };
-                        let send = |channel, data| {
-                            commands_tx
-                                .try_send(SessionCommand::ChannelData { channel, data })
-                                .expect("the command queue has room")
-                        };
-                        if channel == clip_channel {
-                            clipboard.process(&data, |data| send(clip_channel, data));
-                        }
-                        if channel != device_channel {
-                            return;
-                        }
-                        let mut redirection = redirection_in.lock().unwrap();
-                        let mut outputs =
-                            std::collections::VecDeque::from(redirection.process(&data));
-                        while let Some(output) = outputs.pop_front() {
-                            match output {
-                                DeviceRedirectionOutput::Send(data) => send(device_channel, data),
-                                DeviceRedirectionOutput::PrinterAccepted { device_id } => {
-                                    accepted.push(device_id);
-                                }
-                                DeviceRedirectionOutput::PrinterRequest {
-                                    completion_id,
-                                    device_id,
-                                    request,
-                                } => {
-                                    let mut finished = false;
-                                    let answer = match request {
-                                        PrinterRequest::Open { job_id } => {
-                                            open_jobs.insert(job_id, Vec::new());
-                                            redirection.respond_job(completion_id, Ok(()))
-                                        }
-                                        PrinterRequest::Write { job_id, data, .. } => {
-                                            let written = data.len() as u32;
-                                            open_jobs
-                                                .get_mut(&job_id)
-                                                .expect("a write names an open job")
-                                                .extend(data);
-                                            redirection.respond_write(completion_id, Ok(written))
-                                        }
-                                        PrinterRequest::Close { job_id } => {
-                                            let job = open_jobs
-                                                .remove(&job_id)
-                                                .expect("a close names an open job");
-                                            eprintln!("printer {device_id}: {} bytes", job.len());
-                                            jobs.push((device_id, job));
-                                            finished = true;
-                                            redirection.respond_job(completion_id, Ok(()))
-                                        }
-                                    };
-                                    send(
-                                        device_channel,
-                                        answer.expect("the request waits for this answer"),
-                                    );
-                                    if finished && device_id == LATE {
-                                        outputs.extend(
-                                            redirection
-                                                .remove_printer(LATE)
-                                                .expect("the VM allows removing a printer"),
-                                        );
-                                    }
-                                }
-                                DeviceRedirectionOutput::PrinterRefused { .. }
-                                | DeviceRedirectionOutput::JobAborted { .. }
-                                | DeviceRedirectionOutput::Terminated(_) => {
-                                    channel_failures.push(output);
-                                }
-                                other => eprintln!("rdpdr: {other:?}"),
-                            }
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
-            let driven = driver.await.expect("the driver task");
-            let sizes: Vec<_> = jobs.iter().map(|(id, job)| (*id, job.len())).collect();
-            eprintln!("accepted {accepted:?}, jobs {sizes:?}, verdicts {driven:?}");
-            ended
-                .expect("the session ended within 300 s")
-                .expect("the session ran without a protocol failure");
-            let seen = driven.expect("the desktop was driven");
-            assert_eq!(channel_failures, Vec::new());
-            assert_eq!(accepted, [HELD, BACKSLASH, LATE]);
-            for id in [HELD, LATE] {
-                let printed: Vec<_> = jobs.iter().filter(|(device, _)| *device == id).collect();
-                let [(_, job)] = printed[..] else {
-                    panic!("printer {id} took {} jobs, not one", printed.len());
-                };
-                assert!(job.starts_with(b"%PDF"), "printer {id} was sent a PDF");
-                assert!(
-                    job.trim_ascii_end().ends_with(b"%%EOF"),
-                    "printer {id} was sent all of it"
-                );
-            }
-            let names: Vec<_> = seen[0].split(';').collect();
+            let late = pdf_printer(LATE, "late");
+            let run = printer_run(&vm, held, Some(late), SCRIPT.to_string(), "pr gone", None).await;
+            assert_eq!(run.accepted, [HELD, BACKSLASH, LATE]);
+            run.assert_printed_a_pdf(HELD);
+            run.assert_printed_a_pdf(LATE);
+            let names: Vec<_> = run.readings[0].split(';').collect();
             assert!(names[1].starts_with("held_one"), "{names:?}");
             assert!(names[2].starts_with("late"), "{names:?}");
             assert_eq!(names[3], "", "a name holding a backslash gets no queue");
             assert_eq!(names[4], names[1], "the default printer is the default");
             assert!(
-                seen.last().unwrap().starts_with("pr gone True"),
-                "the removed printer is gone from the server: {seen:?}"
+                run.readings.last().unwrap().starts_with("pr gone True"),
+                "the removed printer is gone from the server: {:?}",
+                run.readings
             );
         })
         .await
+    }
+
+    /// The width and height of the first page's `MediaBox`.
+    fn page_size(pdf: &[u8]) -> [f32; 2] {
+        let pdf = String::from_utf8_lossy(pdf);
+        let (_, from) = pdf.split_once("/MediaBox [").expect("a page size");
+        let (corners, _) = from.split_once(']').expect("the page size ends");
+        let corners: Vec<f32> = corners
+            .split_whitespace()
+            .map(|corner| corner.parse().expect("a number"))
+            .collect();
+        [corners[2] - corners[0], corners[3] - corners[1]]
+    }
+
+    /// Real-VM acceptance for #787: the settings of a printer the user changed on the server reach the
+    /// host, and announced with them on the next connect the printer has them again and prints with
+    /// them, while one announced without them has the driver's own.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn a_printers_settings_go_back_on_the_next_connect_on_the_real_vm() {
+        use justrdp::rdpdr::{Printer, PrinterSettingsChange};
+
+        const QUEUES: &str = "Add-Type -A System.Printing,ReachFramework;\
+            $s=New-Object Printing.LocalPrintServer;function q($k){$n=0;\
+            while(!($p=(gwmi Win32_Printer|?{$_.Name -like $k}).Name) -and $n -lt 60)\
+            {sleep -m 500;$n++};$s.GetPrintQueue($p)};";
+        const CHANGE: &str = "$u=q 'kept*';$t=$u.UserPrintTicket;$o=$t.PageOrientation;\
+            $t.PageOrientation='Landscape';$u.UserPrintTicket=$t;$u.Commit();\
+            Set-Clipboard \"pr set;$o;$($u.UserPrintTicket.PageOrientation)\"";
+        const READ: &str = "$k=q 'kept*';$p=q 'plain*';'justrdp'|Out-Printer $k.FullName;\
+            'justrdp'|Out-Printer $p.FullName;Set-Clipboard \
+            \"pr read;$($k.UserPrintTicket.PageOrientation);$($p.UserPrintTicket.PageOrientation)\";\
+            $n=0;while((gwmi Win32_PrintJob) -and $n -lt 60){sleep -m 500;$n++};\
+            Set-Clipboard \"pr printed $n\"";
+        const KEPT: u32 = 1;
+        const PLAIN: u32 = 2;
+
+        let changed = with_vm_session(|vm| async move {
+            let held = vec![pdf_printer(KEPT, "kept")];
+            printer_run(
+                &vm,
+                held,
+                None,
+                format!("{QUEUES}{CHANGE}"),
+                "pr set",
+                Some(Duration::from_secs(90)),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(changed.readings, ["pr set;Portrait;Landscape"]);
+        let Some(PrinterSettingsChange::Updated { name, settings }) = changed.settings.last()
+        else {
+            panic!("the last change is no update of settings");
+        };
+        assert_eq!(name, "kept");
+        assert!(!settings.is_empty());
+
+        let settings = settings.clone();
+        let next = with_vm_session(|vm| async move {
+            let held = vec![
+                Printer {
+                    settings,
+                    ..pdf_printer(KEPT, "kept")
+                },
+                pdf_printer(PLAIN, "plain"),
+            ];
+            printer_run(
+                &vm,
+                held,
+                None,
+                format!("{QUEUES}{READ}"),
+                "pr printed",
+                None,
+            )
+            .await
+        })
+        .await;
+        assert_eq!(next.readings[0], "pr read;Landscape;Portrait");
+        let [width, height] = page_size(next.assert_printed_a_pdf(KEPT));
+        assert!(width > height, "{width} x {height} is no landscape page");
+        let [width, height] = page_size(next.assert_printed_a_pdf(PLAIN));
+        assert!(width < height, "{width} x {height} is no portrait page");
     }
 
     /// What the in-box "Microsoft Print to PDF" driver answers, recorded as
@@ -11286,6 +11464,7 @@ mod tests {
             driver_name: "justrdp has no such driver".to_string(),
             default: false,
             takes_xps: true,
+            settings: Vec::new(),
         };
         let printers = [printer(1, "easy_one"), printer(2, "easy_two")];
 
@@ -11418,6 +11597,9 @@ mod tests {
                                     };
                                     let answer = answer.expect("the request waits");
                                     send(device_channel, answer);
+                                }
+                                DeviceRedirectionOutput::PrinterSettings(change) => {
+                                    eprintln!("{:?} {}", started.elapsed(), settings_line(&change));
                                 }
                                 other => failures.push(format!("{other:?}")),
                             }

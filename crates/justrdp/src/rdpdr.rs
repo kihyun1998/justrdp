@@ -2,7 +2,8 @@
 //! initialization sequence (1.3.1), the announcement of the host's drives and printers
 //! (MS-RDPEPC), and the requests the server sends, which reach the host as
 //! [`DeviceRedirectionOutput::DriveRequest`] and [`DeviceRedirectionOutput::PrinterRequest`] and
-//! are answered by `CompletionId`. The session never
+//! are answered by `CompletionId`. The printer settings the server has the client keep reach the
+//! host as [`DeviceRedirectionOutput::PrinterSettings`], which nothing answers. The session never
 //! interprets `rdpdr` bytes: the host requests the channel with [`channel_def`], feeds each
 //! `SessionOutput::ChannelData` message on it to [`DeviceRedirection::process`], and passes
 //! every [`DeviceRedirectionOutput::Send`] to `SessionStateMachine::send_channel`.
@@ -21,12 +22,12 @@ use std::collections::VecDeque;
 use justrdp_pdu::rdpdr::{
     self as pdu, CAP_DRIVE_TYPE, CapabilitySet, CreateRequest, DOS_NAME_SIZE,
     DRIVE_CAPABILITY_VERSION_02, DeviceAnnounce, GENERAL_CAPABILITY_VERSION_02, GeneralCapability,
-    IO_CODE1_ALWAYS_SET, IoBody, IoRequest, RDPDR_CLIENT_DISPLAY_NAME_PDU, RDPDR_DTYP_FILESYSTEM,
-    RDPDR_USER_LOGGEDON_PDU, RdpdrPdu, STATUS_ACCESS_DENIED, STATUS_CANCELLED,
-    STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST, STATUS_INVALID_PARAMETER,
-    STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY, STATUS_NOT_SUPPORTED,
-    STATUS_OBJECT_NAME_INVALID, STATUS_SUCCESS, STATUS_TOO_MANY_OPENED_FILES, STATUS_UNSUCCESSFUL,
-    SetInformation,
+    IO_CODE1_ALWAYS_SET, IoBody, IoRequest, PrinterCacheData, RDPDR_CLIENT_DISPLAY_NAME_PDU,
+    RDPDR_DTYP_FILESYSTEM, RDPDR_USER_LOGGEDON_PDU, RdpdrPdu, STATUS_ACCESS_DENIED,
+    STATUS_CANCELLED, STATUS_INSUFFICIENT_RESOURCES, STATUS_INVALID_DEVICE_REQUEST,
+    STATUS_INVALID_PARAMETER, STATUS_NO_MORE_FILES, STATUS_NO_SUCH_FILE, STATUS_NOT_A_DIRECTORY,
+    STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, STATUS_SUCCESS, STATUS_TOO_MANY_OPENED_FILES,
+    STATUS_UNSUCCESSFUL, SetInformation,
 };
 pub use justrdp_pdu::rdpdr::{BasicInformation, FileInformation, VolumeInformation};
 
@@ -90,6 +91,13 @@ pub struct Printer {
     /// answer what [`crate::rdpexps`] reports must not set it: Windows 11 then makes no queue, even
     /// for a driver it has.
     pub takes_xps: bool,
+    /// The settings the host kept for this printer from
+    /// [`DeviceRedirectionOutput::PrinterSettings`], empty where it kept none. The server
+    /// configures the queue with them (`[MS-RDPEPC]` 3.3.5.1.1). They are in the format of the
+    /// driver the server printed with, so give them back only for the same one: `driver_name`, or
+    /// the server's own Easy Print driver where [`DeviceRedirectionOutput::PrinterUsesXps`] came
+    /// for the printer.
+    pub settings: Vec<u8>,
 }
 
 /// Why [`DeviceRedirection::add_printer`] refused.
@@ -140,19 +148,13 @@ struct HeldDevice {
     announce: DeviceAnnounce,
     kind: DeviceKind,
     state: DeviceState,
+    printer: Option<Printer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceKind {
-    Drive {
-        device_names: DeviceNames,
-    },
-    Printer {
-        default: bool,
-        port: u32,
-        takes_xps: bool,
-        uses_xps: bool,
-    },
+    Drive { device_names: DeviceNames },
+    Printer { port: u32, uses_xps: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -166,6 +168,15 @@ enum DeviceState {
     },
     Accepted,
     Refused,
+}
+
+impl DeviceState {
+    fn is_announced(self) -> bool {
+        matches!(
+            self,
+            DeviceState::Waiting { removed: false } | DeviceState::Accepted | DeviceState::Refused
+        )
+    }
 }
 
 /// The most Device I/O Requests kept waiting for the host; one past it is answered with
@@ -209,6 +220,9 @@ pub enum DeviceRedirectionOutput {
         /// The printer's `device_id`.
         device_id: u32,
     },
+    /// The server changed the settings the host keeps for its printers (`[MS-RDPEPC]` 3.1.1.1).
+    /// Nothing is answered.
+    PrinterSettings(PrinterSettingsChange),
     /// The server refused a printer.
     PrinterRefused {
         /// The printer's `device_id`.
@@ -444,6 +458,53 @@ pub enum PrinterRequest {
     },
 }
 
+/// A change to the settings the host keeps for its printers, one record for each printer name, to
+/// give back as [`Printer::settings`] on a later connect to the same server.
+///
+/// The names are the server's, and a server can send any. A name the host knows is that of a printer
+/// it announced on this connection, or one an `Added` or a `Renamed` brought since; a host changes
+/// what it keeps for no other name. Two printers announced with one name cannot be told apart here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrinterSettingsChange {
+    /// A user of the server installed a queue of their own on a redirected printer's port. The
+    /// host should store it, and must announce a printer of this name, driver and settings the next
+    /// time it connects to the same server (`[MS-RDPEPC]` 3.2.5.1.3).
+    Added {
+        /// The `device_id` of the printer whose port the queue prints to, or `None` where the port
+        /// is none of the host's printers.
+        device_id: Option<u32>,
+        /// The queue's name.
+        name: String,
+        /// The driver the settings are of.
+        driver_name: String,
+        /// The settings, in the driver's own format.
+        settings: Vec<u8>,
+    },
+    /// The settings of a printer changed on the server. The host must store them in place of those
+    /// it has, and announce the printer with them the next time (`[MS-RDPEPC]` 3.2.5.1.4).
+    Updated {
+        /// The printer's name.
+        name: String,
+        /// The settings, in the format of the driver the server prints with.
+        settings: Vec<u8>,
+    },
+    /// The printer's queue was deleted on the server. The host must delete the settings it stored
+    /// for it (`[MS-RDPEPC]` 3.2.5.1.5).
+    Deleted {
+        /// The printer's name.
+        name: String,
+    },
+    /// A user renamed the printer on the server. The host must store its settings under the new
+    /// name, and `[MS-RDPEPC]` 3.2.5.1.6 has it rename its local printer too.
+    Renamed {
+        /// The name before.
+        name: String,
+        /// The name after. The server can send an empty one, which no printer can be announced with:
+        /// the helper keeps the name before, and so should the host.
+        new_name: String,
+    },
+}
+
 /// Where a [`DriveRequest::Write`] writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WriteOffset {
@@ -637,7 +698,7 @@ impl DeviceRedirection {
         }
         let device_names = drive.device_names;
         let announce = drive_announce(drive)?;
-        Ok(self.add_device(announce, DeviceKind::Drive { device_names }))
+        Ok(self.add_device(announce, DeviceKind::Drive { device_names }, None))
     }
 
     /// Tell the helper the session's host dynamic channel names, the list
@@ -663,9 +724,9 @@ impl DeviceRedirection {
         }
         let mut ports = Vec::new();
         for device in &self.devices {
-            if let DeviceKind::Printer { default, port, .. } = device.kind {
+            if let (DeviceKind::Printer { port, .. }, Some(held)) = (device.kind, &device.printer) {
                 let removed = device.state == DeviceState::Waiting { removed: true };
-                if printer.default && default && !removed {
+                if printer.default && held.default && !removed {
                     return Err(PrinterError::SecondDefault(device.announce.device_id));
                 }
                 ports.push(port);
@@ -676,13 +737,11 @@ impl DeviceRedirection {
             .find(|&port| ports.get(port as usize - 1) != Some(&port))
             .ok_or(PrinterError::TooMany)?;
         let kind = DeviceKind::Printer {
-            default: printer.default,
             port,
-            takes_xps: printer.takes_xps,
             uses_xps: false,
         };
-        let announce = printer_announce(printer, port)?;
-        Ok(self.add_device(announce, kind))
+        let announce = printer_announce(&printer, port)?;
+        Ok(self.add_device(announce, kind, Some(printer)))
     }
 
     /// Stop redirecting the printer `device_id`, as [`DeviceRedirection::remove_drive`] does a
@@ -708,6 +767,7 @@ impl DeviceRedirection {
         &mut self,
         announce: DeviceAnnounce,
         kind: DeviceKind,
+        printer: Option<Printer>,
     ) -> Vec<DeviceRedirectionOutput> {
         self.removed.retain(|&(id, _)| id != announce.device_id);
         let announce_now = self.logged_on && !self.terminated;
@@ -726,6 +786,7 @@ impl DeviceRedirection {
             } else {
                 DeviceState::Unannounced
             },
+            printer,
         });
         outputs
     }
@@ -758,6 +819,7 @@ impl DeviceRedirection {
             ref announce,
             kind,
             state,
+            ..
         } = self.devices[at];
         let device_id = announce.device_id;
         if state == DeviceState::Unannounced || self.terminated {
@@ -1175,12 +1237,11 @@ impl DeviceRedirection {
             RdpdrPdu::IoRequest(request) => self.io_request(request),
             RdpdrPdu::PrinterUsesXps { printer_id } => {
                 if let Some(HeldDevice {
-                    kind:
-                        DeviceKind::Printer {
-                            takes_xps: true,
-                            uses_xps,
-                            ..
-                        },
+                    kind: DeviceKind::Printer { uses_xps, .. },
+                    printer:
+                        Some(Printer {
+                            takes_xps: true, ..
+                        }),
                     ..
                 }) = self.announced(printer_id)
                 {
@@ -1196,9 +1257,10 @@ impl DeviceRedirection {
                 );
                 Vec::new()
             }
-            RdpdrPdu::PrinterCacheData => {
-                tracing::debug!(target: "rdp_rdpdr", "printer cache data ignored");
-                Vec::new()
+            RdpdrPdu::PrinterCacheData(change) => {
+                vec![DeviceRedirectionOutput::PrinterSettings(
+                    self.settings_change(change),
+                )]
             }
             RdpdrPdu::Unknown {
                 component,
@@ -1213,18 +1275,74 @@ impl DeviceRedirection {
         }
     }
 
+    fn settings_change(&mut self, change: PrinterCacheData) -> PrinterSettingsChange {
+        match change {
+            PrinterCacheData::Add {
+                port_dos_name,
+                driver_name,
+                printer_name,
+                config,
+            } => PrinterSettingsChange::Added {
+                device_id: self.printer_on(&port_dos_name),
+                name: printer_name,
+                driver_name,
+                settings: config,
+            },
+            PrinterCacheData::Update {
+                printer_name,
+                config,
+            } => {
+                self.change_printer(&printer_name, |p| p.settings.clone_from(&config));
+                PrinterSettingsChange::Updated {
+                    name: printer_name,
+                    settings: config,
+                }
+            }
+            PrinterCacheData::Delete { printer_name } => {
+                self.change_printer(&printer_name, |p| p.settings.clear());
+                PrinterSettingsChange::Deleted { name: printer_name }
+            }
+            PrinterCacheData::Rename { old_name, new_name } => {
+                if !new_name.is_empty() {
+                    self.change_printer(&old_name, |p| p.name.clone_from(&new_name));
+                }
+                PrinterSettingsChange::Renamed {
+                    name: old_name,
+                    new_name,
+                }
+            }
+        }
+    }
+
+    fn change_printer(&mut self, name: &str, change: impl Fn(&mut Printer)) {
+        for device in &mut self.devices {
+            if let Some(printer) = device.printer.as_mut().filter(|p| p.name == name) {
+                change(printer);
+                device.announce.device_data = printer_data(printer);
+            }
+        }
+    }
+
+    fn printer_on(&self, port_dos_name: &[u8; DOS_NAME_SIZE]) -> Option<u32> {
+        fn port(field: &[u8; DOS_NAME_SIZE]) -> &[u8] {
+            field.split(|&b| b == 0).next().unwrap_or_default()
+        }
+        self.devices
+            .iter()
+            .find(|d| {
+                d.printer.is_some()
+                    && d.state.is_announced()
+                    && port(&d.announce.preferred_dos_name) == port(port_dos_name)
+            })
+            .map(|d| d.announce.device_id)
+    }
+
     /// The device `device_id` when the server may send requests for it: it was announced and not
     /// removed.
     fn announced(&mut self, device_id: u32) -> Option<&mut HeldDevice> {
-        self.devices.iter_mut().find(|d| {
-            d.announce.device_id == device_id
-                && matches!(
-                    d.state,
-                    DeviceState::Waiting { removed: false }
-                        | DeviceState::Accepted
-                        | DeviceState::Refused
-                )
-        })
+        self.devices
+            .iter_mut()
+            .find(|d| d.announce.device_id == device_id && d.state.is_announced())
     }
 
     /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
@@ -2065,20 +2183,13 @@ fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
 }
 
 /// A printer's announcement on the port `PRN<port>` (`[MS-RDPEPC]` 2.2.2.1).
-fn printer_announce(printer: Printer, port: u32) -> Result<DeviceAnnounce, PrinterError> {
+fn printer_announce(printer: &Printer, port: u32) -> Result<DeviceAnnounce, PrinterError> {
     let valid = |name: &str| !name.is_empty() && !name.contains('\0');
     if !valid(&printer.name) {
-        return Err(PrinterError::InvalidName(printer.name));
+        return Err(PrinterError::InvalidName(printer.name.clone()));
     }
     if !valid(&printer.driver_name) {
-        return Err(PrinterError::InvalidDriverName(printer.driver_name));
-    }
-    let mut flags = 0;
-    if printer.default {
-        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER;
-    }
-    if printer.takes_xps {
-        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+        return Err(PrinterError::InvalidDriverName(printer.driver_name.clone()));
     }
     let mut preferred_dos_name = [0; DOS_NAME_SIZE];
     let port = format!("PRN{port}");
@@ -2087,9 +2198,25 @@ fn printer_announce(printer: Printer, port: u32) -> Result<DeviceAnnounce, Print
         device_type: pdu::RDPDR_DTYP_PRINT,
         device_id: printer.device_id,
         preferred_dos_name,
-        device_data: pdu::encode_printer_data(flags, &printer.driver_name, &printer.name)
-            .expect("the names hold no U+0000 and fit a u32 length"),
+        device_data: printer_data(printer),
     })
+}
+
+fn printer_data(printer: &Printer) -> Vec<u8> {
+    let mut flags = 0;
+    if printer.default {
+        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER;
+    }
+    if printer.takes_xps {
+        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+    }
+    pdu::encode_printer_data(
+        flags,
+        &printer.driver_name,
+        &printer.name,
+        &printer.settings,
+    )
+    .expect("the names hold no U+0000, and every field fits a u32 length")
 }
 
 #[cfg(test)]
@@ -3783,6 +3910,7 @@ mod tests {
             driver_name: "D".to_string(),
             default: false,
             takes_xps: false,
+            settings: Vec::new(),
         }
     }
 
@@ -3806,18 +3934,31 @@ mod tests {
     }
 
     /// A Client Device List Announce of printers whose driver is `D`: each `DeviceId`, port,
-    /// `Flags` and name, laid out by hand from `[MS-RDPEPC]` 2.2.2.1.
+    /// `Flags` and name, with no settings.
     fn printers_announced(printers: &[(u8, &[u8; 8], u8, &str)]) -> Vec<u8> {
+        let printers: Vec<_> = printers
+            .iter()
+            .map(|&(id, port, flags, name)| (id, port, flags, name, &[][..]))
+            .collect();
+        printers_announced_with(&printers)
+    }
+
+    type AnnouncedPrinter<'a> = (u8, &'a [u8; 8], u8, &'a str, &'a [u8]);
+
+    /// The same, each with its settings, laid out by hand from `[MS-RDPEPC]` 2.2.2.1.
+    fn printers_announced_with(printers: &[AnnouncedPrinter]) -> Vec<u8> {
         let mut m = vec![0x72, 0x44, 0x41, 0x44, printers.len() as u8, 0, 0, 0];
-        for &(id, port, flags, name) in printers {
+        for &(id, port, flags, name, settings) in printers {
             let name = utf16(name);
             m.extend_from_slice(&[4, 0, 0, 0, id, 0, 0, 0]);
             m.extend_from_slice(port);
-            m.extend_from_slice(&[24 + 4 + name.len() as u8, 0, 0, 0]);
+            let data_len = 24 + 4 + name.len() + settings.len();
+            m.extend_from_slice(&[data_len as u8, 0, 0, 0]);
             m.extend_from_slice(&[flags, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0]);
-            m.extend_from_slice(&[name.len() as u8, 0, 0, 0, 0, 0, 0, 0]);
+            m.extend_from_slice(&[name.len() as u8, 0, 0, 0, settings.len() as u8, 0, 0, 0]);
             m.extend_from_slice(&[b'D', 0, 0, 0]);
             m.extend_from_slice(&name);
+            m.extend_from_slice(settings);
         }
         m
     }
@@ -4576,16 +4717,185 @@ mod tests {
         assert_eq!(h.process(&print_write(1, job_id, 0, b"abc")).len(), 1);
     }
 
+    fn settings_change(change: PrinterSettingsChange) -> Vec<DeviceRedirectionOutput> {
+        vec![DeviceRedirectionOutput::PrinterSettings(change)]
+    }
+
+    /// A Printer Cachedata message of `event`: `port`, the length of each of `fields`, then the fields
+    /// (`[MS-RDPEPC]` 2.2.2.3-6).
+    fn cachedata(event: u8, port: &[u8], fields: &[&[u8]]) -> Vec<u8> {
+        let mut m = vec![0x52, 0x50, 0x43, 0x50, event, 0, 0, 0];
+        m.extend_from_slice(port);
+        for field in fields {
+            m.extend_from_slice(&[field.len() as u8, 0, 0, 0]);
+        }
+        m.extend(fields.concat());
+        m
+    }
+
+    fn update(name: &str, settings: &[u8]) -> Vec<u8> {
+        cachedata(2, &[], &[&utf16(name), settings])
+    }
+
+    fn delete(name: &str) -> Vec<u8> {
+        cachedata(3, &[], &[&utf16(name)])
+    }
+
+    fn rename(old: &str, new: &str) -> Vec<u8> {
+        cachedata(4, &[], &[&utf16(old), &utf16(new)])
+    }
+
+    /// A queue of the driver `d` with one byte of settings.
+    fn add(port: &[u8; 8], name: &str) -> Vec<u8> {
+        cachedata(1, port, &[&[], &utf16("d"), &utf16(name), &[9]])
+    }
+
+    #[test]
+    fn changed_settings_reach_the_host_by_the_printers_name() {
+        let mut h = with_a_printer();
+        assert_eq!(
+            h.process(&update("p", &[9, 0, 7])),
+            settings_change(PrinterSettingsChange::Updated {
+                name: "p".to_string(),
+                settings: vec![9, 0, 7],
+            })
+        );
+        assert_eq!(
+            h.process(&rename("p", "q")),
+            settings_change(PrinterSettingsChange::Renamed {
+                name: "p".to_string(),
+                new_name: "q".to_string(),
+            })
+        );
+        assert_eq!(
+            h.process(&delete("q")),
+            settings_change(PrinterSettingsChange::Deleted {
+                name: "q".to_string(),
+            })
+        );
+    }
+
+    /// `[MS-RDPEPC]` 3.2.5.1.3: `PortDosName` is the redirected port the queue was installed on.
+    #[test]
+    fn a_queue_installed_on_a_printers_port_names_that_printer() {
+        let mut h = logged_on_without_devices();
+        h.add_drive(drive(4, "PRN5")).unwrap();
+        for device_id in 5..=8 {
+            h.add_printer(printer(device_id, "p")).unwrap();
+        }
+        h.remove_printer(8).unwrap();
+        for (port, device_id) in [
+            (b"PRN1\0\0\0\0", Some(5)),
+            (b"PRN2\0\0:\0", Some(6)),
+            (b"PRN3\0:\0\0", Some(7)),
+            (b"PRN4\0\0\0\0", None),
+            (b"PRN5\0\0\0\0", None),
+            (b"PRN\0\0\0\0\0", None),
+            (b"COM2\0\0:\0", None),
+        ] {
+            assert_eq!(
+                h.process(&add(port, "mine")),
+                settings_change(PrinterSettingsChange::Added {
+                    device_id,
+                    name: "mine".to_string(),
+                    driver_name: "d".to_string(),
+                    settings: vec![9],
+                }),
+                "{port:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_printer_is_announced_with_the_settings_the_host_kept() {
+        let mut h = logged_on_without_devices();
+        let expected = printers_announced_with(&[(3, b"PRN1\0\0\0\0", 0, "p", &[9, 0, 7])]);
+        assert_eq!(
+            h.add_printer(Printer {
+                settings: vec![9, 0, 7],
+                ..printer(3, "p")
+            }),
+            Ok(vec![DeviceRedirectionOutput::Send(expected)])
+        );
+    }
+
+    fn announced_again(h: &mut DeviceRedirection) -> Vec<DeviceRedirectionOutput> {
+        h.process(&server_announce(0x0d, 8));
+        h.process(&USER_LOGGED_ON)
+    }
+
+    /// A later Server Announce starts the sequence over (`[MS-RDPEFS]` 3.2.5.1.2), so the printers
+    /// are redirected again, which `[MS-RDPEPC]` 3.2.5.1.4 to 3.2.5.1.6 want done with what the
+    /// server last changed.
+    #[test]
+    fn printers_announced_again_carry_what_the_server_changed() {
+        let mut h = logged_on_without_devices();
+        for (device_id, name) in [(3, "p"), (4, "q"), (5, "r"), (6, "s")] {
+            h.add_printer(Printer {
+                settings: vec![1],
+                ..printer(device_id, name)
+            })
+            .unwrap();
+        }
+        h.process(&update("p", &[9, 0, 7]));
+        h.process(&delete("q"));
+        h.process(&rename("r", "new"));
+        h.process(&update("new", &[]));
+        h.process(&update("nobody", &[5]));
+
+        assert_eq!(
+            sent(&announced_again(&mut h)),
+            [printers_announced_with(&[
+                (3, b"PRN1\0\0\0\0", 0, "p", &[9, 0, 7]),
+                (4, b"PRN2\0\0\0\0", 0, "q", &[]),
+                (5, b"PRN3\0\0\0\0", 0, "new", &[]),
+                (6, b"PRN4\0\0\0\0", 0, "s", &[1]),
+            ])]
+        );
+    }
+
+    /// `[MS-RDPEPC]` 2.2.2.1: the server cannot be told an empty name.
+    #[test]
+    fn a_printer_renamed_to_nothing_keeps_its_name() {
+        let mut h = with_a_printer();
+        h.process(&rename("p", ""));
+        h.process(&update("p", &[9]));
+        let again = announced_again(&mut h);
+        let expected = printers_announced_with(&[(2, b"PRN1\0\0\0\0", 0, "p", &[9])]);
+        assert_eq!(again, vec![DeviceRedirectionOutput::Send(expected)]);
+    }
+
+    #[test]
+    fn a_change_reaches_a_printer_with_the_name_of_a_removed_one() {
+        let mut h = with_a_printer();
+        h.process(&server_capabilities(7));
+        h.add_printer(printer(3, "q")).unwrap();
+        h.remove_printer(3).unwrap();
+        h.add_printer(printer(4, "q")).unwrap();
+        h.process(&update("q", &[9]));
+        let again = announced_again(&mut h);
+        let sent = sent(&again)[0];
+        assert_eq!(sent.last(), Some(&9), "{sent:?}");
+    }
+
+    /// `[MS-RDPEPC]` 2.2.2.4: the settings are longer than the message.
+    #[test]
+    fn a_settings_change_the_helper_cannot_read_ends_the_channel() {
+        let mut h = with_a_printer();
+        let whole = update("p", &[9, 0, 7]);
+        assert!(matches!(
+            h.process(&whole[..whole.len() - 1])[..],
+            [DeviceRedirectionOutput::Terminated(_)]
+        ));
+        assert_eq!(h.process(&whole), Vec::new());
+    }
+
     #[test]
     fn printer_messages_leave_the_channel_up() {
         let mut h = with_a_printer();
-        let update = [
-            0x52, 0x50, 0x43, 0x50, 2, 0, 0, 0, 4, 0, 0, 0, 1, 0, 0, 0, b'p', 0, 0, 0, 9,
-        ];
         let using_xps = [0x52, 0x50, 0x43, 0x55, 2, 0, 0, 0, 0, 0, 0, 0];
-        for message in [update.as_slice(), &using_xps] {
-            assert_eq!(h.process(message), Vec::new());
-        }
+        h.process(&update("p", &[9]));
+        assert_eq!(h.process(&using_xps), Vec::new());
         open_job(&mut h, 0);
         assert!(matches!(
             h.process(&[0x52, 0x50, 0x99, 0x99])[..],
