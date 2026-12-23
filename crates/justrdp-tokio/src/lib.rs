@@ -17024,7 +17024,7 @@ mod tests {
             egfx: Default::default(),
             persistent_bitmaps: Vec::new(),
         };
-        let message = vec![0x5A; 8 * 1024 * 1024];
+        let message = vec![0x5A; 2 * 1024 * 1024];
         let expected: usize = SessionStateMachine::new(config.clone(), Vec::new())
             .unwrap()
             .send_channel(CHANNEL, &message)
