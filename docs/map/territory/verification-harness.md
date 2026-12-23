@@ -149,10 +149,15 @@ grep 'client_common_save_session_info' fr.log   # Logon Info, and whether a cook
   `keyboard_and_mouse_input_drive_the_real_vm` failed with *"typing into Notepad painted no
   frame"* until `reg delete HKCU\Software\Microsoft\Notepad /f`, run from the Start search, reset
   it. Maximize instead of moving, or reset the key afterwards.
-- **The Windows key does nothing in a test's own session.** `test_config`'s Client Info flags leave
-  out `ENABLE_WINDOWS_KEY`, so Win+R opened nothing (#461); that is why every launch in a test goes
-  through the Start button. The Windows 11 teardown sets the flag on its own connection, and there
-  Win+R works, on a session it reattaches to as well (#781).
+- **The Windows key does nothing on a connection that does not enable it.** `test_config`'s Client
+  Info flags leave out `ENABLE_WINDOWS_KEY`, so Win+R opened nothing (#461); that is why a test
+  launches its program through the Start button. Every other key class worked in that state: plain
+  scancodes, the extended-flagged Apps and arrow keys, all mouse paths; and the ironrdp byte
+  differential pins the encoding of a key. `Launcher::connect_config` sets the flag for a
+  connection that types into the Run dialog: the Windows 11 teardown, and the logoff and tsdiscon
+  tests when they run there (#790). With it Win+R works, on a session the teardown reattaches to
+  as well (#781). justrdp was not measured on WS2019 with the flag set. FreeRDP 3.33.1 always sets
+  it, and the sign-out by Win+R recorded for it below (#770) does not say which VM it was on.
 - **`wsl.exe` re-parses its arguments, so `$` inside them is expanded by the WSL shell first.** A
   script written with `wsl -- bash -lc '… cat > f <<"EOF" … $tag …'` lost every `$` variable
   and wrote its log to `.log`. Write the script on the Windows side and `cp` it from `/mnt/c`, and
@@ -910,9 +915,9 @@ right (2026-11-09).
     ([TLS transport security](tls-transport-security.md)).
 
   What the harness does differently there, each measured on it:
-  - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::sign_out`
-    holds the difference, and the teardown's connection sets `ENABLE_WINDOWS_KEY` for it: without the
-    flag no dialog opened and the teardown timed out (1 run, 2026-12-23).
+  - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::command_launcher`
+    picks the way in, `Target::sign_out` the command. Without `ENABLE_WINDOWS_KEY` (the Windows key
+    entry above) no dialog opened and the teardown timed out (1 run, 2026-12-23).
     - *What failed.* `logoff` typed into the Start search sometimes opened an Edge search for
       "logoff shutdown" instead of running. The session stayed signed in and the teardown timed out
       after 180 s: once in #770's runs, once in #773's.
@@ -937,8 +942,22 @@ right (2026-11-09).
       with arguments as a "Run command" result that Enter does not run. The Run dialog would take
       `shutdown /l /f`, but on this VM clipboard readings failed right after a forced sign-out (#539),
       so the command was kept.
-    - *The tests still open programs through the Start search*, `logoff` and `tsdiscon` in the two
-      disconnect tests among them, so on Windows 11 they are exposed to the same race.
+    - *The logoff and tsdiscon tests use the Run dialog there too; the other tests keep the Start
+      search* (#790, the maintainer's call, 2026-12-23, on these counts). How often a web suggestion
+      was the Best match at any moment in the 3.5 s after the last letter, 12 searches for each name
+      over 4 logons, 2026-12-23, Enter never pressed:
+
+      | typed | web suggestion as Best match |
+      |---|---|
+      | `logoff` | 5 of 12, replaced by the command within 0.17 s |
+      | `tsdiscon` | 1 of 12, replaced within 0.21 s |
+      | `powershell`, `notepad`, `mspaint`, `run` | 0 of 12 each |
+
+      The harness waits for 2 s of quiet before Enter, so a suggestion seen here is not a failed
+      launch, and no test failure from one is recorded. Why the names differ is inferred: the four
+      have an app entry in Start, which was already the Best match before the whole name was typed
+      in some searches (Paint for `mspaint`), while `logoff` and `tsdiscon` match only as a command.
+      Through the Run dialog the two tests passed once each (2026-12-23).
   - **It never leaves a terminal open.** Windows Terminal repaints continually, about 120 frames
     a second while a PowerShell window is up, so `await_desktop` never sees the desktop go quiet
     and both the test and the teardown time out, leaving a session the next run reattaches to.

@@ -14166,12 +14166,19 @@ mod tests {
                 }
             }
 
-            fn sign_out(self) -> SignOut {
+            fn command_launcher(self) -> Launcher {
                 match self {
-                    Target::Main | Target::GdiOrders | Target::SecondMain => SignOut::FORCED,
-                    Target::AudioInput => SignOut {
-                        through: Launcher::RunDialog,
-                        command: "logoff",
+                    Target::Main | Target::GdiOrders | Target::SecondMain => Launcher::StartSearch,
+                    Target::AudioInput => Launcher::RunDialog,
+                }
+            }
+
+            fn sign_out(self) -> SignOut {
+                SignOut {
+                    through: self.command_launcher(),
+                    command: match self {
+                        Target::Main | Target::GdiOrders | Target::SecondMain => SIGN_OUT,
+                        Target::AudioInput => "logoff",
                     },
                 }
             }
@@ -14218,6 +14225,10 @@ mod tests {
         }
 
         impl Vm {
+            pub(super) fn command_launcher(&self) -> Launcher {
+                self.target.command_launcher()
+            }
+
             /// The VM's address — for a test that must interpose something (a proxy) in front
             /// of it. An address alone reaches no session; the credentials stay in here.
             pub(super) fn addr(&self) -> SocketAddr {
@@ -14875,12 +14886,20 @@ mod tests {
         }
 
         #[derive(Debug, Clone, Copy, PartialEq)]
-        enum Launcher {
+        pub(super) enum Launcher {
             StartSearch,
             RunDialog,
         }
 
         impl Launcher {
+            pub(super) fn connect_config(self, mut config: ConnectConfig) -> ConnectConfig {
+                if self == Launcher::RunDialog {
+                    config.client_info.flags =
+                        config.client_info.flags | client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
+                }
+                config
+            }
+
             fn name(self) -> &'static str {
                 match self {
                     Launcher::StartSearch => "Start search",
@@ -14953,7 +14972,7 @@ mod tests {
             launch(tx, frames, desktop, Launcher::StartSearch, command).await
         }
 
-        async fn launch(
+        pub(super) async fn launch(
             tx: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
             frames: &Frames,
             desktop: (u16, u16),
@@ -15628,11 +15647,7 @@ mod tests {
         async fn tidy_session(target: Target) -> () {
             let vm = Vm { target };
             let sign_out = target.sign_out();
-            let mut config = legacy_graphics_config();
-            if sign_out.through == Launcher::RunDialog {
-                config.client_info.flags =
-                    config.client_info.flags | client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
-            }
+            let config = sign_out.through.connect_config(legacy_graphics_config());
             let capabilities = config.capabilities.clone();
             let Ok(outcome) = vm.try_connect_through(vm.addr(), config, |_| {}).await else {
                 // Nothing to tidy that we can reach; say so rather than failing the test that
@@ -15877,6 +15892,88 @@ mod tests {
                 typed_then_enter("logoff"),
                 "then the command and Enter"
             );
+        }
+
+        async fn typed_command(target: Target, command: &str) -> Vec<Vec<InputEvent>> {
+            let frames = Arc::new(painted(1));
+            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
+            let painting = frames.clone();
+            let shell = tokio::spawn(async move {
+                let mut sent = Vec::new();
+                while let Some(events) = rx.recv().await {
+                    if events != tap(0x1B) {
+                        painting.count(&WHOLE);
+                    }
+                    sent.push(events);
+                }
+                sent
+            });
+            launch(
+                &tx,
+                &frames,
+                (1280, 800),
+                target.command_launcher(),
+                command,
+            )
+            .await
+            .expect("the fake shell draws every step");
+            drop(tx);
+            shell.await.expect("the fake shell")
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_command_opens_the_run_dialog_on_windows_11() {
+            for command in ["logoff", "tsdiscon"] {
+                let sent = typed_command(Target::AudioInput, command).await;
+                assert_eq!(sent[0], tap(0x1B), "Esc first");
+                assert!(
+                    is_windows_r(&sent[1]),
+                    "then Windows key + R: {:?}",
+                    sent[1]
+                );
+                assert_eq!(sent[2..], typed_then_enter(command));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_command_goes_into_the_start_search_on_windows_server() {
+            let click = [
+                justrdp_pdu::input::PTRFLAGS_MOVE,
+                justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                justrdp_pdu::input::PTRFLAGS_BUTTON1,
+            ]
+            .map(|flags| InputEvent::Mouse {
+                flags,
+                wheel_units: 0,
+                x: 24,
+                y: 780,
+            });
+            for target in [Target::Main, Target::SecondMain, Target::GdiOrders] {
+                for command in ["logoff", "tsdiscon"] {
+                    let sent = typed_command(target, command).await;
+                    assert_eq!(sent[0], tap(0x1B), "Esc first");
+                    assert_eq!(sent[1], click, "then the Start click");
+                    assert_eq!(sent[2..], typed_then_enter(command));
+                }
+            }
+        }
+
+        #[test]
+        fn only_a_command_connection_to_windows_11_enables_the_windows_key() {
+            let windows_key = client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
+            let flags = |target: Target| {
+                target
+                    .command_launcher()
+                    .connect_config(test_config())
+                    .client_info
+                    .flags
+            };
+            let plain = test_config().client_info.flags;
+            assert_ne!(plain, plain | windows_key);
+            assert_eq!(flags(Target::AudioInput), plain | windows_key);
+            for target in [Target::Main, Target::SecondMain, Target::GdiOrders] {
+                assert_eq!(flags(target), plain, "{target:?}");
+            }
         }
 
         /// A desktop that never paints gets no keystrokes at all.
@@ -22558,16 +22655,16 @@ mod tests {
 
     /// Real-VM acceptance (issue #42): logging off inside the session ends it with the
     /// server's **typed** attribution (ERRINFO_LOGOFF_BY_USER → the UserLogoff bucket), not
-    /// an unexplained EOF. The logoff is driven the same way slice-7 launches its app —
-    /// click Start, type the command into the search, Enter — because this VM ignores the
-    /// Windows logo key (server-side policy, probed in slice-7), so Win+R is unavailable.
+    /// an unexplained EOF. `logoff` is typed into the Start search, and on Windows 11 into the
+    /// Run dialog, on a connection that sets `ENABLE_WINDOWS_KEY` (#790).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn logoff_inside_the_session_yields_the_typed_reason() {
         with_vm_session(|vm| async move {
         use std::sync::Arc;
 
-        let config = test_config();
+        let launcher = vm.command_launcher();
+        let config = launcher.connect_config(test_config());
         let session_capabilities = config.capabilities.clone();
         let requested_size = single_monitor_size(&config);
         let outcome = vm.connect(config).await;
@@ -22586,12 +22683,10 @@ mod tests {
                     toggle_flags: keyboard_toggle_flags(),
                 }])
                 .await;
-            // Start button, then `logoff` typed into the Start search — each step waited
-            // on rather than slept through (#198).
             if let Err(why) =
-                start_menu_run(&tx, &frames_in_driver, requested_size, "logoff").await
+                vm::launch(&tx, &frames_in_driver, requested_size, launcher, "logoff").await
             {
-                panic!("could not reach the Start menu to log off: {why}");
+                panic!("could not type the logoff: {why}");
             }
             // Keep tx alive until the session ends so the input branch stays open.
             tokio::time::sleep(Duration::from_secs(60)).await;
@@ -22643,16 +22738,17 @@ mod tests {
     /// (an MCS Disconnect Provider Ultimatum, or a Set Error Info PDU), i.e.
     /// [`DisconnectReason::ServerDisconnected`], never an unexplained EOF. The exact class is
     /// VM-policy-dependent (commonly `ProviderUltimatum`), so it is logged rather than pinned;
-    /// the invariant under test is *attributed vs unexpected*. `tsdiscon` is launched the same
-    /// way slice-7 launches its app — Start button, type the command, Enter — because this VM
-    /// ignores the Windows logo key (server-side policy probed in slice-7).
+    /// the invariant under test is *attributed vs unexpected*. `tsdiscon` is typed into the
+    /// Start search, and on Windows 11 into the Run dialog, on a connection that sets
+    /// `ENABLE_WINDOWS_KEY` (#790).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn tsdiscon_inside_the_session_yields_a_typed_server_disconnect() {
         with_vm_session(|vm| async move {
             use std::sync::Arc;
 
-            let config = test_config();
+            let launcher = vm.command_launcher();
+            let config = launcher.connect_config(test_config());
             let session_capabilities = config.capabilities.clone();
             let requested_size = single_monitor_size(&config);
             let outcome = vm.connect(config).await;
@@ -22672,12 +22768,10 @@ mod tests {
                         toggle_flags: keyboard_toggle_flags(),
                     }])
                     .await;
-                // Start button, then `tsdiscon` typed into the Start search — each step
-                // waited on rather than slept through (#198).
                 if let Err(why) =
-                    start_menu_run(&tx, &frames_in_driver, requested_size, "tsdiscon").await
+                    vm::launch(&tx, &frames_in_driver, requested_size, launcher, "tsdiscon").await
                 {
-                    panic!("could not reach the Start menu to run tsdiscon: {why}");
+                    panic!("could not type tsdiscon: {why}");
                 }
                 tokio::time::sleep(Duration::from_secs(60)).await;
             });
@@ -22796,10 +22890,8 @@ mod tests {
     /// after the input (a settled desktop paints nothing on its own) and the session survives
     /// 30+ mixed events. A PPM dump (Notepad showing "aaa") is written for human confirmation.
     ///
-    /// The launch goes through the Start menu rather than Win+R: this VM ignores the Windows
-    /// logo key (probed in isolation — every other key class works: plain scancodes, the
-    /// extended-flagged Apps/arrow keys, all mouse paths — so the policy sits server-side,
-    /// not in the encoding, which the ironrdp byte-differential pins down).
+    /// The launch goes through the Start menu rather than Win+R: this test's connection does not
+    /// set `ENABLE_WINDOWS_KEY`, and without it Win+R opened nothing (#461).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn keyboard_and_mouse_input_drive_the_real_vm() {
