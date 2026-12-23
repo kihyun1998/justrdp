@@ -27,6 +27,8 @@ array keeps it in a `Box`, and moving the type moves a pointer.
   `ClientRandom::new`, the bytes `Packet::encode` and `ClientInfo::encode_body_into` hand it;
 - the bulk decompressor's history (`justrdp-codecs`), which keeps the plaintext of a compressed Save
   Session Info until later data overwrites it or the session ends, and is freed as it is;
+- the session data the OS CredSSP stream decrypts (`Channel::received` and `Unread::data` in
+  `justrdp-tokio/src/os_credssp.rs`), a Save Session Info's random among it (#792);
 - what a user types: input events and the PDUs made from them;
 - the capture files the `JUSTRDP_*_CAPTURE_FILE` variables ask for.
 
