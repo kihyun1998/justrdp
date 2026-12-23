@@ -9,11 +9,12 @@
 //!   on any background, matching `ironrdp-graphics`' accelerated-target convention so the
 //!   differential oracle can demand byte identity.
 //!
-//! Both masks are stored bottom-up with each scan line padded to a 2-byte boundary; output is
-//! top-down, tightly packed. Self-owned from the start (like [`crate::rle`] / [`crate::planar`]),
-//! with `ironrdp-graphics` as the differential oracle for 16/24/32 bpp. 8 bpp (palettized) and
-//! 1 bpp, where the oracle skips the spec's bottom-up flip, are pinned by hand-computed vectors
-//! instead.
+//! Each scan line of both masks is padded to a 2-byte boundary. Both masks are stored bottom-up at
+//! 8, 16, 24 and 32 bpp, and top-down at 1 bpp: servers send a 1 bpp shape that way, though
+//! MS-RDPBCGR 2.2.9.1.1.4.4 says bottom-up and names no exception. Output is top-down, tightly
+//! packed. Self-owned from the start (like [`crate::rle`] / [`crate::planar`]), with
+//! `ironrdp-graphics` as the differential oracle for 1/16/24/32 bpp. 8 bpp (palettized) is pinned
+//! by hand-computed vectors instead.
 
 use crate::color::Palette;
 
@@ -151,9 +152,12 @@ pub fn decode_pointer(
 
     let mut out = Vec::with_capacity(out_len);
     for out_row in 0..height {
-        // Both masks are bottom-up (MS-RDPBCGR 2.2.9.1.1.4.4: "bottom-up XOR mask scan-line
-        // data", at every xorBpp).
-        let src_row = height - 1 - out_row;
+        // Servers send both masks top-down at 1 bpp, against MS-RDPBCGR 2.2.9.1.1.4.4 (#782).
+        let src_row = if xor_bpp == 1 {
+            out_row
+        } else {
+            height - 1 - out_row
+        };
         let xor_row = &xor_mask[src_row * xor_stride..(src_row + 1) * xor_stride];
         let and_row = (!and_mask.is_empty())
             .then(|| &and_mask[src_row * and_stride..(src_row + 1) * and_stride]);
@@ -300,13 +304,11 @@ mod tests {
 
     #[test]
     fn monochrome_cursor_decodes_all_four_mask_combinations() {
-        // 2×2 @1bpp, masks bottom-up (spec: scan lines run bottom-up at *every* bpp), each
-        // row padded to 2 bytes. Output (top-down):
+        // 2×2 @1bpp, both masks top-down, each row padded to 2 bytes. Output:
         //   (0,0) AND=0 XOR=1 → opaque white      (0,1) AND=0 XOR=0 → opaque black
         //   (1,0) AND=1 XOR=0 → transparent       (1,1) AND=1 XOR=1 → inverted
-        // Source rows are therefore output row 1 first, then output row 0.
-        let xor_mask = [0x40, 0x00, 0x80, 0x00]; // bottom row [0,1], top row [1,0]
-        let and_mask = [0xC0, 0x00, 0x00, 0x00]; // bottom row [1,1], top row [0,0]
+        let xor_mask = [0x80, 0x00, 0x40, 0x00]; // top row [1,0], bottom row [0,1]
+        let and_mask = [0x00, 0x00, 0xC0, 0x00]; // top row [0,0], bottom row [1,1]
 
         let rgba = decode_pointer(2, 2, 1, &xor_mask, &and_mask, &Palette::default()).unwrap();
 
