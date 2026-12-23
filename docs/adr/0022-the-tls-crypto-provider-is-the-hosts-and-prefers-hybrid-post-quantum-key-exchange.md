@@ -106,7 +106,8 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
 
 On the Windows path of [ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) the TLS handshake is Schannel's, inside the OS `CREDSSP`
 package, and `ConnectOptions::crypto_provider` is not applied: groups, cipher suites and TLS
-versions are the OS's. The host chooses that path, and with it this trade.
+versions are the OS's. The host chooses that path, and with it this trade. (Since 2026-12-23 the
+adapter bounds the versions to TLS 1.2 and 1.3: ADR-0023's Amendment, #733.)
 
 ## Amendment (2026-12-21, #759): rustls 0.23.49 offers `secp384r1` before `X25519`
 

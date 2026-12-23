@@ -80,15 +80,28 @@ and binding the exchange to the server's public key.
   `OsCredSspStream` (`os_credssp.rs`), which drives secur32 over the socket.
   - The credential: `OsCredential::Password` passes the `Credentials` as a
     `SEC_WINNT_AUTH_IDENTITY_W` in a `CREDSSP_CRED` (`CredsspSubmitBufferBoth`, beside the
-    `SCHANNEL_CRED`), built as UTF-16 copies at their final capacity and zeroed as soon as
+    Schannel credential), built as UTF-16 copies at their final capacity and zeroed as soon as
     `AcquireCredentialsHandleW` returns; a `DOMAIN\user` name with no domain is split, since the
     package takes the two apart. `OsCredential::Saved` passes no identity, and the package takes what
     Credential Manager holds for `TERMSRV/<host>`: a domain-password credential
     (`cmdkey /add`); one saved with `/generic` is refused by the default delegation policy (#728).
+  - The Schannel credential offers TLS 1.3 and 1.2 and nothing older (#733; the maintainer chose
+    the floor on 2026-12-23, over the Windows defaults, to match the rustls path). It is an
+    `SCH_CREDENTIALS` whose `TLS_PARAMETERS::grbitDisabledProtocols` names every other version, so
+    TLS 1.3 stays off where Windows leaves it off. Without that member the ClientHello on Windows 11
+    10.0.26300 also offers 0x0302 and 0x0301. Where the package answers
+    `SEC_E_UNKNOWN_CREDENTIALS` the adapter passes a `SCHANNEL_CRED` limited to TLS 1.2 instead, for
+    Windows before 10 1809 and Server 2019, which Microsoft's page on `SCH_CREDENTIALS` gives as its
+    minimum. That status is what `AcquireCredentialsHandleW` returned for an unknown `dwVersion` in
+    either structure (measured 2026-12-23 with 6 and 99 in `SCH_CREDENTIALS` and 77 in
+    `SCHANNEL_CRED`); every other failure is reported and not tried again.
   - The order: `OsCredSspStream::handshake_tls` calls `InitializeSecurityContextW` until
     `SECPKG_ATTR_REMOTE_CERT_CONTEXT` returns the server's certificate, which happens on the call that
     consumes the server's Finished; that call's output token is the first CredSSP message and is
-    held, unwritten (#728's measurement). The adapter then applies `TrustPolicy`
+    held, unwritten (#728's measurement). Over TLS 1.3 the same call's token is the client's own
+    ChangeCipherSpec and Finished with the first CredSSP message behind them (159 B, measured
+    2026-12-23), so all of it waits for the trust policy: the server's handshake stays open while a
+    `TrustDecider` decides. The adapter then applies `TrustPolicy`
     ([TLS transport security](tls-transport-security.md)), feeds `Event::TlsEstablished` the leaf,
     and only on `Action::StartNla` does `complete_nla` write the held token and run the rest of
     the exchange. Each read that waits for the server is bounded by `ConnectTimeouts::stage` on its
@@ -120,8 +133,62 @@ and binding the exchange to the server's public key.
     MANUAL_CRED_VALIDATION`. `ISC_REQ_MUTUAL_AUTH` is left out: against the WS2019 VM it fails the
     exchange with `SEC_E_MUTUAL_AUTH_FAILED` after the server's `pubKeyAuth` (#728).
   - The session runs over `SessionStream::OsCredSsp`: `EncryptMessage`/`DecryptMessage` at the
-    `SECPKG_ATTR_STREAM_SIZES` the package reports once CredSSP completes. Shutdown sends no TLS
-    `close_notify`.
+    `SECPKG_ATTR_STREAM_SIZES` the package reports once CredSSP completes.
+  - **`SEC_I_RENEGOTIATE` starts an exchange that holds the whole channel** (#733). The socket, the
+    handles and the buffers are a `Channel`; `Channel::renegotiate` is a future that owns it, calls
+    `InitializeSecurityContextW` until `SEC_E_OK` and gives it back, and `poll_channel` drives it from
+    whichever of the stream's reads and writes is polled. No application data is sent meanwhile:
+    Microsoft documents that `EncryptMessage` fails until that call was made. A record sealed
+    before and written in part goes out ahead of a handshake token, and only then: a TLS 1.3 key
+    update has none, so it holds no read back while a write is blocked. The two directions may be
+    polled by a task each (`tokio::io::split`) and a socket keeps one waker a direction, so the
+    exchange is always polled with a waker for both (`waking_all`, shared with the RD Gateway): a
+    read that waits is woken even when a write polled last and was then given up. No timeout bounds
+    it, as none bounds the session's other reads and writes; shutting the stream down abandons one
+    that waits for the server.
+    - Over TLS 1.3 a key update, with and without `update_requested`, and a session ticket sent
+      after CredSSP each return it once; the one handshake call takes the record back, as
+      `DecryptMessage` rewrote it, and answers `SEC_E_OK` with no token.
+    - Over TLS 1.2 a HelloRequest returns it with no `SECBUFFER_EXTRA`, and the first call gets no
+      input. Two things lose the session or its data there, both measured. Data records the server
+      sent before it read the new ClientHello are swallowed by `InitializeSecurityContextW`, which
+      answers `SEC_I_CONTINUE_NEEDED`; so a record of type 23 goes to `DecryptMessage`, which opens it
+      under the old keys, and only the records before it to the handshake. And given a HelloRequest
+      with records behind it in one buffer, `DecryptMessage` returns the whole buffer as extra and
+      opens none of what follows (`SEC_E_DECRYPT_FAILURE`), whether the HelloRequest is passed on or
+      dropped; so `Channel::open` gives it one record a call.
+    - Data opened during an exchange waits for the host in `Unread`, and is read before anything
+      else, however the exchange ends. A server that ends the connection instead of taking the
+      renegotiation up, with a `close_notify` (`InitializeSecurityContextW` then answers
+      `SEC_I_CONTEXT_EXPIRED`) or without one, ends the stream as it does outside a renegotiation;
+      an exchange that fails leaves `State::Ended`, which holds the unread data and the error every
+      later call gets, and closes the socket. More than 16 MiB of it ends the
+      connection: a judgement, about the 16,776,960 B a TCP window has at scale factor 8, so that a
+      server that never takes the renegotiation up cannot grow it without end.
+    - The certificate is compared, as DER, with the one `handshake_tls` returned for the trust policy.
+      A different one ends the connection before anything more is sent.
+    - How it was measured (2026-12-23, Windows 11 10.0.26300): the TLS 1.3 key update against the
+      loopback server, in the tests; the rest by a throwaway probe, the public `connect` against
+      OpenSSL 3.0.13 in WSL, driven through Python's `ssl` with `SSL_renegotiate`,
+      `SSL_key_update` and `SSL_new_session_ticket` called through `ctypes`, with sspi's
+      `CredSspServer` behind it. Five renegotiations in one session lost no data, three with data in
+      the same write as the HelloRequest and two with it in a later one, in each of 102 runs; a
+      server that changed its certificate was refused. (The probe's three connections pass WSL's
+      localhost relay, which delivered them out of order in 36 of 400 tries: a connect that times
+      out there is the probe's.)
+  - **Against Windows servers** (#733, 2026-12-23, from Windows 11 10.0.26300): the path's five
+    real-VM tests pass on WS2019 (.136) over TLS 1.2 and on Windows 11 (.163) over TLS 1.3. The
+    version is read from what the client had sent when the trust policy was asked, by the
+    refusing-decider test: 618 B in records of types 22, 22, 20, 22 on WS2019, and 460 B in one record
+    of type 22, the ClientHello, on Windows 11. A session on each reached the settled desktop, and
+    the memory dumps after the connect held no password. No run showed whether either server sent
+    a key update or asked for a renegotiation.
+  - **Shutting down sends `close_notify`** (#733): `ApplyControlToken` with `SCHANNEL_SHUTDOWN`, then
+    one `InitializeSecurityContextW` call with no input, whose token is the alert record (31 B over
+    TLS 1.2, 24 B over 1.3), and then the socket is shut down. What the server still sends is read
+    after it, on both versions, except behind a TLS 1.2 HelloRequest (Known holes). It goes out
+    when the host shuts the stream down, as on the rustls path; the session runners do not shut
+    streams down.
   - A failed logon is `ConnectFailure::Nla { status: None }` with the package's HRESULT in `reason`.
     The server's `errorCode` travels in TLS records only the package can open, and the package
     returns its own status: `SEC_E_LOGON_DENIED` (0x8009030C) for a wrong password against the
@@ -198,7 +265,8 @@ and binding the exchange to the server's public key.
   `Credentials`, the `Action::StartNla` arm, `NlaPath`, `OsCredential`,
   `Transport::read_exact_secured`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
-  `complete_nla`, the sealed stream), `Handles`, `Identity`
+  `complete_nla`, the sealed stream), `State`, `Channel` (`renegotiate`, `close`),
+  `Exchange`, `Unread`, `Handles`, `Identity`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
@@ -223,6 +291,7 @@ defect), #689 (the maintainer's rework that fixed it).
 - [RD Gateway](rd-gateway.md) — through a gateway the exchange runs over the target's TLS
   inside the tunnel, a `TlsStream<GatewayStream>`. Signing in to the gateway itself with a password
   (#744) is HTTP NTLM, not CredSSP, on the same `sspi`, `Credentials` and `ntlm_only_negotiate`.
+  The OS CredSSP stream wakes its two directions through the gateway's `waking_all` (#733).
 - [TLS transport security & trust](tls-transport-security.md) — supplies the bound
   public key; a change to its extraction silently breaks the binding.
 - [X.224 negotiation](x224-negotiation.md) — decides whether NLA runs, and whether
@@ -327,23 +396,33 @@ defect), #689 (the maintainer's rework that fixed it).
   was closed against its own comment; Dependabot's "new release is the signal"
   tripwire cannot fire for a condition already met; and ADR-0004's earlier amendment
   asserted the bridge *did not exist*. Nothing greppable disagreed with anything.
-- **The OS CredSSP path is checked on Windows only by hand.** CI runs on ubuntu, where its code
-  does not compile; #729 ran clippy and the tests on a Windows host. Untested there:
-  `DecryptMessage` returning `SEC_I_RENEGOTIATE`, which the sealed stream reports as an I/O error
-  and so ends the session, where curl's `lib/vtls/schannel.c` (read 2026-12-16) runs the handshake
-  again and resumes reading; `SEC_I_INCOMPLETE_CREDENTIALS`, which no server asked for.
-  `EncryptMessage`/`DecryptMessage` run on the async task. In CredSSP no timeout bounds an
+- **The OS CredSSP path's tests run on a Windows host only by hand.** CI lints its code and tests on
+  Windows (`windows.yml`) and does not run them. The loopback tests drive the package against rustls and
+  sspi's `CredSspServer` in `ServerMode::Ntlm`: to `127.0.0.1` the package sends NTLM without
+  SPNEGO, which a `ServerMode::Negotiate` server refuses.
+- **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
+  rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
+  out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both
+  directions waiting, the abandoning shutdown. The completed handshake and the certificate check
+  after it were run against the probe above only. Nor does a test cover
+  the `SCHANNEL_CRED` fallback: no Windows without `SCH_CREDENTIALS` was at hand, and it was run only
+  by passing an unknown structure version, which reached session-active over TLS 1.2 and no TLS 1.3
+  server.
+- **A TLS 1.2 renegotiation waits for a write the server does not take.** Its ClientHello goes out
+  behind the record the socket has taken part of, and no read is answered until then; a server
+  that itself waits for its own write to be read leaves both sides waiting until the host drops
+  the stream, since shutting it down has to send the rest of that record too.
+- **A TLS 1.2 server that asks for a renegotiation after the host shut the stream down ends the
+  stream with an error**, and the data behind the request is lost: the handshake call answers
+  0x80090318, and leaving the request out does not help, since `DecryptMessage` then answers
+  0x80090317 (measured 2026-12-23 against the loopback server). Whether a Windows RDP server ever
+  asks for a renegotiation is not measured.
+- **A server that asks for a client certificate ends the OS CredSSP path**: the package answers
+  `SEC_I_INCOMPLETE_CREDENTIALS` (0x00090320), measured in a renegotiation on 2026-12-23, and the
+  adapter reports it as a failure in either handshake.
+- `EncryptMessage`/`DecryptMessage` run on the async task. In CredSSP no timeout bounds an
   `InitializeSecurityContextW` call, only the reads between them, so a call that blocks (Kerberos to
   an unreachable KDC, say; unmeasured) holds the connect, though no longer the runtime thread.
-- **The OS CredSSP path offers no TLS 1.3.** It passes the package a `SCHANNEL_CRED`, and with it
-  the package's ClientHello has record and legacy version 0x0303 and no `supported_versions`
-  extension; with a `SCH_CREDENTIALS` in its place the same call offers 0x0304, 0x0303, 0x0302 and
-  0x0301 (measured 2026-12-16 on Windows 11 10.0.26300 by parsing the first
-  `InitializeSecurityContextW` token, no server involved, in #729's check-it). A server that
-  accepts only TLS 1.3 cannot be reached on this path. Microsoft documents `SCHANNEL_CRED` as
-  deprecated in favour of `SCH_CREDENTIALS`. A move to it would also offer TLS 1.0 and 1.1 by
-  default on that host, and bring `DecryptMessage`'s `SEC_I_RENEGOTIATE` (above) within reach;
-  neither change is made.
 - **Kerberos NLA is not built** — epic #45 (sspi `NetworkRequest` driving + KDC
   discovery). Today's path is SPNEGO/NTLM only.
 - ADR-0004's end state ("own the RDP-adjacent auth layers") is explicitly *not

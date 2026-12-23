@@ -144,10 +144,13 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   for `Chain` and `Decider`, the two policies that read its verdict, as `verified_config` does.
   Against the WS2019 VM a refusing decider ended the connect in `tls-handshake` with 351 B sent,
   all before the decider was asked, in TLS records of types 22, 22, 20, 22: TLS 1.2, no application
-  data (measured 2026-12-16). Schannel verifies the handshake signatures; the provider does not.
+  data (measured 2026-12-16). Over TLS 1.3 the ClientHello alone was sent (#733, against the
+  loopback server and the Windows 11 VM). A renegotiation that brings another leaf certificate
+  ends the connection; the policy is not asked again. Schannel verifies the handshake signatures;
+  the provider does not.
   `ConnectOptions::crypto_provider` is not applied: the handshake's groups, suites and versions are
-  Schannel's, and with the `SCHANNEL_CRED` the adapter passes it offers no TLS 1.3 at all ([NLA /
-  CredSSP](nla-credssp.md), measured); and the platform verifier it is passed to validates on Windows with the OS
+  Schannel's, within the TLS 1.3 and 1.2 the adapter limits it to ([NLA /
+  CredSSP](nla-credssp.md)); and the platform verifier it is passed to validates on Windows with the OS
   (rustls-platform-verifier 0.7.1, `verification/windows.rs`), not with the provider.
   `ConnectOutcome::tls_key_exchange_group` is `None` on this path: the adapter does not read the
   group Schannel negotiated. The trust step is tested platform-neutrally in `trust.rs`, against an

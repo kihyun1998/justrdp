@@ -676,7 +676,8 @@ presents neither.
   `RDG-Correlation-Id`, so a change to that rule moves both (#666).
 - [NLA / CredSSP authentication](nla-credssp.md) — runs over `TlsStream<GatewayStream>`. The
   gateway's sign-in takes the same `Credentials` and the same `ntlm_only_negotiate`, so an `sspi`
-  bump or a change to either moves both (#744).
+  bump or a change to either moves both (#744). `waking_all` also serves the OS CredSSP stream
+  (`OsCredSspStream::poll_channel`, #733).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
   `SessionStream`, and what goes out only while the stream is read stops with them.
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.

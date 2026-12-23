@@ -8,10 +8,11 @@
 # `coverage.yml` excludes it. Before this job, a change that broke the Windows branch passed every
 # gate and was caught only on the maintainer's Windows host.
 #
-# Clippy, not tests: the crate's own tests that reach the Windows code need the real VM and are
-# `#[ignore]`d in CI regardless, so what CI can hold is that the code and its tests compile and
-# lint clean. `--all-targets` is what brings the `cfg(windows)` tests in; without it only the
-# library is checked. `--all-features` matches `test.yml`'s clippy step.
+# Clippy, not tests: the job holds that the code and its tests compile and lint clean. The tests
+# that reach the Windows code run on the maintainer's host: some need the real VM and are
+# `#[ignore]`d, the others run the OS CredSSP path against a loopback server (#733).
+# `--all-targets` is what brings the `cfg(windows)` tests in; without it only the library is
+# checked. `--all-features` matches `test.yml`'s clippy step.
 #
 # Path-filtered to what can change how `justrdp-tokio` compiles: every crate (it depends on the
 # rest of the workspace), the lockfile and manifest, and the toolchain pin.

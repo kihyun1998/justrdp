@@ -1,6 +1,6 @@
 # 0023 — On Windows, a host may run NLA through the operating system's CredSSP package
 
-- Status: Accepted (#728); built by #729
+- Status: Accepted (#728); built by #729; amended 2026-12-23 (#733), see the Amendment below
 - Date: 2026-12-16
 - Kind: **judgement**. The maintainer chose it on 2026-12-16 in #728, between the options below,
   each shown with its consequences; the maintainer reopens it.
@@ -98,3 +98,25 @@ Option 1.
 - Kerberos through the package (#45), and the package's Remote Credential Guard entry
   (`CREDSSP_CRED_EX` with `CREDSSP_FLAG_REDIRECT`, #425).
 - The connect time of the in-process path measured the same way, for comparison.
+
+## Amendment (2026-12-23, #733): the adapter sets the TLS versions, 1.2 and 1.3
+
+- Kind: **judgement**. The maintainer chose both points on 2026-12-23, at #733's confirm stop; the
+  maintainer reopens them.
+
+Consequences says the TLS versions on this path are the OS's. The groups and cipher suites still
+are; the versions are now bounded by the adapter.
+
+- **TLS 1.2 and 1.3 are offered, and nothing older**, as on the rustls path. The adapter passes
+  `SCH_CREDENTIALS` and disables the other versions rather than enabling these, so TLS 1.3 stays off
+  where Windows leaves it off. The alternative shown was the Windows defaults, which on Windows 11
+  10.0.26300 also offer TLS 1.1 and 1.0. The price: a server that speaks nothing newer than TLS 1.1
+  cannot be reached on this path.
+- **Where the package refuses `SCH_CREDENTIALS`** (Windows before 10 1809 and Server 2019), the
+  adapter passes `SCHANNEL_CRED` limited to TLS 1.2, so a host that works there today keeps
+  working. The alternative shown was no fallback. No such Windows was at hand to test it on.
+
+Consequences also says that CI's loopback CredSSP server has not been tried against the native
+client. It has now: the package completes CredSSP with it over TLS 1.2 and 1.3, in tests that run
+on a Windows host and not in CI. The measurements are in
+[NLA / CredSSP](../map/territory/nla-credssp.md).

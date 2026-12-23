@@ -7,22 +7,27 @@ use std::ffi::c_void;
 use std::io;
 use std::pin::Pin;
 use std::ptr;
-use std::task::{Context, Poll, ready};
+use std::sync::Arc;
+use std::task::{Context, Poll, Waker, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
-    SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_I_CONTEXT_EXPIRED, SEC_I_CONTINUE_NEEDED,
+    SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS, SEC_I_CONTEXT_EXPIRED,
+    SEC_I_CONTINUE_NEEDED, SEC_I_RENEGOTIATE,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
-    AcquireCredentialsHandleW, DecryptMessage, DeleteSecurityContext, EncryptMessage,
-    FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY, ISC_REQ_CONFIDENTIALITY,
-    ISC_REQ_DELEGATE, ISC_REQ_MANUAL_CRED_VALIDATION, ISC_REQ_STREAM, InitializeSecurityContextW,
-    QueryContextAttributesW, SCH_CRED_MANUAL_CRED_VALIDATION, SCH_CRED_NO_DEFAULT_CREDS,
-    SCHANNEL_CRED, SCHANNEL_CRED_VERSION, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA,
+    AcquireCredentialsHandleW, ApplyControlToken, DecryptMessage, DeleteSecurityContext,
+    EncryptMessage, FreeContextBuffer, FreeCredentialsHandle, ISC_REQ_ALLOCATE_MEMORY,
+    ISC_REQ_CONFIDENTIALITY, ISC_REQ_DELEGATE, ISC_REQ_MANUAL_CRED_VALIDATION, ISC_REQ_STREAM,
+    InitializeSecurityContextW, QueryContextAttributesW, SCH_CRED_MANUAL_CRED_VALIDATION,
+    SCH_CRED_NO_DEFAULT_CREDS, SCH_CREDENTIALS, SCH_CREDENTIALS_VERSION, SCHANNEL_CRED,
+    SCHANNEL_CRED_VERSION, SCHANNEL_SHUTDOWN, SECBUFFER_DATA, SECBUFFER_EMPTY, SECBUFFER_EXTRA,
     SECBUFFER_STREAM_HEADER, SECBUFFER_STREAM_TRAILER, SECBUFFER_TOKEN, SECBUFFER_VERSION,
-    SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES, SECPKG_CRED_OUTBOUND, SecBuffer,
-    SecBufferDesc, SecPkgContext_StreamSizes,
+    SECPKG_ATTR_REMOTE_CERT_CONTEXT, SECPKG_ATTR_STREAM_SIZES, SECPKG_CRED_OUTBOUND,
+    SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
+    SecPkgContext_StreamSizes, TLS_PARAMETERS,
 };
 use windows_sys::Win32::Security::Credentials::{CREDSSP_CRED, CredsspSubmitBufferBoth, SecHandle};
 use windows_sys::Win32::Security::Cryptography::{
@@ -32,6 +37,7 @@ use windows_sys::Win32::System::Rpc::{SEC_WINNT_AUTH_IDENTITY_UNICODE, SEC_WINNT
 use windows_sys::core::HRESULT;
 use zeroize::Zeroizing;
 
+use crate::gateway::waking_all;
 use crate::{ConnectFailure, Credentials, OsCredential, credssp_spn, with_stage_timeout};
 
 /// What the package's records travel over.
@@ -50,23 +56,45 @@ const REQUEST: u32 = ISC_REQ_DELEGATE
 /// The most bytes one read from the wire takes.
 const READ_CHUNK: usize = 16 * 1024;
 
+const APPLICATION_DATA: u8 = 23;
+
+const MAX_OPENED: usize = 16 * 1024 * 1024;
+
 /// The stream a connect on [`NlaPath::OsCredSsp`](crate::NlaPath::OsCredSsp) runs over once
 /// NLA is done: TLS records the OS `CREDSSP` package seals (`EncryptMessage`) and opens
-/// (`DecryptMessage`), on the socket to the server. It sends no TLS `close_notify` on shutdown.
+/// (`DecryptMessage`), on the socket to the server.
+///
+/// When the server renegotiates TLS or updates its keys, the stream answers it from whichever of
+/// its reads and writes is polled, and carries data again afterwards. No timeout applies to
+/// that. The connection ends if the server then presents another certificate than the one the
+/// host's trust policy judged. Shutting the stream down sends a TLS `close_notify` before it shuts
+/// the socket down.
 pub struct OsCredSspStream {
+    state: State,
+    read_waker: Option<Waker>,
+    write_waker: Option<Waker>,
+    closing: bool,
+}
+
+enum State {
+    Ready(Channel),
+    Exchanging(Exchange),
+    Ended(Ended),
+}
+
+struct Channel {
     io: Box<dyn Wire>,
     /// `None` only while a call runs on a blocking-pool thread, or after one was abandoned.
     handles: Option<Handles>,
     target: Vec<u16>,
+    certificate: Vec<u8>,
     /// Bytes read from `io` that the package has not consumed.
     received: Vec<u8>,
     /// The first CredSSP message, held from the end of the TLS part until NLA starts.
     held: Option<Vec<u8>>,
-    /// The record sizes, read once NLA completes; `None` before.
+    /// The record sizes, read once NLA completes.
     sizes: Option<SecPkgContext_StreamSizes>,
-    /// Opened application data not yet read, and how much of it was read.
-    opened: Vec<u8>,
-    opened_at: usize,
+    unread: Unread,
     /// A sealed record not yet written, and how much of it was written.
     sealed: Vec<u8>,
     sealed_at: usize,
@@ -74,11 +102,72 @@ pub struct OsCredSspStream {
     closed: bool,
 }
 
+struct Exchange {
+    run: Pin<Box<dyn Future<Output = Result<Channel, Ended>> + Send>>,
+    abandon: Arc<Notify>,
+}
+
+struct Ended {
+    unread: Unread,
+    kind: io::ErrorKind,
+    reason: String,
+}
+
+impl Ended {
+    fn new(unread: Unread, error: &io::Error) -> Self {
+        Self {
+            unread,
+            kind: error.kind(),
+            reason: error.to_string(),
+        }
+    }
+
+    fn error(&self) -> io::Error {
+        io::Error::new(self.kind, self.reason.clone())
+    }
+}
+
+#[derive(Default)]
+struct Unread {
+    data: Vec<u8>,
+    at: usize,
+}
+
+impl Unread {
+    fn is_empty(&self) -> bool {
+        self.at == self.data.len()
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        self.data.drain(..self.at);
+        self.at = 0;
+        self.data.extend_from_slice(data);
+    }
+
+    fn read_into(&mut self, buf: &mut ReadBuf<'_>) {
+        let unread = &self.data[self.at..];
+        let n = buf.remaining().min(unread.len());
+        buf.put_slice(&unread[..n]);
+        self.at += n;
+    }
+}
+
+enum Direction {
+    Read,
+    Write,
+}
+
 impl std::fmt::Debug for OsCredSspStream {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let channel = match &self.state {
+            State::Ready(channel) => Some(channel),
+            State::Exchanging(_) | State::Ended(_) => None,
+        };
         f.debug_struct("OsCredSspStream")
-            .field("nla_complete", &self.sizes.is_some())
-            .field("closed", &self.closed)
+            .field("carries_data", &channel.is_some_and(|c| c.sizes.is_some()))
+            .field("in_exchange", &matches!(self.state, State::Exchanging(_)))
+            .field("closed", &channel.is_some_and(|c| c.closed))
+            .field("ended", &matches!(self.state, State::Ended(_)))
             .finish_non_exhaustive()
     }
 }
@@ -94,31 +183,38 @@ impl OsCredSspStream {
         credentials: &Credentials,
         credential: OsCredential,
     ) -> Result<(Self, Vec<Vec<u8>>), ConnectFailure> {
-        let mut stream = Self {
+        let mut channel = Channel {
             io,
             handles: Some(Handles::acquire(credentials, credential)?),
             target: wide(&credssp_spn(host)),
+            certificate: Vec::new(),
             received: Vec::new(),
             held: None,
             sizes: None,
-            opened: Vec::new(),
-            opened_at: 0,
+            unread: Unread::default(),
             sealed: Vec::new(),
             sealed_at: 0,
             closed: false,
         };
         loop {
-            let step = stream.initialize().await?;
+            let step = channel.initialize().await?;
             match step.status {
-                SEC_E_INCOMPLETE_MESSAGE => stream.receive().await?,
+                SEC_E_INCOMPLETE_MESSAGE => channel.receive().await?,
                 SEC_I_CONTINUE_NEEDED => {
-                    if let Some(chain) = stream.handles()?.remote_chain() {
-                        stream.held = Some(step.token);
+                    if let Some(chain) = channel.handles()?.remote_chain() {
+                        channel.held = Some(step.token);
+                        channel.certificate.clone_from(&chain[0]);
+                        let stream = Self {
+                            state: State::Ready(channel),
+                            read_waker: None,
+                            write_waker: None,
+                            closing: false,
+                        };
                         return Ok((stream, chain));
                     }
-                    stream.send(&step.token).await?;
-                    if stream.received.is_empty() {
-                        stream.receive().await?;
+                    channel.send(&step.token).await?;
+                    if channel.received.is_empty() {
+                        channel.receive().await?;
                     }
                 }
                 SEC_E_OK => {
@@ -147,6 +243,60 @@ impl OsCredSspStream {
     /// [`ConnectFailure::Nla`] with `status: None`: the package keeps the server's `errorCode`
     /// and returns only its own status, which `reason` carries.
     pub(crate) async fn complete_nla(&mut self, stage: Duration) -> Result<(), ConnectFailure> {
+        match &mut self.state {
+            State::Ready(channel) => channel.complete_nla(stage).await,
+            State::Exchanging(_) | State::Ended(_) => Err(Channel::not_ready().into()),
+        }
+    }
+
+    fn start<F>(&mut self, run: impl FnOnce(Channel, Arc<Notify>) -> F)
+    where
+        F: Future<Output = Result<Channel, Ended>> + Send + 'static,
+    {
+        let taken = State::Ended(Ended::new(Unread::default(), &Channel::not_ready()));
+        self.state = match std::mem::replace(&mut self.state, taken) {
+            State::Ready(channel) => {
+                let abandon = Arc::new(Notify::new());
+                State::Exchanging(Exchange {
+                    run: Box::pin(run(channel, abandon.clone())),
+                    abandon,
+                })
+            }
+            state => state,
+        };
+    }
+
+    fn poll_channel(
+        &mut self,
+        direction: Direction,
+        cx: &mut Context<'_>,
+    ) -> Poll<Result<&mut Channel, &mut Ended>> {
+        let (own, other) = match direction {
+            Direction::Read => (&mut self.read_waker, &self.write_waker),
+            Direction::Write => (&mut self.write_waker, &self.read_waker),
+        };
+        match own {
+            Some(waker) => waker.clone_from(cx.waker()),
+            None => *own = Some(cx.waker().clone()),
+        }
+        if let State::Exchanging(exchange) = &mut self.state {
+            let both = waking_all(cx.waker(), [other.clone()]);
+            let run = exchange.run.as_mut();
+            self.state = match ready!(run.poll(&mut Context::from_waker(&both))) {
+                Ok(channel) => State::Ready(channel),
+                Err(ended) => State::Ended(ended),
+            };
+        }
+        match &mut self.state {
+            State::Ready(channel) => Poll::Ready(Ok(channel)),
+            State::Ended(ended) => Poll::Ready(Err(ended)),
+            State::Exchanging(_) => unreachable!("the exchange above ran to its end"),
+        }
+    }
+}
+
+impl Channel {
+    async fn complete_nla(&mut self, stage: Duration) -> Result<(), ConnectFailure> {
         let Some(first) = self.held.take() else {
             return Err(ConnectFailure::Io(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -179,24 +329,164 @@ impl OsCredSspStream {
         }
     }
 
-    /// One `InitializeSecurityContextW` call on a blocking-pool thread, the handles and the
-    /// unconsumed input moving there and back. The package's call blocks, and in CredSSP it
-    /// needs more stack than the thread polling a host's future may have left. Abandoned, the
-    /// call still ends on that thread, which then releases the handles.
+    async fn renegotiate(mut self, abandon: Arc<Notify>) -> Result<Self, Ended> {
+        match self.answer_renegotiation(&abandon).await {
+            Ok(()) => Ok(self),
+            Err(e) => Err(Ended::new(self.unread, &e)),
+        }
+    }
+
+    /// Data the server sent before it took the renegotiation up is opened here, since
+    /// `InitializeSecurityContextW` drops it.
+    async fn answer_renegotiation(&mut self, abandon: &Notify) -> io::Result<()> {
+        self.sizes = None;
+        let mut progress = self.continue_handshake().await?;
+        loop {
+            match progress {
+                Progress::Ended => return Ok(()),
+                Progress::Made if !self.received.is_empty() => {}
+                Progress::Made | Progress::Stalled => {
+                    if !self.receive_unless(abandon).await? {
+                        return Ok(());
+                    }
+                }
+            }
+            progress = if self.received.first() == Some(&APPLICATION_DATA) {
+                self.open_during_renegotiation()?
+            } else {
+                self.continue_handshake().await?
+            };
+        }
+    }
+
+    async fn continue_handshake(&mut self) -> io::Result<Progress> {
+        let handshake = before_application_data(&self.received);
+        let step = self
+            .on_blocking_pool(move |handles, target, input| {
+                let data = input.split_off(handshake);
+                let step = handles.initialize(target, input);
+                input.extend_from_slice(&data);
+                step
+            })
+            .await??;
+        match step.status {
+            SEC_E_INCOMPLETE_MESSAGE if handshake == self.received.len() => Ok(Progress::Stalled),
+            SEC_I_CONTINUE_NEEDED => {
+                self.send(&step.token).await?;
+                Ok(Progress::Made)
+            }
+            SEC_E_OK => {
+                self.require_judged_certificate()?;
+                self.send(&step.token).await?;
+                self.sizes = Some(self.handles()?.stream_sizes()?);
+                Ok(Progress::Ended)
+            }
+            SEC_I_CONTEXT_EXPIRED => {
+                self.closed = true;
+                Ok(Progress::Ended)
+            }
+            status => Err(io::Error::other(format!(
+                "TLS renegotiation failed: {}",
+                hresult(status)
+            ))),
+        }
+    }
+
+    fn open_during_renegotiation(&mut self) -> io::Result<Progress> {
+        let progress = match self.open()? {
+            Opened::Data | Opened::Renegotiate => Progress::Made,
+            Opened::Incomplete => Progress::Stalled,
+            Opened::Closed => {
+                self.closed = true;
+                Progress::Ended
+            }
+        };
+        if self.unread.data.len() > MAX_OPENED {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "the server kept sending data instead of renegotiating TLS",
+            ));
+        }
+        Ok(progress)
+    }
+
+    fn require_judged_certificate(&self) -> io::Result<()> {
+        let chain = self.handles()?.remote_chain().unwrap_or_default();
+        if chain.first() == Some(&self.certificate) {
+            return Ok(());
+        }
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the server renegotiated TLS with another certificate than the one the trust policy \
+             judged",
+        ))
+    }
+
+    async fn receive_unless(&mut self, abandon: &Notify) -> io::Result<bool> {
+        let read = tokio::select! {
+            read = self.read_more() => read?,
+            () = abandon.notified() => return Ok(false),
+        };
+        if read == 0 {
+            self.end_of_connection()?;
+        }
+        Ok(read != 0)
+    }
+
+    fn end_of_connection(&mut self) -> io::Result<()> {
+        if !self.received.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the connection closed inside a TLS record",
+            ));
+        }
+        self.closed = true;
+        Ok(())
+    }
+
+    async fn close(mut self) -> Result<Self, Ended> {
+        match self.send_close_notify().await {
+            Ok(()) => Ok(self),
+            Err(e) => Err(Ended::new(self.unread, &e)),
+        }
+    }
+
+    async fn send_close_notify(&mut self) -> io::Result<()> {
+        self.write_sealed().await?;
+        let token = self
+            .on_blocking_pool(|handles, target, _| handles.close(target))
+            .await??;
+        self.send(&token).await
+    }
+
+    async fn write_sealed(&mut self) -> io::Result<()> {
+        std::future::poll_fn(|cx| self.poll_write_sealed(cx)).await
+    }
+
     async fn initialize(&mut self) -> io::Result<Step> {
+        self.on_blocking_pool(Handles::initialize).await?
+    }
+
+    /// The package's call blocks, and in CredSSP it needs more stack than the thread polling a
+    /// host's future may have left. Abandoned, it still ends on the blocking-pool thread, which
+    /// then releases the handles.
+    async fn on_blocking_pool<T: Send + 'static>(
+        &mut self,
+        call: impl FnOnce(&mut Handles, &[u16], &mut Vec<u8>) -> T + Send + 'static,
+    ) -> io::Result<T> {
         let handles = self.handles.take().ok_or_else(Self::not_ready)?;
         let target = self.target.clone();
         let input = std::mem::take(&mut self.received);
-        let (handles, input, step) = tokio::task::spawn_blocking(move || {
+        let (handles, input, returned) = tokio::task::spawn_blocking(move || {
             let (mut handles, mut input) = (handles, input);
-            let step = handles.initialize(&target, &mut input);
-            (handles, input, step)
+            let returned = call(&mut handles, &target, &mut input);
+            (handles, input, returned)
         })
         .await
         .map_err(io::Error::other)?;
         self.handles = Some(handles);
         self.received = input;
-        step
+        Ok(returned)
     }
 
     fn handles(&self) -> io::Result<&Handles> {
@@ -207,17 +497,21 @@ impl OsCredSspStream {
         if token.is_empty() {
             return Ok(());
         }
+        self.write_sealed().await?;
         self.io.write_all(token).await?;
         self.io.flush().await
     }
 
-    async fn receive(&mut self) -> io::Result<()> {
+    async fn read_more(&mut self) -> io::Result<usize> {
         self.received.reserve(READ_CHUNK);
-        let n = self.io.read_buf(&mut self.received).await?;
-        if n == 0 {
+        self.io.read_buf(&mut self.received).await
+    }
+
+    async fn receive(&mut self) -> io::Result<()> {
+        if self.read_more().await? == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
-                "the server closed the connection during the OS CredSSP exchange",
+                "the server closed the connection during a TLS or CredSSP exchange",
             ));
         }
         Ok(())
@@ -226,16 +520,22 @@ impl OsCredSspStream {
     fn not_ready() -> io::Error {
         io::Error::new(
             io::ErrorKind::NotConnected,
-            "the OS CredSSP stream carries data only once NLA completed",
+            "the OS CredSSP stream carries data only once NLA completed, and none after a \
+             renegotiation that did not finish",
         )
     }
 
-    /// Open the record at the front of `received` into `opened`.
+    /// One record a call: given a TLS 1.2 HelloRequest with a record behind it, the package opens
+    /// nothing after it (`SEC_E_DECRYPT_FAILURE`). A handshake record the package wants back in its
+    /// handshake call stays at the front of `received`, as the call modified it.
     fn open(&mut self) -> io::Result<Opened> {
         let context = self.handles()?.context.ok_or_else(Self::not_ready)?;
+        let Some(record) = first_record(&self.received) else {
+            return Ok(Opened::Incomplete);
+        };
         let mut buffers = [
             SecBuffer {
-                cbBuffer: len_u32(self.received.len())?,
+                cbBuffer: len_u32(record)?,
                 BufferType: SECBUFFER_DATA,
                 pvBuffer: self.received.as_mut_ptr().cast(),
             },
@@ -243,40 +543,35 @@ impl OsCredSspStream {
             empty_buffer(),
             empty_buffer(),
         ];
-        let message = SecBufferDesc {
-            ulVersion: SECBUFFER_VERSION,
-            cBuffers: 4,
-            pBuffers: buffers.as_mut_ptr(),
-        };
+        let message = descriptor(&mut buffers);
         // SAFETY: `context` is a live context handle owned by `self.handles`; `message` points
         // at four buffers that outlive the call, the first covering `received`, which the call
         // decrypts in place.
         let status = unsafe { DecryptMessage(&context, &message, 0, ptr::null_mut()) };
-        match status {
-            SEC_E_OK => {
-                self.opened.clear();
-                self.opened_at = 0;
-                if let Some(data) = buffers.iter().find(|b| b.BufferType == SECBUFFER_DATA) {
-                    // SAFETY: on success the DATA buffer points inside `received`, which is not
-                    // touched until this copy is done.
-                    let data = unsafe { buffer_bytes(data) };
-                    self.opened.extend_from_slice(data);
-                }
-                let extra = buffers
-                    .iter()
-                    .find(|b| b.BufferType == SECBUFFER_EXTRA)
-                    .map_or(0, |b| b.cbBuffer as usize);
-                let consumed = self.received.len().saturating_sub(extra);
-                self.received.drain(..consumed);
-                Ok(Opened::Data)
+        let opened = match status {
+            SEC_E_OK => Opened::Data,
+            SEC_I_RENEGOTIATE => Opened::Renegotiate,
+            SEC_E_INCOMPLETE_MESSAGE => return Ok(Opened::Incomplete),
+            SEC_I_CONTEXT_EXPIRED => return Ok(Opened::Closed),
+            status => {
+                return Err(io::Error::other(format!(
+                    "DecryptMessage failed: {}",
+                    hresult(status)
+                )));
             }
-            SEC_E_INCOMPLETE_MESSAGE => Ok(Opened::Incomplete),
-            SEC_I_CONTEXT_EXPIRED => Ok(Opened::Closed),
-            status => Err(io::Error::other(format!(
-                "DecryptMessage failed: {}",
-                hresult(status)
-            ))),
+        };
+        if let Some(data) = buffers.iter().find(|b| b.BufferType == SECBUFFER_DATA) {
+            // SAFETY: on success the DATA buffer points inside `received`, which is not
+            // touched until this copy is done.
+            let data = unsafe { buffer_bytes(data) };
+            self.unread.append(data);
         }
+        let extra = buffers
+            .iter()
+            .find(|b| b.BufferType == SECBUFFER_EXTRA)
+            .map_or(0, |b| b.cbBuffer as usize);
+        self.received.drain(..record.saturating_sub(extra));
+        Ok(opened)
     }
 
     /// Seal `data` into one record in `sealed`.
@@ -306,11 +601,7 @@ impl OsCredSspStream {
             },
             empty_buffer(),
         ];
-        let message = SecBufferDesc {
-            ulVersion: SECBUFFER_VERSION,
-            cBuffers: 4,
-            pBuffers: buffers.as_mut_ptr(),
-        };
+        let message = descriptor(&mut buffers);
         // SAFETY: `context` is a live context handle owned by `self.handles`; the three buffers
         // lie inside `record` at the sizes the package reported, and outlive the call.
         let status = unsafe { EncryptMessage(&context, 0, &message, 0) };
@@ -341,8 +632,15 @@ impl OsCredSspStream {
     }
 }
 
+enum Progress {
+    Made,
+    Stalled,
+    Ended,
+}
+
 enum Opened {
     Data,
+    Renegotiate,
     Incomplete,
     Closed,
 }
@@ -354,45 +652,48 @@ impl AsyncRead for OsCredSspStream {
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        if this.sizes.is_none() {
-            return Poll::Ready(Err(Self::not_ready()));
-        }
         loop {
-            if this.opened_at < this.opened.len() {
-                let n = buf.remaining().min(this.opened.len() - this.opened_at);
-                buf.put_slice(&this.opened[this.opened_at..this.opened_at + n]);
-                this.opened_at += n;
+            let channel = match ready!(this.poll_channel(Direction::Read, cx)) {
+                Ok(channel) => channel,
+                Err(ended) if ended.unread.is_empty() => return Poll::Ready(Err(ended.error())),
+                Err(ended) => {
+                    ended.unread.read_into(buf);
+                    return Poll::Ready(Ok(()));
+                }
+            };
+            if !channel.unread.is_empty() {
+                channel.unread.read_into(buf);
                 return Poll::Ready(Ok(()));
             }
-            if this.closed {
+            if channel.closed {
                 return Poll::Ready(Ok(()));
             }
-            if !this.received.is_empty() {
-                match this.open()? {
+            if channel.sizes.is_none() {
+                return Poll::Ready(Err(Channel::not_ready()));
+            }
+            if !channel.received.is_empty() {
+                match channel.open()? {
                     Opened::Data => continue,
+                    Opened::Renegotiate => {
+                        this.start(Channel::renegotiate);
+                        continue;
+                    }
                     Opened::Closed => {
-                        this.closed = true;
+                        channel.closed = true;
                         continue;
                     }
                     Opened::Incomplete => {}
                 }
             }
-            let start = this.received.len();
-            this.received.resize(start + READ_CHUNK, 0);
-            let mut read = ReadBuf::new(&mut this.received[start..]);
-            let polled = Pin::new(&mut this.io).poll_read(cx, &mut read);
+            let start = channel.received.len();
+            channel.received.resize(start + READ_CHUNK, 0);
+            let mut read = ReadBuf::new(&mut channel.received[start..]);
+            let polled = Pin::new(&mut channel.io).poll_read(cx, &mut read);
             let n = read.filled().len();
-            this.received.truncate(start + n);
+            channel.received.truncate(start + n);
             ready!(polled)?;
             if n == 0 {
-                if !this.received.is_empty() {
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "the connection closed inside a TLS record",
-                    )));
-                }
-                this.closed = true;
-                continue;
+                channel.end_of_connection()?;
             }
         }
     }
@@ -405,16 +706,18 @@ impl AsyncWrite for OsCredSspStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        let Some(sizes) = this.sizes else {
-            return Poll::Ready(Err(Self::not_ready()));
+        let channel =
+            ready!(this.poll_channel(Direction::Write, cx)).map_err(|ended| ended.error())?;
+        let Some(sizes) = channel.sizes else {
+            return Poll::Ready(Err(Channel::not_ready()));
         };
-        ready!(this.poll_write_sealed(cx))?;
+        ready!(channel.poll_write_sealed(cx))?;
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
         let n = buf.len().min(sizes.cbMaximumMessage as usize);
-        this.seal(&buf[..n], &sizes)?;
-        if let Poll::Ready(Err(e)) = this.poll_write_sealed(cx) {
+        channel.seal(&buf[..n], &sizes)?;
+        if let Poll::Ready(Err(e)) = channel.poll_write_sealed(cx) {
             return Poll::Ready(Err(e));
         }
         Poll::Ready(Ok(n))
@@ -422,14 +725,25 @@ impl AsyncWrite for OsCredSspStream {
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_write_sealed(cx))?;
-        Pin::new(&mut this.io).poll_flush(cx)
+        let channel =
+            ready!(this.poll_channel(Direction::Write, cx)).map_err(|ended| ended.error())?;
+        ready!(channel.poll_write_sealed(cx))?;
+        Pin::new(&mut channel.io).poll_flush(cx)
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
-        ready!(this.poll_write_sealed(cx))?;
-        Pin::new(&mut this.io).poll_shutdown(cx)
+        if !this.closing {
+            if let State::Exchanging(exchange) = &this.state {
+                exchange.abandon.notify_one();
+            }
+            ready!(this.poll_channel(Direction::Write, cx)).map_err(|ended| ended.error())?;
+            this.closing = true;
+            this.start(|channel, _| channel.close());
+        }
+        let channel =
+            ready!(this.poll_channel(Direction::Write, cx)).map_err(|ended| ended.error())?;
+        Pin::new(&mut channel.io).poll_shutdown(cx)
     }
 }
 
@@ -463,53 +777,45 @@ impl Handles {
         credentials: &Credentials,
         credential: OsCredential,
     ) -> Result<Self, ConnectFailure> {
-        let mut schannel = SCHANNEL_CRED {
-            dwVersion: SCHANNEL_CRED_VERSION,
-            dwFlags: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS,
-            ..Default::default()
-        };
         let mut identity = match credential {
             OsCredential::Password => Some(Identity::new(credentials)),
             OsCredential::Saved => None,
         };
         let mut identity_w = identity.as_mut().map(Identity::raw).transpose()?;
-        let auth = CREDSSP_CRED {
-            Type: CredsspSubmitBufferBoth,
-            pSchannelCred: (&raw mut schannel).cast::<c_void>(),
-            pSpnegoCred: identity_w
-                .as_mut()
-                .map_or(ptr::null_mut(), |raw| ptr::from_mut(raw).cast::<c_void>()),
+        let identity_w = identity_w.as_mut().map_or(ptr::null_mut(), ptr::from_mut);
+        let mut versions = TLS_PARAMETERS {
+            grbitDisabledProtocols: !(SP_PROT_TLS1_2_CLIENT | SP_PROT_TLS1_3_CLIENT),
+            ..Default::default()
         };
-        let package = wide("CREDSSP");
-        let mut credential_handle = SecHandle::default();
-        let mut expiry = 0i64;
-        // SAFETY: every pointer is to a local that outlives the call; the identity's buffers
-        // stay alive in `identity` until after it returns.
-        let status = unsafe {
-            AcquireCredentialsHandleW(
-                ptr::null(),
-                package.as_ptr(),
-                SECPKG_CRED_OUTBOUND,
-                ptr::null(),
-                (&raw const auth).cast::<c_void>(),
-                None,
-                ptr::null(),
-                &mut credential_handle,
-                &mut expiry,
-            )
+        let mut tls = SCH_CREDENTIALS {
+            dwVersion: SCH_CREDENTIALS_VERSION,
+            dwFlags: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS,
+            cTlsParameters: 1,
+            pTlsParameters: &raw mut versions,
+            ..Default::default()
         };
-        drop(identity);
-        if status != SEC_E_OK {
-            return Err(ConnectFailure::Nla {
-                reason: format!(
-                    "the OS CredSSP package refused the credentials: {}",
-                    hresult(status)
-                ),
-                status: None,
-            });
+        // SAFETY: `tls`, the `versions` it points at and the identity outlive the call.
+        let mut acquired = unsafe { acquire_handle((&raw mut tls).cast(), identity_w) };
+        if matches!(acquired, Err(SEC_E_UNKNOWN_CREDENTIALS)) {
+            let mut tls = SCHANNEL_CRED {
+                dwVersion: SCHANNEL_CRED_VERSION,
+                grbitEnabledProtocols: SP_PROT_TLS1_2_CLIENT,
+                dwFlags: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS,
+                ..Default::default()
+            };
+            // SAFETY: `tls` and the identity outlive the call.
+            acquired = unsafe { acquire_handle((&raw mut tls).cast(), identity_w) };
         }
+        drop(identity);
+        let credential = acquired.map_err(|status| ConnectFailure::Nla {
+            reason: format!(
+                "the OS CredSSP package refused the credentials: {}",
+                hresult(status)
+            ),
+            status: None,
+        })?;
         Ok(Self {
-            credential: credential_handle,
+            credential,
             context: None,
         })
     }
@@ -525,21 +831,13 @@ impl Handles {
             },
             empty_buffer(),
         ];
-        let input_desc = SecBufferDesc {
-            ulVersion: SECBUFFER_VERSION,
-            cBuffers: 2,
-            pBuffers: inputs.as_mut_ptr(),
-        };
+        let input_desc = descriptor(&mut inputs);
         let mut outputs = [SecBuffer {
             cbBuffer: 0,
             BufferType: SECBUFFER_TOKEN,
             pvBuffer: ptr::null_mut(),
         }];
-        let mut output_desc = SecBufferDesc {
-            ulVersion: SECBUFFER_VERSION,
-            cBuffers: 1,
-            pBuffers: outputs.as_mut_ptr(),
-        };
+        let mut output_desc = descriptor(&mut outputs);
         let mut context = self.context.unwrap_or_default();
         let mut attributes = 0u32;
         let mut expiry = 0i64;
@@ -554,10 +852,10 @@ impl Handles {
                 REQUEST,
                 0,
                 0,
-                if self.context.is_some() {
-                    &input_desc
-                } else {
+                if input.is_empty() {
                     ptr::null()
+                } else {
+                    &input_desc
                 },
                 0,
                 &mut context,
@@ -587,6 +885,34 @@ impl Handles {
             input.drain(..consumed);
         }
         Ok(Step { status, token })
+    }
+
+    fn close(&mut self, target: &[u16]) -> io::Result<Vec<u8>> {
+        let context = self.context.ok_or_else(Channel::not_ready)?;
+        let mut control = SCHANNEL_SHUTDOWN;
+        let mut buffers = [SecBuffer {
+            cbBuffer: size_of_val(&control) as u32,
+            BufferType: SECBUFFER_TOKEN,
+            pvBuffer: (&raw mut control).cast(),
+        }];
+        let message = descriptor(&mut buffers);
+        // SAFETY: `context` is live; `message` points at one buffer that covers `control`, and
+        // both outlive the call.
+        let status = unsafe { ApplyControlToken(&context, &message) };
+        if status != SEC_E_OK {
+            return Err(io::Error::other(format!(
+                "ApplyControlToken failed: {}",
+                hresult(status)
+            )));
+        }
+        let step = self.initialize(target, &mut Vec::new())?;
+        match step.status {
+            SEC_E_OK | SEC_I_CONTEXT_EXPIRED => Ok(step.token),
+            status => Err(io::Error::other(format!(
+                "the OS CredSSP package made no close_notify: {}",
+                hresult(status)
+            ))),
+        }
     }
 
     /// The server's certificate chain, DER, leaf first, once the TLS part has read it; `None`
@@ -642,10 +968,8 @@ impl Handles {
         Some(chain)
     }
 
-    fn stream_sizes(&self) -> Result<SecPkgContext_StreamSizes, ConnectFailure> {
-        let context = self
-            .context
-            .ok_or_else(|| ConnectFailure::Io(OsCredSspStream::not_ready()))?;
+    fn stream_sizes(&self) -> io::Result<SecPkgContext_StreamSizes> {
+        let context = self.context.ok_or_else(Channel::not_ready)?;
         let mut sizes = SecPkgContext_StreamSizes::default();
         // SAFETY: `context` is live; the attribute fills a `SecPkgContext_StreamSizes`.
         let status = unsafe {
@@ -656,12 +980,53 @@ impl Handles {
             )
         };
         if status != SEC_E_OK {
-            return Err(ConnectFailure::Io(io::Error::other(format!(
+            return Err(io::Error::other(format!(
                 "the OS CredSSP package reported no record sizes: {}",
                 hresult(status)
-            ))));
+            )));
         }
         Ok(sizes)
+    }
+}
+
+/// A credentials handle of the `CREDSSP` package for the Schannel credential `tls` and the
+/// password credential `identity`, null for the saved one.
+///
+/// # Safety
+///
+/// `tls` points at a `SCH_CREDENTIALS` or a `SCHANNEL_CRED` and `identity` is null or points at
+/// an identity; both, and all they point at, stay alive for the call.
+unsafe fn acquire_handle(
+    tls: *mut c_void,
+    identity: *mut SEC_WINNT_AUTH_IDENTITY_W,
+) -> Result<SecHandle, HRESULT> {
+    let auth = CREDSSP_CRED {
+        Type: CredsspSubmitBufferBoth,
+        pSchannelCred: tls,
+        pSpnegoCred: identity.cast(),
+    };
+    let package = wide("CREDSSP");
+    let mut handle = SecHandle::default();
+    let mut expiry = 0i64;
+    // SAFETY: `tls` and `identity` are the caller's contract; every other pointer is to a local
+    // that outlives the call.
+    let status = unsafe {
+        AcquireCredentialsHandleW(
+            ptr::null(),
+            package.as_ptr(),
+            SECPKG_CRED_OUTBOUND,
+            ptr::null(),
+            (&raw const auth).cast::<c_void>(),
+            None,
+            ptr::null(),
+            &mut handle,
+            &mut expiry,
+        )
+    };
+    if status == SEC_E_OK {
+        Ok(handle)
+    } else {
+        Err(status)
     }
 }
 
@@ -722,6 +1087,14 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+fn descriptor(buffers: &mut [SecBuffer]) -> SecBufferDesc {
+    SecBufferDesc {
+        ulVersion: SECBUFFER_VERSION,
+        cBuffers: buffers.len() as u32,
+        pBuffers: buffers.as_mut_ptr(),
+    }
+}
+
 fn empty_buffer() -> SecBuffer {
     SecBuffer {
         cbBuffer: 0,
@@ -742,6 +1115,23 @@ unsafe fn buffer_bytes(buffer: &SecBuffer) -> &[u8] {
     }
     // SAFETY: the caller's contract.
     unsafe { std::slice::from_raw_parts(buffer.pvBuffer.cast::<u8>(), buffer.cbBuffer as usize) }
+}
+
+fn first_record(bytes: &[u8]) -> Option<usize> {
+    let len = bytes.get(3..5)?;
+    let record = 5 + usize::from(u16::from_be_bytes([len[0], len[1]]));
+    (bytes.len() >= record).then_some(record)
+}
+
+fn before_application_data(records: &[u8]) -> usize {
+    let mut at = 0;
+    while records.get(at) != Some(&APPLICATION_DATA) {
+        let Some(record) = first_record(&records[at..]) else {
+            return records.len();
+        };
+        at += record;
+    }
+    at
 }
 
 fn len_u32(len: usize) -> io::Result<u32> {

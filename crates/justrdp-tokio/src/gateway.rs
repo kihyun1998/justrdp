@@ -758,7 +758,7 @@ fn queue_error(kind: GatewayFailureKind) -> io::Error {
     io::Error::other(kind.to_string())
 }
 
-fn waking_all(waker: &Waker, others: impl IntoIterator<Item = Option<Waker>>) -> Waker {
+pub(crate) fn waking_all(waker: &Waker, others: impl IntoIterator<Item = Option<Waker>>) -> Waker {
     others
         .into_iter()
         .flatten()

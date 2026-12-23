@@ -649,11 +649,12 @@ pub enum NlaPath {
     /// handshake and CredSSP, as mstsc does, so the password is in the host's process only as
     /// [`Credentials`] holds it, or never with [`OsCredential::Saved`].
     ///
-    /// The TLS handshake is Schannel's: [`ConnectOptions::crypto_provider`] is not applied and
+    /// The TLS handshake is Schannel's, over TLS 1.3, where Windows has it on, or 1.2:
+    /// [`ConnectOptions::crypto_provider`] is not applied and
     /// [`ConnectOutcome::tls_key_exchange_group`] is `None`. [`ConnectOptions::trust`] still
-    /// decides the server's certificate, which the adapter reads once the handshake completes and
-    /// before any CredSSP message is written; a refusal fails the `tls-handshake` stage as on
-    /// the rustls path. A failed logon is [`ConnectFailure::Nla`] with `status: None`. The
+    /// decides the server's certificate, which the adapter reads once the server's Finished has
+    /// arrived and before any CredSSP message is written; a refusal fails the `tls-handshake`
+    /// stage as on the rustls path. A failed logon is [`ConnectFailure::Nla`] with `status: None`. The
     /// session runs over [`SessionStream::OsCredSsp`].
     ///
     /// This path covers NLA only: where the server selects TLS without NLA, the connect runs the
@@ -4532,14 +4533,25 @@ mod tests {
         }
     }
 
+    /// The acceptor's side of the client's own configuration: NTLM wrapped in SPNEGO.
+    fn spnego_wrapped_ntlm() -> sspi::credssp::ServerMode {
+        sspi::credssp::ServerMode::Negotiate(NegotiateConfig::new(
+            Box::new(NtlmConfig::default()),
+            Some("ntlm,!kerberos,!pku2u".to_string()),
+            "mockserver".to_string(),
+        ))
+    }
+
     /// The server side of a CredSSP exchange over `stream`, driven by sspi's `CredSspServer`: the
     /// genuine peer of the `CredSspClient` the adapter runs. Returns the delegated account name,
     /// or `None` if the client went away or the exchange failed, in which case the client has
-    /// been sent the `TsRequest` carrying the error. `after_last_reply` is written in the same
-    /// write as the server's last `TsRequest`, the one carrying `pubKeyAuth`. Each reply is
-    /// written `reply_delay` after the client's `TsRequest` it answers was read.
+    /// been sent the `TsRequest` carrying the error. `mode` is what the server takes the client's
+    /// tokens as. `after_last_reply` is written in the same write as the server's last
+    /// `TsRequest`, the one carrying `pubKeyAuth`. Each reply is written `reply_delay` after the
+    /// client's `TsRequest` it answers was read.
     async fn serve_credssp<S>(
         stream: &mut S,
+        mode: sspi::credssp::ServerMode,
         public_key: Vec<u8>,
         proxy: SingleUser,
         after_last_reply: &[u8],
@@ -4548,16 +4560,9 @@ mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        use sspi::credssp::{CredSspServer, ServerMode, ServerState};
+        use sspi::credssp::{CredSspServer, ServerState};
 
-        // Mirror the client's SPNEGO-wrapped-NTLM configuration on the acceptor side.
-        let negotiate = NegotiateConfig::new(
-            Box::new(NtlmConfig::default()),
-            Some("ntlm,!kerberos,!pku2u".to_string()),
-            "mockserver".to_string(),
-        );
-        let mut server =
-            CredSspServer::new(public_key, proxy, ServerMode::Negotiate(negotiate)).unwrap();
+        let mut server = CredSspServer::new(public_key, proxy, mode).unwrap();
 
         let encode = |ts: &TsRequest| {
             let mut out = Vec::with_capacity(usize::from(ts.buffer_len().unwrap()));
@@ -4609,47 +4614,73 @@ mod tests {
         }
     }
 
+    type ServerTls = tokio_rustls::server::TlsStream<TcpStream>;
+
     /// A loopback RDP server that speaks the whole pre-MCS sequence for real: X.224 confirm
-    /// (HYBRID selected), TLS with a throwaway cert, then a complete CredSSP exchange driven by
-    /// sspi's `CredSspServer` — the genuine peer of the `CredSspClient` the adapter runs.
-    /// The returned receiver yields the delegated account name once the server reaches
-    /// `Finished`, after which it drops the connection (the client is in `capability-exchange`
-    /// by then). Each CredSSP reply is sent `reply_delay` after the request it answers.
-    async fn mock_credssp_server(
-        username: &str,
-        password: &str,
+    /// (HYBRID selected), TLS on `versions` with a throwaway cert, then a complete CredSSP exchange
+    /// driven by sspi's `CredSspServer`. The returned receiver yields the delegated account name and
+    /// the server's end of the TLS session once the server reaches `Finished`; a connection that
+    /// ends before that leaves it without a value. `mode` is what the server takes the client's
+    /// tokens as, and each CredSSP reply is sent `reply_delay` after the request it answers.
+    async fn credssp_server(
+        versions: &[&'static rustls::SupportedProtocolVersion],
+        mode: sspi::credssp::ServerMode,
+        proxy: SingleUser,
         reply_delay: Duration,
-    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+    ) -> (
+        SocketAddr,
+        tokio::sync::oneshot::Receiver<(String, ServerTls)>,
+    ) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = ck.cert.der().clone();
         // The exact bytes the client binds pubKeyAuth to: the cert's inner subjectPublicKey,
         // extracted by the same public helper the connect machine uses.
         let public_key = justrdp::tls::extract_subject_public_key(cert.as_ref()).unwrap();
-        let key = ck.signing_key.serialize_der();
-        let acceptor = TlsAcceptor::from(Arc::new(server_config(cert, key)));
+        let mut config = server_config_on(
+            rustls::crypto::aws_lc_rs::default_provider(),
+            versions,
+            cert,
+            ck.signing_key.serialize_der(),
+        );
+        config.enable_secret_extraction = true;
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
-
-        let proxy = SingleUser {
-            username: username.to_string(),
-            password: password.to_string(),
-        };
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut scratch = [0u8; 64];
             let _ = sock.read(&mut scratch).await.unwrap(); // plaintext Connection Request
-            sock.write_all(&confirm_frame([
-                0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00,
-            ]))
-            .await
-            .unwrap(); // select HYBRID: the client proceeds to TLS + NLA
-            let mut tls = acceptor.accept(sock).await.unwrap();
-            if let Ok(account) = serve_credssp(&mut tls, public_key, proxy, &[], reply_delay).await
+            sock.write_all(&confirm_frame(nego_hybrid())).await.unwrap();
+            let Ok(mut tls) = TlsAcceptor::from(Arc::new(config)).accept(sock).await else {
+                return;
+            };
+            if let Ok(account) =
+                serve_credssp(&mut tls, mode, public_key, proxy, &[], reply_delay).await
             {
-                // The delegated TSCredentials arrived: CredSSP is complete. Report the
-                // authenticated account and drop the connection — the client is already
-                // past NLA, so it fails (cleanly) in capability-exchange.
+                let _ = finished_tx.send((account, tls));
+            }
+        });
+        (addr, finished_rx)
+    }
+
+    /// A [`credssp_server`] for the `CredSspClient` the adapter runs. The returned receiver yields
+    /// the delegated account name once the server reaches `Finished`, after which it drops the
+    /// connection (the client is in `capability-exchange` by then, and fails there cleanly).
+    async fn mock_credssp_server(
+        username: &str,
+        password: &str,
+        reply_delay: Duration,
+    ) -> (SocketAddr, tokio::sync::oneshot::Receiver<String>) {
+        let proxy = SingleUser {
+            username: username.to_string(),
+            password: password.to_string(),
+        };
+        let mode = spnego_wrapped_ntlm();
+        let (addr, served) =
+            credssp_server(rustls::DEFAULT_VERSIONS, mode, proxy, reply_delay).await;
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            if let Ok((account, _)) = served.await {
                 let _ = finished_tx.send(account);
             }
         });
@@ -5484,6 +5515,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             serve_credssp(
                 &mut server,
+                spnego_wrapped_ntlm(),
                 TEST_SERVER_KEY.to_vec(),
                 single_user("test"),
                 &NEXT_BYTES,
@@ -5515,6 +5547,7 @@ mod tests {
         let peer = tokio::spawn(async move {
             serve_credssp(
                 &mut server,
+                spnego_wrapped_ntlm(),
                 TEST_SERVER_KEY.to_vec(),
                 single_user("the-right-password"),
                 &[],
@@ -23545,11 +23578,9 @@ mod tests {
                     "nothing was sent after the decider refused"
                 );
                 assert!(
-                    types.windows(2).any(|pair| pair == [20, 22]),
-                    "TLS 1.2, whose Finished is a handshake record, so a record of type 23 is \
-                     application data: {types:?}"
+                    !types.contains(&23),
+                    "application data, or the Finished of TLS 1.3, was sent: {types:?}"
                 );
-                assert!(!types.contains(&23), "application data was sent: {types:?}");
             })
             .await
         }
@@ -23632,6 +23663,572 @@ mod tests {
                 );
             })
             .await
+        }
+
+        const TLS_VERSIONS: [&rustls::SupportedProtocolVersion; 2] =
+            [&rustls::version::TLS12, &rustls::version::TLS13];
+
+        const LOOPBACK_DEADLINE: Duration = Duration::from_secs(10);
+
+        /// A loopback server that speaks `version` alone, serves CredSSP to the account of
+        /// [`test_credentials`], and takes the connect to session-active. The receiver yields the
+        /// server's end of the session. The OS package sends NTLM without SPNEGO, so the server
+        /// takes its tokens as that.
+        async fn session_server(
+            version: &'static rustls::SupportedProtocolVersion,
+        ) -> (SocketAddr, tokio::sync::oneshot::Receiver<ServerTls>) {
+            let mode = sspi::credssp::ServerMode::Ntlm(NtlmConfig::default());
+            let (addr, served) =
+                credssp_server(&[version], mode, single_user("test"), Duration::ZERO).await;
+            let script = session_active_script(&session_active_config(false), &[0; 8], clear_wire);
+            let (session_tx, session_rx) = tokio::sync::oneshot::channel();
+            tokio::spawn(async move {
+                if let Ok((_, mut tls)) = served.await {
+                    tls.write_all(&script).await.unwrap();
+                    let _ = session_tx.send(tls);
+                }
+            });
+            (addr, session_rx)
+        }
+
+        async fn loopback_session(
+            version: &'static rustls::SupportedProtocolVersion,
+        ) -> (SessionStream, ServerTls) {
+            let (addr, session) = session_server(version).await;
+            let mut stages = Vec::new();
+            let connected = connect_with_options(
+                addr,
+                session_active_config(false),
+                test_credentials(),
+                |s| stages.push(s.to_string()),
+                vm::os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny),
+            )
+            .await;
+            let outcome =
+                connected.unwrap_or_else(|e| panic!("{version:?} after {stages:?}: {e:?}"));
+            assert!(matches!(outcome.stream, SessionStream::OsCredSsp(_)));
+            let server = session.await.expect("the server served the session");
+            assert_eq!(server.get_ref().1.protocol_version(), Some(version.version));
+            (outcome.stream, server)
+        }
+
+        async fn read_through(stream: &mut (impl AsyncRead + Unpin), expected: &[u8]) {
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            while !seen.ends_with(expected) {
+                let n = tokio::time::timeout(LOOPBACK_DEADLINE, stream.read(&mut buf))
+                    .await
+                    .unwrap_or_else(|_| panic!("only {} B arrived", seen.len()))
+                    .expect("the stream reads on");
+                assert_ne!(n, 0, "the stream ended after {} B", seen.len());
+                seen.extend_from_slice(&buf[..n]);
+            }
+        }
+
+        fn offered_versions(sent: &[u8]) -> Vec<u16> {
+            let u16_at = |b: &[u8], at: usize| u16::from_be_bytes([b[at], b[at + 1]]);
+            let hello = &sent[usize::from(u16_at(sent, 2)) + 5 + 4..];
+            let mut at = 2 + 32;
+            at += 1 + usize::from(hello[at]);
+            at += 2 + usize::from(u16_at(hello, at));
+            at += 1 + usize::from(hello[at]);
+            let end = at + 2 + usize::from(u16_at(hello, at));
+            at += 2;
+            while at < end {
+                let (kind, len) = (u16_at(hello, at), usize::from(u16_at(hello, at + 2)));
+                let body = &hello[at + 4..at + 4 + len];
+                if kind == 43 {
+                    return body[1..].chunks(2).map(|v| u16_at(v, 0)).collect();
+                }
+                at += 4 + len;
+            }
+            Vec::new()
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_offers_tls_1_3_and_1_2_and_nothing_older() {
+            let (addr, _session) = session_server(&rustls::version::TLS13).await;
+            let (relay, sent) = recording_relay(addr).await;
+            let _ = connect_with_options(
+                relay,
+                session_active_config(false),
+                test_credentials(),
+                |_| {},
+                vm::os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny),
+            )
+            .await;
+            assert_eq!(offered_versions(&sent.lock().unwrap()), [0x0304, 0x0303]);
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_carries_a_session_over_tls_1_2_and_1_3() {
+            for version in TLS_VERSIONS {
+                let (mut client, mut server) = loopback_session(version).await;
+                server.write_all(b"from the server").await.unwrap();
+                read_through(&mut client, b"from the server").await;
+                client.write_all(b"from the client").await.unwrap();
+                read_through(&mut server, b"from the client").await;
+            }
+        }
+
+        /// Over TLS 1.3 the package puts the client's Finished and the first CredSSP message in one
+        /// token, both in records of type 23. A refusing decider leaves all of it unsent.
+        #[tokio::test]
+        async fn a_refusing_decider_ends_the_os_credssp_path_before_credssp_over_tls_1_3() {
+            let (addr, _session) = session_server(&rustls::version::TLS13).await;
+            let (relay, sent) = recording_relay(addr).await;
+            let witness = Arc::new(RefusingWitness {
+                sent: sent.clone(),
+                at_decision: Mutex::new(None),
+            });
+            let failed = connect_with_options(
+                relay,
+                session_active_config(false),
+                test_credentials(),
+                |_| {},
+                vm::os_credssp_options(
+                    OsCredential::Password,
+                    TrustPolicy::Decider(witness.clone()),
+                ),
+            )
+            .await;
+            assert!(
+                matches!(
+                    failed,
+                    Err(ConnectFailure::TlsHandshake {
+                        refused_by_host: true,
+                        ..
+                    })
+                ),
+                "{failed:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let at_decision = witness.at_decision.lock().unwrap().expect("asked");
+            let sent = sent.lock().unwrap().clone();
+            assert_eq!(
+                sent.len(),
+                at_decision,
+                "nothing was sent after the refusal"
+            );
+            assert_eq!(
+                tls_record_types(&sent),
+                [22],
+                "the ClientHello alone was sent"
+            );
+        }
+
+        /// A key update from the server reaches the package as `SEC_I_RENEGOTIATE`, with the
+        /// records behind it still unread. Data crosses both ways through twenty of them, the
+        /// client's two directions driven by a task each.
+        #[tokio::test]
+        async fn the_os_credssp_path_carries_on_through_the_servers_key_updates() {
+            const UPDATES: u32 = 20;
+            const WORDS: u32 = 50;
+            let (mut client, mut server) = loopback_session(&rustls::version::TLS13).await;
+            client.write_all(b"connected").await.unwrap();
+            read_through(&mut server, b"connected").await;
+
+            let (mut read, mut write) = tokio::io::split(client);
+            let writer = tokio::spawn(async move {
+                for word in 0..UPDATES * WORDS {
+                    write.write_all(&word.to_be_bytes()).await.unwrap();
+                }
+            });
+            let reader = tokio::spawn(async move {
+                for word in 0..UPDATES * WORDS {
+                    let mut buf = [0u8; 4];
+                    read.read_exact(&mut buf).await.unwrap();
+                    assert_eq!(u32::from_be_bytes(buf), word);
+                }
+            });
+            let session = async {
+                for update in 0..UPDATES {
+                    server.get_mut().1.refresh_traffic_keys().unwrap();
+                    for word in update * WORDS..(update + 1) * WORDS {
+                        server.write_all(&word.to_be_bytes()).await.unwrap();
+                    }
+                    for word in update * WORDS..(update + 1) * WORDS {
+                        let mut buf = [0u8; 4];
+                        server.read_exact(&mut buf).await.unwrap();
+                        assert_eq!(u32::from_be_bytes(buf), word);
+                    }
+                }
+                writer.await.unwrap();
+                reader.await.unwrap();
+            };
+            tokio::time::timeout(LOOPBACK_DEADLINE, session)
+                .await
+                .expect("the session carries on");
+        }
+
+        /// A write started while the package answers a key update waits for it, and then both
+        /// directions carry on, each in a task of its own. The runtime's one blocking thread, which
+        /// the answer needs, is held until both are waiting.
+        #[test]
+        fn a_write_during_a_key_update_waits_for_it_on_the_os_credssp_path() {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .max_blocking_threads(1)
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let (mut client, mut server) = loopback_session(&rustls::version::TLS13).await;
+                client.write_all(b"connected").await.unwrap();
+                read_through(&mut server, b"connected").await;
+
+                let (release, held) = std::sync::mpsc::channel::<()>();
+                tokio::task::spawn_blocking(move || held.recv());
+                server.get_mut().1.refresh_traffic_keys().unwrap();
+                server.write_all(b"behind the update").await.unwrap();
+                let (mut read, mut write) = tokio::io::split(client);
+                let reader = tokio::spawn(async move {
+                    read_through(&mut read, b"behind the update").await;
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                let writer = tokio::spawn(async move {
+                    write.write_all(b"held back").await.unwrap();
+                    write.flush().await.unwrap();
+                });
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert!(!reader.is_finished(), "the update is not answered yet");
+                assert!(!writer.is_finished(), "the write waits for the answer");
+
+                release.send(()).unwrap();
+                tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                    reader.await.unwrap();
+                    writer.await.unwrap();
+                })
+                .await
+                .expect("both directions carry on");
+                read_through(&mut server, b"held back").await;
+            });
+        }
+
+        /// The package answers a key update with nothing to send, so it holds no read back while the
+        /// client's write waits for a server that does not read.
+        #[tokio::test]
+        async fn a_key_update_holds_no_read_back_while_a_write_is_blocked() {
+            const LOAD: usize = 4 * 1024 * 1024;
+            let (mut client, mut server) = loopback_session(&rustls::version::TLS13).await;
+            client.write_all(b"connected").await.unwrap();
+            read_through(&mut server, b"connected").await;
+            let (mut read, mut write) = tokio::io::split(client);
+            let writer = tokio::spawn(async move { write.write_all(&vec![7; LOAD]).await });
+            let reader = tokio::spawn(async move { read.read_exact(&mut vec![0; LOAD]).await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            server.get_mut().1.refresh_traffic_keys().unwrap();
+            tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                server.write_all(&vec![7; LOAD]).await.unwrap();
+                assert_eq!(reader.await.unwrap().unwrap(), LOAD);
+            })
+            .await
+            .expect("the client reads on");
+            assert!(!writer.is_finished(), "the server has read nothing");
+            server.read_exact(&mut vec![0; LOAD]).await.unwrap();
+            writer.await.unwrap().unwrap();
+        }
+
+        /// The server's end reads the close as the end of the stream, which rustls reports as an
+        /// error where the connection ends without a `close_notify`. What the server still sends
+        /// arrives after it.
+        #[tokio::test]
+        async fn shutting_the_os_credssp_stream_down_sends_close_notify() {
+            for version in TLS_VERSIONS {
+                let (mut client, mut server) = loopback_session(version).await;
+                client.write_all(b"last words").await.unwrap();
+                client.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                tokio::time::timeout(LOOPBACK_DEADLINE, server.read_to_end(&mut rest))
+                    .await
+                    .expect("the close arrives")
+                    .unwrap_or_else(|e| panic!("{version:?}: {e}"));
+                assert!(rest.ends_with(b"last words"), "{version:?}");
+
+                server.write_all(b"after the close").await.unwrap();
+                server.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                tokio::time::timeout(LOOPBACK_DEADLINE, client.read_to_end(&mut rest))
+                    .await
+                    .expect("the server's close arrives")
+                    .unwrap();
+                assert_eq!(rest, b"after the close", "{version:?}");
+            }
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_stream_answers_the_servers_close_notify_with_its_own() {
+            for version in TLS_VERSIONS {
+                let (mut client, mut server) = loopback_session(version).await;
+                server.shutdown().await.unwrap();
+                let mut rest = Vec::new();
+                client.read_to_end(&mut rest).await.unwrap();
+                assert_eq!(rest, b"", "{version:?}");
+                client.shutdown().await.unwrap();
+                tokio::time::timeout(LOOPBACK_DEADLINE, server.read_to_end(&mut rest))
+                    .await
+                    .expect("the close arrives")
+                    .unwrap_or_else(|e| panic!("{version:?}: {e}"));
+            }
+        }
+
+        /// The server's end of a TLS 1.2 session once the test seals its records itself: rustls
+        /// sends no HelloRequest.
+        struct RecordServer {
+            sock: TcpStream,
+            key: aws_lc_rs::aead::LessSafeKey,
+            iv: [u8; 12],
+            sequence: u64,
+        }
+
+        impl RecordServer {
+            const ALERT: u8 = 21;
+            const HANDSHAKE: u8 = 22;
+            const DATA: u8 = 23;
+            const HELLO_REQUEST: [u8; 4] = [0, 0, 0, 0];
+            const CLOSE_NOTIFY: [u8; 2] = [1, 0];
+
+            fn new(tls: ServerTls) -> Self {
+                use aws_lc_rs::aead;
+                let (sock, session) = tls.into_inner();
+                let (sequence, secrets) = session.dangerous_extract_secrets().unwrap().tx;
+                let (algorithm, key, iv) = match &secrets {
+                    rustls::ConnectionTrafficSecrets::Aes128Gcm { key, iv } => {
+                        (&aead::AES_128_GCM, key, iv)
+                    }
+                    rustls::ConnectionTrafficSecrets::Aes256Gcm { key, iv } => {
+                        (&aead::AES_256_GCM, key, iv)
+                    }
+                    _ => panic!("Schannel and rustls agree on AES-GCM over TLS 1.2"),
+                };
+                let key = aead::UnboundKey::new(algorithm, key.as_ref()).unwrap();
+                Self {
+                    sock,
+                    key: aead::LessSafeKey::new(key),
+                    iv: iv.as_ref().try_into().unwrap(),
+                    sequence,
+                }
+            }
+
+            /// One record of `kind`, sealed as RFC 5246 6.2.3.3 and RFC 5288 say.
+            fn record(&mut self, kind: u8, payload: &[u8]) -> Vec<u8> {
+                use aws_lc_rs::aead;
+                let sequence = self.sequence.to_be_bytes();
+                self.sequence += 1;
+                let mut nonce = self.iv;
+                for (byte, count) in nonce[4..].iter_mut().zip(sequence) {
+                    *byte ^= count;
+                }
+                let mut covered = sequence.to_vec();
+                covered.extend([kind, 3, 3]);
+                covered.extend((payload.len() as u16).to_be_bytes());
+                let mut sealed = payload.to_vec();
+                self.key
+                    .seal_in_place_append_tag(
+                        aead::Nonce::assume_unique_for_key(nonce),
+                        aead::Aad::from(covered),
+                        &mut sealed,
+                    )
+                    .unwrap();
+                let mut record = vec![kind, 3, 3];
+                record.extend(((8 + sealed.len()) as u16).to_be_bytes());
+                record.extend(&nonce[4..]);
+                record.extend(sealed);
+                record
+            }
+
+            async fn client_records_through(&mut self, last: u8) -> Vec<u8> {
+                let mut types = Vec::new();
+                while types.last() != Some(&last) {
+                    let mut header = [0u8; 5];
+                    self.sock.read_exact(&mut header).await.unwrap();
+                    let mut body =
+                        vec![0u8; usize::from(u16::from_be_bytes([header[3], header[4]]))];
+                    self.sock.read_exact(&mut body).await.unwrap();
+                    types.push(header[0]);
+                }
+                types
+            }
+        }
+
+        async fn record_session() -> (SessionStream, RecordServer) {
+            let (mut client, mut server) = loopback_session(&rustls::version::TLS12).await;
+            client.write_all(b"connected").await.unwrap();
+            read_through(&mut server, b"connected").await;
+            (client, RecordServer::new(server))
+        }
+
+        /// A TLS 1.2 server that asks for a renegotiation and then ends the session instead of
+        /// taking it up. What it sent behind the request arrives, and the stream then ends as it
+        /// does without the request, with a `close_notify` and without one.
+        #[tokio::test]
+        async fn data_behind_a_renegotiation_request_arrives_when_the_server_then_ends_the_session()
+        {
+            for close_notify in [true, false] {
+                let (mut client, mut server) = record_session().await;
+                let mut sent = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+                sent.extend(server.record(RecordServer::DATA, b"the last "));
+                sent.extend(server.record(RecordServer::DATA, b"words"));
+                if close_notify {
+                    sent.extend(server.record(RecordServer::ALERT, &RecordServer::CLOSE_NOTIFY));
+                }
+                server.sock.write_all(&sent).await.unwrap();
+                server.sock.shutdown().await.unwrap();
+
+                let mut rest = Vec::new();
+                let ended = tokio::time::timeout(LOOPBACK_DEADLINE, client.read_to_end(&mut rest))
+                    .await
+                    .expect("the end arrives");
+                assert_eq!(
+                    rest, b"the last words",
+                    "close_notify {close_notify}: {ended:?}"
+                );
+                ended.unwrap_or_else(|e| panic!("close_notify {close_notify}: {e}"));
+                assert_eq!(
+                    server.client_records_through(RecordServer::HANDSHAKE).await,
+                    [RecordServer::HANDSHAKE],
+                    "the client answered the request"
+                );
+            }
+        }
+
+        /// A renegotiation that fails ends the stream with its error, once what the server sent
+        /// before it has been read: here a connection that ends inside a record, and a server that
+        /// sends past the 16 MiB kept while it has not taken the renegotiation up.
+        #[tokio::test]
+        async fn data_behind_a_renegotiation_request_arrives_before_the_error_that_ends_the_session()
+         {
+            let (mut client, mut server) = record_session().await;
+            let mut sent = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            sent.extend(server.record(RecordServer::DATA, b"the last words"));
+            sent.extend([RecordServer::DATA, 3, 3, 0, 64, 0]);
+            server.sock.write_all(&sent).await.unwrap();
+            server.sock.shutdown().await.unwrap();
+            let mut rest = Vec::new();
+            let ended = tokio::time::timeout(LOOPBACK_DEADLINE, client.read_to_end(&mut rest))
+                .await
+                .expect("the end arrives");
+            assert_eq!(rest, b"the last words", "{ended:?}");
+            assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::UnexpectedEof);
+
+            const KEPT: usize = 16 * 1024 * 1024;
+            let (mut client, mut server) = record_session().await;
+            let chunk = [7u8; 16 * 1024];
+            let mut sent = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            for _ in 0..KEPT / chunk.len() + 64 {
+                sent.extend(server.record(RecordServer::DATA, &chunk));
+            }
+            let flood = tokio::spawn(async move {
+                let _ = server.sock.write_all(&sent).await;
+                server
+            });
+            let mut rest = Vec::new();
+            let ended = tokio::time::timeout(LOOPBACK_DEADLINE, client.read_to_end(&mut rest))
+                .await
+                .expect("the stream ends");
+            assert_eq!(rest.len(), KEPT + chunk.len(), "{ended:?}");
+            assert_eq!(ended.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+            drop(client);
+            flood.await.unwrap();
+        }
+
+        /// While a renegotiation waits for the server, a read and a write wait with it, in a task
+        /// each, and both end when the server ends the connection.
+        #[tokio::test]
+        async fn a_read_and_a_write_waiting_for_a_renegotiation_both_end_with_the_connection() {
+            let (client, mut server) = record_session().await;
+            let request = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            server.sock.write_all(&request).await.unwrap();
+            let (mut read, mut write) = tokio::io::split(client);
+            let reader = tokio::spawn(async move { read.read(&mut [0u8; 64]).await });
+            server.client_records_through(RecordServer::HANDSHAKE).await;
+            let writer = tokio::spawn(async move { write.write_all(b"held back").await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!reader.is_finished() && !writer.is_finished());
+
+            server.sock.shutdown().await.unwrap();
+            tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                assert_eq!(reader.await.unwrap().unwrap(), 0, "the stream ends");
+                writer.await.unwrap().unwrap_err();
+            })
+            .await
+            .expect("both directions end");
+        }
+
+        /// A read that waits for a renegotiation is woken although a write polled it last and was
+        /// then given up.
+        #[tokio::test]
+        async fn a_read_waiting_for_a_renegotiation_is_woken_after_a_write_gave_up() {
+            let (client, mut server) = record_session().await;
+            let request = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            server.sock.write_all(&request).await.unwrap();
+            let (mut read, mut write) = tokio::io::split(client);
+            let reader = tokio::spawn(async move { read.read(&mut [0u8; 64]).await });
+            server.client_records_through(RecordServer::HANDSHAKE).await;
+            tokio::time::timeout(Duration::from_millis(200), write.write_all(b"held back"))
+                .await
+                .expect_err("the write waits for the renegotiation");
+            assert!(!reader.is_finished());
+
+            server.sock.shutdown().await.unwrap();
+            let read = tokio::time::timeout(LOOPBACK_DEADLINE, reader)
+                .await
+                .expect("the read ends");
+            assert_eq!(read.unwrap().unwrap(), 0);
+        }
+
+        /// A record the socket has taken only part of when the server asks for a renegotiation goes
+        /// out whole before the answer to it.
+        #[tokio::test]
+        async fn a_record_half_sent_goes_out_whole_before_a_renegotiation_is_answered() {
+            let (mut client, mut server) = record_session().await;
+            let chunk = [7u8; 16 * 1024];
+            let mut records = 0;
+            while let Ok(written) =
+                tokio::time::timeout(Duration::from_millis(200), client.write(&chunk)).await
+            {
+                assert_eq!(written.unwrap(), chunk.len());
+                records += 1;
+            }
+            let request = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            server.sock.write_all(&request).await.unwrap();
+            let reader = tokio::spawn(async move { client.read(&mut [0u8; 64]).await });
+            tokio::time::sleep(Duration::from_millis(200)).await;
+
+            let through = server.client_records_through(RecordServer::HANDSHAKE);
+            let types = tokio::time::timeout(LOOPBACK_DEADLINE, through)
+                .await
+                .expect("the answer arrives");
+            let (answer, before) = types.split_last().unwrap();
+            assert_eq!(*answer, RecordServer::HANDSHAKE);
+            assert_eq!(before.len(), records);
+            assert!(before.iter().all(|kind| *kind == RecordServer::DATA));
+            server.sock.shutdown().await.unwrap();
+            assert_eq!(reader.await.unwrap().unwrap(), 0);
+        }
+
+        /// Shutting down gives up a renegotiation the server never takes up: `close_notify` goes
+        /// out, and the read that waited in another task gets what the server had sent.
+        #[tokio::test]
+        async fn shutting_down_gives_up_a_renegotiation_that_waits_for_the_server() {
+            let (client, mut server) = record_session().await;
+            let mut sent = server.record(RecordServer::HANDSHAKE, &RecordServer::HELLO_REQUEST);
+            sent.extend(server.record(RecordServer::DATA, b"the last words"));
+            server.sock.write_all(&sent).await.unwrap();
+            let (mut read, mut write) = tokio::io::split(client);
+            let reader =
+                tokio::spawn(async move { read_through(&mut read, b"the last words").await });
+            server.client_records_through(RecordServer::HANDSHAKE).await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!reader.is_finished(), "the renegotiation waits");
+
+            tokio::time::timeout(LOOPBACK_DEADLINE, async {
+                write.shutdown().await.unwrap();
+                reader.await.unwrap();
+                server.client_records_through(RecordServer::ALERT).await;
+            })
+            .await
+            .expect("the shutdown, the read and the close_notify do not wait for the server");
         }
 
         /// The OS CredSSP path covers NLA only: a server that selects TLS without NLA gets the
