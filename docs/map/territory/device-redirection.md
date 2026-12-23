@@ -176,12 +176,12 @@ host keep from one connect to the next (#787).
   it reads the removal, and waits for its completion; the helper keeps the removed IDs, those
   the server had refused included, until
   their reuse or a new Server Announce and answers them `STATUS_UNSUCCESSFUL`, a Set
-  Information repeating its `Length`. A request for a device never announced is still
-  ignored (3.1.5.2).
+  Information repeating its `Length`. One that arrives between the removal and the server's
+  answer to the announcement is failed too (#783); whether a server sends one there is not
+  measured. A request for a device never announced is still ignored (3.1.5.2).
 - **Drives and printers share one device lifetime**: one `device_id` space, the same announce,
   accepted, refused and removed states, and one list of removed devices. `remove_drive` and
-  `remove_printer` each take only their own kind. One difference: between a removal and the
-  server's answer to the announcement, a printer's request is failed and a drive's is ignored.
+  `remove_printer` each take only their own kind.
 - **A printer is announced with `CodePage` and `PnPNameLen` zero** (`[MS-RDPEPC]` 2.2.2.1), its
   names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
   number no held printer has, one being removed included; the field's eight bytes with their NUL

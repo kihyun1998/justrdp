@@ -1346,14 +1346,13 @@ impl DeviceRedirection {
     }
 
     /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
-    /// for a device removed on the wire is `STATUS_UNSUCCESSFUL`.
+    /// for a device removed since its announcement is `STATUS_UNSUCCESSFUL`.
     fn io_request(&mut self, request: IoRequest) -> Vec<DeviceRedirectionOutput> {
         let removed = self.removed.iter().find(|r| r.0 == request.device_id);
         let removed_unanswered = || {
             self.devices.iter().find(|d| {
                 d.announce.device_id == request.device_id
                     && d.state == DeviceState::Waiting { removed: true }
-                    && matches!(d.kind, DeviceKind::Printer { .. })
             })
         };
         if let Some(kind) = removed
@@ -3252,15 +3251,21 @@ mod tests {
     }
 
     /// A drive removed before the server answered its announcement is removed when the server
-    /// accepts it, and forgotten when it refuses; neither answer reaches the host.
+    /// accepts it, and forgotten when it refuses; neither answer reaches the host. Its requests
+    /// are failed from the removal on.
     #[test]
     fn a_drive_removed_before_its_answer_is_removed_on_acceptance() {
         let mut h = accepted_with_removal();
         h.add_drive(drive(2, "late")).unwrap();
         assert_eq!(h.remove_drive(2), Ok(Vec::new()));
-        assert!(
-            h.process(&io_request(2, 4, IRP_MJ_CREATE)).is_empty(),
-            "no removal went out yet, so the drive is not served and not failed"
+        assert_eq!(
+            h.process(&io_request(2, 4, IRP_MJ_CREATE)),
+            vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
+                2,
+                4,
+                STATUS_UNSUCCESSFUL,
+                &[0; 5]
+            ))]
         );
         assert_eq!(h.remove_drive(2), Err(RemoveError::UnknownDrive));
         assert_eq!(h.add_drive(drive(2, "x")), Err(DriveError::DuplicateId(2)));
