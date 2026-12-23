@@ -12,7 +12,15 @@
 //! `rdpdr::PrinterRequest`, its data an XPS document. After `DeviceRedirection::remove_printer`, and
 //! before the printer's `device_id` is given to another, it calls [`EasyPrint::printer_removed`].
 //!
-//! The user interface requests (2.2.4.3) are answered as not implemented.
+//! The driver's own dialogs (2.2.4.3) are the host's to show, wherever its windows go. A
+//! [`PrinterDriverRequest::ShowDocumentProperties`] or
+//! [`PrinterDriverRequest::ShowPrinterProperties`] is answered with [`EasyPrint::respond_dialog`] as
+//! soon as the window is up. What the user chose follows whenever the window closes, under the same
+//! `request_id`, with [`EasyPrint::report_document_properties`] or
+//! [`EasyPrint::report_printer_properties`]. Until then the server may ask for
+//! [`EasyPrintOutput::MoveDialog`] and [`EasyPrintOutput::CloseDialog`]. The helper keeps no clock:
+//! the server's reply to a result is awaited while the channel is open, though 3.1.2 gives it 60
+//! seconds.
 //!
 //! **An application on the server waits while the host answers.** The server asks in the middle of
 //! the application's own printing calls, one request after another and dozens for one job, so a slow
@@ -27,21 +35,26 @@ use justrdp_pdu::rdpexps::{
 };
 pub use justrdp_pdu::rdpexps::{
     CHANNEL_NAME, ConvertDevmode, DeviceCapabilities, DevmodeToPrintTicket, DocumentProperties,
-    GetDeviceAdjustment, GetDeviceCapability, PrintTicketToDevmode, PrinterProperty,
-    TICKET_CHANNEL_NAME,
+    GetDeviceAdjustment, GetDeviceCapability, PrintTicketToDevmode, PrinterProperties,
+    PrinterProperty, TICKET_CHANNEL_NAME,
 };
 use justrdp_pdu::{DecodeError, EncodeError};
 
 /// The most requests of one channel kept waiting for the host; one past it is answered with
-/// `ERROR_NO_SYSTEM_RESOURCES`.
+/// `ERROR_NO_SYSTEM_RESOURCES`. A dialog's result the server has not acknowledged counts as one.
 pub const MAX_PENDING_REQUESTS: usize = 16;
 
 const S_OK: u32 = 0;
-const E_NOTIMPL: u32 = 0x8000_4001;
 const E_FAIL: u32 = 0x8000_4005;
+const E_INVALIDARG: u32 = 0x8007_0057;
 const ERROR_INVALID_HANDLE: u32 = 0x0000_0006;
 const ERROR_INSUFFICIENT_BUFFER: u32 = 0x0000_007A;
+const ERROR_BUSY: u32 = 0x0000_00AA;
+const ERROR_CANCELLED: u32 = 0x0000_04C7;
 const ERROR_NO_SYSTEM_RESOURCES: u32 = 0x0000_05AA;
+const IDOK: i32 = 1;
+const IDCANCEL: i32 = 2;
+const CALLBACK_MESSAGE_ID: u32 = 0;
 /// The return value of a failed `DeviceCapabilities` or `DocumentProperties`.
 const DRIVER_CALL_FAILED: i32 = -1;
 
@@ -78,6 +91,22 @@ pub enum EasyPrintOutput {
         /// What the server asks.
         request: PrintTicketRequest,
     },
+    /// The host closes a dialog it shows, or leaves one it was only asked for: the server canceled
+    /// it, or its channel is gone or its printer removed. Nothing the host reports for it is awaited
+    /// any more.
+    CloseDialog {
+        /// The ID of the request that asked for the dialog.
+        request_id: u64,
+    },
+    /// The server moves the document properties dialog the host shows (3.2.5.3.3.3).
+    MoveDialog {
+        /// The ID of the request that asked for the dialog.
+        request_id: u64,
+        /// The left edge, counted from the left of the session's desktop.
+        x: i32,
+        /// The top edge, counted from the top of the session's desktop.
+        y: i32,
+    },
     /// The server broke the protocol on this channel, or the host removed its printer: the host
     /// closes it. Requests from it that the host still owes are no longer awaited.
     Close {
@@ -107,6 +136,14 @@ pub enum PrinterDriverRequest {
     DocumentProperties(DocumentProperties),
     /// A device adjustment, answered with [`EasyPrint::respond_device_adjustment`].
     DeviceAdjustment(GetDeviceAdjustment),
+    /// Show the driver's document properties, a printer's printing preferences, starting from the
+    /// request's devmode. Answered with [`EasyPrint::respond_dialog`], and with
+    /// [`EasyPrint::report_document_properties`] once the dialog is closed.
+    ShowDocumentProperties(DocumentProperties),
+    /// Show the driver's printer properties, its device settings. Answered with
+    /// [`EasyPrint::respond_dialog`], and with [`EasyPrint::report_printer_properties`] once the
+    /// dialog is closed.
+    ShowPrinterProperties(PrinterProperties),
 }
 
 /// What the server asks about a printer's print tickets, the XML form of its settings
@@ -171,7 +208,8 @@ pub struct DeviceCapability {
     pub data: Vec<u8>,
 }
 
-/// What the driver answered to a [`PrinterDriverRequest::DocumentProperties`].
+/// What the driver answered to a [`PrinterDriverRequest::DocumentProperties`] or a
+/// [`PrinterDriverRequest::ShowDocumentProperties`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DocumentPropertiesAnswer {
     /// The document's devmode.
@@ -184,9 +222,11 @@ pub enum DocumentPropertiesAnswer {
 /// [`EasyPrintRespondError::NotRequested`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EasyPrintRespondError {
-    /// No request with this ID waits: answered already, or its channel is gone.
+    /// No request with this ID waits: answered already, or its channel is gone or its dialog
+    /// canceled.
     NotRequested,
-    /// The request waits for another `respond_*` method.
+    /// The request waits for another method, as a dialog's does for
+    /// [`EasyPrint::respond_dialog`] before its result.
     WrongKind,
     /// The answer does not fit its message.
     Encode(EncodeError),
@@ -253,7 +293,25 @@ enum PendingKind {
     DeviceCapability { provided: u32 },
     DocumentProperties { mode: u32, provided: u32 },
     DeviceAdjustment,
+    Dialog,
     Ticket(TicketAnswer),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Dialog {
+    request_id: u64,
+    device_id: u32,
+    channel: DynamicChannelHandle,
+    callback: u32,
+    kind: DialogKind,
+    provided: u32,
+    reported: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DialogKind {
+    Document,
+    Printer,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,6 +328,7 @@ enum TicketAnswer {
 pub struct EasyPrint {
     channels: Vec<Channel>,
     pending: Vec<Pending>,
+    dialogs: Vec<Dialog>,
     next_request_id: u64,
 }
 
@@ -291,10 +350,13 @@ impl EasyPrint {
         true
     }
 
-    /// The server closed `channel`. Its requests that the host still owes are no longer awaited.
-    pub fn closed(&mut self, channel: DynamicChannelHandle) {
+    /// The server closed `channel`. Its requests that the host still owes are no longer awaited, and
+    /// the host closes each dialog it still shows for one.
+    #[must_use = "the host closes the dialogs named here"]
+    pub fn closed(&mut self, channel: DynamicChannelHandle) -> Vec<EasyPrintOutput> {
         self.channels.retain(|c| c.handle != channel);
         self.pending.retain(|p| p.channel != channel);
+        self.end_dialogs(|d| d.channel == channel)
     }
 
     /// The host stopped redirecting the printer `device_id`: its channels are closed before the ID
@@ -303,15 +365,32 @@ impl EasyPrint {
         let channels: Vec<_> = self
             .channels
             .iter()
-            .filter(|c| c.printer.is_some_and(|p| p.device_id == device_id))
+            .filter(|c| {
+                c.printer.is_some_and(|p| p.device_id == device_id)
+                    || self
+                        .dialogs
+                        .iter()
+                        .any(|d| d.channel == c.handle && d.device_id == device_id)
+            })
             .map(|c| c.handle)
             .collect();
-        channels.into_iter().map(|c| self.close(c)).collect()
+        channels.into_iter().flat_map(|c| self.close(c)).collect()
     }
 
-    fn close(&mut self, channel: DynamicChannelHandle) -> EasyPrintOutput {
-        self.closed(channel);
-        EasyPrintOutput::Close { channel }
+    fn close(&mut self, channel: DynamicChannelHandle) -> Vec<EasyPrintOutput> {
+        let mut outputs = self.closed(channel);
+        outputs.push(EasyPrintOutput::Close { channel });
+        outputs
+    }
+
+    fn end_dialogs(&mut self, ends: impl Fn(&Dialog) -> bool) -> Vec<EasyPrintOutput> {
+        self.dialogs
+            .extract_if(.., |d| ends(d))
+            .filter(|d| !d.reported)
+            .map(|d| EasyPrintOutput::CloseDialog {
+                request_id: d.request_id,
+            })
+            .collect()
     }
 
     /// Consume one whole message from `channel`. A malformed one, one on an interface the server
@@ -327,21 +406,25 @@ impl EasyPrint {
             return Vec::new();
         };
         match self.handle(at, message) {
-            Ok(output) => output.into_iter().collect(),
+            Ok(outputs) => outputs,
             Err(error) => {
                 tracing::warn!(target: "rdp_rdpexps", %channel, %error, "Easy Print channel closed");
-                vec![self.close(channel)]
+                self.close(channel)
             }
         }
     }
 
-    fn handle(
-        &mut self,
-        at: usize,
-        message: &[u8],
-    ) -> Result<Option<EasyPrintOutput>, DecodeError> {
+    fn handle(&mut self, at: usize, message: &[u8]) -> Result<Vec<EasyPrintOutput>, DecodeError> {
         let (header, payload) = RequestHeader::decode(message)?;
         let channel = &self.channels[at];
+        let handle = channel.handle;
+        if let Some(dialog) = self
+            .dialogs
+            .iter()
+            .position(|d| d.channel == handle && d.callback == header.interface_id)
+        {
+            return self.callback_message(at, dialog, &header);
+        }
         if header.interface_id != pdu::DEFAULT_INTERFACE_ID || channel.released {
             return Err(DecodeError::InvalidField {
                 field: "SHARED_MSG_HEADER.InterfaceId",
@@ -355,9 +438,128 @@ impl EasyPrint {
             }
             Interface::PrinterTicket => {
                 let request = TicketRequest::decode(header.function_id, payload)?;
-                Ok(self.ticket_request(at, &header, request))
+                Ok(self
+                    .ticket_request(at, &header, request)
+                    .into_iter()
+                    .collect())
             }
         }
+    }
+
+    /// 3.1.5.2.2.1: an interface no longer needed is released.
+    fn callback_message(
+        &mut self,
+        at: usize,
+        dialog: usize,
+        header: &RequestHeader,
+    ) -> Result<Vec<EasyPrintOutput>, DecodeError> {
+        let Dialog {
+            callback, reported, ..
+        } = self.dialogs[dialog];
+        if reported {
+            if header.message_id != CALLBACK_MESSAGE_ID {
+                return Err(DecodeError::InvalidField {
+                    field: "SHARED_MSG_HEADER.MessageId",
+                    reason: "answers no request",
+                });
+            }
+            self.dialogs.remove(dialog);
+            return Ok(vec![self.send(at, pdu::encode_release(callback))]);
+        }
+        if header.function_id == pdu::RIMCALL_RELEASE {
+            return Ok(self.cancel(at, dialog));
+        }
+        Ok(vec![self.send(at, pdu::encode_unsupported(header))])
+    }
+
+    fn cancel(&mut self, at: usize, dialog: usize) -> Vec<EasyPrintOutput> {
+        let Dialog { request_id, .. } = self.dialogs.remove(dialog);
+        let asked = self
+            .pending
+            .iter()
+            .position(|p| p.request_id == request_id)
+            .map(|p| self.pending.remove(p));
+        let failed = asked.map(|p| self.send(at, failure(&p.header, p.kind, ERROR_CANCELLED)));
+        failed
+            .into_iter()
+            .chain([EasyPrintOutput::CloseDialog { request_id }])
+            .collect()
+    }
+
+    fn cancel_requested(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        kind: DialogKind,
+    ) -> Vec<EasyPrintOutput> {
+        let done = self.send(at, pdu::encode_result(header, S_OK));
+        let Some(dialog) = self.open_dialog(at, kind) else {
+            return vec![done];
+        };
+        let release = pdu::encode_release(self.dialogs[dialog].callback);
+        let mut outputs = self.cancel(at, dialog);
+        outputs.extend([done, self.send(at, release)]);
+        outputs
+    }
+
+    fn open_dialog(&self, at: usize, kind: DialogKind) -> Option<usize> {
+        let channel = self.channels[at].handle;
+        self.dialogs
+            .iter()
+            .position(|d| d.channel == channel && d.kind == kind && !d.reported)
+    }
+
+    fn ask_dialog(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        kind: DialogKind,
+        provided: u32,
+        callback: u32,
+        request: PrinterDriverRequest,
+    ) -> Result<Vec<EasyPrintOutput>, DecodeError> {
+        let device_id = self.printer(at)?.device_id;
+        let channel = self.channels[at].handle;
+        if callback == pdu::DEFAULT_INTERFACE_ID
+            || self
+                .dialogs
+                .iter()
+                .any(|d| d.channel == channel && d.callback == callback)
+        {
+            return Ok(vec![
+                self.send(at, pdu::encode_result(header, E_INVALIDARG)),
+            ]);
+        }
+        let release = self.send(at, pdu::encode_release(callback));
+        if self.open_dialog(at, kind).is_some() {
+            let busy = failure(header, PendingKind::Dialog, ERROR_BUSY);
+            return Ok(vec![self.send(at, busy), release]);
+        }
+        let request_id = self.next_request_id;
+        let output = self.ask(at, header, PendingKind::Dialog, |request_id| {
+            EasyPrintOutput::Request {
+                request_id,
+                device_id,
+                request,
+            }
+        });
+        if self.next_request_id == request_id {
+            return Ok(vec![output, release]);
+        }
+        self.dialogs.push(Dialog {
+            request_id,
+            device_id,
+            channel,
+            callback,
+            kind,
+            provided,
+            reported: false,
+        });
+        Ok(vec![output])
+    }
+
+    fn printer(&self, at: usize) -> Result<NamedPrinter, DecodeError> {
+        self.channels[at].printer.ok_or_else(before_initialize)
     }
 
     fn driver_request(
@@ -365,14 +567,11 @@ impl EasyPrint {
         at: usize,
         header: &RequestHeader,
         request: DriverRequest,
-    ) -> Result<Option<EasyPrintOutput>, DecodeError> {
+    ) -> Result<Vec<EasyPrintOutput>, DecodeError> {
         let (kind, request) = match request {
-            DriverRequest::Release => {
-                self.release(at);
-                return Ok(None);
-            }
+            DriverRequest::Release => return Ok(self.release(at)),
             DriverRequest::QueryInterface | DriverRequest::Unlisted => {
-                return Ok(Some(self.send(at, pdu::encode_unsupported(header))));
+                return Ok(vec![self.send(at, pdu::encode_unsupported(header))]);
             }
             DriverRequest::InitializePrinter { client_printer_id } => {
                 self.name_printer(at, client_printer_id, true);
@@ -405,20 +604,51 @@ impl EasyPrint {
                 PendingKind::DeviceAdjustment,
                 PrinterDriverRequest::DeviceAdjustment(request),
             ),
-            DriverRequest::UserInterface if self.channels[at].printer.is_some() => {
-                let data = pdu::encode_result(header, E_NOTIMPL);
-                return Ok(Some(self.send(at, data)));
+            DriverRequest::AsyncDocumentProperties {
+                properties,
+                callback,
+            } => {
+                let provided = properties.provided;
+                let request = PrinterDriverRequest::ShowDocumentProperties(properties);
+                let kind = DialogKind::Document;
+                return self.ask_dialog(at, header, kind, provided, callback, request);
             }
-            DriverRequest::UserInterface => return Err(before_initialize()),
+            DriverRequest::AsyncPrinterProperties {
+                properties,
+                callback,
+            } => {
+                let request = PrinterDriverRequest::ShowPrinterProperties(properties);
+                return self.ask_dialog(at, header, DialogKind::Printer, 0, callback, request);
+            }
+            DriverRequest::CancelDocumentProperties => {
+                self.printer(at)?;
+                return Ok(self.cancel_requested(at, header, DialogKind::Document));
+            }
+            DriverRequest::CancelPrinterProperties => {
+                self.printer(at)?;
+                return Ok(self.cancel_requested(at, header, DialogKind::Printer));
+            }
+            DriverRequest::MoveDocumentProperties { x, y } => {
+                self.printer(at)?;
+                let moved = self.open_dialog(at, DialogKind::Document).map(|dialog| {
+                    EasyPrintOutput::MoveDialog {
+                        request_id: self.dialogs[dialog].request_id,
+                        x: x.cast_signed(),
+                        y: y.cast_signed(),
+                    }
+                });
+                let done = self.send(at, pdu::encode_result(header, S_OK));
+                return Ok(moved.into_iter().chain([done]).collect());
+            }
         };
-        let printer = self.channels[at].printer.ok_or_else(before_initialize)?;
-        Ok(Some(self.ask(at, header, kind, |request_id| {
+        let printer = self.printer(at)?;
+        Ok(vec![self.ask(at, header, kind, |request_id| {
             EasyPrintOutput::Request {
                 request_id,
                 device_id: printer.device_id,
                 request,
             }
-        })))
+        })])
     }
 
     fn ticket_request(
@@ -499,11 +729,17 @@ impl EasyPrint {
         }
     }
 
-    fn release(&mut self, at: usize) {
+    /// 3.1.5.2.2.2: only the released interface is disabled.
+    fn release(&mut self, at: usize) -> Vec<EasyPrintOutput> {
         let channel = &mut self.channels[at];
         channel.released = true;
         let handle = channel.handle;
-        self.pending.retain(|p| p.channel != handle);
+        let unanswered: Vec<_> = self
+            .pending
+            .extract_if(.., |p| p.channel == handle)
+            .map(|p| p.request_id)
+            .collect();
+        self.end_dialogs(|d| unanswered.contains(&d.request_id))
     }
 
     fn name_printer(&mut self, at: usize, device_id: u32, bound: bool) {
@@ -522,8 +758,12 @@ impl EasyPrint {
         output: impl FnOnce(u64) -> EasyPrintOutput,
     ) -> EasyPrintOutput {
         let channel = self.channels[at].handle;
-        let waiting = self.pending.iter().filter(|p| p.channel == channel).count();
-        if waiting >= MAX_PENDING_REQUESTS {
+        let owed = self.pending.iter().filter(|p| p.channel == channel);
+        let unacknowledged = self
+            .dialogs
+            .iter()
+            .filter(|d| d.channel == channel && d.reported);
+        if owed.count() + unacknowledged.count() >= MAX_PENDING_REQUESTS {
             tracing::warn!(target: "rdp_rdpexps", %channel, "too many requests wait");
             self.forget_printer_named_by(self.next_request_id);
             return self.send(at, failure(header, kind, ERROR_NO_SYSTEM_RESOURCES));
@@ -683,6 +923,108 @@ impl EasyPrint {
         })
     }
 
+    /// The answer to a request for a dialog: that the host shows it, or the Win32 error code it failed
+    /// with, after which there is no dialog. The server's 60 seconds are for this answer, not for the
+    /// user's.
+    pub fn respond_dialog(
+        &mut self,
+        request_id: u64,
+        answer: Result<(), u32>,
+    ) -> Result<Vec<EasyPrintOutput>, EasyPrintRespondError> {
+        let pending = self.waiting(request_id, |kind| kind == PendingKind::Dialog)?;
+        let mut outputs = vec![self.answer(pending, answer, |header, ()| {
+            Ok(pdu::encode_result(header, S_OK))
+        })?];
+        if answer.is_err() {
+            let refused = self.dialogs.extract_if(.., |d| d.request_id == request_id);
+            outputs.extend(refused.map(|d| EasyPrintOutput::Send {
+                channel: d.channel,
+                data: pdu::encode_release(d.callback),
+            }));
+        }
+        Ok(outputs)
+    }
+
+    /// What came of the dialog a [`PrinterDriverRequest::ShowDocumentProperties`] asked for, once it
+    /// is closed: the settings the user picked, that the user canceled, or the Win32 error code the
+    /// driver failed with. An application's own printing dialog gets the settings; Windows 11 does
+    /// not store them as the printer's defaults, and tells its user so.
+    pub fn report_document_properties(
+        &mut self,
+        request_id: u64,
+        result: Result<DocumentPropertiesAnswer, u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        self.report(request_id, |dialog| {
+            if dialog.kind != DialogKind::Document {
+                return Err(EasyPrintRespondError::WrongKind);
+            }
+            let (return_value, error_code, devmode) = match result {
+                Ok(DocumentPropertiesAnswer::Devmode(devmode))
+                    if fits(devmode.len(), dialog.provided) =>
+                {
+                    (IDOK, 0, devmode)
+                }
+                Ok(DocumentPropertiesAnswer::Devmode(devmode)) => (
+                    i32::try_from(devmode.len()).unwrap_or(i32::MAX),
+                    ERROR_INSUFFICIENT_BUFFER,
+                    Vec::new(),
+                ),
+                Ok(DocumentPropertiesAnswer::Canceled) => (IDCANCEL, 0, Vec::new()),
+                Err(error_code) => (DRIVER_CALL_FAILED, error_code, Vec::new()),
+            };
+            pdu::encode_document_properties_callback(
+                dialog.callback,
+                CALLBACK_MESSAGE_ID,
+                return_value.cast_unsigned(),
+                error_code,
+                &devmode,
+            )
+            .map_err(EasyPrintRespondError::Encode)
+        })
+    }
+
+    /// What came of the dialog a [`PrinterDriverRequest::ShowPrinterProperties`] asked for, once it is
+    /// closed: that the driver's call succeeded, or the Win32 error code it failed with. The printer's
+    /// settings stay with the host.
+    pub fn report_printer_properties(
+        &mut self,
+        request_id: u64,
+        result: Result<(), u32>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        self.report(request_id, |dialog| {
+            if dialog.kind != DialogKind::Printer {
+                return Err(EasyPrintRespondError::WrongKind);
+            }
+            Ok(pdu::encode_printer_properties_callback(
+                dialog.callback,
+                CALLBACK_MESSAGE_ID,
+                u32::from(result.is_ok()),
+                result.err().unwrap_or(0),
+            ))
+        })
+    }
+
+    fn report(
+        &mut self,
+        request_id: u64,
+        encode: impl FnOnce(&Dialog) -> Result<Vec<u8>, EasyPrintRespondError>,
+    ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+        if self.pending.iter().any(|p| p.request_id == request_id) {
+            return Err(EasyPrintRespondError::WrongKind);
+        }
+        let dialog = self
+            .dialogs
+            .iter_mut()
+            .find(|d| d.request_id == request_id && !d.reported)
+            .ok_or(EasyPrintRespondError::NotRequested)?;
+        let data = encode(dialog)?;
+        dialog.reported = true;
+        Ok(EasyPrintOutput::Send {
+            channel: dialog.channel,
+            data,
+        })
+    }
+
     /// The answer to [`PrintTicketRequest::SupportedVersions`]: the versions, in any order, or the
     /// `HRESULT` the driver failed with.
     pub fn respond_supported_versions(
@@ -808,15 +1150,18 @@ impl PendingKind {
         match self {
             PendingKind::ConvertDevmode { provided }
             | PendingKind::DeviceCapability { provided }
-            | PendingKind::DocumentProperties { provided, .. } => {
-                u32::try_from(len).is_ok_and(|len| len <= provided)
-            }
+            | PendingKind::DocumentProperties { provided, .. } => fits(len, provided),
             PendingKind::Initialize
             | PendingKind::AllDeviceCapabilities
             | PendingKind::DeviceAdjustment
+            | PendingKind::Dialog
             | PendingKind::Ticket(_) => true,
         }
     }
+}
+
+fn fits(len: usize, provided: u32) -> bool {
+    u32::try_from(len).is_ok_and(|len| len <= provided)
 }
 
 fn before_initialize() -> DecodeError {
@@ -841,7 +1186,7 @@ fn hresult(error_code: u32) -> u32 {
 fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8> {
     let result = hresult(error_code);
     match kind {
-        PendingKind::Initialize => Ok(pdu::encode_result(header, result)),
+        PendingKind::Initialize | PendingKind::Dialog => Ok(pdu::encode_result(header, result)),
         PendingKind::AllDeviceCapabilities => {
             pdu::encode_all_device_capabilities(header, &[], result)
         }
@@ -1338,16 +1683,417 @@ mod tests {
         }
     }
 
+    const SHOW_DOCUMENT: u16 = 0x106;
+    const SHOW_PRINTER: u16 = 0x107;
+    const CANCEL_DOCUMENT: u16 = 0x109;
+    const CANCEL_PRINTER: u16 = 0x10A;
+    const MOVE_DOCUMENT: u16 = 0x10B;
+
+    fn show(message_id: u8, function_id: u16, callback: u8) -> Vec<u8> {
+        let asked: &[u8] = match function_id {
+            SHOW_DOCUMENT => &[
+                0x0E, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, b'd', b'm', 4, 0, 0, 0,
+            ],
+            _ => &[1, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0],
+        };
+        let payload = [asked, &[1, 0, 0, 0, callback, 0, 0, 0]].concat();
+        message(message_id, function_id, &payload)
+    }
+
+    fn shown(
+        h: &mut EasyPrint,
+        channel: DynamicChannelHandle,
+        function_id: u16,
+        callback: u8,
+    ) -> u64 {
+        let (request_id, ..) = requested(&h.process(channel, &show(2, function_id, callback)));
+        assert_eq!(
+            h.respond_dialog(request_id, Ok(())),
+            Ok(vec![send(channel, 2, &[&S_OK_BYTES])])
+        );
+        request_id
+    }
+
+    fn on_callback(
+        channel: DynamicChannelHandle,
+        callback: u8,
+        function_id: [u8; 4],
+        payload: &[u8],
+    ) -> EasyPrintOutput {
+        let header = [callback, 0, 0, 0, 0, 0, 0, 0];
+        EasyPrintOutput::Send {
+            channel,
+            data: [&header[..], &function_id, payload].concat(),
+        }
+    }
+
+    const RESULT: [u8; 4] = [0, 1, 0, 0];
+
+    fn release(channel: DynamicChannelHandle, callback: u8) -> EasyPrintOutput {
+        on_callback(channel, callback, [1, 0, 0, 0], &[])
+    }
+
+    fn close_dialog(request_id: u64) -> EasyPrintOutput {
+        EasyPrintOutput::CloseDialog { request_id }
+    }
+
+    fn is_over(h: &mut EasyPrint, request_id: u64) -> bool {
+        h.report_document_properties(request_id, Err(1)) == Err(EasyPrintRespondError::NotRequested)
+            && h.report_printer_properties(request_id, Err(1))
+                == Err(EasyPrintRespondError::NotRequested)
+    }
+
     #[test]
-    fn user_interface_requests_are_not_implemented() {
+    fn document_properties_are_shown_and_their_result_reported() {
         let (mut h, channel) = initialized();
-        for function_id in [0x106, 0x107, 0x109, 0x10A, 0x10B] {
+        let (request_id, device_id, request) =
+            requested(&h.process(channel, &show(2, SHOW_DOCUMENT, 3)));
+        assert_eq!(
+            (device_id, request),
+            (
+                5,
+                PrinterDriverRequest::ShowDocumentProperties(DocumentProperties {
+                    mode: 0x0E,
+                    server_window: 7,
+                    devmode: b"dm".to_vec(),
+                    provided: 4,
+                })
+            )
+        );
+        let settings = || Ok(DocumentPropertiesAnswer::Devmode(b"four".to_vec()));
+        assert_eq!(
+            h.report_document_properties(request_id, settings()),
+            Err(EasyPrintRespondError::WrongKind),
+            "the server is told that the dialog is up before what came of it"
+        );
+        assert_eq!(
+            h.respond_dialog(request_id, Ok(())),
+            Ok(vec![send(channel, 2, &[&S_OK_BYTES])])
+        );
+        assert_eq!(
+            h.report_printer_properties(request_id, Ok(())),
+            Err(EasyPrintRespondError::WrongKind)
+        );
+        assert_eq!(
+            h.report_document_properties(request_id, settings()),
+            Ok(on_callback(
+                channel,
+                3,
+                RESULT,
+                b"\x01\0\0\0\0\0\0\0\x04\0\0\0four"
+            ))
+        );
+        assert!(is_over(&mut h, request_id), "a result is given once");
+        assert_eq!(
+            h.process(channel, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            [release(channel, 3)]
+        );
+        shown(&mut h, channel, SHOW_DOCUMENT, 3);
+    }
+
+    /// 3.2.5.3.3.2.3: settings longer than `OutputDevModeSize` are not sent, and the return value is
+    /// their length.
+    #[test]
+    fn document_properties_without_settings_to_send_say_why() {
+        use DocumentPropertiesAnswer::{Canceled, Devmode};
+        for (result, sent) in [
+            (
+                Ok(Devmode(b"fives".to_vec())),
+                [5, 0, 0, 0, 0x7A, 0, 0, 0, 0, 0, 0, 0],
+            ),
+            (Ok(Canceled), [2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            (Err(5), [0xFF, 0xFF, 0xFF, 0xFF, 5, 0, 0, 0, 0, 0, 0, 0]),
+        ] {
+            let (mut h, channel) = initialized();
+            let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
             assert_eq!(
-                h.process(channel, &message(2, function_id, &[])),
-                [send(channel, 2, &[&[0x01, 0x40, 0x00, 0x80]])],
-                "{function_id:#x}"
+                h.report_document_properties(request_id, result),
+                Ok(on_callback(channel, 3, RESULT, &sent))
             );
         }
+    }
+
+    #[test]
+    fn printer_properties_are_shown_and_their_result_reported() {
+        for (result, sent) in [
+            (Ok(()), [1, 0, 0, 0, 0, 0, 0, 0]),
+            (Err(5), [0, 0, 0, 0, 5, 0, 0, 0]),
+        ] {
+            let (mut h, channel) = initialized();
+            let (request_id, device_id, request) =
+                requested(&h.process(channel, &show(2, SHOW_PRINTER, 3)));
+            assert_eq!(
+                (device_id, request),
+                (
+                    5,
+                    PrinterDriverRequest::ShowPrinterProperties(PrinterProperties {
+                        flags: 1,
+                        server_window: 7,
+                    })
+                )
+            );
+            h.respond_dialog(request_id, Ok(())).unwrap();
+            assert_eq!(
+                h.report_document_properties(request_id, Err(5)),
+                Err(EasyPrintRespondError::WrongKind)
+            );
+            assert_eq!(
+                h.report_printer_properties(request_id, result),
+                Ok(on_callback(channel, 3, RESULT, &sent))
+            );
+        }
+    }
+
+    #[test]
+    fn a_dialog_the_host_cannot_show_is_refused_and_its_callback_released() {
+        for (function_id, open) in [(SHOW_DOCUMENT, SHOW_PRINTER), (SHOW_PRINTER, SHOW_DOCUMENT)] {
+            let (mut h, channel) = initialized();
+            shown(&mut h, channel, open, 4);
+            let (request_id, ..) = requested(&h.process(channel, &show(2, function_id, 3)));
+            assert_eq!(
+                h.respond_dialog(request_id, Err(50)),
+                Ok(vec![
+                    send(channel, 2, &[&[50, 0, 7, 0x80]]),
+                    release(channel, 3)
+                ])
+            );
+            assert!(is_over(&mut h, request_id));
+        }
+    }
+
+    /// 2.2.4.3.1.5 and 2.2.4.3.2.5: a cancel names no dialog but its kind.
+    #[test]
+    fn a_dialog_is_canceled_by_its_kind() {
+        let (mut h, channel) = initialized();
+        let document = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        let printer = shown(&mut h, channel, SHOW_PRINTER, 4);
+        for function_id in [SHOW_DOCUMENT, SHOW_PRINTER] {
+            assert_eq!(
+                h.process(channel, &show(5, function_id, 6)),
+                [
+                    send(channel, 5, &[&[0xAA, 0, 7, 0x80]]),
+                    release(channel, 6)
+                ]
+            );
+        }
+        assert_eq!(
+            h.process(channel, &message(7, CANCEL_PRINTER, &[])),
+            [
+                close_dialog(printer),
+                send(channel, 7, &[&S_OK_BYTES]),
+                release(channel, 4)
+            ]
+        );
+        assert!(is_over(&mut h, printer), "a result after a cancel");
+        assert_eq!(
+            h.process(channel, &message(8, CANCEL_DOCUMENT, &[])),
+            [
+                close_dialog(document),
+                send(channel, 8, &[&S_OK_BYTES]),
+                release(channel, 3)
+            ]
+        );
+        assert!(is_over(&mut h, document));
+    }
+
+    #[test]
+    fn a_dialog_canceled_before_the_host_shows_it_is_answered_as_canceled() {
+        let (mut h, channel) = initialized();
+        let (request_id, ..) = requested(&h.process(channel, &show(2, SHOW_DOCUMENT, 3)));
+        assert_eq!(
+            h.process(channel, &message(3, CANCEL_DOCUMENT, &[])),
+            [
+                send(channel, 2, &[&[0xC7, 4, 7, 0x80]]),
+                close_dialog(request_id),
+                send(channel, 3, &[&S_OK_BYTES]),
+                release(channel, 3)
+            ]
+        );
+        assert_eq!(
+            h.respond_dialog(request_id, Ok(())),
+            Err(EasyPrintRespondError::NotRequested)
+        );
+    }
+
+    #[test]
+    fn a_cancel_or_a_move_of_no_dialog_is_done() {
+        let (mut h, channel) = initialized();
+        let requests = [
+            message(5, CANCEL_DOCUMENT, &[]),
+            message(5, CANCEL_PRINTER, &[]),
+            message(5, MOVE_DOCUMENT, &[0; 8]),
+        ];
+        let done = [send(channel, 5, &[&S_OK_BYTES])];
+        for request in &requests {
+            assert_eq!(h.process(channel, request), done);
+        }
+        let document = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        let printer = shown(&mut h, channel, SHOW_PRINTER, 4);
+        h.report_document_properties(document, Err(5)).unwrap();
+        h.report_printer_properties(printer, Err(5)).unwrap();
+        for request in &requests {
+            assert_eq!(h.process(channel, request), done);
+        }
+    }
+
+    #[test]
+    fn the_document_properties_are_moved() {
+        let (mut h, channel) = initialized();
+        let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        shown(&mut h, channel, SHOW_PRINTER, 4);
+        assert_eq!(
+            h.process(
+                channel,
+                &message(5, MOVE_DOCUMENT, &[24, 0, 0, 0, 0xF8, 0xFF, 0xFF, 0xFF])
+            ),
+            [
+                EasyPrintOutput::MoveDialog {
+                    request_id,
+                    x: 24,
+                    y: -8,
+                },
+                send(channel, 5, &[&S_OK_BYTES])
+            ]
+        );
+    }
+
+    #[test]
+    fn a_dialog_without_a_callback_of_its_own_is_refused() {
+        let (mut h, channel) = initialized();
+        shown(&mut h, channel, SHOW_PRINTER, 4);
+        for callback in [0, 4] {
+            assert_eq!(
+                h.process(channel, &show(5, SHOW_DOCUMENT, callback)),
+                [send(channel, 5, &[&[0x57, 0, 7, 0x80]])],
+                "{callback}"
+            );
+        }
+        let other = handle(10);
+        h.opened("XPSRD", other);
+        initialize(&mut h, other, 6);
+        shown(&mut h, other, SHOW_DOCUMENT, 4);
+    }
+
+    #[test]
+    fn a_dialog_open_when_its_channel_closes_is_closed() {
+        let (mut h, channel) = initialized();
+        let other = handle(10);
+        h.opened("XPSRD", other);
+        initialize(&mut h, other, 6);
+        let kept = shown(&mut h, other, SHOW_DOCUMENT, 3);
+        let document = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        let (asked, ..) = requested(&h.process(channel, &show(2, SHOW_PRINTER, 4)));
+        assert_eq!(
+            h.closed(channel),
+            [close_dialog(document), close_dialog(asked)]
+        );
+        assert!(is_over(&mut h, document));
+        assert!(h.report_document_properties(kept, Err(5)).is_ok());
+        assert_eq!(h.closed(other), [], "a dialog the host has closed");
+    }
+
+    #[test]
+    fn channels_have_their_own_callbacks() {
+        let (mut h, channel) = initialized();
+        let other = handle(10);
+        h.opened("XPSRD", other);
+        initialize(&mut h, other, 6);
+        shown(&mut h, other, SHOW_DOCUMENT, 3);
+        let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        assert_eq!(
+            h.process(channel, &[3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+            [close_dialog(request_id)]
+        );
+    }
+
+    #[test]
+    fn a_dialog_of_a_removed_printer_is_closed_with_its_channel() {
+        let (mut h, channel) = initialized();
+        let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        initialize(&mut h, channel, 6);
+        assert_eq!(
+            h.printer_removed(5),
+            [close_dialog(request_id), EasyPrintOutput::Close { channel }]
+        );
+    }
+
+    #[test]
+    fn a_malformed_message_closes_the_dialogs_of_its_channel() {
+        let (mut h, channel) = initialized();
+        let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        assert_eq!(
+            h.process(channel, &message(3, MOVE_DOCUMENT, &[0; 7])),
+            [close_dialog(request_id), EasyPrintOutput::Close { channel }]
+        );
+    }
+
+    #[test]
+    fn a_reply_that_answers_no_result_closes_the_channel() {
+        for reply in [
+            &[3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0][..],
+            &[4, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[3, 0, 0, 0, 0, 0, 0, 0],
+        ] {
+            let (mut h, channel) = initialized();
+            let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+            h.report_document_properties(request_id, Err(5)).unwrap();
+            assert_eq!(h.process(channel, reply), close(channel), "{reply:?}");
+        }
+    }
+
+    /// 2.2.2: either side may release an interface, and any interface takes a query.
+    #[test]
+    fn a_callback_the_server_releases_ends_its_dialog() {
+        let (mut h, channel) = initialized();
+        let request_id = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        let query = [&[3, 0, 0, 0, 9, 0, 0, 0, 2, 0, 0, 0][..], &[0; 16]].concat();
+        assert_eq!(
+            h.process(channel, &query),
+            [EasyPrintOutput::Send {
+                channel,
+                data: vec![3, 0, 0, 0, 9, 0, 0, 0],
+            }]
+        );
+        assert_eq!(
+            h.process(channel, &[3, 0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0]),
+            [close_dialog(request_id)]
+        );
+        assert!(is_over(&mut h, request_id));
+    }
+
+    /// 3.1.5.2.2.2 disables the released interface alone.
+    #[test]
+    fn a_dialog_shown_outlives_the_driver_interface() {
+        let (mut h, channel) = initialized();
+        let document = shown(&mut h, channel, SHOW_DOCUMENT, 3);
+        let (asked, ..) = requested(&h.process(channel, &show(2, SHOW_PRINTER, 4)));
+        assert_eq!(
+            h.process(channel, &message(3, 1, &[])),
+            [close_dialog(asked)]
+        );
+        h.report_document_properties(document, Err(5)).unwrap();
+        assert_eq!(
+            h.process(channel, &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]),
+            [release(channel, 3)]
+        );
+    }
+
+    #[test]
+    fn results_the_server_does_not_acknowledge_are_bounded() {
+        let (mut h, channel) = initialized();
+        for callback in 1..=16 {
+            let request_id = shown(&mut h, channel, SHOW_PRINTER, callback);
+            h.report_printer_properties(request_id, Ok(())).unwrap();
+        }
+        assert_eq!(
+            h.process(channel, &show(5, SHOW_PRINTER, 17)),
+            [
+                send(channel, 5, &[&[0xAA, 5, 7, 0x80]]),
+                release(channel, 17)
+            ]
+        );
+        h.process(channel, &[1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        shown(&mut h, channel, SHOW_PRINTER, 17);
     }
 
     #[test]
@@ -1682,7 +2428,11 @@ mod tests {
             (0x102, &CONVERT_DEVMODE_4),
             (0x104, &capability_request(4)),
             (0x105, &document_properties_request(0, 4)),
-            (0x106, &[]),
+            (0x106, &[0; 28]),
+            (0x107, &[0; 20]),
+            (0x109, &[]),
+            (0x10A, &[]),
+            (0x10B, &[0; 8]),
             (0x10C, &[0; 12]),
         ] {
             let mut h = EasyPrint::default();
@@ -1768,7 +2518,7 @@ mod tests {
     fn a_printer_may_come_back_on_another_channel() {
         let (mut h, first) = initialized();
         let (owed, ..) = requested(&h.process(first, &message(2, 0x101, &[])));
-        h.closed(first);
+        assert_eq!(h.closed(first), []);
         assert_eq!(
             h.respond_all_device_capabilities(owed, Ok(&[])),
             Err(EasyPrintRespondError::NotRequested)

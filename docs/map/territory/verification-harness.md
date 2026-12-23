@@ -902,7 +902,7 @@ right (2026-11-09).
   installed on a snapshot and the VM was reverted to it, so the suite still runs against the
   administration-mode server, whose licensing short-circuits with `STATUS_VALID_CLIENT`.
 - **A second VM, for audio input: Windows 11 Enterprise evaluation at `192.168.136.163`**
-  (#400, #404), and for [Easy Print](easy-print.md), which WS2019 without the role does not use (#784, #785). The main VM cannot open `AUDIO_INPUT`; this one does out of the box. Tests reach
+  (#400, #404), and for [Easy Print](easy-print.md), which WS2019 without the role does not use (#784, #785, #786). The main VM cannot open `AUDIO_INPUT`; this one does out of the box. Tests reach
   it through `with_vm_session_on(Target::AudioInput, …)`: its own address, its own lock (a
   different VM is a different Windows session, so the two suites run side by side) and the same
   `JUSTRDP_TEST_*` credentials. **That shape was the maintainer's call (2026-10-08)**, shown the

@@ -1,5 +1,6 @@
 # Records what the in-box "Microsoft Print to PDF" driver answers through the Windows API:
 #   devmode.bin               the driver's default DEVMODEW, from DocumentPropertiesW
+#   devmode_changed.bin       the same after it was asked for landscape and three copies
 #   device_capabilities.bin   DeviceCapabilitiesW for each capability from 0, which is none, to
 #                             DC_MEDIATYPES (35), in order, each laid out as a
 #                             TSDEVICE_CAPABILITIES ([MS-RDPEXPS] 2.2.6)
@@ -37,9 +38,26 @@ if ([Spooler]::DocumentPropertiesW($none, $printer, $name, $buffer, $none, $DM_O
 }
 $devmode = New-Object byte[] $size
 $marshal::Copy($buffer, $devmode, 0, $size)
+[IO.File]::WriteAllBytes("$PSScriptRoot\devmode.bin", $devmode)
+
+$DM_IN_BUFFER = 8
+$DM_ORIENTATION = 0x1
+$DM_COPIES = 0x100
+$fields = $marshal::ReadInt32($buffer, 72)
+$marshal::WriteInt32($buffer, 72, $fields -bor $DM_ORIENTATION -bor $DM_COPIES)
+$marshal::WriteInt16($buffer, 76, 2)
+$marshal::WriteInt16($buffer, 86, 3)
+$output = $marshal::AllocHGlobal($size)
+for ($i = 0; $i -lt $size; $i++) { $marshal::WriteByte($output, $i, 0) }
+if ([Spooler]::DocumentPropertiesW($none, $printer, $name, $output, $buffer, $DM_IN_BUFFER -bor $DM_OUT_BUFFER) -ne 1) {
+    throw 'DocumentPropertiesW failed for the changed devmode'
+}
+$changed = New-Object byte[] $size
+$marshal::Copy($output, $changed, 0, $size)
+$marshal::FreeHGlobal($output)
 $marshal::FreeHGlobal($buffer)
 [void][Spooler]::ClosePrinter($printer)
-[IO.File]::WriteAllBytes("$PSScriptRoot\devmode.bin", $devmode)
+[IO.File]::WriteAllBytes("$PSScriptRoot\devmode_changed.bin", $changed)
 
 # Bytes of one element, for the capabilities that return an array.
 $elements = @{

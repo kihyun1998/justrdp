@@ -9,9 +9,10 @@ PDUs and `justrdp::rdpexps::EasyPrint` is a sans-IO helper the host drives over 
 channel seam (ADR-0018), as it drives the audio input helper. The printer itself is announced by
 [device redirection](device-redirection.md): a host marks it with `Printer::takes_xps`.
 
-The Printer Driver Interface (2.2.4), but for its user interface requests, makes the queue appear
-(#784). The Printer Ticket Interface (2.2.3) on the second channel, `TSVCTKT`, makes a job arrive, and
-the host is told that its data is XPS (#785). The driver's dialogs (2.2.4.3) are #786.
+The Printer Driver Interface (2.2.4) makes the queue appear (#784). The Printer Ticket Interface (2.2.3)
+on the second channel, `TSVCTKT`, makes a job arrive, and the host is told that its data is XPS (#785).
+The driver's own dialogs (2.2.4.3), which only the client can show since it has the driver, are the
+host's windows (#786).
 
 ## Governing decisions
 
@@ -57,21 +58,52 @@ the host is told that its data is XPS (#785). The driver's dialogs (2.2.4.3) are
   before Initialize Printer. Only that channel closes, and what the host owes on it is no longer
   awaited. A removed printer's channels are closed by `EasyPrint::printer_removed`, since 3.1.1 has
   the client deactivate them before the ID is used again.
+- **A dialog is answered twice.** `respond_dialog` says at once whether the host shows it, and
+  `report_document_properties` or `report_printer_properties` says what came of it, whenever the
+  window closes, under the same `request_id`. The result is a request of the client's own, on the
+  interface the server named in `Callback`. The server's reply to it has the three fields a request
+  header has, so which of the two a message is depends on whether a result awaits its reply there. The
+  helper then releases the interface (3.1.5.2.2.1), as it does after a refused or a canceled dialog.
+- **The core shows nothing and picks no parent.** `server_window` is handed over as sent, though
+  outside RemoteApp it is to be ignored (3.1.1).
+- **A cancel ends the dialog for the server at once**: the host gets `CloseDialog`, the cancel is
+  answered `S_OK`, the callback is released, and a result the host still reports is
+  `NotRequested`. **Derivation**: 3.2.5.3.3.2.5 has the client cancel "immediately" and does not say
+  whether a result follows. A cancel or a move that finds no dialog is `S_OK` too, since it may cross
+  the result; a request not answered yet fails with `ERROR_CANCELLED` first.
+- **One dialog of a kind on a channel.** A cancel and a move name no dialog, so a second one is failed
+  with `HRESULT_FROM_WIN32(ERROR_BUSY)`. A callback of 0, or one another dialog of the channel uses,
+  is `E_INVALIDARG`: its messages could not be told from others. **Derivations**; the specification
+  covers neither.
+- **`CloseDialog` also comes when the dialog's channel closes, its printer is removed or the server
+  releases its callback.** `EasyPrint::closed` returns those outputs. A release of the channel's own
+  interface leaves a dialog shown alone, since 3.1.5.2.2.2 disables only the interface named.
+- **What the user did, on the wire.** A devmode is `ReturnValue` 1 (`IDOK`), a cancel by the user 2
+  (`IDCANCEL`), as Windows' `DocumentProperties` returns; the synchronous Document Properties says 0
+  for a cancel, by 2.2.4.2.8. A devmode past `OutputDevModeSize` is not sent: `ReturnValue` is its
+  length and `ErrorCode` `ERROR_INSUFFICIENT_BUFFER` (3.2.5.3.3.2.3). A failure is -1, or 0 for the
+  printer properties, with its error code.
+- **`MoveDialog` counts from the session's desktop** (measured below); 3.2.5.3.3.3 calls it the client's
+  desktop, and a host that shows the session in a window adds the window's place. It is signed, though the fields are not, since a window may be left of or above
+  the desktop. **Derivation**: no negative position was measured.
 - **What is answered without the host**: Interface Query and an unlisted function with the bare
-  header (3.1.5.2.1.2, 3.1.5.1), on both channels; the user interface requests with `E_NOTIMPL` until
-  #786. An Interface Query's GUID is not kept, since the client implements no interface to be asked
-  for, but one too short to hold it does not parse.
+  header (3.1.5.2.1.2, 3.1.5.1), on both channels. An Interface Query's GUID is
+  not kept, since the client implements no interface to be asked for, but one too short to hold it does
+  not parse.
 - **An answer past the size the server stated is not cut.** Convert Devmode gives the size needed
   with `ERROR_INSUFFICIENT_BUFFER` (3.2.5.3.2.4), Get Device Capability fails its return value, and
   Document Properties does the same unless `fMode` is 0, where its return value is the size
   (2.2.4.2.8). A Get Device Capability with no room asks for the count alone.
-- **At most `MAX_PENDING_REQUESTS` (16) of a channel's requests wait for the host**; one past them is
+- **At most `MAX_PENDING_REQUESTS` (16) of a channel's requests wait for the host**, a dialog's result
+  the server has not replied to counted among them; one past them is
   failed with `ERROR_NO_SYSTEM_RESOURCES`, and one that is an Initialize Printer or a Bind Printer
   leaves the channel without a printer, as any failed one does. **Derivation**: the server waits for each answer before it
   asks again on a channel, in every run measured.
 - **The helper keeps no clock.** The server gives an answer 60 seconds (3.1.2), except Windows 7,
   Windows Server 2008 R2 and older, which have no such timer (its product note 1); the rustdoc tells
-  the host.
+  the host. 3.1.2 times the client's own request the same way, and a dialog's result is the first the
+  client sends: its reply is awaited while the channel is open, and a server that replied to none of 16
+  would have its next request on that channel refused.
 - **`takes_xps` is refused without both channels.** `DeviceRedirection::register_dynamic_channels`
   is given the list the host puts in `SessionConfig::dynamic_channels`, and
   `PrinterError::EasyPrintChannelsMissing` is the answer when either name is not in it. The announced
@@ -87,14 +119,19 @@ the host is told that its data is XPS (#785). The driver's dialogs (2.2.4.3) are
   | A driver call that fails, in Convert Devmode and Document Properties | `Result` is `S_OK` | `Result` is `HRESULT_FROM_WIN32` of the error |
   | Document Properties with `fMode` 0 and room for the devmode | the size, no devmode | 0 and the devmode (2.2.4.2.8) |
   | Function 0x103, which 2.2.4 does not list | 0 and `E_NOTIMPL` | the bare header (3.1.5.1) |
+  | Function 0x108, which 2.2.4 does not list: printer properties, answered once the dialog closes | the dialog is shown | the bare header (3.1.5.1) |
+  | A cancel of a dialog | `S_OK`, and the dialog still reports its result | `S_OK`, and the callback is released with no result |
+  | A dialog whose `Callback` another one on the channel uses | the channel fails | `E_INVALIDARG` |
+  | A request for a dialog that ends after `Reserved`, with no `Callback` | `E_INVALIDARG` | the channel closes (3.1.5.1) |
+  | The origin of a move | the owner's window, by its documentation | the session's desktop |
 
   For the third, the specification disagrees with itself: 2.2.4.2.8 has 0 mean that the devmode is in
   the reply, and 3.2.5.3.2.8 has the return value be the driver's own, which for `fMode` 0 is the
   size. This code follows 2.2.4.2.8, the message's definition.
 
-  Windows 11 sent no Interface Query and no 0x103, and its Document Properties with `fMode` 0 gave no
-  room, so the VM's agreement covers none of those three. For the second, only a failed Get All Dev
-  Caps and Get Device Adjustment, whose `Result` is made the same way, were answered to it.
+  Windows 11 sent no Interface Query, no 0x103 and no 0x108, and its Document Properties with `fMode` 0
+  gave no room, so the VM's agreement covers none of those four. For the cancel, it closed the channel
+  right after our answer. For the second, only a failed Get All Dev Caps and Get Device Adjustment, whose `Result` is made the same way, were answered to it.
 
 ## Code
 
@@ -102,23 +139,28 @@ the host is told that its data is XPS (#785). The driver's dialogs (2.2.4.3) are
   `TicketRequest`, `PrintTicketToDevmode`, `DevmodeToPrintTicket`, `BindPrinterReply`,
   `encode_supported_versions`, `encode_device_namespace`, `encode_print_ticket_devmode`,
   `encode_ticket_document`, `DriverRequest`, `ConvertDevmode`, `GetDeviceCapability`, `DocumentProperties`,
-  `GetDeviceAdjustment`, `DeviceCapabilities`, `PrinterProperty`, `encode_unsupported`,
+  `PrinterProperties`, `encode_printer_properties_callback`,
+  `encode_document_properties_callback`, `encode_release`, `GetDeviceAdjustment`, `DeviceCapabilities`,
+  `PrinterProperty`, `encode_unsupported`,
   `encode_result`, `encode_all_device_capabilities`, `encode_device_adjustment`,
   `ConvertDevmodeReply`, `DeviceCapabilityReply`, `DocumentPropertiesReply`
 - `crates/justrdp/src/rdpexps.rs` — `EasyPrint`, `EasyPrintOutput`, `PrinterDriverRequest`,
   `DeviceCapability`, `DocumentPropertiesAnswer`, `PrintTicketRequest`, `PrintTicketBinding`,
-  `EasyPrintRespondError`, `MAX_PENDING_REQUESTS`
+  `EasyPrintRespondError`, `MAX_PENDING_REQUESTS`, `respond_dialog`, `report_document_properties`,
+  `report_printer_properties`, `CloseDialog`, `MoveDialog`
 - `crates/justrdp/src/rdpdr.rs` — `takes_xps`, `register_dynamic_channels`, `PrinterUsesXps`,
   `EasyPrintChannelsMissing`, `uses_xps`
 - `crates/justrdp/src/dvc.rs` — `MAX_OPEN_CHANNELS_PER_HOST_NAME`
 - `crates/justrdp-tokio/src/lib.rs` — `printers_without_a_server_driver_print_through_easy_print_on_the_real_vm`,
-  `RecordedDriver`, `xps_text`
+  `the_drivers_dialogs_are_shown_by_the_host_on_the_real_vm`, `easy_print_run`, whose host also stands
+  in for the user, `RecordedDriver`, `xps_text`
 - `crates/justrdp-tokio/tests/fixtures/easy_print/` — the driver's recorded answers, the script that
   records them, and the README that says how
 - `fuzz/fuzz_targets/rdpexps.rs` — both request parsers and the helper over split input, the host's side
   played
-- Spec sections cited inline: `[MS-RDPEXPS]` 2.2.3.1.1 to 2.2.3.2.12, 2.2.4.3, 2.2.6, 3.1.1, 3.1.2, 3.1.5.1,
-  3.1.5.2.1, 3.1.5.2.2.2, 3.2.5.3.1, 3.2.5.3.2.3; `[MS-ERREF]` 2.1.2; `[MS-RDPEPC]` 2.2.2.2
+- Spec sections cited inline: `[MS-RDPEXPS]` 2.2.2.2, 2.2.3.1.1 to 2.2.3.2.12, 2.2.4.3, 2.2.6, 3.1.1, 3.1.2,
+  3.1.5.1, 3.1.5.2.1, 3.1.5.2.2.1, 3.1.5.2.2.2, 3.2.5.3.1, 3.2.5.3.2.3, 3.2.5.3.3.2.3, 3.2.5.3.3.3;
+  `[MS-ERREF]` 2.1.2; `[MS-RDPEPC]` 2.2.2.2
 
 ## Reference behaviour
 
@@ -151,8 +193,7 @@ queues and printed nothing, with two printers whose driver the server does not h
   server released the interface, closed the channel, opened another and asked both again; failed
   again, it went on to Convert Devmode, Document Properties with `fMode` 0 and 0xA, and Get Device
   Adjustment. The queues appeared with the 84 papers in `Win32_Printer` and none in `DsDriver`.
-- **`MessageId` was 0 in every request.** Neither Interface Query nor a user interface request was
-  sent.
+- **`MessageId` was 0 in every request.** Interface Query was not sent.
 - **With everything after Initialize Printer answered `E_NOTIMPL` no queue appears**, also for a driver
   that works without the flag (#420's probe).
 
@@ -182,6 +223,43 @@ ticket answers of `Microsoft Print to PDF` recorded beside the others:
   "Settings to access printer '…' are not valid" for a Document Properties. The next print worked, in
   the same session. Two sessions, each case once.
 
+**Measured against the Windows 11 VM (#786, 2026-12-23)**, in eleven sessions with the same two printers;
+`easy_one` is the one asked about:
+
+- **Which user action sends which request:**
+
+  | On the server | Request |
+  |---|---|
+  | Printing preferences, from the printer's menu (`printui.dll,PrintUIEntry /e`), or an application's `DocumentPropertiesW` with `DM_IN_PROMPT` | Async Document Properties (0x106), then Move Document Properties Window (0x10B) right after the answer |
+  | The button "Device Settings…" on the Device Settings tab of the printer's properties | Async Printer Properties (0x107). Opening the properties alone sends nothing |
+  | Closing the server's window while the dialog is open | Cancel (0x109 or 0x10A), and 10 to 90 ms after our `S_OK` the server closes the channel |
+  | The program that asked ends | No cancel; the server closes the channel |
+
+- **Each window opens an `XPSRD` channel of its own**: Initialize Printer, then for the document
+  properties three synchronous Document Properties with `fMode` 0, 0 and 2, then 0x106. Its `fMode` was
+  0x4000004E from printui and 0x4000000E from an application, its devmode the 5,428 bytes the
+  host gave with the queue's name in it, and its `OutputDevModeSize` 65,536. 0x107 had `Flags` 1, from
+  an elevated process too. Both carried a window handle, though this was no RemoteApp session.
+- **`Callback` was 1 for a channel's first dialog and 2 for its second**; the `Reserved` before
+  it was 1. The reply to a result had `MessageId` 0 and `Reserved` 0.
+- **A move holds a place on the session's desktop, 16 pixels right of and below the window that asked**:
+  316,216 for one at 300,200, so it is no offset from that window. It is kept high enough for a dialog to
+  fit: 616,289 for a window at 600,400.
+- **The application gets what the host reported**: a return value of 1 with landscape and three copies,
+  where the default is portrait and one copy, and 2 with nothing written for a cancel by the
+  user. A dialog held open for 75 s was taken too, so the server's 60 s are for the first answer alone.
+- **Windows does not store the settings picked in printing preferences.** After the result printui says
+  "Printer settings could not be saved. This operation is not supported." `SetPrinter` level 9 on the
+  queue fails with error 50 without asking the host anything, and works on a local queue and on a
+  redirected one without Easy Print. So the test reads the settings back from an application's
+  `DocumentPropertiesW`, not from the queue's defaults.
+- **A refused 0x107** makes the server say "Failed to retrieve printer properties from the local
+  computer. This may be because the printer has no properties to retrieve." Pressing the button again
+  on the same channel, after our release of the first callback, asks again and works. A refused 0x106
+  is not followed by another request; what the user is told was not captured.
+- The Interface Releases the helper sends after a result and after a refusal drew no answer, and the
+  channel took the next dialog.
+
 **WS2019 without the RD Session Host role ignores the flag** (#420's probe): Printer Set XPS Mode was
 not sent and neither channel was opened. Windows Server with the role is not verified.
 
@@ -206,7 +284,13 @@ not sent and neither channel was opened. Windows Server with the role is not ver
 
 ## Known holes / open
 
-- The dialogs are `E_NOTIMPL` (#786).
+- The document properties' answer past `OutputDevModeSize`, a second dialog of a kind, the server's own
+  release of a callback and a removed printer's dialog are proven by unit tests alone. So is a negative
+  position.
+- **Two releases of one callback that cross close the channel**: the helper forgets a callback once it has
+  released it, so the server's own release of it then names an interface never issued. Windows 11 sent
+  none.
+- RemoteApp, where the server's window handle means something, was not tried.
 - An absent document, a ticket request before Bind Printer and an Interface Query on `TSVCTKT` are proven
   by unit tests alone: the VM sent no such request, and the recorded driver has every document.
 - **One server.** The Windows 11 VM's evaluation ends about 2027-01-06; after that Easy Print cannot be

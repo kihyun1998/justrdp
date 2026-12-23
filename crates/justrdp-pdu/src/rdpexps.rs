@@ -1,7 +1,8 @@
 //! Easy Print PDUs (MS-RDPEXPS): the Printer Driver Interface (2.2.4), which the server speaks to
 //! the client on one dynamic channel [`CHANNEL_NAME`] for each printer that takes XPS. Every message
 //! opens with the shared header (2.2.1), whose `FunctionId` only a request carries; multi-byte
-//! fields are little-endian.
+//! fields are little-endian. The requests go from the server to the client, but for the result of a
+//! dialog (2.2.4.3.1.3, 2.2.4.3.2.3), which the client sends on an interface the server names.
 //!
 //! The Printer Ticket Interface (2.2.3) shares the header and runs on [`TICKET_CHANNEL_NAME`], where
 //! the same `FunctionId` values mean other requests.
@@ -43,6 +44,13 @@ pub const CANCEL_ASYNC_PRINTER_PROPS_REQ: u32 = 0x0000_010A;
 pub const MOVE_DOC_PROPERTIES_REQ: u32 = 0x0000_010B;
 /// `MXDC_GETPDEV_ADJUSTMENT_REQ`, Get Device Adjustment (2.2.4.2.9).
 pub const MXDC_GETPDEV_ADJUSTMENT_REQ: u32 = 0x0000_010C;
+
+/// `PRINTER_PROPS_CALLBACK_REQ`, the client's Printer Properties Callback on the interface an Async
+/// Printer Properties request names (2.2.4.3.1.3).
+pub const PRINTER_PROPS_CALLBACK_REQ: u32 = 0x0000_0100;
+/// `DOC_PROPS_CALLBACK_REQ`, the client's Document Properties Callback on the interface an Async
+/// Document Properties request names (2.2.4.3.2.3).
+pub const DOC_PROPS_CALLBACK_REQ: u32 = 0x0000_0100;
 
 /// `GET_SUPPORTED_VERSIONS_REQ`, Get Supported Versions (2.2.3.1.1).
 pub const GET_SUPPORTED_VERSIONS_REQ: u32 = 0x0000_0100;
@@ -109,17 +117,31 @@ pub struct GetDeviceCapability {
     pub provided: u32,
 }
 
-/// A Document Properties request (2.2.4.2.7).
+/// A Document Properties request (2.2.4.2.7), and what an Async Document Properties request
+/// (2.2.4.3.2.1) asks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DocumentProperties {
     /// `fMode`.
     pub mode: u32,
-    /// `hServerWindow`.
+    /// `hServerWindow`: the window on the server the dialog belongs to. It means something only
+    /// with RemoteApp (`[MS-RDPERP]`), whose window ID its low 32 bits hold, and is to be ignored
+    /// otherwise (3.1.1).
     pub server_window: u64,
     /// `DevmodeIn`.
     pub devmode: Vec<u8>,
-    /// `OutputDevModeSizeProvided`: the most bytes the reply's devmode may hold.
+    /// `OutputDevModeSizeProvided`, or `OutputDevModeSize`: the most bytes the devmode sent back
+    /// may hold.
     pub provided: u32,
+}
+
+/// What an Async Printer Properties request (2.2.4.3.1.1) asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrinterProperties {
+    /// `Flags`: 0 to open the printer with administrative permission, 1
+    /// (`XPSREDIR_PRINTER_PROPERTIES_Flags_NO_PERMISSION`) to open it with the user's.
+    pub flags: u32,
+    /// `hServerWindow`, as [`DocumentProperties::server_window`].
+    pub server_window: u64,
 }
 
 /// A Get Device Adjustment request (2.2.4.2.9).
@@ -196,8 +218,31 @@ pub enum DriverRequest {
     DocumentProperties(DocumentProperties),
     /// Get Device Adjustment (2.2.4.2.9).
     GetDeviceAdjustment(GetDeviceAdjustment),
-    /// A user interface request (2.2.4.3), whose payload this decoder does not read.
-    UserInterface,
+    /// Async Document Properties (2.2.4.3.2.1).
+    AsyncDocumentProperties {
+        /// What to show.
+        properties: DocumentProperties,
+        /// `Callback`: the interface ID the result is sent on.
+        callback: u32,
+    },
+    /// Async Printer Properties (2.2.4.3.1.1).
+    AsyncPrinterProperties {
+        /// What to show.
+        properties: PrinterProperties,
+        /// `Callback`: the interface ID the result is sent on.
+        callback: u32,
+    },
+    /// Cancel Async Document Properties (2.2.4.3.2.5).
+    CancelDocumentProperties,
+    /// Cancel Async Printer Properties (2.2.4.3.1.5).
+    CancelPrinterProperties,
+    /// Move Document Properties Window (2.2.4.3.2.7).
+    MoveDocumentProperties {
+        /// `xPos`.
+        x: u32,
+        /// `yPos`.
+        y: u32,
+    },
     /// A `FunctionId` the interface does not define.
     Unlisted,
 }
@@ -228,12 +273,9 @@ impl DriverRequest {
                 capability: cur.read_u16_le()?,
                 provided: cur.read_u32_le()?,
             }),
-            DOC_PROPERTIES_REQ => DriverRequest::DocumentProperties(DocumentProperties {
-                mode: cur.read_u32_le()?,
-                server_window: u64::from(cur.read_u32_le()?) | u64::from(cur.read_u32_le()?) << 32,
-                devmode: read_counted(&mut cur)?.to_vec(),
-                provided: cur.read_u32_le()?,
-            }),
+            DOC_PROPERTIES_REQ => {
+                DriverRequest::DocumentProperties(DocumentProperties::decode(&mut cur)?)
+            }
             MXDC_GETPDEV_ADJUSTMENT_REQ => {
                 let devmode = read_counted(&mut cur)?.to_vec();
                 let buffer = read_counted(&mut cur)?.to_vec();
@@ -248,11 +290,23 @@ impl DriverRequest {
                     properties,
                 })
             }
-            ASYNC_DOC_PROPS_REQ
-            | ASYNC_PRINTER_PROPS_REQ
-            | CANCEL_ASYNC_DOC_PROPS_REQ
-            | CANCEL_ASYNC_PRINTER_PROPS_REQ
-            | MOVE_DOC_PROPERTIES_REQ => DriverRequest::UserInterface,
+            ASYNC_DOC_PROPS_REQ => DriverRequest::AsyncDocumentProperties {
+                properties: DocumentProperties::decode(&mut cur)?,
+                callback: read_callback(&mut cur)?,
+            },
+            ASYNC_PRINTER_PROPS_REQ => DriverRequest::AsyncPrinterProperties {
+                properties: PrinterProperties {
+                    flags: cur.read_u32_le()?,
+                    server_window: read_window(&mut cur)?,
+                },
+                callback: read_callback(&mut cur)?,
+            },
+            CANCEL_ASYNC_DOC_PROPS_REQ => DriverRequest::CancelDocumentProperties,
+            CANCEL_ASYNC_PRINTER_PROPS_REQ => DriverRequest::CancelPrinterProperties,
+            MOVE_DOC_PROPERTIES_REQ => DriverRequest::MoveDocumentProperties {
+                x: cur.read_u32_le()?,
+                y: cur.read_u32_le()?,
+            },
             _ => DriverRequest::Unlisted,
         })
     }
@@ -354,6 +408,27 @@ impl TicketRequest {
             _ => TicketRequest::Unlisted,
         })
     }
+}
+
+impl DocumentProperties {
+    fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            mode: cur.read_u32_le()?,
+            server_window: read_window(cur)?,
+            devmode: read_counted(cur)?.to_vec(),
+            provided: cur.read_u32_le()?,
+        })
+    }
+}
+
+fn read_window(cur: &mut ReadCursor<'_>) -> Result<u64, DecodeError> {
+    Ok(u64::from(cur.read_u32_le()?) | u64::from(cur.read_u32_le()?) << 32)
+}
+
+/// `Reserved` and `Callback`, which end both requests for a dialog.
+fn read_callback(cur: &mut ReadCursor<'_>) -> Result<u32, DecodeError> {
+    cur.read_u32_le()?;
+    cur.read_u32_le()
 }
 
 fn read_interface_guid(cur: &mut ReadCursor<'_>) -> Result<(), DecodeError> {
@@ -506,6 +581,48 @@ pub fn encode_device_adjustment(
         )?;
     }
     out.extend_from_slice(&result.to_le_bytes());
+    Ok(out)
+}
+
+fn request_header(interface_id: u32, message_id: u32, function_id: u32) -> Vec<u8> {
+    [interface_id, message_id, function_id]
+        .iter()
+        .flat_map(|field| field.to_le_bytes())
+        .collect()
+}
+
+/// Interface Release (2.2.2.2) of `interface_id`, whose `MessageId` the receiver may ignore.
+pub fn encode_release(interface_id: u32) -> Vec<u8> {
+    request_header(interface_id, 0, RIMCALL_RELEASE)
+}
+
+/// The Printer Properties Callback (2.2.4.3.1.3), a request of the client's on the interface
+/// `callback`.
+pub fn encode_printer_properties_callback(
+    callback: u32,
+    message_id: u32,
+    return_value: u32,
+    error_code: u32,
+) -> Vec<u8> {
+    let mut out = request_header(callback, message_id, PRINTER_PROPS_CALLBACK_REQ);
+    out.extend_from_slice(&return_value.to_le_bytes());
+    out.extend_from_slice(&error_code.to_le_bytes());
+    out
+}
+
+/// The Document Properties Callback (2.2.4.3.2.3), a request of the client's on the interface
+/// `callback`.
+pub fn encode_document_properties_callback(
+    callback: u32,
+    message_id: u32,
+    return_value: u32,
+    error_code: u32,
+    devmode: &[u8],
+) -> Result<Vec<u8>, EncodeError> {
+    let mut out = request_header(callback, message_id, DOC_PROPS_CALLBACK_REQ);
+    out.extend_from_slice(&return_value.to_le_bytes());
+    out.extend_from_slice(&error_code.to_le_bytes());
+    put_counted(&mut out, "DOC_PROPS_CALLBACK_REQ.Devmode", devmode)?;
     Ok(out)
 }
 
@@ -765,15 +882,85 @@ mod tests {
         ));
     }
 
+    /// Laid out as Windows 11 sent it (#786), its devmode cut to two bytes.
     #[test]
-    fn user_interface_and_unlisted_functions_are_told_apart() {
-        for function_id in [0x106, 0x107, 0x109, 0x10A, 0x10B] {
-            assert_eq!(
-                DriverRequest::decode(function_id, &[]),
-                Ok(DriverRequest::UserInterface),
-                "{function_id:#x}"
-            );
-        }
+    fn async_document_properties_decodes() {
+        let payload = [
+            &[0x4E, 0, 0, 0x40, 1, 2, 3, 4, 5, 6, 7, 8, 2, 0, 0, 0][..],
+            b"dm",
+            &[0, 0, 1, 0, 1, 0, 0, 0, 0x0D, 0x0C, 0x0B, 0x0A],
+        ]
+        .concat();
+        assert_eq!(
+            decode(&request(0x06, &payload)),
+            Ok(DriverRequest::AsyncDocumentProperties {
+                properties: DocumentProperties {
+                    mode: 0x4000_004E,
+                    server_window: 0x0807_0605_0403_0201,
+                    devmode: b"dm".to_vec(),
+                    provided: 0x1_0000,
+                },
+                callback: 0x0A0B_0C0D,
+            })
+        );
+    }
+
+    #[test]
+    fn async_printer_properties_decodes() {
+        let payload = [
+            1, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 1, 0, 0, 0, 0x0D, 0x0C, 0x0B, 0x0A,
+        ];
+        assert_eq!(
+            decode(&request(0x07, &payload)),
+            Ok(DriverRequest::AsyncPrinterProperties {
+                properties: PrinterProperties {
+                    flags: 1,
+                    server_window: 0x0807_0605_0403_0201,
+                },
+                callback: 0x0A0B_0C0D,
+            })
+        );
+    }
+
+    #[test]
+    fn dialog_cancels_and_moves_decode() {
+        assert_eq!(
+            decode(&request(0x09, &[])),
+            Ok(DriverRequest::CancelDocumentProperties)
+        );
+        assert_eq!(
+            decode(&request(0x0A, &[])),
+            Ok(DriverRequest::CancelPrinterProperties)
+        );
+        assert_eq!(
+            decode(&request(0x0B, &[0x18, 0, 0, 0, 0x21, 1, 0, 0])),
+            Ok(DriverRequest::MoveDocumentProperties { x: 24, y: 289 })
+        );
+    }
+
+    #[test]
+    fn properties_callbacks_encode() {
+        let header = [1, 0, 0, 0x40, 0x0D, 0x0C, 0x0B, 0x0A, 0x00, 1, 0, 0];
+        assert_eq!(
+            encode_printer_properties_callback(0x4000_0001, 0x0A0B_0C0D, 0x0102, 0x7A),
+            [&header[..], &[2, 1, 0, 0, 0x7A, 0, 0, 0]].concat()
+        );
+        assert_eq!(
+            encode_document_properties_callback(0x4000_0001, 0x0A0B_0C0D, 0x0102, 0x7A, b"dm"),
+            Ok([&header[..], &[2, 1, 0, 0, 0x7A, 0, 0, 0, 2, 0, 0, 0], b"dm"].concat())
+        );
+    }
+
+    #[test]
+    fn a_release_encodes() {
+        assert_eq!(
+            encode_release(0x4000_0001),
+            [1, 0, 0, 0x40, 0, 0, 0, 0, 1, 0, 0, 0]
+        );
+    }
+
+    #[test]
+    fn unlisted_functions_decode() {
         for function_id in [0, 3, 0xFF, 0x103, 0x108, 0x10D, 0x1_0100] {
             assert_eq!(
                 DriverRequest::decode(function_id, &[]),
@@ -785,12 +972,15 @@ mod tests {
 
     #[test]
     fn a_request_cut_anywhere_is_an_error() {
-        let whole: [(u32, Vec<u8>); 6] = [
+        let whole: [(u32, Vec<u8>); 9] = [
             (0x002, vec![0; 16]),
             (0x100, vec![0; 4]),
             (0x102, [&[0; 4][..], &[1, 0, 0, 0, 9], &[0; 8]].concat()),
             (0x104, [&[1, 0, 0, 0, 9][..], &[0; 6]].concat()),
             (0x105, [&[0; 12][..], &[1, 0, 0, 0, 9], &[0; 4]].concat()),
+            (0x106, [&[0; 12][..], &[1, 0, 0, 0, 9], &[0; 12]].concat()),
+            (0x107, vec![0; 20]),
+            (0x10B, vec![0; 8]),
             (0x10C, [&[0; 8][..], &[1, 0, 0, 0], &[0; 12]].concat()),
         ];
         for (function_id, payload) in whole {
