@@ -633,7 +633,7 @@ impl Channel {
     fn seal(&mut self, data: &[u8], sizes: &SecPkgContext_StreamSizes) -> io::Result<()> {
         let context = self.handles()?.context.ok_or_else(Self::not_ready)?;
         let (header, trailer) = (sizes.cbHeader as usize, sizes.cbTrailer as usize);
-        let mut record = vec![0u8; header + data.len() + trailer];
+        let mut record = Zeroizing::new(vec![0u8; header + data.len() + trailer]);
         record[header..header + data.len()].copy_from_slice(data);
         let base = record.as_mut_ptr();
         let mut buffers = [
@@ -668,7 +668,7 @@ impl Channel {
         }
         let sealed = buffers[..3].iter().map(|b| b.cbBuffer as usize).sum();
         record.truncate(sealed);
-        self.sealed = record;
+        self.sealed = std::mem::take(&mut *record);
         self.sealed_at = 0;
         Ok(())
     }

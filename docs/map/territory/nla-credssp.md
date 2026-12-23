@@ -199,6 +199,11 @@ and binding the exchange to the server's public key.
       990, 967 in 1 KiB records (128 MiB a run). One run spreads from 690 to 2010 in 16 KiB records, so
       this shows no slowdown larger than that floor and cannot rule out a smaller one. TLS 1.3 was not
       timed.
+  - **What the stream could not seal is zeroed too** (#792). `Channel::seal` copies the host's bytes into
+    `record`, which `EncryptMessage` encrypts in place, and on every return without a sealed record
+    `record` is zeroed whole before it is freed. A sealed one moves to `Channel::sealed` and is freed as it is,
+    since it holds ciphertext, so a write that succeeds zeroes nothing. The failure a test reaches is a write
+    after the stream was shut down: `EncryptMessage` answers 0x80090317, over TLS 1.2 and 1.3.
   - **Against Windows servers** (#733, 2026-12-23, from Windows 11 10.0.26300): the path's five
     real-VM tests pass on WS2019 (.136) over TLS 1.2 and on Windows 11 (.163) over TLS 1.3. The
     version is read from what the client had sent when the trust policy was asked, by the
@@ -307,7 +312,7 @@ defect), #689 (the maintainer's rework that fixed it).
 ## Cross-cutting invariants
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — `Credentials::password` was
-  its first instance (#616), and the OS CredSSP stream's receive buffers are one (#792).
+  its first instance (#616), and the OS CredSSP stream's buffers are one (#792).
 
 ## Blast radius
 

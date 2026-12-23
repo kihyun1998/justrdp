@@ -24424,6 +24424,28 @@ mod tests {
             }
         }
 
+        #[test]
+        fn a_write_the_os_credssp_stream_cannot_seal_frees_no_block_that_holds_it() {
+            for version in TLS_VERSIONS {
+                let runtime = one_thread_runtime();
+                let (mut client, _server) = runtime.block_on(async {
+                    let (mut client, server) = loopback_session(version).await;
+                    client.shutdown().await.unwrap();
+                    (client, server)
+                });
+                let mut written = None;
+                let freed = freed_holding(&[&NEEDLE], || {
+                    written = Some(runtime.block_on(client.write(&NEEDLE)));
+                });
+                let refused = written.unwrap().expect_err("the stream was shut down");
+                assert!(
+                    refused.to_string().contains("EncryptMessage failed"),
+                    "{version:?}: {refused}"
+                );
+                assert_eq!(freed, 0, "{version:?}");
+            }
+        }
+
         /// The OS CredSSP path covers NLA only: a server that selects TLS without NLA gets the
         /// rustls handshake, which offers the hybrid group first and so negotiates it with a
         /// rustls server.

@@ -42,7 +42,7 @@ collecting an iterator, none of which a type at the other end can see.
 
 - [NLA / CredSSP authentication](../territory/nla-credssp.md): `Credentials::password` (#616), and the
   buffers the OS CredSSP stream decrypts the session in, which a Save Session Info's random passes
-  through (#792).
+  through, and the one it seals a write in, where the seal fails (#792).
 - [RD Gateway](../territory/rd-gateway.md): the cookie, from `PaaCookie::from_token` to the masked
   WebSocket frame, and the `authnCookie`, from the read buffer to the decoded field.
 - [Logon & Save Session Info](../territory/logon-session-info.md): the reconnect random in, the
@@ -81,7 +81,8 @@ own `Debug` prints the value.
   where a block is freed and not on each read. The first tests sent enough data behind the secret to
   overwrite it in the buffer, so they passed with the zeroing at the drop removed, and later with the one
   where `Channel::received` grows removed. A test of this rule needs the secret still in the block when
-  the block is freed.
+  the block is freed. Its review then found the send side (2026-12-24): `Channel::seal` freed the plaintext
+  of a write `EncryptMessage` refused. A buffer encrypted in place holds plaintext until the call succeeds.
 
 ## Where it will recur
 
