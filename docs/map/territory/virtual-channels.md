@@ -191,7 +191,8 @@ glossary, which is vocabulary rather than a decision.
     hold no more than before, where 9999 openings alone would have allowed 39 GiB, and no message
     accepted before is refused. A session's bound stays 16 MiB for each of the two core processors
     and each name the host registered. A message handed to the host is no longer counted: what a
-    host keeps of it is the host's to bound.
+    host keeps of it is the host's to bound, or its helper's:
+    [WebAuthn redirection](webauthn-redirection.md) bounds the requests that wait (#797).
 
   **Not covered:** a host-terminated channel's protocol errors are the host's, as on a static
   channel, so ADR-0014's ladder does not reach them.

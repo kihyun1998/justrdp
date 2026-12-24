@@ -18,15 +18,22 @@
 //! The application waits until its request is answered, a cancelled one too, and Windows keeps no
 //! timeout of its own. So the host answers every request, at the latest once its timeout has
 //! passed, and one that cannot be read, or whose command is unknown, is answered here with an
-//! error. No site, account, credential or answer is ever logged.
+//! error. So is one that would make the requests that wait, each as it came and decoded, take more
+//! than 16 MiB together. No site, account, credential or answer is ever logged.
 
 use justrdp_pdu::EncodeError;
 use justrdp_pdu::webauthn::{
-    Command, Guid, HRESULT_INVALID_ARGUMENT, HRESULT_NOT_IMPLEMENTED, Outcome, Request, Response,
+    Command, CredentialDescriptor, GetAssertion, Guid, HRESULT_INVALID_ARGUMENT,
+    HRESULT_NOT_IMPLEMENTED, MakeCredential, Outcome, Parameters, RelyingParty, Request, Response,
+    User,
 };
 use zeroize::Zeroizing;
 
 use crate::DynamicChannelHandle;
+
+const MAX_WAITING_BYTES: usize = 16 << 20;
+const BLOCK_OVERHEAD: usize = 16;
+const HRESULT_NO_SYSTEM_RESOURCES: u32 = 0x8007_05AA;
 
 /// What processing one WebAuthn message produced. `C` names a channel, as in
 /// [`WebAuthnRedirection`].
@@ -128,6 +135,7 @@ struct Waiting<C> {
     channel: C,
     asked: Asked,
     cancellation_id: Option<Guid>,
+    bytes: usize,
 }
 
 /// The WebAuthn protocol state: the requests that wait for an answer. It belongs to one session: a
@@ -174,6 +182,125 @@ impl Asked {
     }
 }
 
+fn block(bytes: usize) -> usize {
+    if bytes == 0 {
+        0
+    } else {
+        bytes + BLOCK_OVERHEAD
+    }
+}
+
+fn list_bytes<T>(list: &Vec<T>) -> usize {
+    block(list.capacity() * size_of::<T>())
+}
+
+fn text_bytes(text: &String) -> usize {
+    block(text.capacity())
+}
+
+fn credentials_bytes(credentials: &Vec<CredentialDescriptor>) -> usize {
+    let ids = credentials
+        .iter()
+        .map(|CredentialDescriptor { id, transports: _ }| list_bytes(id));
+    list_bytes(credentials) + ids.sum::<usize>()
+}
+
+fn request_bytes(request: &Request) -> usize {
+    let Request {
+        command,
+        flags: _,
+        timeout_ms: _,
+        transaction_id: _,
+        parameters,
+        client_data_json,
+        hmac_secret_salt_values,
+        logo_type: _,
+        third_party_payment: _,
+        remote_web_authn: _,
+        filter_hybrid_transport: _,
+    } = request;
+    block(size_of::<Request>())
+        + command_bytes(command)
+        + parameters.as_ref().map_or(0, parameters_bytes)
+        + client_data_json.as_ref().map_or(0, list_bytes)
+        + hmac_secret_salt_values
+            .as_ref()
+            .map_or(0, |salts| list_bytes(salts))
+}
+
+fn command_bytes(command: &Command) -> usize {
+    match command {
+        Command::MakeCredential(make) => {
+            let MakeCredential {
+                client_data_hash,
+                relying_party: RelyingParty { id: site, name },
+                user:
+                    User {
+                        id: handle,
+                        name: account,
+                        display_name,
+                    },
+                algorithms,
+                exclude,
+                extensions,
+                options: _,
+                ctap,
+            } = &**make;
+            block(size_of::<MakeCredential>())
+                + list_bytes(client_data_hash)
+                + text_bytes(site)
+                + name.as_ref().map_or(0, text_bytes)
+                + list_bytes(handle)
+                + account.as_ref().map_or(0, text_bytes)
+                + display_name.as_ref().map_or(0, text_bytes)
+                + list_bytes(algorithms)
+                + credentials_bytes(exclude)
+                + extensions.as_ref().map_or(0, |item| list_bytes(item))
+                + list_bytes(ctap)
+        }
+        Command::GetAssertion(get) => {
+            let GetAssertion {
+                relying_party_id,
+                client_data_hash,
+                allow,
+                extensions,
+                options: _,
+                ctap,
+            } = &**get;
+            block(size_of::<GetAssertion>())
+                + text_bytes(relying_party_id)
+                + list_bytes(client_data_hash)
+                + credentials_bytes(allow)
+                + extensions.as_ref().map_or(0, |item| list_bytes(item))
+                + list_bytes(ctap)
+        }
+        Command::GetCredentials(site) => site.as_ref().map_or(0, text_bytes),
+        Command::IsUserVerifyingPlatformAuthenticatorAvailable
+        | Command::Cancel(_)
+        | Command::ApiVersion
+        | Command::GetAuthenticatorList
+        | Command::Other(_) => 0,
+    }
+}
+
+fn parameters_bytes(parameters: &Parameters) -> usize {
+    let Parameters {
+        window: _,
+        attachment: _,
+        require_resident: _,
+        prefer_resident: _,
+        user_verification: _,
+        attestation_preference: _,
+        enterprise_attestation: _,
+        cancellation_id: _,
+        large_blob_operation: _,
+        large_blob,
+        large_blob_support: _,
+        transport_hint,
+    } = parameters;
+    large_blob.as_ref().map_or(0, list_bytes) + transport_hint.as_ref().map_or(0, text_bytes)
+}
+
 impl<C: Copy + PartialEq> WebAuthnRedirection<C> {
     /// A helper with no request waiting.
     pub fn new() -> Self {
@@ -183,7 +310,8 @@ impl<C: Copy + PartialEq> WebAuthnRedirection<C> {
     /// Consume one whole message from `channel`.
     ///
     /// An answer names no request, so a message on a channel whose request still waits is
-    /// ignored.
+    /// ignored. A request that would make what waits take more than 16 MiB is answered here with an
+    /// error; a cancel is always taken.
     pub fn process(&mut self, channel: C, message: Vec<u8>) -> Vec<WebAuthnEvent<C>> {
         let message = Zeroizing::new(message);
         if self.position(channel).is_some() {
@@ -228,6 +356,12 @@ impl<C: Copy + PartialEq> WebAuthnRedirection<C> {
                 return vec![answer(Response::Failed(HRESULT_NOT_IMPLEMENTED))];
             }
         };
+        let bytes = block(message.len()) + request_bytes(&request);
+        let waiting: usize = self.waiting.iter().map(|waiting| waiting.bytes).sum();
+        if waiting + bytes > MAX_WAITING_BYTES {
+            tracing::warn!(target: "rdp_webauthn", "WebAuthn request refused: too much waits");
+            return vec![answer(Response::Failed(HRESULT_NO_SYSTEM_RESOURCES))];
+        }
         self.waiting.push(Waiting {
             channel,
             asked,
@@ -235,11 +369,12 @@ impl<C: Copy + PartialEq> WebAuthnRedirection<C> {
                 .parameters
                 .as_ref()
                 .and_then(|parameters| parameters.cancellation_id),
+            bytes,
         });
         vec![WebAuthnEvent::Request {
             channel,
             request: Box::new(request),
-            message,
+            message: Zeroizing::new(message.to_vec()),
         }]
     }
 
@@ -525,6 +660,288 @@ mod tests {
         assert_eq!(webauthn.process(3, win11!("cancel")), [sent(3, &[0; 4])]);
         assert!(webauthn.respond(2, &assertion()).is_ok());
         assert!(!webauthn.closed(2));
+    }
+
+    const NO_SYSTEM_RESOURCES: [u8; 4] = [0xAA, 0x05, 0x07, 0x80];
+    const MIB: usize = 1 << 20;
+
+    fn cbor(major: u8, argument: usize, body: &[u8]) -> Vec<u8> {
+        let argument = u32::try_from(argument).unwrap().to_be_bytes();
+        [&[major << 5 | 26], &argument[..], body].concat()
+    }
+
+    fn number(value: u8) -> Vec<u8> {
+        cbor(0, value.into(), &[])
+    }
+
+    fn bytes(value: &[u8]) -> Vec<u8> {
+        cbor(2, value.len(), value)
+    }
+
+    fn text(value: &str) -> Vec<u8> {
+        cbor(3, value.len(), value.as_bytes())
+    }
+
+    fn list(item: &[u8], count: usize) -> Vec<u8> {
+        cbor(4, count, &item.repeat(count))
+    }
+
+    fn map(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+        let body: Vec<u8> = entries
+            .iter()
+            .flat_map(|(key, value)| [key.as_slice(), value].concat())
+            .collect();
+        cbor(5, entries.len(), &body)
+    }
+
+    fn request(command: u8, key: &str, value: Vec<u8>) -> Vec<u8> {
+        map(&[(text("command"), number(command)), (text(key), value)])
+    }
+
+    fn ceremony_request(kind: u8, required: &[(u8, Vec<u8>)], field: (u8, Vec<u8>)) -> Vec<u8> {
+        let entries: Vec<_> = required
+            .iter()
+            .filter(|(key, _)| *key != field.0)
+            .chain([&field])
+            .map(|(key, value)| (number(*key), value.clone()))
+            .collect();
+        request(5, "request", bytes(&[&[kind], &map(&entries)[..]].concat()))
+    }
+
+    fn sign_in(field: (u8, Vec<u8>)) -> Vec<u8> {
+        ceremony_request(2, &[(1, text("a")), (2, bytes(b"a"))], field)
+    }
+
+    fn registration(field: (u8, Vec<u8>)) -> Vec<u8> {
+        let required = [
+            (1, bytes(b"a")),
+            (2, map(&[(text("id"), text("a"))])),
+            (3, map(&[(text("id"), bytes(b"a"))])),
+            (4, list(b"", 0)),
+        ];
+        ceremony_request(1, &required, field)
+    }
+
+    fn reached_the_host(events: &[WebAuthnEvent<u32>]) -> bool {
+        match events {
+            [WebAuthnEvent::Request { .. }] => true,
+            [WebAuthnEvent::Send { data, .. }] if *data == NO_SYSTEM_RESOURCES => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn with_room(room: usize) -> WebAuthnRedirection<u32> {
+        let mut webauthn = WebAuthnRedirection::new();
+        let three_copies = sign_in((4, bytes(&vec![0; (16 * MIB - room) / 3])));
+        assert!(reached_the_host(&webauthn.process(u32::MAX, three_copies)));
+        webauthn
+    }
+
+    fn fill(webauthn: &mut WebAuthnRedirection<u32>, message: &[u8]) -> usize {
+        (1000..5000)
+            .take_while(|&channel| reached_the_host(&webauthn.process(channel, message.to_vec())))
+            .count()
+    }
+
+    #[test]
+    fn a_request_past_what_may_wait_is_answered_with_an_error() {
+        let six_mib = || sign_in((4, bytes(&vec![0; 2 * MIB])));
+        let mut webauthn = WebAuthnRedirection::new();
+        assert!(reached_the_host(&webauthn.process(1, six_mib())));
+        assert!(reached_the_host(&webauthn.process(2, six_mib())));
+        assert_eq!(
+            webauthn.process(3, six_mib()),
+            [sent(3, &NO_SYSTEM_RESOURCES)]
+        );
+        assert_eq!(
+            webauthn.respond(3, &assertion()),
+            Err(WebAuthnError::NoRequest)
+        );
+        assert!(reached_the_host(
+            &webauthn.process(3, win11!("get-assertion"))
+        ));
+    }
+
+    #[test]
+    fn an_answer_or_a_close_makes_room_and_a_refused_answer_does_not() {
+        let twelve_mib = || sign_in((4, bytes(&vec![0; 4 * MIB])));
+        let mut webauthn = WebAuthnRedirection::new();
+        assert!(reached_the_host(&webauthn.process(1, twelve_mib())));
+        assert!(webauthn.respond(1, &attestation()).is_err());
+        assert!(!reached_the_host(&webauthn.process(2, twelve_mib())));
+        assert!(webauthn.respond(1, &assertion()).is_ok());
+        assert!(reached_the_host(&webauthn.process(2, twelve_mib())));
+        assert!(!reached_the_host(&webauthn.process(3, twelve_mib())));
+        assert!(webauthn.closed(2));
+        assert!(reached_the_host(&webauthn.process(3, twelve_mib())));
+    }
+
+    #[test]
+    fn a_cancel_is_taken_at_the_bound() {
+        let mut webauthn = with_room(20_000);
+        assert!(reached_the_host(
+            &webauthn.process(1, win11!("make-credential"))
+        ));
+        fill(&mut webauthn, &win11!("api-version"));
+        assert_eq!(
+            webauthn.process(2, win11!("cancel")),
+            [sent(2, &[0; 4]), WebAuthnEvent::Cancelled { channel: 1 }]
+        );
+        assert!(
+            !reached_the_host(&webauthn.process(3, win11!("api-version"))),
+            "a cancelled request waits until it is answered"
+        );
+    }
+
+    #[test]
+    fn every_copy_the_host_gets_counts() {
+        type Build = fn(Vec<u8>) -> Vec<u8>;
+        let fields: [(&str, usize, Build); 18] = [
+            ("client data", 2, |v| {
+                request(8, "clientDataJSON", bytes(&v))
+            }),
+            ("salts", 2, |v| {
+                request(8, "hmacSecretSaltValues", bytes(&v))
+            }),
+            ("listed site", 2, |v| {
+                request(9, "rpId", cbor(3, v.len(), &v))
+            }),
+            ("large blob", 2, |v| {
+                request(
+                    8,
+                    "webAuthNPara",
+                    map(&[(text("credLargeBlob"), bytes(&v))]),
+                )
+            }),
+            ("transport hint", 2, |v| {
+                let hint = (text("transportHint"), cbor(3, v.len(), &v));
+                request(8, "webAuthNPara", map(&[hint]))
+            }),
+            ("sign-in site", 3, |v| sign_in((1, cbor(3, v.len(), &v)))),
+            ("sign-in hash", 3, |v| sign_in((2, bytes(&v)))),
+            ("sign-in credential", 3, |v| {
+                sign_in((3, list(&map(&[(text("id"), bytes(&v))]), 1)))
+            }),
+            ("sign-in extensions", 3, |v| sign_in((4, bytes(&v)))),
+            ("sign-in unknown key", 2, |v| sign_in((9, bytes(&v)))),
+            ("registration hash", 3, |v| registration((1, bytes(&v)))),
+            ("site", 3, |v| {
+                registration((2, map(&[(text("id"), cbor(3, v.len(), &v))])))
+            }),
+            ("site name", 3, |v| {
+                let name = (text("name"), cbor(3, v.len(), &v));
+                registration((2, map(&[(text("id"), text("a")), name])))
+            }),
+            ("user handle", 3, |v| {
+                registration((3, map(&[(text("id"), bytes(&v))])))
+            }),
+            ("account", 3, |v| {
+                let name = (text("name"), cbor(3, v.len(), &v));
+                registration((3, map(&[(text("id"), bytes(b"a")), name])))
+            }),
+            ("person", 3, |v| {
+                let name = (text("displayName"), cbor(3, v.len(), &v));
+                registration((3, map(&[(text("id"), bytes(b"a")), name])))
+            }),
+            ("excluded credential", 3, |v| {
+                registration((5, list(&map(&[(text("id"), bytes(&v))]), 1)))
+            }),
+            ("registration extensions", 3, |v| {
+                registration((6, bytes(&v)))
+            }),
+        ];
+        let almost_full = with_room(1_000_000);
+        for (field, copies, build) in fields {
+            for (len, fits) in [(980_000 / copies, true), (1_020_000 / copies, false)] {
+                assert_eq!(
+                    reached_the_host(&almost_full.clone().process(1, build(vec![b'a'; len]))),
+                    fits,
+                    "{field}, {len}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_counts_with_its_spare_room_and_its_blocks() {
+        let empty_ids = |count| sign_in((3, list(b"\xA1\x62id\x40", count)));
+        let one_byte_ids = |count| sign_in((3, list(b"\xA1\x62id\x41\x00", count)));
+        let algorithms = |count| registration((4, list(b"\xA1\x63alg\x00", count)));
+        let extensions = |len| sign_in((4, bytes(&vec![0; len])));
+        let alone = |message| reached_the_host(&WebAuthnRedirection::new().process(1, message));
+
+        let full = (8 * MIB / size_of::<CredentialDescriptor>()).next_power_of_two();
+        assert!(alone(empty_ids(full)));
+        assert!(!alone(empty_ids(full + 1)), "the list doubles");
+
+        let mut webauthn = WebAuthnRedirection::new();
+        assert!(reached_the_host(
+            &webauthn.process(1, one_byte_ids(1 << 18))
+        ));
+        assert!(
+            !reached_the_host(&webauthn.process(2, extensions(3 * MIB / 2))),
+            "262144 blocks of one byte"
+        );
+
+        let mut webauthn = WebAuthnRedirection::new();
+        assert!(reached_the_host(
+            &webauthn.process(1, algorithms((1 << 19) + 1))
+        ));
+        assert!(
+            !reached_the_host(&webauthn.process(2, extensions(MIB))),
+            "the list doubles"
+        );
+    }
+
+    #[test]
+    fn a_small_request_counts_with_its_structures() {
+        let registration = registration((9, bytes(b"a")));
+        let sign_in = sign_in((9, bytes(b"a")));
+        const AROUND_CTAP: usize = 39;
+        for (message, structures) in [
+            (win11!("api-version"), size_of::<Request>()),
+            (
+                registration.clone(),
+                size_of::<Request>() + size_of::<MakeCredential>() + registration.len()
+                    - AROUND_CTAP,
+            ),
+            (
+                sign_in.clone(),
+                size_of::<Request>() + size_of::<GetAssertion>() + sign_in.len() - AROUND_CTAP,
+            ),
+        ] {
+            let least = message.len() + structures;
+            let fitted = fill(&mut with_room(100_000), &message);
+            assert!(
+                fitted > 50 && fitted <= 100_000 / least,
+                "{fitted}, {least}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_largest_message_with_real_credentials_reaches_the_host() {
+        let credential = [&b"\xA2\x62id\x50"[..], &[1; 16], b"\x64type\x6Apublic-key"].concat();
+        let largest = 4 * MIB;
+        for count in [(1 << 16) + 1, (largest - 200) / credential.len()] {
+            let rest = largest - 200 - count * credential.len();
+            let entries = [
+                (number(1), text("a")),
+                (number(2), bytes(&[0; 32])),
+                (number(3), list(&credential, count)),
+                (number(4), bytes(&vec![0; rest])),
+            ];
+            let ctap = [&[2], &map(&entries)[..]].concat();
+            let mut message = request(5, "request", bytes(&ctap));
+            assert!((largest - 200..=largest).contains(&message.len()));
+            message.reserve_exact(3 * MIB);
+            let events = WebAuthnRedirection::new().process(1, message);
+            assert!(reached_the_host(&events), "{count}");
+            let [WebAuthnEvent::Request { message, .. }] = events.as_slice() else {
+                unreachable!()
+            };
+            assert_eq!(message.capacity(), message.len());
+        }
     }
 
     #[tracing_test::traced_test]

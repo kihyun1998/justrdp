@@ -43,9 +43,32 @@ channel seam (ADR-0018), as it drives the location helper. #746.
   waits on which channel. It refuses an answer of another kind, a second answer, and one for a
   channel that closed. A second request on a channel whose first still waits is ignored, because
   its answer could be read as the first one's.
-- **The helper answers alone in three cases**: a cancel (`S_OK`, as FreeRDP does), a request that
-  cannot be read (`E_INVALIDARG`) and an unknown command (`E_NOTIMPL`, as FreeRDP does). Windows was
+- **The helper answers alone in four cases**: a cancel (`S_OK`, as FreeRDP does), a request that
+  cannot be read (`E_INVALIDARG`), an unknown command (`E_NOTIMPL`, as FreeRDP does) and a request
+  past the bound of the next bullet (`0x800705AA`, the `HRESULT` of the
+  `ERROR_NO_SYSTEM_RESOURCES` that [Easy Print](easy-print.md) refuses with). Windows was
   not seen to stop waiting by itself, so leaving one unanswered would hang the application.
+- **The requests that wait may take 16 MiB together** (`MAX_WAITING_BYTES`, #797), and one that would
+  pass that does not reach the host. A host keeps a request until it answers, so without a bound the
+  9999 openings of 4 MiB each would let a hostile server make it keep 39 GiB of messages. **That the
+  helper bounds this, over the sum and not one request's size, at the 16 MiB four openings could hold
+  before #746, was the maintainer's call (2026-12-24)**. The room comes back when a request is answered
+  or its channel closes. A cancel is not kept, so it is always taken; a cancelled request still counts,
+  since the host still has it.
+- **What is counted is the memory the request takes, not its message's length** (#797,
+  **derivation**): the message, the decoded structures, and every string and list in them with its
+  spare room, and 16 bytes for each heap block. The message alone would not hold the bound, because
+  the decoded copy can be many times larger (Reference behaviour). The message is handed over without
+  the spare room reassembly left in it. What is not counted: the helper's own entry for each request,
+  and any copy the host makes.
+- **A single request that takes more than 16 MiB is refused too, and no real one does**
+  (**derivation**). It takes tens of thousands of credentials without a type, or hundreds of
+  thousands of algorithms or of credentials with IDs of a few bytes. WebAuthn Level 3 has a
+  credential ID the authenticator chose hold at least 16 bytes, and a descriptor its type, so a
+  credential is at least 37 bytes in the message. A 4 MiB message, the largest the channel takes,
+  stays under the bound with a list of those, whether the list fills it or is of the length with
+  the most spare room; a unit test holds both. A large blob or another extension is copied at most
+  twice, so it takes at most 12 MiB.
 - **A cancelled ceremony is still the host's to answer.** The authenticator may have finished
   already, so `WebAuthnEvent::Cancelled` asks the host to end it, and the host's answer is what the
   application gets.
@@ -81,7 +104,8 @@ channel seam (ADR-0018), as it drives the location helper. #746.
 - `crates/justrdp-pdu/src/webauthn.rs` — `CHANNEL_NAME`, `Request`, `Command`, `Response`,
   `Ceremony`, `Outcome`, `DeviceInfo`
 - `crates/justrdp-pdu/src/cbor.rs` — `Reader`, `Writer`, `MAX_DEPTH`
-- `crates/justrdp/src/webauthn.rs` — `WebAuthnRedirection`, `WebAuthnEvent`, `WebAuthnError`
+- `crates/justrdp/src/webauthn.rs` — `WebAuthnRedirection`, `WebAuthnEvent`, `WebAuthnError`,
+  `MAX_WAITING_BYTES`, `request_bytes`
 - `crates/justrdp-tokio/src/lib.rs` —
   `an_application_on_the_server_uses_the_hosts_authenticator_on_the_real_vm`, `AuthenticatorHost`
 - `crates/justrdp-tokio/tests/fixtures/webauthn-probe.ps1` — the application in the session
@@ -136,6 +160,24 @@ whether an updated one opens the channel is unknown.
 **The specification's example 4.1.1 is wrong**: under the API version command its text and its bytes
 both hold command 5. The captured request holds 8.
 
+**What a request takes in memory, measured (#797, 2026-12-24, x86-64 Windows, release build)** with a
+counting allocator and the process's private bytes, for messages just under 4 MiB:
+
+| what fills the message | message and decoded copy | peak while decoding, without the message |
+|---|---|---|
+| credentials with an empty ID (5 bytes each, 32 decoded) | 40 MiB | 48 MiB |
+| credentials with a one-byte ID | 41 MiB, 51 MiB of private bytes | 48.5 MiB |
+| algorithms (6 bytes each, 8 decoded) | 16 MiB | 12 MiB |
+| credentials with a 16-byte ID and a type | 13.7 MiB | 9.7 MiB |
+| one extension | 12 MiB | 8 MiB |
+
+A list of 524,289 empty IDs, one past where it doubles its room, takes 14.8 times its message. The
+smallest request, 10 bytes, takes 218. With one shape of request sent until the helper refused, over
+eighteen shapes, what waited never asked the allocator for more than 16 MiB, and the process grew by at
+most 17.6 MiB: the allocator rounds a small block up by 5 to 16 bytes, and the helper's own entries
+are in that number. A refused request was decoded first, since only that shows its size and that it is
+no cancel, so the peak above comes on top of what waits, for one message at a time.
+
 FreeRDP (`rdpewa` client channel) and IronRDP (`ironrdp-rdpewa`) were read, not run. FreeRDP
 always writes `status` as zero; IronRDP sends a failure as an `HRESULT` alone.
 
@@ -161,4 +203,8 @@ always writes `status` as zero; IronRDP sends a failure as an `HRESULT` alone.
   captured. The salts' layout is known from the example of 4.4.2.1 only.
 - **What an application gets when an opening past the cap is refused is unmeasured.** Since #784
   that takes 9999 channels of this name open at once.
+- **What an application gets for `0x800705AA` is unmeasured** (#797). Three other error `HRESULT`s
+  reached it as they were (Reference behaviour).
+- **The 16 bytes a heap block is counted with are measured on Windows only** (#797). Another allocator
+  may round small blocks up further, and what waits then takes more than 16 MiB.
 - **Windows Server 2022, 2025 and an updated 2019 are unmeasured.**
