@@ -83,7 +83,8 @@ them, is not seen.
 Shapes that broke it before #658: `Vec::new()` and then `push`; `[a, b].concat()` as a hash's input;
 `collect()` into a `Vec` whose length the iterator does not give; `truncate` on an error path, which
 leaves the bytes in the spare capacity; `#[derive(Debug)]` on a type that holds a `Zeroizing`, whose
-own `Debug` prints the value.
+own `Debug` prints the value up to `zeroize` 1.9.0. From 1.9.1 it does not, but the manifest still allows
+1.8.2.
 
 ## Discovery history
 
@@ -118,7 +119,7 @@ own `Debug` prints the value.
   it wraps.
 - A `Zeroizing` field in a type that derives `Debug`.
 - An early return that drops what was already decoded or not yet written.
-- A zeroing put on a path every PDU takes. `zeroize` writes a byte at a time and cannot be optimised
-  out, so the session zeroes its receive buffers only in a call that brought a Save Session Info or
-  delivered a host dynamic channel's message, and the gateway stream its read and write buffers only
-  while the tunnel opens. A helper that returns a `Zeroizing` puts that cost on every caller.
+- A zeroing put on a path every PDU takes. `zeroize` clears a `Vec` or a boxed slice an element
+  at a time (a plain slice in bulk from 1.9.2) and cannot be optimised out, so the session zeroes its
+  receive buffers only in a call that brought a Save Session Info or delivered a host dynamic channel's
+  message, and the gateway stream its read and write buffers only while the tunnel opens. A helper that returns a `Zeroizing` puts that cost on every caller.

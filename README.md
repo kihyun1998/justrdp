@@ -42,10 +42,10 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 
 | Crate | Role | Depends on |
 |---|---|---|
-| [`justrdp-pdu`](crates/justrdp-pdu) | RDP wire-format PDUs: encode what a client sends and decode what it receives, and the reverse for the connection-setup PDUs a relay host needs | nothing |
-| [`justrdp-security`](crates/justrdp-security) | The legacy RDP cryptography, usable without the rest of justrdp | `justrdp-pdu` |
-| [`justrdp-codecs`](crates/justrdp-codecs) | Bitmap and surface codecs, decoding to RGBA8888, and the RDP6 planar encoder a relay host's test server sends bitmaps with | `justrdp-pdu` |
-| [`justrdp`](crates/justrdp) | The sans-IO core: connect and session state machines, virtual channels, framebuffer | `justrdp-pdu`, `justrdp-security`, `justrdp-codecs` |
+| [`justrdp-pdu`](crates/justrdp-pdu) | RDP wire-format PDUs: encode what a client sends and decode what it receives, and the reverse for the connection-setup PDUs a relay host needs | `zeroize` |
+| [`justrdp-security`](crates/justrdp-security) | The legacy RDP cryptography, usable without the rest of justrdp | `justrdp-pdu`, `zeroize` |
+| [`justrdp-codecs`](crates/justrdp-codecs) | Bitmap and surface codecs, decoding to RGBA8888, and the RDP6 planar encoder a relay host's test server sends bitmaps with | `justrdp-pdu`, `zeroize` |
+| [`justrdp`](crates/justrdp) | The sans-IO core: connect and session state machines, virtual channels, framebuffer | `justrdp-pdu`, `justrdp-security`, `justrdp-codecs`, `x509-cert`, `tracing`, `zeroize` |
 | [`justrdp-tokio`](crates/justrdp-tokio) | The Tokio adapter: socket, TLS handshake and trust, CredSSP, per-stage timeouts, session runner | `justrdp`, `tokio`, `rustls`, `sspi` |
 
 `tokio`, `rustls` and `sspi` may appear only in `justrdp-tokio`.
