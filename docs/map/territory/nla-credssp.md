@@ -539,9 +539,10 @@ defect), #689 (the maintainer's rework that fixed it).
   which start together, fail on about one fresh runner in three, so a repeat that is lost shows there
   as a test that fails now and then with 0x80090304. Not measured: a connect with
   `OsCredential::Saved`, for which the same rule holds.
-- **The OS CredSSP path has not signed in to a real server with an account that has no domain since
-  the domain goes over as empty** (#799). Until then the package sent `.` for it, and in process it goes
-  as empty too. Nor was a client in a domain measured, before or after.
+- **The OS CredSSP path sends an empty domain for an account that has none** (#799). Until then the
+  package sent `.` for it, and in process it goes as empty too. With `domain: None` it signed in to the
+  WS2019 VM and reached the desktop (2026-12-24, a client in no domain, Restricted Admin mode off). A
+  client in a domain was not measured, before or after.
 - **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
   rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
   out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both
