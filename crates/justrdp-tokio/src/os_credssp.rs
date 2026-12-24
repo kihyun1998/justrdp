@@ -15,8 +15,8 @@ use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::{
-    SEC_E_INCOMPLETE_MESSAGE, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS, SEC_I_CONTEXT_EXPIRED,
-    SEC_I_CONTINUE_NEEDED, SEC_I_RENEGOTIATE,
+    SEC_E_INCOMPLETE_MESSAGE, SEC_E_INTERNAL_ERROR, SEC_E_OK, SEC_E_UNKNOWN_CREDENTIALS,
+    SEC_I_CONTEXT_EXPIRED, SEC_I_CONTINUE_NEEDED, SEC_I_RENEGOTIATE,
 };
 use windows_sys::Win32::Security::Authentication::Identity::{
     AcquireCredentialsHandleW, ApplyControlToken, DecryptMessage, DeleteSecurityContext,
@@ -831,6 +831,22 @@ struct Step {
     consumed: usize,
 }
 
+const FIRST_CALL_REPEATS: usize = 3;
+
+/// Windows can answer a connect's first `InitializeSecurityContextW` call
+/// `SEC_E_INTERNAL_ERROR` where connects start together before the package was used since the
+/// machine started; the same call made again has succeeded (#794).
+fn first_call(mut call: impl FnMut() -> io::Result<Step>) -> io::Result<Step> {
+    let mut step = call()?;
+    for _ in 0..FIRST_CALL_REPEATS {
+        if step.status != SEC_E_INTERNAL_ERROR {
+            break;
+        }
+        step = call()?;
+    }
+    Ok(step)
+}
+
 impl Handles {
     fn acquire(
         host: &str,
@@ -896,9 +912,16 @@ impl Handles {
         })
     }
 
+    fn initialize(&mut self, target: &[u16], input: &mut [u8]) -> io::Result<Step> {
+        if self.context.is_some() {
+            return self.initialize_once(target, input);
+        }
+        first_call(|| self.initialize_once(target, input))
+    }
+
     /// One call. The package takes all of `input`, or all but the `SECBUFFER_EXTRA` tail;
     /// nothing when it needs more (`SEC_E_INCOMPLETE_MESSAGE`).
-    fn initialize(&mut self, target: &[u16], input: &mut [u8]) -> io::Result<Step> {
+    fn initialize_once(&mut self, target: &[u16], input: &mut [u8]) -> io::Result<Step> {
         let mut inputs = [
             SecBuffer {
                 cbBuffer: len_u32(input.len())?,
@@ -1264,4 +1287,54 @@ fn len_u32(len: usize) -> io::Result<u32> {
 
 fn hresult(status: HRESULT) -> String {
     format!("{:#010X}", status as u32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn last_step_and_calls_made(answers: &[HRESULT]) -> (Step, usize) {
+        let mut calls = 0;
+        let step = first_call(|| {
+            let status = answers[calls];
+            calls += 1;
+            Ok(Step {
+                status,
+                token: vec![calls as u8],
+                consumed: 0,
+            })
+        });
+        (step.unwrap(), calls)
+    }
+
+    #[test]
+    fn a_first_call_that_hits_the_internal_error_is_made_again_and_its_answer_stands() {
+        let (step, calls) =
+            last_step_and_calls_made(&[SEC_E_INTERNAL_ERROR, SEC_I_CONTINUE_NEEDED]);
+        assert_eq!((step.status, calls), (SEC_I_CONTINUE_NEEDED, 2));
+        assert_eq!(step.token, [2]);
+    }
+
+    #[test]
+    fn a_first_call_that_keeps_hitting_the_internal_error_ends_with_it_after_four_calls() {
+        let mut answers = [SEC_E_INTERNAL_ERROR; 5];
+        answers[4] = SEC_I_CONTINUE_NEEDED;
+        let (step, calls) = last_step_and_calls_made(&answers);
+        assert_eq!((step.status, calls), (SEC_E_INTERNAL_ERROR, 4));
+    }
+
+    #[test]
+    fn a_first_call_that_fails_with_another_status_is_not_made_again() {
+        for status in [SEC_E_UNKNOWN_CREDENTIALS, SEC_E_INCOMPLETE_MESSAGE] {
+            let (step, calls) = last_step_and_calls_made(&[status, SEC_I_CONTINUE_NEEDED]);
+            assert_eq!((step.status, calls), (status, 1));
+        }
+    }
+
+    #[test]
+    fn a_first_call_that_succeeds_is_not_made_again() {
+        let (step, calls) =
+            last_step_and_calls_made(&[SEC_I_CONTINUE_NEEDED, SEC_E_INTERNAL_ERROR]);
+        assert_eq!((step.status, calls), (SEC_I_CONTINUE_NEEDED, 1));
+    }
 }

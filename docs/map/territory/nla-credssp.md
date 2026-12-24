@@ -136,7 +136,44 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     Windows before 10 1809 and Server 2019, which Microsoft's page on `SCH_CREDENTIALS` gives as its
     minimum. That status is what `AcquireCredentialsHandleW` returned for an unknown `dwVersion` in
     either structure (measured 2026-12-23 with 6 and 99 in `SCH_CREDENTIALS` and 77 in
-    `SCHANNEL_CRED`); every other failure is reported and not tried again.
+    `SCHANNEL_CRED`); every other failure of `AcquireCredentialsHandleW` is reported and not tried
+    again.
+  - **A connect's first `InitializeSecurityContextW` call is made again where it answers exactly
+    `SEC_E_INTERNAL_ERROR`** (0x80090304), at most three more times, with the same credential handle
+    (`first_call`, #794). Four such answers in a row end the connect with that status. No other
+    status is tried again, and no call that has a context. Where connects start together on a
+    Windows that has not used the package since it started, that call can answer this before any TLS
+    byte is sent.
+    - The decision: this works around a Windows defect, and the maintainer made it an exception to
+      *Fix upstream defects upstream* (`CLAUDE.md`) on 2026-12-24, since Windows cannot be fixed
+      here. It stays inside one connect on one TCP connection, so the reconnect strategy is still the
+      host's. Not chosen: starting the package once per process, which leaves processes that start
+      together (with 16 processes of one call each, one of 16 machines failed); and leaving it to
+      the host, for which `TlsHandshake` stands for refused certificates too, so telling this
+      failure apart takes a breaking change to the public API.
+    - How often, measured 2026-12-24, one machine or one restart a sample, its first process only. On
+      fresh GitHub runners (Windows Server 2025, 10.0.26100, 4 CPUs) the loopback tests started
+      together failed on 17 of 46. In a probe that starts 4 or 16 first calls together, the
+      `SCH_CREDENTIALS` of today failed on 11 of 76 and the `SCHANNEL_CRED` of before #733 on 13 of
+      36. On the Windows 11 VM (kernel build 26300.10251), 72 to 127 s after a restart, with nobody
+      signed in and the loopback tests run four at a time under the SYSTEM account, a first call
+      failed on one of 20 restarts. On all 20, Defender had connected to port 443 before; whether it
+      used Windows' own TLS was not seen. The VM's figure counts first calls and not finished
+      connects: 17 of the 21 tests failed there on every restart, for a reason not looked into. No
+      second process on the same boot failed, and `AcquireCredentialsHandleW` never did.
+    - When: a call that starts before the machine's first successful one has ended can fail, and most
+      do not (67 of 1,347 on the runners). Of the 3,129 in the same groups that started later, none
+      did. That Windows initialises something once, and answers some calls that arrive meanwhile with
+      this status, is an inference; the cause is not known.
+    - What the repeat rests on: all 68 failed calls succeeded when made once more with the same
+      handle. 34 of those repeats came at once (median 2 µs later); the other 34 came 117 µs or more
+      later, after a log line was written. Only 12 repeats started before the first success had ended,
+      so the bound is three and not one. A failed call took a median of 1.7 ms and a repeat 1.2 ms,
+      so a lasting failure is reported about 5 ms later than before.
+    - That the repeat is joined to the real call: on 2026-12-24 the first process of the loopback
+      tests, started together on fresh runners, failed with this status on 5 of 10 machines without
+      the repeat, and with it on none of 20 in the same run and none of 20 in a second one. At 17 of
+      46, 20 machines without a failure would come up by chance once in about 10,000 runs.
   - The order: `OsCredSspStream::handshake_tls` calls `InitializeSecurityContextW` until
     `SECPKG_ATTR_REMOTE_CERT_CONTEXT` returns the server's certificate, which happens on the call that
     consumes the server's Finished; that call's output token is the first CredSSP message and is
@@ -337,7 +374,8 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
   `Transport::read_exact_secured`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
   `complete_nla`, the sealed stream), `State`, `Channel` (`renegotiate`, `close`),
-  `Exchange`, `SessionBytes`, `Unread`, `Handles`, `Identity`, `holds_saved_password`
+  `Exchange`, `SessionBytes`, `Unread`, `Handles`, `first_call`, `Identity`,
+  `holds_saved_password`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
@@ -476,15 +514,12 @@ defect), #689 (the maintainer's rework that fixed it).
   Windows Server 2025). The loopback tests drive the package against rustls and sspi's
   `CredSspServer` in `ServerMode::Ntlm`: to `127.0.0.1` the package sends NTLM without SPNEGO,
   which a `ServerMode::Negotiate` server refuses.
-- **Several connects at once can fail where the package is used for the first time on a machine**
-  (#794). On fresh GitHub runners (Windows Server 2025, 10.0.26100) the first `InitializeSecurityContextW` call
-  answered `SEC_E_INTERNAL_ERROR` (0x80090304), before anything was sent, for one to three of the
-  connects started together, over TLS 1.2 and 1.3: in the first test process on 6 of 18 machines,
-  and in no later process on any. Where the first connect ran alone, 16 of 16 machines had no
-  failure (2026-12-23). The cause is inside Windows and not known; whether it happens after an ordinary
-  restart, and whether the `SCHANNEL_CRED` of before #733 did it too, is not measured. The adapter
-  reports `ConnectFailure::TlsHandshake` and does not try again. CI runs the tests one at a time
-  for this.
+- **No test shows that the repeat of a connect's first `InitializeSecurityContextW` call is joined
+  to the real call** (#794). The status cannot be made on demand, so the tests of `first_call` hold
+  the rule alone, over made-up answers. Without the repeat the loopback tests in `windows.yml`,
+  which start together, fail on about one fresh runner in three, so a repeat that is lost shows there
+  as a test that fails now and then with 0x80090304. Not measured: a connect with
+  `OsCredential::Saved`, for which the same rule holds.
 - **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
   rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
   out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both
