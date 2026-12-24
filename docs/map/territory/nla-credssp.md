@@ -282,7 +282,9 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
   - **What the stream decrypted is zeroed where its memory is freed** (#792). `Channel::received`, which
     `DecryptMessage` decrypts in place, and `Unread::data` are `SessionBytes`: the block a growing buffer
     leaves is zeroed, and so is the whole capacity when the stream, an exchange or `State::Ended` is
-    dropped. The type hands out no `Vec`, so nothing outside it can grow one.
+    dropped. The type hands out no `Vec`, so nothing outside it can grow one. Underneath it, and under
+    `record` below, is `SecretBytes`, which zeroes in bulk (#795,
+    [Virtual channels](virtual-channels.md)).
     - It is not zeroed on each read, since every byte of the session passes here. The buffers keep
       plaintext the host has read until later data overwrites it or the stream is dropped.
     - A handshake call on the blocking pool gets the records as a slice and says how much of it the

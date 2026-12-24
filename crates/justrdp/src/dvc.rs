@@ -11,10 +11,11 @@
 use crate::egfx::{FrameAcknowledgeError, GraphicsProcessor};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
 use crate::receive_buffer::ReceiveBuffer;
+use crate::secret_bytes::SecretBytes;
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::displaycontrol::{self, DisplayControlPdu};
 use justrdp_pdu::dvc::{self, DvcMessage};
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 /// Refuse a Create Request with this `CreationStatus` (`E_FAIL` — any negative HRESULT
 /// refuses, MS-RDPEDYC 2.2.2.2).
@@ -534,11 +535,11 @@ impl Drdynvc {
     pub(crate) fn on_svc_payload(&mut self, payload: &[u8]) -> Result<Vec<DvcEvent>, DvcError> {
         self.held_host_bytes = true;
         match self.svc.push(payload)? {
-            Some(crate::svc::Reassembled::Message(mut pdu)) => {
+            Some(crate::svc::Reassembled::Message(pdu)) => {
                 self.held_host_bytes = self.may_hold_host_bytes(&pdu);
                 let events = self.on_dvc_pdu(&pdu);
                 if self.held_host_bytes {
-                    pdu.zeroize();
+                    drop(SecretBytes::from(pdu));
                 }
                 events
             }
@@ -769,11 +770,11 @@ impl Drdynvc {
         &self,
         channel: DynamicChannelHandle,
         message: &[u8],
-    ) -> Result<Vec<Zeroizing<Vec<u8>>>, DynamicChannelError> {
+    ) -> Result<Vec<SecretBytes>, DynamicChannelError> {
         self.host_channel(channel)?;
         let pdus = dvc::encode_data(channel.channel_id, message)
             .map_err(|error| DynamicChannelError::Encode { channel, error })?;
-        Ok(pdus.into_iter().map(Zeroizing::new).collect())
+        Ok(pdus.into_iter().map(SecretBytes::from).collect())
     }
 
     /// Drop the open host channel `channel`'s binding and return the Close PDU to send.

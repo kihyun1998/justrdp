@@ -37,6 +37,7 @@ pub mod rdpdr;
 pub mod rdpexps;
 pub mod rdpsnd;
 mod receive_buffer;
+mod secret_bytes;
 pub mod session;
 mod svc;
 pub mod tls;

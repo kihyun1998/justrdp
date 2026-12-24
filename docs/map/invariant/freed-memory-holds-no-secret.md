@@ -106,7 +106,9 @@ own `Debug` prints the value up to `zeroize` 1.9.0. From 1.9.1 it does not, but 
 - **#795** (2026-12-24): the message of every host dynamic channel, which #746 had left. The issue named
   the buffers. Following a message that is *not* delivered found two more places: `process_bytes` drops
   its outputs when a later PDU of the same call fails, and a session runner drops the outputs behind a
-  write that failed. Either could free a whole message.
+  write that failed. Either could free a whole message. The first version zeroed through `Vec` and array
+  calls and made a small message to the host about five times as slow; `SecretBytes` replaced them the
+  same day.
 
 - **#791** (2026-12-24): the bulk decompressors' histories, which #658 had left because
   `justrdp-codecs` had no `zeroize`. XCRUSH keeps the plaintext twice, once per level, when a packet has
@@ -119,7 +121,11 @@ own `Debug` prints the value up to `zeroize` 1.9.0. From 1.9.1 it does not, but 
   it wraps.
 - A `Zeroizing` field in a type that derives `Debug`.
 - An early return that drops what was already decoded or not yet written.
-- A zeroing put on a path every PDU takes. `zeroize` clears a `Vec` or a boxed slice an element
-  at a time (a plain slice in bulk from 1.9.2) and cannot be optimised out, so the session zeroes its
+- A zeroing put on a path every PDU takes. It cannot be optimised out, so the session zeroes its
   receive buffers only in a call that brought a Save Session Info or delivered a host dynamic channel's
-  message, and the gateway stream its read and write buffers only while the tunnel opens. A helper that returns a `Zeroizing` puts that cost on every caller.
+  message, and the gateway stream its read and write buffers only while the tunnel opens. A helper that
+  returns a `Zeroizing` puts that cost on every caller.
+- A `Zeroizing<Vec<u8>>` or a `Zeroizing` array for a large or a busy buffer. `zeroize` clears a `Vec`, an
+  array or a boxed slice an element at a time, on drop too, and only a plain slice in bulk (from 1.9.2).
+  The crates' `SecretBytes` zeroes the same bytes in bulk; what it saves is in
+  [Virtual channels](../territory/virtual-channels.md).

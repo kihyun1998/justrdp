@@ -208,22 +208,28 @@ glossary, which is vocabulary rather than a decision.
     - A chunk held while the server has suspended channel traffic is zeroed whichever channel it is
       on: the queue holds one type.
   - **What that costs** (#795, 2026-12-24, release build, `run_session_with_commands` over a stream in
-    memory, no TLS). Eight runs each of the code before and after, alternating, with other work on the
-    machine. Each figure is the range over the runs of a run's fastest of 12 rounds:
+    memory, no TLS, `zeroize` 1.9.2). Eight runs of each build, alternating, with other work on the
+    machine, which slowed one or two runs of each. Each figure is the median, and in brackets the range,
+    over the runs of a run's fastest of 12 rounds:
 
-    | One message | Before | After |
-    |---|---|---|
-    | 4 MiB to the host | 2.85–4.56 ms | 4.52–6.21 ms |
-    | 4 MiB from the host | 4.02–6.19 ms | 6.65–8.51 ms |
-    | 100 bytes to the host, one a read | 0.54–0.98 µs | 2.61–3.69 µs |
-    | 100 bytes from the host | 0.42–0.73 µs | 0.47–0.62 µs |
-    | 4 MiB to Display Control | 2.80–4.06 ms | 2.51–3.53 ms |
-    | 1,500 bytes to Display Control | 0.52–0.98 µs | 0.54–0.87 µs |
+    | One message | Not zeroed (716497f) | Zeroed a byte at a time (3ddc80a) | Zeroed in bulk (now) |
+    |---|---|---|---|
+    | 4 MiB to the host | 3.08 (2.79–5.55) ms | 4.82 (4.66–5.85) ms | 3.63 (3.13–5.85) ms |
+    | 4 MiB from the host | 4.35 (3.83–7.38) ms | 7.20 (6.76–8.62) ms | 4.78 (4.49–8.02) ms |
+    | 100 bytes to the host, one a read | 0.60 (0.55–0.94) µs | 2.91 (2.75–3.67) µs | 0.71 (0.62–1.37) µs |
+    | 100 bytes from the host | 0.45 (0.41–0.85) µs | 0.52 (0.48–0.54) µs | 0.46 (0.45–0.89) µs |
+    | 4 MiB to Display Control | 2.78 (2.61–5.32) ms | 2.82 (2.60–3.29) ms | 2.89 (2.57–4.85) ms |
+    | 1,500 bytes to Display Control | 0.57 (0.53–1.21) µs | 0.60 (0.57–0.88) µs | 0.59 (0.53–1.16) µs |
 
-    By the fastest runs that is about 0.4 ms for each MiB to the host and 0.7 ms for each MiB from it. A
-    small message to the host costs about 2 µs, most of it derived to be the runner's 16 KiB read buffer,
-    which is zeroed once for each read that delivered one. The small message from the host and both
-    core-channel rows are inside the spread.
+    By the medians that is about 0.1 ms for each MiB, to the host or from it, and 0.1 µs for a small
+    message to the host, which pays for the runner's whole 16 KiB read buffer: it is zeroed once for each
+    read that delivered one. The small message from the host and both core-channel rows are inside the
+    spread.
+  - **The buffers are `SecretBytes`, not `Zeroizing<Vec<u8>>`.** Both zero the same bytes, on a call and
+    on drop, but `zeroize` 1.9.2 clears a `Vec` or an array one byte at a time and only a slice in bulk,
+    whatever wraps it. `SecretBytes` zeroes the `Vec`'s slice and then its spare capacity, which is a slice
+    too. The core and the adapter each have a private one, since sharing it would make it public API. The
+    manifest allows 1.8.2, where a slice is as slow and still zeroed.
 
   **Not covered:** a host-terminated channel's protocol errors are the host's, as on a static
   channel, so ADR-0014's ladder does not reach them.
@@ -648,6 +654,7 @@ glossary, which is vocabulary rather than a decision.
   `MAX_DESKTOP_SCALE_FACTOR`, `reads_desktop_scale_factor` (#738)
 - `justrdp/src/session.rs` — `request_resize`; `justrdp/src/monitor.rs` — `ResizeError`,
   `MonitorLayout::for_resize` (#765)
+- `justrdp/src/secret_bytes.rs` and `justrdp-tokio/src/secret_bytes.rs` — `SecretBytes` (#795)
 - `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `Fragments`, `DvcError`, `Endpoint`,
   `MAX_OPEN_CHANNELS_PER_PROCESSOR`, `MAX_OPEN_CHANNELS_PER_HOST_NAME`, `MAX_REASSEMBLY_PER_ENDPOINT`,
   `CoreOwnedDynamicChannel`, `DynamicChannelError`

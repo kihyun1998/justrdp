@@ -42,6 +42,7 @@ use windows_sys::core::HRESULT;
 use zeroize::Zeroizing;
 
 use crate::gateway::waking_all;
+use crate::secret_bytes::SecretBytes;
 use crate::{ConnectFailure, Credentials, OsCredential, credssp_spn, with_stage_timeout};
 
 /// What the package's records travel over.
@@ -131,13 +132,14 @@ impl Ended {
 }
 
 #[derive(Default)]
-struct SessionBytes(Zeroizing<Vec<u8>>);
+struct SessionBytes(SecretBytes);
 
 impl SessionBytes {
     fn reserve(&mut self, additional: usize) {
         let needed = self.0.len() + additional;
         if needed > self.0.capacity() {
-            let mut grown = Zeroizing::new(Vec::with_capacity(needed.max(2 * self.0.capacity())));
+            let mut grown =
+                SecretBytes::from(Vec::with_capacity(needed.max(2 * self.0.capacity())));
             grown.extend_from_slice(&self.0);
             self.0 = grown;
         }
@@ -641,7 +643,7 @@ impl Channel {
     fn seal(&mut self, data: &[u8], sizes: &SecPkgContext_StreamSizes) -> io::Result<()> {
         let context = self.handles()?.context.ok_or_else(Self::not_ready)?;
         let (header, trailer) = (sizes.cbHeader as usize, sizes.cbTrailer as usize);
-        let mut record = Zeroizing::new(vec![0u8; header + data.len() + trailer]);
+        let mut record = SecretBytes::from(vec![0u8; header + data.len() + trailer]);
         record[header..header + data.len()].copy_from_slice(data);
         let base = record.as_mut_ptr();
         let mut buffers = [

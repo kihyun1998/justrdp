@@ -38,7 +38,7 @@ use sspi::{AuthIdentity, Credentials as SspiCredentials, Username};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::client::TlsStream;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 // Re-exported so hosts cancel sessions without naming tokio-util themselves.
 pub use tokio_util::sync::CancellationToken;
 
@@ -46,6 +46,7 @@ mod gateway;
 mod gateway_auth;
 #[cfg(windows)]
 mod os_credssp;
+mod secret_bytes;
 mod trust;
 mod websocket;
 pub use gateway::{
@@ -56,6 +57,7 @@ pub use gateway::{
 pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
+use secret_bytes::SecretBytes;
 pub use websocket::{FrameError, UpgradeError};
 
 /// The `fuzz/` lane's door into the WebSocket client's parsers (#613), not host API. Compiled
@@ -1173,7 +1175,7 @@ impl Drop for Undelivered {
             if let SessionOutput::DynamicChannelData { data: bytes, .. }
             | SessionOutput::WriteBytes(bytes) = output
             {
-                bytes.zeroize();
+                drop(SecretBytes::from(std::mem::take(bytes)));
             }
         }
     }
@@ -1397,7 +1399,7 @@ async fn drive_session_with_input(
     mut on_cursor: impl FnMut(&CursorEvent),
     input: &mut tokio::sync::mpsc::Receiver<Vec<InputEvent>>,
 ) -> Result<DisconnectReason, SessionFailure> {
-    let mut readbuf = Zeroizing::new([0u8; 16 * 1024]);
+    let mut readbuf = SecretBytes::from(vec![0u8; 16 * 1024]);
     let mut input_open = true;
     let mut open_frames = OpenFrameRelease::default();
     let mut timer = BandwidthTimer::new();
@@ -1429,7 +1431,7 @@ async fn drive_session_with_input(
                     on_cursor(&event);
                 }
                 SessionOutput::WriteBytes(bytes) => {
-                    write_frame(stream, &Zeroizing::new(bytes))
+                    write_frame(stream, &SecretBytes::from(bytes))
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
@@ -1487,7 +1489,7 @@ async fn drive_session_with_input(
                     // `rdp_drdynvc` record.
                 }
                 SessionOutput::DynamicChannelData { channel, data } => {
-                    let data = Zeroizing::new(data);
+                    let data = SecretBytes::from(data);
                     // No event sink here either; the core keeps no per-message record.
                     let channel_id = channel.channel_id();
                     tracing::debug!(target: "rdp_drdynvc", channel_id, bytes = data.len(), "host dynamic channel message");
@@ -1768,7 +1770,7 @@ async fn drive_session_with_commands(
     commands: &mut tokio::sync::mpsc::Receiver<SessionCommand>,
     cancel: &CancellationToken,
 ) -> Result<DisconnectReason, SessionFailure> {
-    let mut readbuf = Zeroizing::new([0u8; 16 * 1024]);
+    let mut readbuf = SecretBytes::from(vec![0u8; 16 * 1024]);
     let mut commands_open = true;
     let mut open_frames = OpenFrameRelease::default();
     let mut timer = BandwidthTimer::new();
@@ -1786,7 +1788,7 @@ async fn drive_session_with_commands(
                 SessionOutput::Frame(frame) => on_frame(&frame, machine.framebuffer()),
                 SessionOutput::Cursor(event) => on_cursor(&event),
                 SessionOutput::WriteBytes(bytes) => {
-                    write_frame(stream, &Zeroizing::new(bytes))
+                    write_frame(stream, &SecretBytes::from(bytes))
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
@@ -1960,11 +1962,11 @@ async fn drive_session_with_commands(
                         }
                     }
                     Some(SessionCommand::DynamicChannelData { channel, data }) => {
-                        let data = Zeroizing::new(data);
+                        let data = SecretBytes::from(data);
                         let channel_id = channel.channel_id();
                         match machine.send_dynamic_channel(channel, &data) {
                             Ok(frames) => {
-                                let frames: Vec<_> = frames.into_iter().map(Zeroizing::new).collect();
+                                let frames: Vec<_> = frames.into_iter().map(SecretBytes::from).collect();
                                 for frame in frames {
                                     write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                                 }
@@ -2312,6 +2314,7 @@ mod tests {
     use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tracing_test::traced_test;
     use trust::client_config;
+    use zeroize::Zeroize;
 
     use justrdp::{ClientInfoConfig, DeviceNames};
     use justrdp_pdu::nego::SecurityProtocol;
@@ -19787,7 +19790,8 @@ mod tests {
             .unwrap();
             justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&mcs)).unwrap()
         };
-        let held = [[opens, flow(0x20), sends].concat(), Vec::new(), flow(0x40)];
+        let suspended = [&opens[..], &flow(0x20)].concat();
+        let held = [[&suspended[..], &sends].concat(), Vec::new(), flow(0x40)];
 
         for (case, reads, fails_at, told, wrote) in [
             ("answered", &apart[..], None, 1, 4),
@@ -19886,6 +19890,43 @@ mod tests {
             assert_eq!(freed, 0, "run_session_with_input, {case}");
             assert_eq!(ended.unwrap().is_err(), fails_at.is_some(), "{case}");
         }
+
+        let mut machine = host_channel_session();
+        let opened = machine
+            .process_bytes(&suspended)
+            .unwrap()
+            .into_iter()
+            .find_map(|output| match output {
+                SessionOutput::DynamicChannelOpened { channel, .. } => Some(channel),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            machine
+                .send_dynamic_channel(opened, &answer)
+                .unwrap()
+                .is_empty()
+        );
+        let mut stream = HostChannelPeer {
+            reads: &[flow(0x40)],
+            answers: 2,
+            fails_at: None,
+            written: Vec::new(),
+            waiting: None,
+        };
+        let (_tx, mut input) = tokio::sync::mpsc::channel(1);
+        let freed = freed_holding(&[&PRF_OUTPUT], || {
+            let session = Box::pin(run_session_with_input(
+                &mut stream,
+                &mut machine,
+                |_, _| {},
+                |_| {},
+                &mut input,
+            ));
+            runtime.block_on(session).unwrap();
+        });
+        assert_eq!(freed, 0, "run_session_with_input, a message held before it");
+        assert_eq!(stream.written.len(), 2);
     }
 
     /// What the host's event sink gets of `sent` through `run_session_with_commands`, none of which

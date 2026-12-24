@@ -1,10 +1,10 @@
 //! Static virtual channel reassembly (`[MS-RDPBCGR]` 3.1.5.2.2): one [`Reassembler`] per
 //! channel turns the MCS-delivered chunks of that channel back into whole messages.
+use crate::secret_bytes::SecretBytes;
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::svc::{
     CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST, CHANNEL_FLAG_PACKET_COMPRESSED, ChannelChunk,
 };
-use zeroize::Zeroizing;
 
 /// `CHANNEL_FLAG_SUSPEND` (`[MS-RDPBCGR]` 2.2.6.1.1).
 pub(crate) const CHANNEL_FLAG_SUSPEND: u32 = 0x0000_0020;
@@ -47,7 +47,7 @@ pub(crate) struct Reassembler {
     received: usize,
     /// Whether the message in flight is over the cap and being skipped.
     dropping: bool,
-    buffer: Zeroizing<Vec<u8>>,
+    buffer: SecretBytes,
 }
 
 impl Reassembler {
@@ -59,7 +59,7 @@ impl Reassembler {
             expected: None,
             received: 0,
             dropping: false,
-            buffer: Zeroizing::default(),
+            buffer: SecretBytes::default(),
         }
     }
 
@@ -132,7 +132,7 @@ impl Reassembler {
             self.expected = Some(total);
             self.dropping = over;
             if self.over_cap == OverCap::Refuse {
-                self.buffer = Zeroizing::new(Vec::with_capacity(total));
+                self.buffer = Vec::with_capacity(total).into();
             }
         } else {
             match self.expected {

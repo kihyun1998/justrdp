@@ -16,6 +16,7 @@ use crate::framebuffer::{FrameUpdate, Framebuffer};
 use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
 use crate::receive_buffer::ReceiveBuffer;
+use crate::secret_bytes::SecretBytes;
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
 use justrdp_pdu::capability::{self, CapabilitySet};
@@ -696,7 +697,7 @@ pub struct SessionStateMachine {
     channels: Vec<(u16, crate::svc::Reassembler)>,
     /// Outbound virtual channel chunks and their channels, unprotected, held while the server has suspended virtual channel
     /// traffic (`CHANNEL_FLAG_SUSPEND`); `None` while it flows.
-    suspended: Option<Vec<(u16, Zeroizing<Vec<u8>>)>>,
+    suspended: Option<Vec<(u16, SecretBytes)>>,
     /// Bytes of host messages among the held frames.
     held_bytes: usize,
     /// The Surface Commands `cmdFlags` the Confirm Active advertised.
@@ -1003,7 +1004,7 @@ impl SessionStateMachine {
                     if let SessionOutput::DynamicChannelData { data: bytes, .. }
                     | SessionOutput::WriteBytes(bytes) = output
                     {
-                        bytes.zeroize();
+                        drop(SecretBytes::from(core::mem::take(bytes)));
                     }
                 }
                 Err(e)
@@ -1366,7 +1367,7 @@ impl SessionStateMachine {
             }
             return Ok(());
         }
-        let mut decrypted = match self.security.as_mut() {
+        let decrypted = match self.security.as_mut() {
             Some(security) => {
                 let pdu = security
                     .unprotect_slow_path(indication.user_data)
@@ -1391,9 +1392,9 @@ impl SessionStateMachine {
         let handled = self.on_user_data(indication.channel_id, user_data, outputs);
         let held_host_bytes = self.drdynvc.take_held_host_bytes();
         if (self.zeroize_received || held_host_bytes)
-            && let Some(decrypted) = &mut decrypted
+            && let Some(decrypted) = decrypted
         {
-            decrypted.zeroize();
+            drop(SecretBytes::from(decrypted));
         }
         handled
     }
@@ -2166,7 +2167,7 @@ impl SessionStateMachine {
     /// The frames carrying `chunks` on `channel` to write now, or none while suspended. Held
     /// chunks are protected at their release: the cipher advances in the order frames reach the
     /// socket, and other traffic flows meanwhile.
-    fn unless_suspended<C: AsRef<[u8]> + Into<Zeroizing<Vec<u8>>>>(
+    fn unless_suspended<C: AsRef<[u8]> + Into<SecretBytes>>(
         &mut self,
         channel: u16,
         chunks: Vec<C>,
@@ -2642,7 +2643,7 @@ impl SessionStateMachine {
     /// A host channel is open only when drdynvc was granted, so the channel ID is known.
     fn drdynvc_frames<P>(&mut self, pdus: &[P]) -> Vec<Vec<u8>>
     where
-        P: AsRef<[u8]> + From<Vec<u8>> + Into<Zeroizing<Vec<u8>>>,
+        P: AsRef<[u8]> + From<Vec<u8>> + Into<SecretBytes>,
     {
         let Some(drdynvc_id) = self.config.drdynvc_channel_id else {
             return Vec::new();
