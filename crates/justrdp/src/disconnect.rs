@@ -123,7 +123,14 @@ pub fn classify(info: ErrorInfo) -> DisconnectClass {
             // Administrative disconnects, displacement by another connection, server-side
             // crashes/OOM: real causes, but none of the seven buckets fits a *reaction* —
             // hosts read the typed cause itself for these.
-            _ => DisconnectClass::Unknown,
+            Pi::RpcInitiatedDisconnect
+            | Pi::RpcInitiatedLogoff
+            | Pi::DisconnectedByOtherConnection
+            | Pi::OutOfMemory
+            | Pi::ServerWinlogonCrash
+            | Pi::ServerCsrssCrash
+            | Pi::ServerShutdown
+            | Pi::ServerReboot => DisconnectClass::Unknown,
         },
         ErrorInfo::Licensing(_) => DisconnectClass::LicenseFail,
         ErrorInfo::ConnectionBroker(_) | ErrorInfo::RdpSpecific(_) | ErrorInfo::Other(_) => {

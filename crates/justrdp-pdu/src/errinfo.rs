@@ -393,6 +393,14 @@ mod tests {
     }
 
     #[test]
+    fn every_code_up_to_the_end_of_the_rdp_band_keeps_its_number() {
+        for code in 0..=0x0000_1463u32 {
+            let info = ErrorInfo::from_u32(code);
+            assert_eq!(info.as_u32(), code, "{info:?}");
+        }
+    }
+
+    #[test]
     fn the_pdu_body_decodes_the_little_endian_code() {
         // The Share Data body of a Set Error Info PDU is exactly one u32 LE.
         let body = 0x0000_000Cu32.to_le_bytes();

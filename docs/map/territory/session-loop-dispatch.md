@@ -338,8 +338,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   for a Winlogon or CSRSS crash and out-of-memory. The option not taken was a class such as
   `ServerDown`: a second change to a public exhaustive enum, which also raises whether the crash
   codes move into it. FreeRDP's client reconnects after neither code (`client_auto_reconnect_ex`,
-  `client/common/client.c`, read 2026-12-24). `classify` ends in a wildcard, so a code added later
-  reaches `Unknown` with no compile error. No real server was seen sending either code.
+  `client/common/client.c`, read 2026-12-24). No real server was seen sending either code.
 
 ## Code
 
@@ -519,9 +518,8 @@ Measured with throwaway probes and by mutating the adapter's command handler
   dropped or when that stops being acceptable.~~ **Closed in #307.**
 - Drawing orders dispatch through here on both transports since #460, the bitmap cache path
   alone ([drawing orders](drawing-orders.md)); every other order is unbuilt (epic #22).
-- Auto-reconnect on transient disconnect is unbuilt: `classify`
-  distinguishes the cases, and nothing acts on the distinction. When to reconnect is the
-  host's reconnect strategy; the cookie it needs shipped in #306.
+- Auto-reconnect on transient disconnect is unbuilt. When to reconnect is the host's
+  reconnect strategy; the cookie it needs shipped in #306.
 - Status Info has no arm: its flag stays refused and the PDU belongs to server redirection (#24;
   [Capability exchange & activation](capability-exchange-activation.md)). Refresh Rect and Suppress
   Output are sent since #438.
