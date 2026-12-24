@@ -11487,7 +11487,7 @@ mod tests {
             .to_vec();
         let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
             .expect("no drive is valid");
-        redirection.register_dynamic_channels(&session_config.dynamic_channels);
+        redirection.note_registered_channels(&session_config.dynamic_channels);
         for held in printers {
             redirection
                 .add_printer(held)

@@ -104,7 +104,7 @@ host's windows (#786).
   the host. 3.1.2 times the client's own request the same way, and a dialog's result is the first the
   client sends: its reply is awaited while the channel is open, and a server that replied to none of 16
   would have its next request on that channel refused.
-- **`takes_xps` is refused without both channels.** `DeviceRedirection::register_dynamic_channels`
+- **`takes_xps` is refused without both channels.** `DeviceRedirection::note_registered_channels`
   is given the list the host puts in `SessionConfig::dynamic_channels`, and
   `PrinterError::EasyPrintChannelsMissing` is the answer when either name is not in it. The announced
   flag promises that the client answers, and a server that is not answered makes no queue even for
@@ -148,7 +148,7 @@ host's windows (#786).
   `DeviceCapability`, `DocumentPropertiesAnswer`, `PrintTicketRequest`, `PrintTicketBinding`,
   `EasyPrintRespondError`, `MAX_PENDING_REQUESTS`, `respond_dialog`, `report_document_properties`,
   `report_printer_properties`, `CloseDialog`, `MoveDialog`
-- `crates/justrdp/src/rdpdr.rs` — `takes_xps`, `register_dynamic_channels`, `PrinterUsesXps`,
+- `crates/justrdp/src/rdpdr.rs` — `takes_xps`, `note_registered_channels`, `PrinterUsesXps`,
   `EasyPrintChannelsMissing`, `uses_xps`
 - `crates/justrdp/src/dvc.rs` — `MAX_OPEN_CHANNELS_PER_HOST_NAME`
 - `crates/justrdp-tokio/src/lib.rs` — `printers_without_a_server_driver_print_through_easy_print_on_the_real_vm`,

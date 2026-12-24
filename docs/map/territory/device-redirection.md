@@ -389,7 +389,7 @@ host keep from one connect to the next (#787).
 - `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
-  `Drive`, `register_dynamic_channels`,
+  `Drive`, `note_registered_channels`,
   `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `PrinterSettingsChange`,
   `MAX_PRINTERS`, `RemoveError`,
   `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,

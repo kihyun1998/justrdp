@@ -444,6 +444,10 @@ fn read_counted<'a>(cur: &mut ReadCursor<'a>) -> Result<&'a [u8], DecodeError> {
 /// The reply that says `request` is not supported: the header alone (3.1.5.1). It is also the
 /// failure version of the Query Interface Response (2.2.2.1.2).
 pub fn encode_unsupported(request: &RequestHeader) -> Vec<u8> {
+    reply_header(request)
+}
+
+fn reply_header(request: &RequestHeader) -> Vec<u8> {
     let mut out = Vec::with_capacity(8);
     out.extend_from_slice(&request.interface_id.to_le_bytes());
     out.extend_from_slice(&request.message_id.to_le_bytes());
@@ -459,7 +463,7 @@ fn put_counted(out: &mut Vec<u8>, field: &'static str, bytes: &[u8]) -> Result<(
 /// A reply that carries only a `Result`: Initialize Printer's (2.2.4.1.2) and those of the user
 /// interface requests (2.2.4.3).
 pub fn encode_result(request: &RequestHeader, result: u32) -> Vec<u8> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     out.extend_from_slice(&result.to_le_bytes());
     out
 }
@@ -471,7 +475,7 @@ pub fn encode_all_device_capabilities(
     capabilities: &[DeviceCapabilities],
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     let count = u32_length("GET_ALL_DEV_CAPS_RSP.numCaps", capabilities.len())?;
     out.extend_from_slice(&count.to_le_bytes());
     for capability in capabilities {
@@ -504,7 +508,7 @@ pub struct ConvertDevmodeReply {
 impl ConvertDevmodeReply {
     /// The reply to `request`.
     pub fn encode(&self, request: &RequestHeader) -> Result<Vec<u8>, EncodeError> {
-        let mut out = encode_unsupported(request);
+        let mut out = reply_header(request);
         put_counted(&mut out, "CONVERT_DEVMODE_RSP.OutputBuffer", &self.output)?;
         out.extend_from_slice(&self.needed.to_le_bytes());
         out.extend_from_slice(&u32::from(self.succeeded).to_le_bytes());
@@ -528,7 +532,7 @@ pub struct DeviceCapabilityReply {
 impl DeviceCapabilityReply {
     /// The reply to `request`.
     pub fn encode(&self, request: &RequestHeader) -> Result<Vec<u8>, EncodeError> {
-        let mut out = encode_unsupported(request);
+        let mut out = reply_header(request);
         out.extend_from_slice(&self.return_value.to_le_bytes());
         put_counted(&mut out, "GET_DEVICE_CAP_RSP.OutputBuffer", &self.output)?;
         out.extend_from_slice(&self.result.to_le_bytes());
@@ -552,7 +556,7 @@ pub struct DocumentPropertiesReply {
 impl DocumentPropertiesReply {
     /// The reply to `request`.
     pub fn encode(&self, request: &RequestHeader) -> Result<Vec<u8>, EncodeError> {
-        let mut out = encode_unsupported(request);
+        let mut out = reply_header(request);
         out.extend_from_slice(&self.return_value.to_le_bytes());
         out.extend_from_slice(&self.error_code.to_le_bytes());
         put_counted(&mut out, "DOC_PROPERTIES_RSP.OutDevMode", &self.devmode)?;
@@ -567,7 +571,7 @@ pub fn encode_device_adjustment(
     properties: &[PrinterProperty],
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     let count = u32_length("MXDC_GETPDEV_ADJUSTMENT_RSP.numOutProps", properties.len())?;
     out.extend_from_slice(&count.to_le_bytes());
     for property in properties {
@@ -632,7 +636,7 @@ pub fn encode_supported_versions(
     versions: &[u32],
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     let count = u32_length("GET_SUPPORTED_VERSIONS_RSP.NumVersions", versions.len())?;
     out.extend_from_slice(&count.to_le_bytes());
     out.extend(versions.iter().flat_map(|version| version.to_le_bytes()));
@@ -657,7 +661,7 @@ impl BindPrinterReply {
     /// The reply to `request`. Refused with [`EncodeError::InvalidField`] when a namespace holds
     /// U+0000.
     pub fn encode(&self, request: &RequestHeader) -> Result<Vec<u8>, EncodeError> {
-        let mut out = encode_unsupported(request);
+        let mut out = reply_header(request);
         let count = u32_length("BIND_PRINTER_RSP.NumNamespaces", self.namespaces.len())?;
         out.extend_from_slice(&self.options.to_le_bytes());
         out.extend_from_slice(&self.devmode_flags.to_le_bytes());
@@ -677,7 +681,7 @@ pub fn encode_device_namespace(
     namespace: Option<&str>,
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     out.push(u8::from(namespace.is_none()));
     if let Some(namespace) = namespace {
         put_utf16_nul(&mut out, "QUERY_DEV_NS_RSP.DefaultNamespace", namespace)?;
@@ -692,7 +696,7 @@ pub fn encode_print_ticket_devmode(
     devmode: &[u8],
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     put_counted(&mut out, "PRINT_TKT_TO_DEVMODE_RSP.pDevmodeOut", devmode)?;
     out.extend_from_slice(&result.to_le_bytes());
     Ok(out)
@@ -706,7 +710,7 @@ pub fn encode_ticket_document(
     document: Option<&[u8]>,
     result: u32,
 ) -> Result<Vec<u8>, EncodeError> {
-    let mut out = encode_unsupported(request);
+    let mut out = reply_header(request);
     out.push(u8::from(document.is_none()));
     if let Some(document) = document {
         put_counted(&mut out, "XML_DOCUMENT.XMLDocument", document)?;

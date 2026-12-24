@@ -33,12 +33,12 @@ channel seam (ADR-0018), as it drives the location helper. #746.
   its own bytes: a host with a security key forwards those, and one with the operating system's
   WebAuthn API reads the fields. CTAP extensions and the hmac-secret salts are handed over as CBOR
   and not taken apart.
-- **128 requests can wait at once.** The channel manager refuses the next opening of one channel name
-  ([Virtual channels](virtual-channels.md), which has the number's ground), and a refused opening
-  carries neither a request nor a cancel. It was 4 at first, and a cancel was refused while four
-  requests waited (reproduced with the core's channel manager, 2026-12-23). The helper's
-  documentation tells the host to answer every request, at the latest once its timeout has passed,
-  since Windows keeps none.
+- **The host answers every request**, at the latest once its timeout has passed, since Windows
+  keeps none (Reference behaviour); the helper's documentation says so. A request that waits holds
+  its channel open, and the channel manager keeps up to 9999 channels of a host name open since
+  #784 ([Virtual channels](virtual-channels.md)). It was 4 at first, and a cancel was refused while
+  four requests waited; #746 raised it to 128. A refused opening carries neither a
+  request nor a cancel (reproduced with the core's channel manager, 2026-12-23).
 - **The host answers when it is ready.** An answer names no request, so the helper keeps which kind
   waits on which channel. It refuses an answer of another kind, a second answer, and one for a
   channel that closed. A second request on a channel whose first still waits is ignored, because
@@ -159,5 +159,6 @@ always writes `status` as zero; IronRDP sends a failure as an `HRESULT` alone.
   authenticator is a key in the test's memory, and its application a script.
 - **Extensions are unmeasured**: no request with a PRF salt, a large blob or `credProtect` was
   captured. The salts' layout is known from the example of 4.4.2.1 only.
-- **What an application gets when an opening is refused is unmeasured.**
+- **What an application gets when an opening past the cap is refused is unmeasured.** Since #784
+  that takes 9999 channels of this name open at once.
 - **Windows Server 2022, 2025 and an updated 2019 are unmeasured.**

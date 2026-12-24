@@ -3,7 +3,7 @@
 //!
 //! The host registers [`CHANNEL_NAME`] and [`TICKET_CHANNEL_NAME`] in
 //! `SessionConfig::dynamic_channels`, gives the same list to
-//! `DeviceRedirection::register_dynamic_channels`, and adds printers with `Printer::takes_xps`.
+//! `DeviceRedirection::note_registered_channels`, and adds printers with `Printer::takes_xps`.
 //! It then passes each `SessionOutput::DynamicChannelOpened`, `DynamicChannelData` and
 //! `DynamicChannelClosed` to [`EasyPrint::opened`], [`EasyPrint::process`] and
 //! [`EasyPrint::closed`], sends every [`EasyPrintOutput::Send`] on its channel, closes the channel of
@@ -55,6 +55,7 @@ const ERROR_NO_SYSTEM_RESOURCES: u32 = 0x0000_05AA;
 const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
 const CALLBACK_MESSAGE_ID: u32 = 0;
+const NO_LIMIT: u32 = u32::MAX;
 /// The return value of a failed `DeviceCapabilities` or `DocumentProperties`.
 const DRIVER_CALL_FAILED: i32 = -1;
 
@@ -283,15 +284,16 @@ struct Pending {
     channel: DynamicChannelHandle,
     header: RequestHeader,
     kind: PendingKind,
+    provided: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingKind {
     Initialize,
     AllDeviceCapabilities,
-    ConvertDevmode { provided: u32 },
-    DeviceCapability { provided: u32 },
-    DocumentProperties { mode: u32, provided: u32 },
+    ConvertDevmode,
+    DeviceCapability,
+    DocumentProperties { mode: u32 },
     DeviceAdjustment,
     Dialog,
     Ticket(TicketAnswer),
@@ -536,7 +538,7 @@ impl EasyPrint {
             return Ok(vec![self.send(at, busy), release]);
         }
         let request_id = self.next_request_id;
-        let output = self.ask(at, header, PendingKind::Dialog, |request_id| {
+        let output = self.ask(at, header, PendingKind::Dialog, NO_LIMIT, |request_id| {
             EasyPrintOutput::Request {
                 request_id,
                 device_id,
@@ -568,40 +570,42 @@ impl EasyPrint {
         header: &RequestHeader,
         request: DriverRequest,
     ) -> Result<Vec<EasyPrintOutput>, DecodeError> {
-        let (kind, request) = match request {
+        let (kind, provided, request) = match request {
             DriverRequest::Release => return Ok(self.release(at)),
             DriverRequest::QueryInterface | DriverRequest::Unlisted => {
                 return Ok(vec![self.send(at, pdu::encode_unsupported(header))]);
             }
             DriverRequest::InitializePrinter { client_printer_id } => {
                 self.name_printer(at, client_printer_id, true);
-                (PendingKind::Initialize, PrinterDriverRequest::Initialize)
+                (
+                    PendingKind::Initialize,
+                    NO_LIMIT,
+                    PrinterDriverRequest::Initialize,
+                )
             }
             DriverRequest::GetAllDeviceCapabilities => (
                 PendingKind::AllDeviceCapabilities,
+                NO_LIMIT,
                 PrinterDriverRequest::AllDeviceCapabilities,
             ),
             DriverRequest::ConvertDevmode(request) => (
-                PendingKind::ConvertDevmode {
-                    provided: request.provided,
-                },
+                PendingKind::ConvertDevmode,
+                request.provided,
                 PrinterDriverRequest::ConvertDevmode(request),
             ),
             DriverRequest::GetDeviceCapability(request) => (
-                PendingKind::DeviceCapability {
-                    provided: request.provided,
-                },
+                PendingKind::DeviceCapability,
+                request.provided,
                 PrinterDriverRequest::DeviceCapability(request),
             ),
             DriverRequest::DocumentProperties(request) => (
-                PendingKind::DocumentProperties {
-                    mode: request.mode,
-                    provided: request.provided,
-                },
+                PendingKind::DocumentProperties { mode: request.mode },
+                request.provided,
                 PrinterDriverRequest::DocumentProperties(request),
             ),
             DriverRequest::GetDeviceAdjustment(request) => (
                 PendingKind::DeviceAdjustment,
+                NO_LIMIT,
                 PrinterDriverRequest::DeviceAdjustment(request),
             ),
             DriverRequest::AsyncDocumentProperties {
@@ -642,7 +646,7 @@ impl EasyPrint {
             }
         };
         let printer = self.printer(at)?;
-        Ok(vec![self.ask(at, header, kind, |request_id| {
+        Ok(vec![self.ask(at, header, kind, provided, |request_id| {
             EasyPrintOutput::Request {
                 request_id,
                 device_id: printer.device_id,
@@ -713,7 +717,7 @@ impl EasyPrint {
         let Some(device_id) = asked_about else {
             return Some(self.send(at, failure(header, kind, ERROR_INVALID_HANDLE)));
         };
-        Some(self.ask(at, header, kind, |request_id| {
+        Some(self.ask(at, header, kind, NO_LIMIT, |request_id| {
             EasyPrintOutput::TicketRequest {
                 request_id,
                 device_id,
@@ -755,6 +759,7 @@ impl EasyPrint {
         at: usize,
         header: &RequestHeader,
         kind: PendingKind,
+        provided: u32,
         output: impl FnOnce(u64) -> EasyPrintOutput,
     ) -> EasyPrintOutput {
         let channel = self.channels[at].handle;
@@ -775,6 +780,7 @@ impl EasyPrint {
             channel,
             header: *header,
             kind,
+            provided,
         });
         output(request_id)
     }
@@ -827,12 +833,10 @@ impl EasyPrint {
         request_id: u64,
         answer: Result<Vec<u8>, u32>,
     ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
-        let pending = self.waiting(request_id, |kind| {
-            matches!(kind, PendingKind::ConvertDevmode { .. })
-        })?;
+        let pending = self.waiting(request_id, |kind| kind == PendingKind::ConvertDevmode)?;
         self.answer(pending, answer, |header, output| {
             let needed = u32::try_from(output.len()).unwrap_or(u32::MAX);
-            let fits = pending.kind.fits(output.len());
+            let fits = fits(output.len(), pending.provided);
             ConvertDevmodeReply {
                 output: if fits { output } else { Vec::new() },
                 needed,
@@ -851,12 +855,10 @@ impl EasyPrint {
         request_id: u64,
         answer: Result<DeviceCapability, u32>,
     ) -> Result<EasyPrintOutput, EasyPrintRespondError> {
-        let pending = self.waiting(request_id, |kind| {
-            matches!(kind, PendingKind::DeviceCapability { .. })
-        })?;
+        let pending = self.waiting(request_id, |kind| kind == PendingKind::DeviceCapability)?;
         self.answer(pending, answer, |header, answer| {
-            let count_only = pending.kind == PendingKind::DeviceCapability { provided: 0 };
-            let fits = pending.kind.fits(answer.data.len());
+            let count_only = pending.provided == 0;
+            let fits = fits(answer.data.len(), pending.provided);
             DeviceCapabilityReply {
                 return_value: if fits || count_only {
                     answer.return_value
@@ -881,13 +883,12 @@ impl EasyPrint {
             matches!(kind, PendingKind::DocumentProperties { .. })
         })?;
         self.answer(pending, answer, |header, answer| {
-            let size_query = matches!(
-                pending.kind,
-                PendingKind::DocumentProperties { mode: 0, .. }
-            );
+            let size_query = pending.kind == PendingKind::DocumentProperties { mode: 0 };
             let (return_value, error_code, devmode) = match answer {
                 DocumentPropertiesAnswer::Canceled => (0, 0, Vec::new()),
-                DocumentPropertiesAnswer::Devmode(devmode) if pending.kind.fits(devmode.len()) => {
+                DocumentPropertiesAnswer::Devmode(devmode)
+                    if fits(devmode.len(), pending.provided) =>
+                {
                     (i32::from(!size_query), 0, devmode)
                 }
                 DocumentPropertiesAnswer::Devmode(devmode) => (
@@ -1144,22 +1145,6 @@ impl EasyPrint {
     }
 }
 
-impl PendingKind {
-    /// Whether an output of `len` bytes is within the limit the request states.
-    fn fits(self, len: usize) -> bool {
-        match self {
-            PendingKind::ConvertDevmode { provided }
-            | PendingKind::DeviceCapability { provided }
-            | PendingKind::DocumentProperties { provided, .. } => fits(len, provided),
-            PendingKind::Initialize
-            | PendingKind::AllDeviceCapabilities
-            | PendingKind::DeviceAdjustment
-            | PendingKind::Dialog
-            | PendingKind::Ticket(_) => true,
-        }
-    }
-}
-
 fn fits(len: usize, provided: u32) -> bool {
     u32::try_from(len).is_ok_and(|len| len <= provided)
 }
@@ -1190,7 +1175,7 @@ fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8
         PendingKind::AllDeviceCapabilities => {
             pdu::encode_all_device_capabilities(header, &[], result)
         }
-        PendingKind::ConvertDevmode { .. } => ConvertDevmodeReply {
+        PendingKind::ConvertDevmode => ConvertDevmodeReply {
             output: Vec::new(),
             needed: 0,
             succeeded: false,
@@ -1198,7 +1183,7 @@ fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8
             result,
         }
         .encode(header),
-        PendingKind::DeviceCapability { .. } => DeviceCapabilityReply {
+        PendingKind::DeviceCapability => DeviceCapabilityReply {
             return_value: DRIVER_CALL_FAILED.cast_unsigned(),
             output: Vec::new(),
             result,

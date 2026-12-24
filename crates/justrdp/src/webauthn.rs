@@ -15,13 +15,10 @@
 //! [`WebAuthnEvent::Request`] through [`WebAuthnRedirection::respond`] when it is ready, however
 //! much later. It tells [`WebAuthnRedirection::closed`] of every channel that closes.
 //!
-//! The session keeps at most 128 openings of one channel name at a time, and refuses the next:
-//! while 128 requests wait, neither another request nor a cancel arrives. So the host answers
-//! every request, at the latest once its timeout has passed.
-//!
-//! The application waits until its request is answered, a cancelled one too. So a request that
-//! cannot be read, or whose command is unknown, is answered here with an error. No site, account,
-//! credential or answer is ever logged.
+//! The application waits until its request is answered, a cancelled one too, and Windows keeps no
+//! timeout of its own. So the host answers every request, at the latest once its timeout has
+//! passed, and one that cannot be read, or whose command is unknown, is answered here with an
+//! error. No site, account, credential or answer is ever logged.
 
 use justrdp_pdu::EncodeError;
 use justrdp_pdu::webauthn::{

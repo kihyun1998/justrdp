@@ -85,7 +85,7 @@ pub struct Printer {
     /// Whether this is the user's default printer. One of the host's printers may be.
     pub default: bool,
     /// Whether the host takes this printer's jobs as XPS (Easy Print), which needs both channels
-    /// [`DeviceRedirection::register_dynamic_channels`] names. A server that uses it makes the
+    /// [`DeviceRedirection::note_registered_channels`] names. A server that uses it makes the
     /// queue with its own Easy Print driver, whatever `driver_name` is, and says so with
     /// [`DeviceRedirectionOutput::PrinterUsesXps`]; one that does not ignores it. A host that cannot
     /// answer what [`crate::rdpexps`] reports must not set it: Windows 11 then makes no queue, even
@@ -113,7 +113,7 @@ pub enum PrinterError {
     SecondDefault(u32),
     /// [`MAX_PRINTERS`] are redirected already.
     TooMany,
-    /// The printer takes XPS, and [`DeviceRedirection::register_dynamic_channels`] was not given
+    /// The printer takes XPS, and [`DeviceRedirection::note_registered_channels`] was not given
     /// both Easy Print channels.
     EasyPrintChannelsMissing,
 }
@@ -705,7 +705,7 @@ impl DeviceRedirection {
     /// `SessionConfig::dynamic_channels` was given. A printer that takes XPS is refused until it
     /// holds both [`crate::rdpexps::CHANNEL_NAME`] and [`crate::rdpexps::TICKET_CHANNEL_NAME`],
     /// because a server that cannot open them makes no queue for the printer.
-    pub fn register_dynamic_channels(&mut self, names: &[String]) {
+    pub fn note_registered_channels(&mut self, names: &[String]) {
         self.easy_print_channels = [rdpexps::CHANNEL_NAME, rdpexps::TICKET_CHANNEL_NAME]
             .iter()
             .all(|channel| names.iter().any(|name| name == channel));
@@ -4024,7 +4024,7 @@ mod tests {
     #[test]
     fn a_printer_that_takes_xps_is_announced_so() {
         let mut h = logged_on_without_devices();
-        h.register_dynamic_channels(&easy_print_channels());
+        h.note_registered_channels(&easy_print_channels());
         assert_eq!(
             h.add_printer(takes_xps(3)),
             Ok(vec![DeviceRedirectionOutput::Send(printers_announced(&[
@@ -4050,7 +4050,7 @@ mod tests {
             Err(PrinterError::EasyPrintChannelsMissing)
         );
         for only in ["XPSRD", "TSVCTKT"] {
-            h.register_dynamic_channels(&[only.to_string()]);
+            h.note_registered_channels(&[only.to_string()]);
             assert_eq!(
                 h.add_printer(takes_xps(3)),
                 Err(PrinterError::EasyPrintChannelsMissing),
@@ -4058,7 +4058,7 @@ mod tests {
             );
         }
         assert_eq!(h.add_printer(printer(3, "p")).map(|o| o.len()), Ok(1));
-        h.register_dynamic_channels(&easy_print_channels());
+        h.note_registered_channels(&easy_print_channels());
         assert_eq!(h.add_printer(takes_xps(4)).map(|o| o.len()), Ok(1));
     }
 
@@ -4067,7 +4067,7 @@ mod tests {
     #[test]
     fn printer_set_xps_mode_reaches_the_host_for_a_printer_that_takes_xps() {
         let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
-        h.register_dynamic_channels(&easy_print_channels());
+        h.note_registered_channels(&easy_print_channels());
         h.add_printer(takes_xps(3)).unwrap();
         h.add_printer(printer(4, "q")).unwrap();
         h.process(&server_announce(0x0d, 7));
@@ -4285,7 +4285,7 @@ mod tests {
     #[test]
     fn a_job_is_xps_once_the_server_uses_xps_for_its_printer() {
         let mut h = with_a_printer();
-        h.register_dynamic_channels(&easy_print_channels());
+        h.note_registered_channels(&easy_print_channels());
         h.add_printer(takes_xps(3)).unwrap();
         h.add_printer(takes_xps(4)).unwrap();
         assert!(!prints_xps(&mut h, 3), "the server has not said so");
@@ -4314,7 +4314,7 @@ mod tests {
     #[test]
     fn an_open_job_becomes_xps_when_the_server_says_so_before_its_data() {
         let mut h = with_a_printer();
-        h.register_dynamic_channels(&easy_print_channels());
+        h.note_registered_channels(&easy_print_channels());
         h.add_printer(takes_xps(3)).unwrap();
         let job_id = open_job_on(&mut h, 3);
         h.process(&using_xps(3));
