@@ -28,7 +28,7 @@ ironrdp-pdu = "0.11.0"
 # (`differential_ironrdp.rs` `server_dynamic_channels`, #689). **What ends them (ADR-0011):** a
 # committed real-server capture of those channels' server-to-client leg, as for the other R3 tests.
 # None pulls `picky`, and `ironrdp-egfx`'s default features leave `openh264` off.
-ironrdp-dvc = "0.10"
+ironrdp-dvc = "0.11"
 ironrdp-displaycontrol = "0.10"
 ironrdp-egfx = "0.5"
 # Property-based robustness tests for the peer-controlled PDU parsers (ADR-0008, issue #97):
