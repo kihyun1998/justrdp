@@ -166,6 +166,9 @@ pub struct ConnectConfig {
     /// the password. The adapter that runs CredSSP reads this field too, and sends the empty
     /// credentials.
     ///
+    /// [`Self::requested`] must name `HYBRID` or `HYBRID_EX`: without either the config is refused
+    /// before the connection starts ([`ConnectConfigError::RestrictedAdminWithoutNla`]).
+    ///
     /// The error is [`ConnectError::RestrictedAdminUnsupported`] where the server selected a
     /// protocol the host requested, or Standard RDP Security. A server that refuses the
     /// negotiation, selects another protocol or sends no negotiation response fails the connect as
@@ -3875,21 +3878,17 @@ pub(crate) mod tests {
         }
     }
 
-    /// A host that opted in to Standard RDP Security as well gets no connection without NLA.
     #[test]
     fn restricted_admin_mode_refuses_standard_security_a_host_opted_in_to() {
-        let mut sm = negotiating_with(ConnectConfig {
+        let refused = ConnectStateMachine::new(ConnectConfig {
             restricted_admin: true,
             ..standard_config()
         });
-        let standard = SecurityProtocol::from_bits(0);
-        let confirm = connection_confirm_with_flags(standard, 0x1f);
         assert_eq!(
-            sm.process(Event::Received(&confirm)),
-            vec![Action::FailWith(ConnectError::RestrictedAdminUnsupported {
-                selected: standard,
-                flags: 0x1f
-            })]
+            refused.err(),
+            Some(ConnectConfigError::RestrictedAdminWithoutNla {
+                requested: SecurityProtocol::from_bits(0)
+            })
         );
     }
 

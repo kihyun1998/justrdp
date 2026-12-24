@@ -10,6 +10,7 @@ use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::{self, ClientInfoFlags};
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
+use justrdp_pdu::nego::SecurityProtocol;
 use justrdp_pdu::per;
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
 
@@ -177,6 +178,12 @@ pub const MAX_CLIENT_NAME_UNITS: usize = 15;
 pub enum ConnectConfigError {
     /// The Standard RDP Security opt-in does not fit the rest of the config (ADR-0020).
     StandardSecurity(&'static str),
+    /// [`ConnectConfig::restricted_admin`] is set and [`ConnectConfig::requested`] names neither
+    /// `HYBRID` nor `HYBRID_EX`, so no server could select the NLA the mode runs over.
+    RestrictedAdminWithoutNla {
+        /// The `requested` refused.
+        requested: SecurityProtocol,
+    },
     /// `earlyCapabilityFlags` outside [`HONOURED_EARLY_CAPABILITY_FLAGS`]: the refused bits.
     EarlyCapabilityFlags(ClientEarlyCapabilityFlags),
     /// Client Info `flags` outside [`HONOURED_CLIENT_INFO_FLAGS`]: the refused bits.
@@ -254,6 +261,11 @@ impl core::fmt::Display for ConnectConfigError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::StandardSecurity(reason) => write!(f, "Standard RDP Security: {reason}"),
+            Self::RestrictedAdminWithoutNla { requested } => write!(
+                f,
+                "Restricted Admin mode needs HYBRID or HYBRID_EX in `requested`, which is {:#x}",
+                requested.bits()
+            ),
             Self::EarlyCapabilityFlags(bits) => write!(
                 f,
                 "earlyCapabilityFlags {:#06x} cannot be honoured",
@@ -345,6 +357,16 @@ pub fn check_standard_security(config: &ConnectConfig) -> Result<(), ConnectConf
     Ok(())
 }
 
+fn check_restricted_admin(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
+    let requested = config.requested;
+    let nla = requested.contains(SecurityProtocol::HYBRID)
+        || requested.contains(SecurityProtocol::HYBRID_EX);
+    if config.restricted_admin && !nla {
+        return Err(ConnectConfigError::RestrictedAdminWithoutNla { requested });
+    }
+    Ok(())
+}
+
 /// `ENCRYPTION_METHOD_40BIT | 128BIT | 56BIT`: what `justrdp_security::standard` implements.
 pub const HONOURED_ENCRYPTION_METHODS: u32 = 0x01 | 0x02 | 0x08;
 
@@ -415,9 +437,12 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// 65535 pixels a side, or for more than one monitor under the 200 pixels a side `[MS-RDPBCGR]`
 /// 2.2.1.3.6 allows or past the [`crate::framebuffer::MAX_DESKTOP_DIM`] the session's framebuffer
 /// holds ([`ConnectConfigError::MonitorLayout`]); and Client Cluster Data `Flags` outside
-/// [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]).
+/// [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]); and
+/// [`ConnectConfig::restricted_admin`] with neither `HYBRID` nor `HYBRID_EX` in
+/// [`ConnectConfig::requested`] ([`ConnectConfigError::RestrictedAdminWithoutNla`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
+    check_restricted_admin(config)?;
     if let Some(id) = config.correlation_id {
         check_correlation_id(id)?;
     }
@@ -2470,8 +2495,30 @@ mod tests {
     }
 
     #[test]
+    fn restricted_admin_mode_without_nla_requested_is_refused() {
+        let asking = |restricted_admin, requested| {
+            let mut config = config();
+            config.restricted_admin = restricted_admin;
+            config.requested = SecurityProtocol::from_bits(requested);
+            check(&config)
+        };
+        for without_nla in [0x01, 0x04, 0x10, 0x15] {
+            assert_eq!(
+                asking(true, without_nla),
+                Err(ConnectConfigError::RestrictedAdminWithoutNla {
+                    requested: SecurityProtocol::from_bits(without_nla)
+                }),
+                "{without_nla:#x}"
+            );
+            assert_eq!(asking(false, without_nla), Ok(()), "{without_nla:#x}");
+        }
+        for with_nla in [0x02, 0x08, 0x03, 0x09, 0x0A, 0x0B] {
+            assert_eq!(asking(true, with_nla), Ok(()), "{with_nla:#x}");
+        }
+    }
+
+    #[test]
     fn the_standard_security_opt_in_must_fit_the_rest_of_the_config() {
-        use justrdp_pdu::nego::SecurityProtocol;
         use justrdp_security::standard::ClientRandom;
         let opted_in = || {
             let mut c = crate::connect::tests::config();

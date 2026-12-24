@@ -78,12 +78,15 @@ deciding the exchange itself.
 - **Restricted Admin mode is asked for and checked here** (#798, decided in #425).
   `ConnectConfig::restricted_admin` sets `RESTRICTED_ADMIN_MODE_REQUIRED` in the request, and the
   confirm must carry `RESTRICTED_ADMIN_MODE_SUPPORTED` and select exactly `HYBRID` or `HYBRID_EX`,
-  or the connect fails with `ConnectError::RestrictedAdminUnsupported` before TLS. An
-  `RDP_NEG_FAILURE`, a confirm with no `RDP_NEG_RSP` and an unrequested protocol keep the errors they
-  give without the mode. The check comes before the Standard RDP Security selection, so a host that
-  opted in to both gets no connection without NLA. The selection is compared by value:
-  `PROTOCOL_RDP` is 0 and a set such as `SSL | HYBRID` contains `HYBRID`. The confirm is plaintext, so an attacker on the path can set the
-  flag; the password stays unsent all the same, since the adapter sends empty credentials from the
+  or the connect fails with `ConnectError::RestrictedAdminUnsupported` before TLS. A `requested`
+  that names neither is refused by `advertise::check` before the dial
+  (`ConnectConfigError::RestrictedAdminWithoutNla`, the maintainer's decision on 2026-12-24 under
+  ADR-0016 decision 3): no server could answer it with NLA, and the failure at the confirm read as
+  the server's. A host that opted in to Standard RDP Security requests nothing, so the same check
+  refuses the two opt-ins together. An `RDP_NEG_FAILURE`, a confirm with no `RDP_NEG_RSP` and an
+  unrequested protocol keep the errors they give without the mode. The selection is compared by
+  value: `PROTOCOL_RDP` is 0 and a set such as `SSL | HYBRID` contains `HYBRID`. The confirm is
+  plaintext, so an attacker on the path can set the flag; the password stays unsent all the same, since the adapter sends empty credentials from the
   field and not from the answer ([NLA / CredSSP](nla-credssp.md)). What the flag does not promise is a
   logon (Known holes there).
 
@@ -150,7 +153,7 @@ deciding the exchange itself.
   `encode_neg_rsp`, `encode_neg_failure` (#668), `RESTRICTED_ADMIN_MODE_REQUIRED`,
   `RESTRICTED_ADMIN_MODE_SUPPORTED` (#798)
 - `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441), `check_correlation_id`,
-  which the RD Gateway transport shares (#666)
+  which the RD Gateway transport shares (#666), `ConnectConfigError::RestrictedAdminWithoutNla` (#798)
 - `justrdp-pdu/src/x224.rs` — `encode_connection_request`,
   `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631),
   `decode_connection_request`, `encode_connection_confirm` (#668)
