@@ -22,7 +22,7 @@ zeroize.workspace = true
 # and `tests/real_server_connect.rs` is what reads it. For a server-to-client decode with no
 # encoder in this crate, the oracle is still the only grader. This entry carried **no comment at
 # all** until #225, which is why it is spelled out.
-ironrdp-pdu = "0.11.0"
+ironrdp-pdu = "0.12.0"
 # The R3 role for the dynamic channels, which `ironrdp-pdu` 0.11 has no module for: their decoders
 # read the DRDYNVC, Display Control and EGFX bytes our server-direction encoders write
 # (`differential_ironrdp.rs` `server_dynamic_channels`, #689). **What ends them (ADR-0011):** a

@@ -21,4 +21,4 @@ zeroize.workspace = true
 proptest.workspace = true
 # The differential oracle in `tests/differential_license_crypto.rs`, role R1 verifier in ADR-0011's
 # role table.
-ironrdp-pdu = "0.11.0"
+ironrdp-pdu = "0.12.0"
