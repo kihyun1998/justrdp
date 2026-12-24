@@ -161,29 +161,34 @@ glossary, which is vocabulary rather than a decision.
     already knows. `[MS-RDPEDYC]` 3.2.5.2: the server does not respond to a client-initiated
     Close, and a Close for an id no longer active MUST be ignored, so a stray one meets no
     binding.
-  - **The open-channel cap is per endpoint** (#385): 128 for each core processor and each host
-    name (`MAX_OPEN_CHANNELS_PER_ENDPOINT`). It is there so a server minting ids for one name
+  - **The open-channel cap is per endpoint** (#385): 128 for each core processor
+    (`MAX_OPEN_CHANNELS_PER_PROCESSOR`) and 9999 for each host name
+    (`MAX_OPEN_CHANNELS_PER_HOST_NAME`). It is there so a server minting ids for one name
     cannot grow the open list without bound (#86). A Create Request past it is refused and the
     session goes on. It had been one pool of 4 per processor, so a server minting ids for one name
     could spend the others' slots; with host names in the pool that would have let a host channel
     get the Graphics Pipeline refused. A duplicated host name maps to its first entry and adds no
     slots.
-  - **128 openings, over the 4 it was until #746.** The 4 rested on conforming servers opening one
-    channel per name. `[MS-RDPEDYC]` (v20240423) does not say so: each Create Request makes a
-    channel for a listener found by its name, and the name is not used after that (3.2.3.2.1); no
-    limit is given. Windows 11 opens `WebAuthN_Channel` once per call and keeps it open until the
-    call is answered ([WebAuthn redirection](webauthn-redirection.md)), so there the cap is how
-    many requests can wait, and at 4 a cancel was refused with the fifth. FreeRDP (`7785e199b`,
-    2026-12-18) refuses past 128 open channels over all names together, and IronRDP (`148a65df2`)
-    has no limit for a listener that takes several; both read, not run. 128 for one name refuses no
-    opening FreeRDP takes. How many requests a real session has waiting is not measured. The core
-    processors have the same number, though their servers were seen to open one channel per name:
-    a lower one there would save nothing, since the next bullet bounds what the openings hold.
+  - **A host name takes `MAX_PRINTERS`, 9999** (#784), since `XPSRD` has a channel for each redirected
+    printer ([Easy Print](easy-print.md)). At 4 a fifth printer would have had none, and at 128 the
+    129th. The core cannot tell which host name needs how many, so every host name has the most that
+    any does.
+  - **128 openings for a core processor, over the 4 it was until #746.** The 4 rested on conforming
+    servers opening one channel per name. `[MS-RDPEDYC]` (v20240423) does not say so: each Create
+    Request makes a channel for a listener found by its name, and the name is not used after that
+    (3.2.3.2.1); no limit is given. #746 raised it for every name, since Windows 11 opens
+    `WebAuthN_Channel` once per call and keeps it open until the call is answered
+    ([WebAuthn redirection](webauthn-redirection.md)): at 4 a cancel was refused with the fifth.
+    FreeRDP (`7785e199b`, 2026-12-18) refuses past 128 open channels over all names together, and
+    IronRDP (`148a65df2`) has no limit for a listener that takes several; both read, not run. How many
+    requests a real session has waiting is not measured. The core processors' servers were seen to open
+    one channel per name, and a lower number there would save nothing, since the next bullet bounds
+    what the openings hold.
   - **What one name's openings hold is bounded apart from their number** (#746): the declared
     lengths of the messages in reassembly on one endpoint may add up to 16 MiB
     (`MAX_REASSEMBLY_PER_ENDPOINT`), and a Data First past that is a transport error, as one past
     4 MiB is. 16 MiB is what 4 openings of 4 MiB could hold, so a hostile server can make a name
-    hold no more than before, where 128 openings alone would have allowed 512 MiB, and no message
+    hold no more than before, where 9999 openings alone would have allowed 39 GiB, and no message
     accepted before is refused. A session's bound stays 16 MiB for each of the two core processors
     and each name the host registered. A message handed to the host is no longer counted: what a
     host keeps of it is the host's to bound.
@@ -612,6 +617,7 @@ glossary, which is vocabulary rather than a decision.
 - `justrdp/src/session.rs` — `request_resize`; `justrdp/src/monitor.rs` — `ResizeError`,
   `MonitorLayout::for_resize` (#765)
 - `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `DvcError`, `Endpoint`,
+  `MAX_OPEN_CHANNELS_PER_PROCESSOR`, `MAX_OPEN_CHANNELS_PER_HOST_NAME`, `MAX_REASSEMBLY_PER_ENDPOINT`,
   `CoreOwnedDynamicChannel`, `DynamicChannelError`
 - `justrdp/src/session.rs` — `SessionConfig::dynamic_channels`,
   `DynamicChannelHandle`, `SessionOutput::DynamicChannelOpened`, `SessionOutput::DynamicChannelData`,
@@ -1034,6 +1040,7 @@ never arrived), so they are not runs after a forced sign-out; each was repeated 
 - [Location redirection](location-redirection.md) — the location helper on the same seam.
 - [WebAuthn redirection](webauthn-redirection.md) — the first helper on the seam that serves several
   openings of its channel at once.
+- [Easy Print](easy-print.md) — a channel for each redirected printer, all of one name, open at once.
 
 ## Known holes / open
 

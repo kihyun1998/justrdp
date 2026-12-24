@@ -86,9 +86,11 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
   the host as raw messages
 - Display Control (resize)
 - Sans-IO helpers for clipboard (`justrdp::cliprdr`), drive and printer redirection
-  (`justrdp::rdpdr`), audio output (`justrdp::rdpsnd`), audio input (`justrdp::audin`), the
-  client's location (`justrdp::location`) and WebAuthn requests (`justrdp::webauthn`). The host
-  drives them, so the session itself interprets none of these protocols
+- Sans-IO helpers for clipboard (`justrdp::cliprdr`), drive and printer redirection
+  (`justrdp::rdpdr`), printers whose driver the server lacks (`justrdp::rdpexps`), audio output
+  (`justrdp::rdpsnd`), audio input (`justrdp::audin`), the client's location
+  (`justrdp::location`) and WebAuthn requests (`justrdp::webauthn`). The host drives them, so the
+  session itself interprets none of these protocols
 
 ## Usage
 

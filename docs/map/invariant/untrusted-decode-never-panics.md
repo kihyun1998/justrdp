@@ -47,7 +47,9 @@ property of the whole untrusted surface.
   fuzz target that also drives the helper (#746).
 - [Device redirection](../territory/device-redirection.md) — every `rdpdr` message is
   server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest (#336). Of the server's
-  printer messages it reads only the header (#783).
+  printer messages it reads the header (#783) and Printer Set XPS Mode's printer (#784).
+- [Easy Print](../territory/easy-print.md) — every `XPSRD` and `TSVCTKT` message is server-supplied;
+  `DriverRequest::decode` has a proptest and a fuzz target that also drives the helper (#784).
 - [Virtual channels](../territory/virtual-channels.md) — chunk reassembly lengths.
   `DvcClientMessage::decode` and `DisplayControlClientPdu::decode` read what a client sends on
   the dynamic channels, for a host's test server (#689); each has a proptest and an arm of the

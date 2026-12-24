@@ -43,6 +43,7 @@ pub mod output_control;
 pub mod per;
 pub mod pointer;
 pub mod rdpdr;
+pub mod rdpexps;
 pub mod rdpsnd;
 pub mod rfx;
 pub mod session_info;

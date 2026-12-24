@@ -34,6 +34,7 @@ mod message_channel;
 pub mod monitor;
 mod orders;
 pub mod rdpdr;
+pub mod rdpexps;
 pub mod rdpsnd;
 mod receive_buffer;
 pub mod session;

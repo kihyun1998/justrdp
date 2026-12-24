@@ -126,7 +126,8 @@ pub struct SessionConfig {
     /// [`SessionOutput::BandwidthMeasureStarted`], and what the connect read is not counted.
     pub bandwidth_measuring: bool,
     /// The dynamic channel names the host terminates (ADR-0018): a Create Request for one is
-    /// accepted, and its messages surface as [`SessionOutput::DynamicChannelData`]. A name the
+    /// accepted, and its messages surface as [`SessionOutput::DynamicChannelData`]. Up to
+    /// [`crate::rdpdr::MAX_PRINTERS`] channels of one name may be open at once. A name the
     /// core terminates (Display Control, the Graphics Pipeline) is refused by
     /// [`SessionStateMachine::new`].
     pub dynamic_channels: Vec<String>,
@@ -8601,19 +8602,33 @@ mod tests {
         );
     }
 
-    /// A server minting fresh ids for one host name is capped per name, and cannot spend the
-    /// slots the core's channels need: the Graphics Pipeline still opens.
+    fn wide_dvc_create(channel_id: u16, name: &str) -> Vec<Vec<u8>> {
+        let [low, high] = channel_id.to_le_bytes();
+        let create = [&[0x11, low, high][..], name.as_bytes(), &[0]].concat();
+        server_dvc_frames(&create)
+    }
+
+    /// A server opens one channel of a name for each printer (`XPSRD`), and as many printers as
+    /// `PRN` and four digits name may be redirected. A server minting ids past that is refused,
+    /// and cannot spend the slots the core's channels need: the Graphics Pipeline still opens.
     #[test]
     fn a_host_dynamic_channel_name_cannot_exhaust_the_core_channels() {
         let mut sm = with_open_dvc(10, HOST_DVC);
-        for id in 11..=137 {
-            opened_handle(&feed_all(&mut sm, server_dvc_create(id, HOST_DVC)));
+        for id in 1001..1001 + 9998 {
+            let outputs = feed_all(&mut sm, wide_dvc_create(id, HOST_DVC));
+            assert!(
+                matches!(
+                    outputs.last(),
+                    Some(SessionOutput::DynamicChannelOpened { .. })
+                ),
+                "channel {id} is opened"
+            );
         }
-        let refused = feed_all(&mut sm, server_dvc_create(138, HOST_DVC));
+        let refused = feed_all(&mut sm, wide_dvc_create(20_000, HOST_DVC));
         assert_eq!(
             refused,
-            client_dvc_frames(&mut sm, &dvc::encode_create_response(138, 0x8000_4005)),
-            "a 129th channel for one host name is refused"
+            client_dvc_frames(&mut sm, &dvc::encode_create_response(20_000, 0x8000_4005)),
+            "a channel past the cap is refused"
         );
         let accepted = feed_all(
             &mut sm,

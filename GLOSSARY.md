@@ -155,7 +155,7 @@ A Virtual Channel the server opens on demand over the `drdynvc` channel.
 
 **Host-terminated Channel**:
 A Virtual Channel whose protocol the host runs to its end, such as clipboard, device redirection,
-audio output, audio input, location and WebAuthn; the core carries its messages without
+Easy Print, audio output, audio input, location and WebAuthn; the core carries its messages without
 interpreting them.
 _Avoid_: host channel, channel helper
 

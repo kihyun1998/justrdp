@@ -77,6 +77,9 @@ pub const RDPDR_DTYP_FILESYSTEM: u32 = 0x0000_0008;
 /// `RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER`: the client's default printer, set on one
 /// printer at most (`[MS-RDPEPC]` 2.2.2.1).
 pub const RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER: u32 = 0x0000_0002;
+/// `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`: the client takes this printer's jobs as XPS
+/// (`[MS-RDPEPC]` 2.2.2.1).
+pub const RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT: u32 = 0x0000_0010;
 
 /// `IRP_MJ_CREATE` (2.2.1.4).
 pub const IRP_MJ_CREATE: u32 = 0x0000_0000;
@@ -406,11 +409,14 @@ pub enum RdpdrPdu {
     },
     /// Device I/O Request (2.2.1.4).
     IoRequest(IoRequest),
-    /// A printer message (`[MS-RDPEPC]` 2.2.2.2-6), whose body this decoder does not read.
-    Printer {
-        /// `PacketId`: [`PAKID_PRN_CACHE_DATA`] or [`PAKID_PRN_USING_XPS`].
-        packet_id: u16,
+    /// Server Printer Set XPS Mode (`[MS-RDPEPC]` 2.2.2.2), whose `Flags` is ignored.
+    PrinterUsesXps {
+        /// `PrinterId`: the device ID the printer was announced with.
+        printer_id: u32,
     },
+    /// A printer's settings for the client to keep (`[MS-RDPEPC]` 2.2.2.3-6), whose body this
+    /// decoder does not read.
+    PrinterCacheData,
     /// A message this decoder does not handle.
     Unknown {
         /// `Component`.
@@ -426,10 +432,13 @@ impl RdpdrPdu {
         let mut cur = ReadCursor::new(message, "RDPDR_HEADER");
         let component = cur.read_u16_le()?;
         let packet_id = cur.read_u16_le()?;
-        if component == RDPDR_CTYP_PRN
-            && matches!(packet_id, PAKID_PRN_CACHE_DATA | PAKID_PRN_USING_XPS)
-        {
-            return Ok(RdpdrPdu::Printer { packet_id });
+        if component == RDPDR_CTYP_PRN && packet_id == PAKID_PRN_CACHE_DATA {
+            return Ok(RdpdrPdu::PrinterCacheData);
+        }
+        if component == RDPDR_CTYP_PRN && packet_id == PAKID_PRN_USING_XPS {
+            return Ok(RdpdrPdu::PrinterUsesXps {
+                printer_id: cur.read_u32_le()?,
+            });
         }
         if component != RDPDR_CTYP_CORE {
             return Ok(RdpdrPdu::Unknown {
@@ -1350,15 +1359,18 @@ mod tests {
         ];
         assert_eq!(
             RdpdrPdu::decode(&using_xps),
-            Ok(RdpdrPdu::Printer { packet_id: 0x5543 })
+            Ok(RdpdrPdu::PrinterUsesXps { printer_id: 1 })
         );
+        assert_eq!(
+            RdpdrPdu::decode(&using_xps[..8]),
+            Ok(RdpdrPdu::PrinterUsesXps { printer_id: 1 }),
+            "Flags is ignored, so its absence is too"
+        );
+        assert!(RdpdrPdu::decode(&using_xps[..7]).is_err());
         let mut deleted = vec![0x52, 0x50, 0x43, 0x50, 3, 0, 0, 0, 4, 0, 0, 0];
         deleted.extend_from_slice(&utf16z("p"));
-        assert_eq!(
-            RdpdrPdu::decode(&deleted),
-            Ok(RdpdrPdu::Printer { packet_id: 0x5043 })
-        );
-        for (component, packet_id) in [(0x5052u16, 0x4952u16), (0x5053, 0x5043)] {
+        assert_eq!(RdpdrPdu::decode(&deleted), Ok(RdpdrPdu::PrinterCacheData));
+        for (component, packet_id) in [(0x5052u16, 0x4952u16), (0x5053, 0x5043), (0x5053, 0x5543)] {
             let header = [component.to_le_bytes(), packet_id.to_le_bytes()].concat();
             assert_eq!(
                 RdpdrPdu::decode(&header),

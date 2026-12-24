@@ -10900,6 +10900,7 @@ mod tests {
             name: name.to_string(),
             driver_name: "Microsoft Print To PDF".to_string(),
             default: device_id == HELD,
+            takes_xps: false,
         };
         let late = printer(LATE, "late");
 
@@ -11097,6 +11098,301 @@ mod tests {
                 seen.last().unwrap().starts_with("pr gone True"),
                 "the removed printer is gone from the server: {seen:?}"
             );
+        })
+        .await
+    }
+
+    /// What the in-box "Microsoft Print to PDF" driver answers, recorded as
+    /// `tests/fixtures/easy_print/README.md` says.
+    struct RecordedDriver {
+        devmode: &'static [u8],
+        /// Capability 0 and on, in order.
+        capabilities: Vec<justrdp::rdpexps::DeviceCapabilities>,
+    }
+
+    impl RecordedDriver {
+        fn load() -> Self {
+            let mut rest: &[u8] =
+                include_bytes!("../tests/fixtures/easy_print/device_capabilities.bin");
+            let mut capabilities = Vec::new();
+            while let Some((fixed, tail)) = rest.split_first_chunk::<10>() {
+                let field = |at: usize| u32::from_le_bytes(fixed[at..at + 4].try_into().unwrap());
+                let len = usize::from(u16::from_le_bytes([fixed[8], fixed[9]]));
+                capabilities.push(justrdp::rdpexps::DeviceCapabilities {
+                    return_value: field(0),
+                    error_code: field(4),
+                    data: tail[..len].to_vec(),
+                });
+                rest = &tail[len + 2..];
+            }
+            Self {
+                devmode: include_bytes!("../tests/fixtures/easy_print/devmode.bin"),
+                capabilities,
+            }
+        }
+
+        /// The answer to `request`, as a host that runs the driver gives it.
+        fn answer(
+            &self,
+            easy_print: &mut justrdp::rdpexps::EasyPrint,
+            request_id: u64,
+            request: &justrdp::rdpexps::PrinterDriverRequest,
+        ) -> justrdp::rdpexps::EasyPrintOutput {
+            use justrdp::rdpexps::{
+                DeviceCapability, DocumentPropertiesAnswer, PrinterDriverRequest,
+            };
+            const ERROR_NOT_SUPPORTED: u32 = 50;
+            match request {
+                PrinterDriverRequest::Initialize => {
+                    easy_print.respond_initialize(request_id, Ok(()))
+                }
+                PrinterDriverRequest::AllDeviceCapabilities => {
+                    easy_print.respond_all_device_capabilities(request_id, Ok(&self.capabilities))
+                }
+                PrinterDriverRequest::ConvertDevmode(_) => {
+                    easy_print.respond_convert_devmode(request_id, Ok(self.devmode.to_vec()))
+                }
+                PrinterDriverRequest::DeviceCapability(asked) => {
+                    let answer = self
+                        .capabilities
+                        .get(usize::from(asked.capability))
+                        .map(|c| DeviceCapability {
+                            return_value: c.return_value,
+                            data: c.data.clone(),
+                        })
+                        .ok_or(ERROR_NOT_SUPPORTED);
+                    easy_print.respond_device_capability(request_id, answer)
+                }
+                PrinterDriverRequest::DocumentProperties(_) => easy_print
+                    .respond_document_properties(
+                        request_id,
+                        Ok(DocumentPropertiesAnswer::Devmode(self.devmode.to_vec())),
+                    ),
+                PrinterDriverRequest::DeviceAdjustment(_) => {
+                    easy_print.respond_device_adjustment(request_id, Err(ERROR_NOT_SUPPORTED))
+                }
+            }
+            .expect("the request waits for this answer")
+        }
+    }
+
+    /// Real-VM acceptance for #784: two printers the host takes XPS for, whose driver the server
+    /// does not have, get queues with the server's Easy Print driver, which lists the papers the
+    /// host answered with.
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01; WS2019 ignores the XPS flag) and JUSTRDP_TEST_* env vars"]
+    async fn printers_without_a_server_driver_appear_through_easy_print_on_the_real_vm() {
+        use justrdp::cliprdr;
+        use justrdp::rdpdr::{self, DeviceRedirection, DeviceRedirectionOutput, Printer};
+        use justrdp::rdpexps::{self, EasyPrint, EasyPrintOutput};
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        const SCRIPT: &str = "$n=0;while(@($p=gwmi Win32_Printer|?{$_.Name -like 'easy*'}).Count \
+            -lt 2 -and $n -lt 120){sleep -m 500;$n++};\
+            $k='HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Print\\Printers\\';\
+            $s=$p|sort Name|%{$_.Name;$_.DriverName;$_.PrinterPaperNames.Count;\
+            $_.PrinterPaperNames[0];$d=gp ($k+$_.Name+'\\DsDriver');\
+            $d.printMediaSupported.Count;$d.printMediaReady};\
+            Set-Clipboard \"ep seen;$($s -join ';')\"";
+
+        let printer = |device_id, name: &str| Printer {
+            device_id,
+            name: name.to_string(),
+            driver_name: "justrdp has no such driver".to_string(),
+            default: false,
+            takes_xps: true,
+        };
+        let printers = [printer(1, "easy_one"), printer(2, "easy_two")];
+
+        with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                rdpdr::channel_def(),
+                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+                cliprdr::channel_def(),
+                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let (device_channel, clip_channel) = (
+                vm::channel_id(&outcome, "rdpdr"),
+                vm::channel_id(&outcome, "cliprdr"),
+            );
+            let mut session_config = session_config_from(&outcome, session_capabilities);
+            session_config.dynamic_channels = [rdpexps::CHANNEL_NAME, rdpexps::TICKET_CHANNEL_NAME]
+                .map(String::from)
+                .to_vec();
+            let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
+                .expect("no drive is valid");
+            redirection.register_dynamic_channels(&session_config.dynamic_channels);
+            for held in printers {
+                redirection
+                    .add_printer(held)
+                    .expect("both Easy Print channels are registered");
+            }
+            let desktop = session_config.desktop_size;
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let cancel = CancellationToken::new();
+            let frames = Arc::new(vm::Frames::default());
+            let clipboard_ready = Arc::new(AtomicBool::new(false));
+            let (verdict_tx, mut verdict) =
+                tokio::sync::mpsc::unbounded_channel::<Option<String>>();
+            let input_tx = vm::forward_input(&commands_tx);
+
+            let driver = {
+                let (frames, cancel, clipboard_ready) =
+                    (frames.clone(), cancel.clone(), clipboard_ready.clone());
+                tokio::spawn(async move {
+                    let result = async {
+                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                        vm::await_clipboard(&clipboard_ready).await?;
+                        vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
+                        let deadline = Duration::from_secs(120);
+                        vm::readings_until(&mut verdict, deadline, "ep ", "ep seen").await
+                    }
+                    .await;
+                    cancel.cancel();
+                    result
+                })
+            };
+
+            let frames_in_sink = frames.clone();
+            let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
+            let recorded = RecordedDriver::load();
+            let mut easy_print = EasyPrint::default();
+            let mut accepted = Vec::new();
+            let mut use_xps = Vec::new();
+            let mut asked: Vec<(u32, String)> = Vec::new();
+            let mut failures = Vec::new();
+            let started = std::time::Instant::now();
+            let ended = tokio::time::timeout(
+                Duration::from_secs(300),
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames_in_sink.count(frame);
+                    },
+                    |_| {},
+                    |event| match event {
+                        SessionEvent::ChannelData { channel, data } => {
+                            let send = |channel, data| {
+                                commands_tx
+                                    .try_send(SessionCommand::ChannelData { channel, data })
+                                    .expect("the command queue has room")
+                            };
+                            if channel == clip_channel {
+                                clipboard.process(&data, |data| send(clip_channel, data));
+                            }
+                            if channel != device_channel {
+                                return;
+                            }
+                            for output in redirection.process(&data) {
+                                match output {
+                                    DeviceRedirectionOutput::Send(data) => {
+                                        send(device_channel, data)
+                                    }
+                                    DeviceRedirectionOutput::PrinterAccepted { device_id } => {
+                                        accepted.push(device_id);
+                                    }
+                                    DeviceRedirectionOutput::PrinterUsesXps { device_id } => {
+                                        use_xps.push(device_id);
+                                    }
+                                    other => failures.push(format!("{other:?}")),
+                                }
+                            }
+                        }
+                        SessionEvent::DynamicChannelOpened { name, channel } => {
+                            eprintln!("{:?} {name} opened as {channel}", started.elapsed());
+                            assert!(easy_print.opened(&name, channel));
+                        }
+                        SessionEvent::DynamicChannelClosed { channel } => {
+                            eprintln!("{:?} {channel} closed", started.elapsed());
+                            easy_print.closed(channel);
+                        }
+                        SessionEvent::DynamicChannelData { channel, data } => {
+                            for output in easy_print.process(channel, &data) {
+                                let output = match output {
+                                    EasyPrintOutput::Request {
+                                        request_id,
+                                        device_id,
+                                        request,
+                                    } => {
+                                        let kind = format!("{request:?}");
+                                        let kind = kind.split('(').next().unwrap().to_string();
+                                        eprintln!(
+                                            "{:?} {channel}: printer {device_id} {kind}",
+                                            started.elapsed()
+                                        );
+                                        asked.push((device_id, kind));
+                                        recorded.answer(&mut easy_print, request_id, &request)
+                                    }
+                                    other => other,
+                                };
+                                match output {
+                                    EasyPrintOutput::Send { channel, data } => commands_tx
+                                        .try_send(SessionCommand::DynamicChannelData {
+                                            channel,
+                                            data,
+                                        })
+                                        .expect("the command queue has room"),
+                                    other => failures.push(format!("{other:?}")),
+                                }
+                            }
+                        }
+                        _ => {}
+                    },
+                    &mut commands,
+                    &cancel,
+                ),
+            )
+            .await;
+            let driven = driver.await.expect("the driver task");
+            eprintln!("accepted {accepted:?}, use XPS {use_xps:?}, verdicts {driven:?}");
+            ended
+                .expect("the session ended within 300 s")
+                .expect("the session ran without a protocol failure");
+            let seen = driven.expect("the desktop was driven");
+            assert_eq!(failures, Vec::<String>::new());
+            assert_eq!(accepted, [1, 2]);
+            use_xps.sort_unstable();
+            assert_eq!(use_xps, [1, 2]);
+            let fields: Vec<_> = seen.last().expect("a reading").split(';').collect();
+            assert_eq!(fields.len(), 13, "two queues of six fields: {fields:?}");
+            for (queue, name) in fields[1..].chunks(6).zip(["easy_one", "easy_two"]) {
+                assert!(queue[0].starts_with(name), "{name}: {fields:?}");
+                assert_eq!(queue[1], "Remote Desktop Easy Print", "{name}");
+                assert_eq!(
+                    queue[2..4],
+                    ["84", "Letter"],
+                    "{name}'s papers, which the server asks for one capability at a time"
+                );
+                assert_eq!(
+                    queue[4..],
+                    ["84", "A4"],
+                    "{name}'s papers and ready paper, which it reads from entries 16 and 29 of \
+                     Get All Dev Caps"
+                );
+            }
+            for device_id in [1, 2] {
+                let first: Vec<_> = asked
+                    .iter()
+                    .filter(|(id, _)| *id == device_id)
+                    .map(|(_, kind)| kind.as_str())
+                    .take(3)
+                    .collect();
+                assert_eq!(
+                    first,
+                    ["Initialize", "AllDeviceCapabilities", "ConvertDevmode"],
+                    "printer {device_id}"
+                );
+            }
         })
         .await
     }

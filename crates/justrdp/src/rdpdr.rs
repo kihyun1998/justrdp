@@ -14,6 +14,7 @@
 use justrdp_pdu::DecodeError;
 
 use crate::device_names::{DeviceNames, is_device_path};
+use crate::rdpexps;
 use justrdp_pdu::gcc::{CHANNEL_OPTION_INITIALIZED, ChannelDef};
 use std::collections::VecDeque;
 
@@ -63,9 +64,9 @@ pub struct Drive {
 
 /// A printer the host redirects.
 ///
-/// The server makes a queue only where it has a driver of exactly this name. It accepts a
-/// printer whose driver it lacks too, and then shows no queue, so
-/// [`DeviceRedirectionOutput::PrinterAccepted`] does not tell that the printer appeared.
+/// The server makes a queue only where it has a driver of exactly this name, or where it uses
+/// Easy Print for a printer that takes XPS. It accepts any other printer too, and then shows no
+/// queue, so [`DeviceRedirectionOutput::PrinterAccepted`] does not tell that the printer appeared.
 ///
 /// A job's bytes are that driver's output. Of the drivers that come with Windows Server 2019,
 /// `Microsoft Print To PDF` sends PDF, `MS Publisher Imagesetter` PostScript, `Microsoft XPS
@@ -81,6 +82,13 @@ pub struct Printer {
     pub driver_name: String,
     /// Whether this is the user's default printer. One of the host's printers may be.
     pub default: bool,
+    /// Whether the host takes this printer's jobs as XPS (Easy Print), which needs both channels
+    /// [`DeviceRedirection::register_dynamic_channels`] names. A server that uses it makes the
+    /// queue with its own Easy Print driver, whatever `driver_name` is, and says so with
+    /// [`DeviceRedirectionOutput::PrinterUsesXps`]; one that does not ignores it. A host that cannot
+    /// answer what [`crate::rdpexps`] reports must not set it: Windows 11 then makes no queue, even
+    /// for a driver it has.
+    pub takes_xps: bool,
 }
 
 /// Why [`DeviceRedirection::add_printer`] refused.
@@ -96,6 +104,9 @@ pub enum PrinterError {
     SecondDefault(u32),
     /// [`MAX_PRINTERS`] are redirected already.
     TooMany,
+    /// The printer takes XPS, and [`DeviceRedirection::register_dynamic_channels`] was not given
+    /// both Easy Print channels.
+    EasyPrintChannelsMissing,
 }
 
 /// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused.
@@ -132,8 +143,14 @@ struct HeldDevice {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceKind {
-    Drive { device_names: DeviceNames },
-    Printer { default: bool, port: u32 },
+    Drive {
+        device_names: DeviceNames,
+    },
+    Printer {
+        default: bool,
+        port: u32,
+        takes_xps: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +198,12 @@ pub enum DeviceRedirectionOutput {
     /// The server accepted a printer: its jobs may now arrive. It accepts one whose driver it
     /// lacks too, and shows no queue for it.
     PrinterAccepted {
+        /// The printer's `device_id`.
+        device_id: u32,
+    },
+    /// The server prints to this printer through its Easy Print driver (`[MS-RDPEPC]` 2.2.2.2): it
+    /// asks about the printer on the channels [`crate::rdpexps`] answers, and its jobs are XPS.
+    PrinterUsesXps {
         /// The printer's `device_id`.
         device_id: u32,
     },
@@ -557,6 +580,8 @@ pub struct DeviceRedirection {
     files: Vec<OpenFile>,
     jobs: Vec<Job>,
     last_file_id: u32,
+    /// Whether the host registered both Easy Print dynamic channels.
+    easy_print_channels: bool,
 }
 
 impl DeviceRedirection {
@@ -588,6 +613,7 @@ impl DeviceRedirection {
             files: Vec::new(),
             jobs: Vec::new(),
             last_file_id: 0,
+            easy_print_channels: false,
         };
         for drive in drives {
             helper.add_drive(drive)?;
@@ -607,6 +633,16 @@ impl DeviceRedirection {
         Ok(self.add_device(announce, DeviceKind::Drive { device_names }))
     }
 
+    /// Tell the helper the session's host dynamic channel names, the list
+    /// `SessionConfig::dynamic_channels` was given. A printer that takes XPS is refused until it
+    /// holds both [`crate::rdpexps::CHANNEL_NAME`] and [`crate::rdpexps::TICKET_CHANNEL_NAME`],
+    /// because a server that cannot open them makes no queue for the printer.
+    pub fn register_dynamic_channels(&mut self, names: &[String]) {
+        self.easy_print_channels = [rdpexps::CHANNEL_NAME, rdpexps::TICKET_CHANNEL_NAME]
+            .iter()
+            .all(|channel| names.iter().any(|name| name == channel));
+    }
+
     /// Redirect one more printer, as [`DeviceRedirection::add_drive`] does a drive.
     pub fn add_printer(
         &mut self,
@@ -615,9 +651,12 @@ impl DeviceRedirection {
         if self.holds(printer.device_id) {
             return Err(PrinterError::DuplicateId(printer.device_id));
         }
+        if printer.takes_xps && !self.easy_print_channels {
+            return Err(PrinterError::EasyPrintChannelsMissing);
+        }
         let mut ports = Vec::new();
         for device in &self.devices {
-            if let DeviceKind::Printer { default, port } = device.kind {
+            if let DeviceKind::Printer { default, port, .. } = device.kind {
                 let removed = device.state == DeviceState::Waiting { removed: true };
                 if printer.default && default && !removed {
                     return Err(PrinterError::SecondDefault(device.announce.device_id));
@@ -632,13 +671,15 @@ impl DeviceRedirection {
         let kind = DeviceKind::Printer {
             default: printer.default,
             port,
+            takes_xps: printer.takes_xps,
         };
         let announce = printer_announce(printer, port)?;
         Ok(self.add_device(announce, kind))
     }
 
     /// Stop redirecting the printer `device_id`, as [`DeviceRedirection::remove_drive`] does a
-    /// drive.
+    /// drive. For one that takes XPS, the host then calls
+    /// [`rdpexps::EasyPrint::printer_removed`], before it uses the `device_id` again.
     pub fn remove_printer(
         &mut self,
         device_id: u32,
@@ -1121,8 +1162,24 @@ impl DeviceRedirection {
                 }]
             }
             RdpdrPdu::IoRequest(request) => self.io_request(request),
-            RdpdrPdu::Printer { packet_id } => {
-                tracing::debug!(target: "rdp_rdpdr", packet_id, "printer message ignored");
+            RdpdrPdu::PrinterUsesXps { printer_id } => {
+                if let Some(DeviceKind::Printer {
+                    takes_xps: true, ..
+                }) = self.announced(printer_id)
+                {
+                    return vec![DeviceRedirectionOutput::PrinterUsesXps {
+                        device_id: printer_id,
+                    }];
+                }
+                tracing::warn!(
+                    target: "rdp_rdpdr",
+                    printer_id,
+                    "Printer Set XPS Mode ignored: no announced printer that takes XPS has the ID"
+                );
+                Vec::new()
+            }
+            RdpdrPdu::PrinterCacheData => {
+                tracing::debug!(target: "rdp_rdpdr", "printer cache data ignored");
                 Vec::new()
             }
             RdpdrPdu::Unknown {
@@ -2000,11 +2057,13 @@ fn printer_announce(printer: Printer, port: u32) -> Result<DeviceAnnounce, Print
     if !valid(&printer.driver_name) {
         return Err(PrinterError::InvalidDriverName(printer.driver_name));
     }
-    let flags = if printer.default {
-        pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER
-    } else {
-        0
-    };
+    let mut flags = 0;
+    if printer.default {
+        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER;
+    }
+    if printer.takes_xps {
+        flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT;
+    }
     let mut preferred_dos_name = [0; DOS_NAME_SIZE];
     let port = format!("PRN{port}");
     preferred_dos_name[..port.len()].copy_from_slice(port.as_bytes());
@@ -3707,7 +3766,27 @@ mod tests {
             name: name.to_string(),
             driver_name: "D".to_string(),
             default: false,
+            takes_xps: false,
         }
+    }
+
+    fn takes_xps(device_id: u32) -> Printer {
+        Printer {
+            takes_xps: true,
+            ..printer(device_id, "p")
+        }
+    }
+
+    fn easy_print_channels() -> Vec<String> {
+        ["AUDIO_INPUT", "TSVCTKT", "XPSRD"]
+            .map(String::from)
+            .to_vec()
+    }
+
+    fn using_xps(printer_id: u8) -> [u8; 12] {
+        [
+            0x52, 0x50, 0x43, 0x55, printer_id, 0, 0, 0, 0xf8, 0x5b, 0xfa, 0x7f,
+        ]
     }
 
     /// A Client Device List Announce of printers whose driver is `D`: each `DeviceId`, port,
@@ -3776,6 +3855,79 @@ mod tests {
                 (5, b"PRN3\0\0\0\0", 0, "late")
             ]))])
         );
+    }
+
+    /// `[MS-RDPEPC]` 2.2.2.1: `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` is 0x10, beside the
+    /// default printer's 0x02.
+    #[test]
+    fn a_printer_that_takes_xps_is_announced_so() {
+        let mut h = logged_on_without_devices();
+        h.register_dynamic_channels(&easy_print_channels());
+        assert_eq!(
+            h.add_printer(takes_xps(3)),
+            Ok(vec![DeviceRedirectionOutput::Send(printers_announced(&[
+                (3, b"PRN1\0\0\0\0", 0x10, "p")
+            ]))])
+        );
+        assert_eq!(
+            h.add_printer(Printer {
+                default: true,
+                ..takes_xps(4)
+            }),
+            Ok(vec![DeviceRedirectionOutput::Send(printers_announced(&[
+                (4, b"PRN2\0\0\0\0", 0x12, "p")
+            ]))])
+        );
+    }
+
+    #[test]
+    fn a_printer_that_takes_xps_needs_both_easy_print_channels() {
+        let mut h = logged_on_without_devices();
+        assert_eq!(
+            h.add_printer(takes_xps(3)),
+            Err(PrinterError::EasyPrintChannelsMissing)
+        );
+        for only in ["XPSRD", "TSVCTKT"] {
+            h.register_dynamic_channels(&[only.to_string()]);
+            assert_eq!(
+                h.add_printer(takes_xps(3)),
+                Err(PrinterError::EasyPrintChannelsMissing),
+                "{only} alone"
+            );
+        }
+        assert_eq!(h.add_printer(printer(3, "p")).map(|o| o.len()), Ok(1));
+        h.register_dynamic_channels(&easy_print_channels());
+        assert_eq!(h.add_printer(takes_xps(4)).map(|o| o.len()), Ok(1));
+    }
+
+    /// `[MS-RDPEPC]` 3.2.5.1.2: the server sends Printer Set XPS Mode only for a printer announced
+    /// with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
+    #[test]
+    fn printer_set_xps_mode_reaches_the_host_for_a_printer_that_takes_xps() {
+        let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
+        h.register_dynamic_channels(&easy_print_channels());
+        h.add_printer(takes_xps(3)).unwrap();
+        h.add_printer(printer(4, "q")).unwrap();
+        h.process(&server_announce(0x0d, 7));
+        h.process(&server_capabilities(7));
+        h.process(&client_id_confirm(7));
+        assert_eq!(h.process(&using_xps(3)), Vec::new(), "not announced yet");
+        h.process(&USER_LOGGED_ON);
+        assert_eq!(
+            h.process(&using_xps(3)),
+            vec![DeviceRedirectionOutput::PrinterUsesXps { device_id: 3 }],
+            "announced, its answer not received"
+        );
+        h.process(&device_reply(3, STATUS_SUCCESS));
+        assert_eq!(
+            h.process(&using_xps(3)),
+            vec![DeviceRedirectionOutput::PrinterUsesXps { device_id: 3 }]
+        );
+        assert_eq!(h.process(&using_xps(4)), Vec::new(), "does not take XPS");
+        assert_eq!(h.process(&using_xps(5)), Vec::new(), "no such printer");
+        h.remove_printer(3).unwrap();
+        assert_eq!(h.process(&using_xps(3)), Vec::new(), "removed");
+        assert_eq!(h.add_printer(printer(6, "r")).map(|o| o.len()), Ok(1));
     }
 
     #[test]

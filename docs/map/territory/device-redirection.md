@@ -203,9 +203,14 @@ jobs reach the host as an open, writes and a close (#783).
   which is what bounds the closes.
 - **A job that ends without its close is `JobAborted`**: its printer was removed, or a new Server
   Announce or the channel's end came. The host learns that the data may be cut short.
-- **The server's two printer messages are recognised and ignored**: Update Printer Cachedata
-  (2.2.2.3-6) and Printer Set XPS Mode (2.2.2.2). The first arrives unasked, and before #783 it
-  ended the channel as an unknown component. Any other `RDPDR_CTYP_PRN` packet still does.
+- **Update Printer Cachedata (2.2.2.3-6) is recognised and ignored.** It arrives unasked, and before
+  #783 it ended the channel as an unknown component. Any `RDPDR_CTYP_PRN` packet but it and Printer
+  Set XPS Mode still does.
+- **A printer the host marks `takes_xps` is announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`**
+  (#784), and Printer Set XPS Mode (2.2.2.2) for it reaches the host as `PrinterUsesXps`. One for a
+  printer not marked, or not announced, is ignored with a warning: the message answers a flag that
+  was not sent. Its `Flags` is not read. What follows is
+  [Easy Print](easy-print.md)'s.
 - **A drive's name** goes in full into `DeviceData` and cut to seven ASCII characters into
   `PreferredDosName`. **`DeviceData` is ASCII, not the UTF-16 2.2.3.1 names**: WS2019 reads
   it as 8-bit characters, so a UTF-16 name registers as its first letter (measured below).
@@ -353,11 +358,11 @@ jobs reach the host as an open, writes and a close (#783).
   `encode_file_information`, `encode_volume_information`, `encode_directory_entry`,
   `length_prefixed`, `failure_body`, `is_known_major`, `IO_CODE1_ALWAYS_SET`,
   `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`,
-  `encode_printer_data`, `RDPDR_CTYP_PRN`
+  `encode_printer_data`, `RDPDR_CTYP_PRN`, `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`
 - `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
-  `Drive`,
+  `Drive`, `register_dynamic_channels`,
   `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `MAX_PRINTERS`, `RemoveError`,
   `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,
   `drive_path`,
@@ -371,8 +376,8 @@ jobs reach the host as an open, writes and a close (#783).
 - Spec sections cited inline: `[MS-RDPEFS]` 1.3.1, 1.7, 2.1, 2.2.1.3, 2.2.1.4, 2.2.1.5.1-5,
   2.2.1.4.3, 2.2.1.4.4, 2.2.1.5.3, 2.2.1.5.4, 2.2.2.3, 2.2.2.7.1, 2.2.3.1, 2.2.3.2, 2.2.3.3.6, 2.2.3.3.8, 2.2.3.3.9, 2.2.3.3.9.1, 2.2.3.3.10, 2.2.3.4, 2.2.3.4.9, 3.1.5.2, 3.2.5.1.2,
   3.2.5.1.3, 3.2.5.1.6, 3.2.5.1.8, 3.2.5.1.9, 3.2.5.2.2, 3.2.5.2.3, 3.2.5.2.5, 4.11; `[MS-FSA]` 2.1.4.4, 2.1.5.3, 2.1.5.4,
-  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.2.1, 2.2.2.7, 2.2.2.9,
-  2.2.2.10, 4.1.1, 4.1.7-12
+  2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.2.1, 2.2.2.2,
+  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.2.5.1.2, 4.1.1, 4.1.7-12
 
 ## Reference behaviour
 
@@ -532,6 +537,8 @@ capability set:**
 
 ## Blast radius
 
+- [Easy Print](easy-print.md) — a printer marked `takes_xps` is asked about on channels that name it
+  by the `device_id` announced here, and is closed there when it is removed here.
 - [Virtual channels](virtual-channels.md) — the static channel transport this rides on, and
   the clipboard helper whose shape this one follows.
 - [Verification harness](verification-harness.md) — the VM tests request `rdpsnd` beside
@@ -543,7 +550,6 @@ capability set:**
 - Set Information's end of file, allocation and basic classes have not been sent by this
   server; a copy that grows a file in place, or one that keeps its times, may send them.
 - A printer's cached settings are read by nobody: Update Printer Cachedata is dropped (#787).
-  Printer Set XPS Mode is dropped until Easy Print (#784).
 - Printing was measured on WS2019 only, with `Out-Printer` as the only application, and the
   backslash name there only.
 - Smartcard, serial and USB redirection are outside #13.

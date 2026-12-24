@@ -34,7 +34,10 @@ const SVC_MESSAGE_CAP: usize = 64 << 10;
 const DVC_MESSAGE_CAP: usize = 4 << 20;
 
 // #86, #385, #746
-const MAX_OPEN_CHANNELS_PER_ENDPOINT: usize = 128;
+const MAX_OPEN_CHANNELS_PER_PROCESSOR: usize = 128;
+
+// #784
+const MAX_OPEN_CHANNELS_PER_HOST_NAME: usize = crate::rdpdr::MAX_PRINTERS as usize;
 
 // #746
 const MAX_REASSEMBLY_PER_ENDPOINT: usize = 4 * DVC_MESSAGE_CAP;
@@ -179,6 +182,16 @@ impl DynamicChannelHandle {
     /// The id the server gave the channel.
     pub fn channel_id(self) -> u32 {
         self.channel_id
+    }
+
+    /// A handle no session gave out, for the tests and `fuzz/` to name a channel with.
+    #[doc(hidden)]
+    #[cfg(any(test, feature = "fuzzing"))]
+    pub fn with_generation(channel_id: u32, generation: u32) -> Self {
+        Self {
+            channel_id,
+            generation,
+        }
     }
 }
 
@@ -520,7 +533,11 @@ impl Drdynvc {
                     return Ok(events);
                 };
                 let open_for_endpoint = self.open.iter().filter(|c| c.endpoint == endpoint).count();
-                if open_for_endpoint >= MAX_OPEN_CHANNELS_PER_ENDPOINT {
+                let cap = match endpoint {
+                    Endpoint::Processor(_) => MAX_OPEN_CHANNELS_PER_PROCESSOR,
+                    Endpoint::Host(_) => MAX_OPEN_CHANNELS_PER_HOST_NAME,
+                };
+                if open_for_endpoint >= cap {
                     tracing::warn!(
                         target: "rdp_drdynvc",
                         channel_id,
@@ -963,7 +980,7 @@ mod tests {
     #[test]
     fn creates_past_the_open_channel_cap_are_refused() {
         let mut manager = Drdynvc::default();
-        let cap = MAX_OPEN_CHANNELS_PER_ENDPOINT;
+        let cap = MAX_OPEN_CHANNELS_PER_PROCESSOR;
         for id in 0..cap {
             let events = feed(
                 &mut manager,

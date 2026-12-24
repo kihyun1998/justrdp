@@ -298,6 +298,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "rdpexps"
+path = "fuzz_targets/rdpexps.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "rdpsnd"
 path = "fuzz_targets/rdpsnd.rs"
 test = false
