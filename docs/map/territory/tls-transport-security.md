@@ -13,8 +13,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - [ADR-0005](../../adr/0005-tls-trust-policy.md) — chain validation against the OS
   trust store by default (`rustls-platform-verifier`), with TOFU and accept-any as
   **explicit opt-ins**; the host chooses, the core never does. Its 2026-12-11 amendment (#682)
-  adds a third opt-in, the host's own decider; its 2026-12-24 amendment (#800) says where `Chain`
-  checks revocation.
+  adds a third opt-in, the host's own decider; its 2026-12-24 amendments say where `Chain`
+  checks revocation (#800) and that the platform verifier is asked after the handshake, on another
+  thread (#802).
 - [ADR-0002](../../adr/0002-dependency-boundary.md) — `rustls` is a leaf,
   security-critical, non-RDP dependency used verbatim, and therefore lives in the
   adapter.
@@ -61,13 +62,13 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `TrustPolicy` accepts is the server. The machine does not parse the certificate on this path.
 
 - **`Decider` hands the decision to the host, after the handshake** (#682, ADR-0005's 2026-12-11
-  amendment). `DeciderVerifier` asks the platform verifier, `Chain`'s own, for its verdict on the
-  host as dialed and records it in a slot instead of failing the handshake, and verifies the
-  handshake signatures with the provider through `HandshakeSignatures`, the piece `TofuVerifier`
-  shares, since the host's decision means something only if the peer holds the leaf's key.
+  amendment). The handshake verifies the server's signatures with the provider through
+  `HandshakeSignatures`, the piece `TofuVerifier` shares, since the host's decision means something
+  only if the peer holds the leaf's key. The platform verifier, `Chain`'s own, then reaches its
+  verdict on the host as dialed (next bullet).
   `tls_handshake`, the one place
-  both the target's and the gateway's handshake run, then hands the decider the chain from
-  `peer_certificates` and that verdict, outside `timeout(stage, …)`, before `Event::TlsEstablished`
+  both the target's and the gateway's handshake run, hands the decider the chain the server
+  presented and that verdict, outside `timeout(stage, …)`, before `Event::TlsEstablished`
   reaches the core. Standard RDP Security asks the same decider from the `Action::ServerCertificate`
   arm. The loopback tests prove each edge: an accept reaches `nla-credssp` and CredSSP writes; a
   refusal ends in `tls-handshake` with `refused_by_host` and the server reads nothing over TLS,
@@ -77,6 +78,26 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `Trusted` verdict is proved at the verifier seam, the platform verifier given the test's root as
   an extra root (`Verifier::new_with_extra_roots`, rustls-platform-verifier 0.7.1), so nothing is
   installed on the machine.
+- **The platform verifier is asked after the handshake, on a thread of its own** (#802, ADR-0005's
+  amendment). Its call is synchronous and on Windows may wait for a CRL or OCSP server, so inside
+  rustls's verifier it held the thread that polls the connect. For `Chain` and `Decider`,
+  `verified_config` installs `RecordingVerifier`, which verifies the handshake signatures, accepts
+  any certificate and records a `Presented` (chain, stapled OCSP response, time) in the slot
+  returned beside the config. **A handshake completed on a config that came with a slot has not
+  judged the certificate**: `handshake_then_judge` does, through `platform_verdict` and
+  `apply_verdict`, the verdict under the same `timeout(stage, …)` as the handshake. A verifier that
+  panics refuses. The thread is not tokio's blocking pool because dropping a runtime waits for a
+  started `spawn_blocking` task (5.49 s with a 5 s verifier under a 1 s stage, measured 2026-12-24).
+  A check nobody waits for any more runs on until the OS answers, and a paused tokio clock runs past
+  it, so a paused-clock test that connects under `Chain` or `Decider` can time out at once.
+  The tests inject a slow `ServerCertVerifier` at `handshake_then_judge` and `evaluate_tls_chain`:
+  the stage times out on time and another task on the same current-thread runtime keeps running.
+  On Windows `a_crl_server_that_never_answers_does_not_outlast_the_stage` does it with the platform
+  verifier and a loopback CRL address that accepts and never answers, the test's root an extra root;
+  its address is new on each run, since Windows can cache a retrieval by URL. On a loaded machine the
+  stage can time out before the check has started or asked for the CRL, so the tests wait for that.
+  A server a policy refuses reads nothing over TLS, tested on `connect` and the gateway for `Chain`,
+  `Tofu` and `Decider`.
 - **WS2019 gives a decider about 90 s** (#682). The VM resets (RST, `ConnectionReset`) a
   connection that finished TLS under `HYBRID_EX` and sent nothing after it at 90.08 s and 89.88 s
   (two runs, 2026-12-11, `the_vm_drops_a_connection_left_idle_after_tls`). A host that accepts
@@ -91,7 +112,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   and `GatewayOptions::crypto_provider`, both defaulting to the aws-lc-rs provider above. The
   adapter takes it verbatim: the `ClientConfig` is built on it, and every `TrustPolicy` offers its
   signature schemes. `Tofu` and `Decider` verify the server's handshake signature with it, and so
-  does `Chain` through `rustls-platform-verifier`, which builds its verifier from the builder's provider.
+  does `Chain`, through the same `HandshakeSignatures`.
   `Chain`'s certificate-chain validation, though, is the operating system's on Windows, Apple
   platforms and Android, not the provider's; only rustls-platform-verifier 0.7.1's backend for
   platforms without a native verifier (`verification/others.rs`, Linux among them) validates the
@@ -103,8 +124,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   and as `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway. The loopback tests
   prove each case: a provider that does not offer ECDSA fails under every policy before a
   certificate is judged, and one that offers ECDSA but refuses every ECDSA signature fails `Tofu`
-  with `BadSignature` on TLS 1.3 and 1.2. `Chain` cannot be driven that far against a self-signed
-  loopback certificate. `generate_client_random` and `generate_license_entropy` take no options and
+  with `BadSignature` on TLS 1.3 and 1.2. Under `Chain` and `Decider` a server that does not hold the
+  leaf's key fails with `BadSignature` before the platform verifier or the host is asked. `generate_client_random` and `generate_license_entropy` take no options and
   stay on the default provider's random source.
 - **`Chain` checks revocation only as far as the platform verifier does** (#800, ADR-0005's
   2026-12-24 amendment). Read from rustls-platform-verifier 0.7.1's source and the
@@ -171,7 +192,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `Decider` is handed `CertificateKind::Tls { chain, verdict }`; `DangerAcceptAny` accepts. A
   refusal is `TlsHandshake`, `refused_by_host` set for the decider's, as on the rustls path. It runs
   after the package's TLS part and before the first CredSSP message is written ([NLA /
-  CredSSP](nla-credssp.md)), outside the stage timeout as the decider is on the rustls path. The platform verifier is built only
+  CredSSP](nla-credssp.md)). The platform verifier's verdict has what the TLS part left of the
+  `tls-handshake` stage timeout (#802), and the decider is outside it, as on the rustls path; that
+  the `StartTls` arm takes the start time before the TLS part is read from the code, not tested. The platform verifier is built only
   for `Chain` and `Decider`, the two policies that read its verdict, as `verified_config` does.
   Against the WS2019 VM a refusing decider ended the connect in `tls-handshake` with 351 B sent,
   all before the decider was asked, in TLS records of types 22, 22, 20, 22: TLS 1.2, no application
@@ -192,8 +215,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - `justrdp-tokio/src/trust.rs` — `TrustPolicy`, `FilePinStore`, `MemoryPinStore`,
   `pin_fingerprint`, `verified_config` (the config each policy asks for; `client_config` is its
   test-only wrapper), `TrustDecider` and what it is handed, `tls_handshake` (the
-  handshake of the target and of the gateway, and the decider after it), `DeciderVerifier`,
-  `evaluate_tls_chain` (the policy on another stack's chain), `chain_verdict`, `check_pin`
+  handshake of the target and of the gateway, then the verdict and the decider, in
+  `handshake_then_judge`), `RecordingVerifier`, `evaluate_tls_chain` (the policy on another stack's
+  chain), `platform_verdict`, `chain_verdict`, `apply_verdict`, `check_pin`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream::handshake_tls`, the
   Schannel handshake inside the OS `CREDSSP` package, and `Handles::remote_chain`
 - `justrdp/src/tls.rs` — `extract_subject_public_key`, `TlsCertError`, and `end_point_hash` for the

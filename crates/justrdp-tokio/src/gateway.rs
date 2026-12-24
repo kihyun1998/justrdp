@@ -2925,6 +2925,62 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn a_gateway_no_policy_trusts_reads_nothing_over_tls() {
+        #[derive(Debug)]
+        struct Refuser;
+        impl crate::TrustDecider for Refuser {
+            fn decide(&self, _: crate::PresentedCertificate) -> crate::DecisionFuture<'_> {
+                Box::pin(std::future::ready(crate::TrustDecision::Refuse))
+            }
+        }
+        let store = crate::MemoryPinStore::default();
+        crate::PinStore::store(&store, "127.0.0.1", b"another key").unwrap();
+        for (policy, by_host) in [
+            (TrustPolicy::Chain, false),
+            (TrustPolicy::Tofu(Arc::new(store)), false),
+            (TrustPolicy::Decider(Arc::new(Refuser)), true),
+        ] {
+            let certified =
+                rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(crate::tests::server_config(
+                certified.cert.der().clone(),
+                certified.signing_key.serialize_der(),
+            )));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let read = tokio::spawn(async move {
+                let (sock, _) = listener.accept().await.unwrap();
+                match acceptor.accept(sock).await {
+                    Ok(mut tls) => tls.read(&mut [0u8; 1]).await.unwrap_or(0),
+                    Err(_) => 0,
+                }
+            });
+            let failure = open_gateway(
+                addr,
+                config(),
+                |_| {},
+                cookie_never_asked(),
+                consent_never_asked,
+                GatewayOptions {
+                    trust: policy.clone(),
+                    ..GatewayOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(failure.stage, STAGE_TLS_HANDSHAKE, "{policy:?}");
+            assert!(
+                matches!(
+                    failure.kind,
+                    GatewayFailureKind::Tls { refused_by_host, .. } if refused_by_host == by_host
+                ),
+                "{policy:?}: {failure:?}"
+            );
+            assert_eq!(within(read).await.unwrap(), 0, "{policy:?}");
+        }
+    }
+
+    #[tokio::test]
     async fn a_failed_tls_handshake_never_asks_for_the_cookie() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

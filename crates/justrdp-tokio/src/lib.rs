@@ -548,7 +548,9 @@ pub async fn connect(
 /// The per-stage timeout policy for [`connect`]: how long the TCP dial may take, and how long
 /// each subsequent connect stage (an X.224 round trip, the TLS handshake, each NLA/MCS read)
 /// may sit idle before the connect fails with [`ConnectFailure::Timeout`] carrying the stage
-/// name. In `nla-credssp` the bound applies to each read that waits for a server `TsRequest`
+/// name. In `tls-handshake` one bound covers the handshake and the platform verifier's check of
+/// the server's certificate together, and not a [`TrustPolicy::Decider`]'s decision. In
+/// `nla-credssp` the bound applies to each read that waits for a server `TsRequest`
 /// (and to the HYBRID_EX Early User Authorization Result), not to the exchange as a whole, so
 /// an exchange of several round trips may take longer than `stage` in total. Its writes, like
 /// the MCS ones, are not bounded. [`connect`] uses [`ConnectTimeouts::default`] (10 s dial / 15 s per wait,
@@ -558,8 +560,9 @@ pub async fn connect(
 pub struct ConnectTimeouts {
     /// Timeout for the TCP dial.
     pub tcp_connect: Duration,
-    /// Timeout for each post-TCP connect wait (an X.224 round trip, the TLS handshake, each
-    /// NLA/MCS read), applied to each on its own rather than cumulatively.
+    /// Timeout for each post-TCP connect wait (an X.224 round trip, the TLS handshake with the
+    /// check of the server's certificate, each NLA/MCS read), applied to each on its own rather than
+    /// cumulatively.
     pub stage: Duration,
 }
 
@@ -850,6 +853,7 @@ async fn connect_inner<W: ConnectWire>(
                     #[cfg(windows)]
                     if let Some(credential) = options.nla.os_credential(selected) {
                         tracing::debug!(?selected, "starting the OS CredSSP package's TLS part");
+                        let started = tokio::time::Instant::now();
                         let (stream, chain) = tokio::time::timeout(
                             timeouts.stage,
                             OsCredSspStream::handshake_tls(
@@ -864,9 +868,18 @@ async fn connect_inner<W: ConnectWire>(
                         .map_err(|_| ConnectFailure::Timeout {
                             stage: "tls-handshake",
                         })??;
-                        trust::evaluate_tls_chain(&options.trust, &server, &chain, || {
-                            rustls_platform_verifier::Verifier::new(options.crypto_provider.clone())
-                        })
+                        trust::evaluate_tls_chain(
+                            &options.trust,
+                            &server,
+                            &chain,
+                            started,
+                            timeouts.stage,
+                            || {
+                                rustls_platform_verifier::Verifier::new(
+                                    options.crypto_provider.clone(),
+                                )
+                            },
+                        )
                         .await
                         .map_err(tls_failure)?;
                         queue.extend(sm.process(Event::TlsEstablished(&chain[0])));
@@ -874,8 +887,6 @@ async fn connect_inner<W: ConnectWire>(
                         announce_stage(&mut sm, &mut announced, &mut on_stage);
                         continue;
                     }
-                    // The trust policy decides the verifier: Chain fails *here*, inside the
-                    // handshake, when the cert is untrusted — nothing after it is reached.
                     tracing::debug!(?selected, "starting TLS handshake");
                     let established = trust::tls_handshake(
                         &options.trust,
@@ -2795,7 +2806,7 @@ mod tests {
     #[tokio::test]
     async fn connect_rejects_an_untrusted_certificate_by_default() {
         // The mock presents a throwaway self-signed cert no trust store contains. The default
-        // policy must fail the handshake itself — the connect never reaches NLA, so the
+        // policy must fail the `tls-handshake` stage — the connect never reaches NLA, so the
         // credentials are never exposed to an unauthenticated peer.
         let addr = mock_tls_server([0x02, 0x00, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]).await;
 
@@ -3083,6 +3094,41 @@ mod tests {
             ),
             "{chain:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_server_no_policy_trusts_reads_nothing_over_tls() {
+        let store = MemoryPinStore::default();
+        store.store("127.0.0.1", b"another key").unwrap();
+        for (policy, by_host) in [
+            (TrustPolicy::Chain, false),
+            (TrustPolicy::Tofu(Arc::new(store)), false),
+            (
+                TrustPolicy::Decider(RecordingDecider::new(TrustDecision::Refuse)),
+                true,
+            ),
+        ] {
+            let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+            let config = server_config(ck.cert.der().clone(), ck.signing_key.serialize_der());
+            let (addr, first_read) = mock_tls_server_first_read(config, HYBRID_EX_CONFIRM).await;
+            let options = ConnectOptions {
+                trust: policy.clone(),
+                ..ConnectOptions::default()
+            };
+            let result =
+                connect_with_options(addr, test_config(), test_credentials(), |_| {}, options)
+                    .await
+                    .map(|_| ());
+            assert!(
+                matches!(
+                    result,
+                    Err(ConnectFailure::TlsHandshake { refused_by_host, .. })
+                        if refused_by_host == by_host
+                ),
+                "{policy:?}: {result:?}"
+            );
+            assert_eq!(first_read.await.unwrap_or(0), 0, "{policy:?}");
+        }
     }
 
     #[tokio::test]
@@ -25758,6 +25804,40 @@ mod tests {
                 [22],
                 "the ClientHello alone was sent"
             );
+        }
+
+        #[tokio::test]
+        async fn a_certificate_a_policy_refuses_ends_the_os_credssp_path_before_credssp() {
+            let store = MemoryPinStore::default();
+            store.store("127.0.0.1", b"another key").unwrap();
+            for policy in [TrustPolicy::Chain, TrustPolicy::Tofu(Arc::new(store))] {
+                let (addr, _session) = session_server(&rustls::version::TLS13).await;
+                let (relay, sent) = recording_relay(addr).await;
+                let failed = connect_with_options(
+                    relay,
+                    session_active_config(false),
+                    test_credentials(),
+                    |_| {},
+                    vm::os_credssp_options(OsCredential::Password, policy.clone()),
+                )
+                .await;
+                assert!(
+                    matches!(
+                        failed,
+                        Err(ConnectFailure::TlsHandshake {
+                            refused_by_host: false,
+                            ..
+                        })
+                    ),
+                    "{policy:?}: {failed:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                assert_eq!(
+                    tls_record_types(&sent.lock().unwrap()),
+                    [22],
+                    "{policy:?}: the ClientHello alone was sent"
+                );
+            }
         }
 
         /// A key update from the server reaches the package as `SEC_I_RENEGOTIATE`, with the

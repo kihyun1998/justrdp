@@ -203,7 +203,8 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     ([TLS transport security](tls-transport-security.md)), feeds `Event::TlsEstablished` the leaf,
     and only on `Action::StartNla` does `complete_nla` write the held token and run the rest of
     the exchange. Each read that waits for the server is bounded by `ConnectTimeouts::stage` on its
-    own, as on the `sspi` path; the TLS part is bounded as a whole. `AwaitEarlyUserAuth` reads the
+    own, as on the `sspi` path; the TLS part is bounded as a whole, together with the platform
+    verifier's verdict on the certificate (#802). `AwaitEarlyUserAuth` reads the
     4-byte result through `DecryptMessage` (`Transport::read_exact_secured`).
   - Each `InitializeSecurityContextW` call runs on tokio's blocking pool (`spawn_blocking`): the
     handles and the unconsumed input move there and back, so a connect future dropped mid-call (a

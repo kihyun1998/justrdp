@@ -43,8 +43,8 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
    default guard covers both options' defaults.
 3. **One provider per handshake, used throughout**: the same provider builds the `ClientConfig`
    and its signature schemes are the ones offered. `Tofu` and `Chain` verify the server's
-   handshake signature with it (`rustls-platform-verifier` builds its verifier from the builder's
-   provider). `Chain`'s certificate-chain validation is the platform verifier's: on Windows, Apple
+   handshake signature with it (since #802 `Chain` through the adapter's own verifier, not
+   `rustls-platform-verifier`'s). `Chain`'s certificate-chain validation is the platform verifier's: on Windows, Apple
    platforms and Android it is the operating system's, not the provider's; only the backend for
    platforms without a native verifier (Linux among them) validates with the provider, through
    webpki (`rustls-platform-verifier` 0.7.1 `src/verification/`: `windows.rs`

@@ -18,7 +18,7 @@ Implement **both**, expose the choice as a public `TrustPolicy` on the adapter's
 2. **`Tofu(Arc<dyn PinStore>)`** — per-host pinning of the certificate's inner `subjectPublicKey` (the same material CredSSP's `pubKeyAuth` binds to, extracted by the same function). First use stores; a changed key fails the handshake naming the host and both SHA-256 fingerprints and never overwrites the pin. The store is a trait (host-owned persistence); `MemoryPinStore` and a minimal `FilePinStore` ship in the adapter. Unlike accept-any, TOFU really verifies handshake signatures — a pin is only meaningful if the peer proves possession of the key.
 3. **`DangerAcceptAny`** — the slice-2 behavior, danger-named, reachable only by explicit construction, never via `Default`. A CI test asserts the default policy is chain validation (the "cannot silently ship" guard #36 demanded).
 
-Trust failures of every policy surface as the existing typed `ConnectFailure::TlsHandshake` during the `tls-handshake` stage — the connect never reaches NLA, so credentials are never offered to an unauthenticated peer.
+Trust failures of every policy surface as the existing typed `ConnectFailure::TlsHandshake` during the `tls-handshake` stage (the #802 amendment says at which point in it) — the connect never reaches NLA, so credentials are never offered to an unauthenticated peer.
 
 ## Consequences
 
@@ -113,3 +113,39 @@ A host that needs a stricter check makes it itself in `TrustPolicy::Decider`, wh
 presented chain. `ChainVerdict::Trusted` means what `Chain` means, so it does not say that a
 revocation status was obtained. The sources are in
 [TLS transport security & server trust](../map/territory/tls-transport-security.md).
+
+## Amendment (2026-12-24, #802): the platform verifier is asked after the handshake, on another thread
+
+- Kind: **judgement** for what the server sees and what the timeout covers, chosen by the maintainer
+  at #802's confirm stop; the maintainer reopens it. **Derivation** for the thread, from the
+  measurement below.
+
+The Decision had every policy judge the certificate inside rustls' verifier, which is synchronous.
+On Windows `Chain` asks for the revocation status there, over the network where needed, so a CRL
+server that accepts and never answers held the thread that polls the connect for about 5 s: the
+`tls-handshake` timeout could not fire, and no other task of a single-threaded runtime ran.
+`Decider` reached its verdict the same way.
+
+Under `Chain` and `Decider` the handshake now verifies the server's signatures and records what the
+server presented: its chain, its stapled OCSP response and the time. Once it has completed, and
+before anything else is sent, the platform verifier judges that on a thread of its own. One stage
+timeout bounds the handshake and the verdict together (`gateway-tls-handshake` for the gateway); the
+decider's own time stays unbounded. The OS CredSSP path gives the verdict what the package's TLS part
+left of its stage. `Tofu` still checks its pin inside the handshake.
+
+What the verdict decides, and how a refusal is reported, are unchanged, and credentials still never
+reach a peer the policy has not accepted. **Accepted consequence:** on the rustls path a server
+`Chain` refuses sees the handshake complete and the connection close, where it saw an alert in the
+middle of the handshake. No cookie, credential or RDP data is sent to it. On the OS CredSSP path the
+moment is unchanged: over TLS 1.3 the client's Finished is still unsent when the certificate is
+judged.
+
+Why a thread and not tokio's blocking pool: a started `spawn_blocking` task cannot be aborted, and
+dropping a runtime waits for it. With a verifier that takes 5 s under a 1 s stage, connecting and then
+dropping the runtime took 5.49 s on the blocking pool; on a thread of its own it ends within 3 s, the
+bound the test asserts. The costs: a check whose connect timed out or was dropped runs on until the
+operating system answers, one thread for each such connect; and a paused tokio clock does not wait for
+the thread, so a host's test that connects on one under `Chain` or `Decider` can time out at once.
+
+What it did not cover: `Tofu`'s pin store is still read and written inside the handshake, so a slow
+`PinStore` blocks the thread as before.

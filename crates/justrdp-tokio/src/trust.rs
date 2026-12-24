@@ -3,8 +3,8 @@
 //! slice-2 shipped a deliberately permissive verifier (accept-any) so the connect sequence could
 //! be built before validation existed. This module replaces it with a caller-chosen
 //! [`TrustPolicy`]: real chain/SAN validation by default, and accept-any only behind an
-//! explicitly danger-named opt-in. The policy decides the rustls `ServerCertVerifier`; the
-//! handshake itself still runs in the adapter loop.
+//! explicitly danger-named opt-in. The platform verifier's verdict is reached once the handshake
+//! has completed and before anything else is sent, on a thread of its own (#802).
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -16,7 +16,6 @@ use std::time::Duration;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
-use rustls_platform_verifier::BuilderVerifierExt;
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -36,6 +35,15 @@ pub enum TrustPolicy {
     /// using the **operating-system trust store** (`rustls-platform-verifier`). Real RDP server
     /// certificates are overwhelmingly issued by enterprise CAs that live in the OS store; a
     /// Mozilla-roots-only verifier would reject most legitimate deployments.
+    ///
+    /// The certificate is judged once the rustls handshake has completed and before anything else
+    /// is sent, so a server that is refused sees a completed handshake and then the connection
+    /// closed. On `NlaPath::OsCredSsp` it is judged before the first CredSSP message is sent, which
+    /// over TLS 1.3 is before the client's Finished, so there a refused server does not see the
+    /// handshake complete. The check runs on a thread of its own and the stage timeout bounds it together with
+    /// the handshake. When that timeout fires, or the host drops the connect, the thread ends only
+    /// when the operating system's check does, which on Windows may be waiting for a revocation
+    /// server.
     ///
     /// Whether a **revoked** certificate is refused depends on the platform
     /// (`rustls-platform-verifier` 0.7.1):
@@ -75,7 +83,8 @@ pub enum TrustPolicy {
     /// before the decider is asked. Under Standard RDP Security (ADR-0020) the server's
     /// certificate reaches the same decider as [`CertificateKind::StandardRdpSecurity`].
     ///
-    /// No stage timeout runs while the decider is deciding, and the library sets no timer of its
+    /// The stage timeout bounds the handshake and reaching the verdict, as under
+    /// [`TrustPolicy::Chain`]. None runs while the decider is deciding, and the library sets no timer of its
     /// own on it: a host cancels by dropping the connect future. Through an RD Gateway nothing
     /// is read from the tunnel while the target's decider decides, so a keep-alive or a WebSocket
     /// ping the gateway sends meanwhile goes unanswered, as while `open_gateway` awaits the PAA
@@ -373,51 +382,122 @@ pub fn pin_fingerprint(pin: &[u8]) -> String {
 }
 
 /// Apply `policy` to a certificate chain a TLS stack other than rustls presented, the OS
-/// CredSSP package's (ADR-0023), as [`tls_handshake`] applies it inside the rustls handshake.
-/// `chain` is DER, leaf first. `verifier` reaches [`TrustPolicy::Chain`]'s verdict for the host
-/// as dialed, and for [`TrustPolicy::Decider`] the verdict it is handed.
+/// CredSSP package's (ADR-0023), as [`tls_handshake`] applies it to the one rustls was presented.
+/// `chain` is DER, leaf first. `platform` builds the verifier that reaches
+/// [`TrustPolicy::Chain`]'s verdict for the host as dialed, and for [`TrustPolicy::Decider`] the
+/// verdict it is handed. The verdict has what is left of `stage` since `started`.
 #[cfg(any(windows, test))]
-pub(crate) async fn evaluate_tls_chain(
+pub(crate) async fn evaluate_tls_chain<V: ServerCertVerifier + 'static>(
     policy: &TrustPolicy,
     server: &ServerAddr,
     chain: &[Vec<u8>],
-    platform: impl FnOnce() -> Result<rustls_platform_verifier::Verifier, rustls::Error>,
+    started: tokio::time::Instant,
+    stage: Duration,
+    platform: impl FnOnce() -> Result<V, rustls::Error>,
 ) -> Result<(), TlsFailure> {
-    let Some((leaf, intermediates)) = chain.split_first() else {
+    let Some(leaf) = chain.first() else {
         return Err(TlsFailure::Handshake(
             "server presented no certificate".to_string(),
         ));
     };
-    let verdict = move || {
-        let verifier = platform()
-            .map_err(|e| TlsFailure::Handshake(format!("building the platform verifier: {e}")))?;
-        let name = ServerName::try_from(server.host.clone()).map_err(|e| {
-            TlsFailure::Handshake(format!("invalid server name {:?}: {e}", server.host))
-        })?;
-        let intermediates: Vec<CertificateDer<'_>> = intermediates
-            .iter()
-            .map(|der| CertificateDer::from(der.as_slice()))
-            .collect();
-        Ok(chain_verdict(
-            &verifier,
-            &CertificateDer::from(leaf.as_slice()),
-            &intermediates,
-            &name,
-            &[],
-            UnixTime::now(),
-        ))
-    };
     match policy {
-        TrustPolicy::DangerAcceptAny => Ok(()),
-        TrustPolicy::Chain => match verdict()? {
-            ChainVerdict::Trusted => Ok(()),
-            ChainVerdict::Refused { reason } => Err(TlsFailure::Handshake(reason)),
-        },
-        TrustPolicy::Tofu(store) => check_pin(store.as_ref(), &server.host, leaf)
-            .map_err(|e| TlsFailure::Handshake(e.to_string())),
-        TrustPolicy::Decider(decider) => {
-            ask_decider(decider.as_ref(), server, chain.to_vec(), verdict()?).await
+        TrustPolicy::DangerAcceptAny => return Ok(()),
+        TrustPolicy::Tofu(store) => {
+            return check_pin(store.as_ref(), &server.host, leaf)
+                .map_err(|e| TlsFailure::Handshake(e.to_string()));
         }
+        TrustPolicy::Chain | TrustPolicy::Decider(_) => {}
+    }
+    let verifier = platform()
+        .map_err(|e| TlsFailure::Handshake(format!("building the platform verifier: {e}")))?;
+    let name = ServerName::try_from(server.host.clone()).map_err(|e| {
+        TlsFailure::Handshake(format!("invalid server name {:?}: {e}", server.host))
+    })?;
+    let presented = Presented {
+        chain: chain
+            .iter()
+            .map(|der| CertificateDer::from(der.clone()))
+            .collect(),
+        ocsp_response: Vec::new(),
+        at: UnixTime::now(),
+    };
+    let left = stage.saturating_sub(started.elapsed());
+    let verdict = tokio::time::timeout(left, platform_verdict(verifier, name, presented.clone()))
+        .await
+        .map_err(|_| TlsFailure::Timeout)??;
+    apply_verdict(policy, server, presented, verdict).await
+}
+
+#[derive(Debug, Clone)]
+struct Presented {
+    chain: Vec<CertificateDer<'static>>,
+    ocsp_response: Vec<u8>,
+    at: UnixTime,
+}
+
+// The operating system's check may wait for the network, and dropping a tokio runtime waits for
+// the tasks `spawn_blocking` started (#802).
+async fn platform_verdict(
+    platform: impl ServerCertVerifier + 'static,
+    name: ServerName<'static>,
+    presented: Presented,
+) -> Result<ChainVerdict, TlsFailure> {
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("justrdp-certificate-check".to_string())
+        .spawn(move || {
+            let _ = answer.send(chain_verdict(&platform, &name, &presented));
+        })
+        .map_err(|e| {
+            TlsFailure::Handshake(format!("starting the server certificate's check: {e}"))
+        })?;
+    answered.await.map_err(|_| {
+        TlsFailure::Handshake("the server certificate's check ended without a verdict".to_string())
+    })
+}
+
+/// What `platform` reaches for what the server presented and the host as dialed.
+fn chain_verdict(
+    platform: &dyn ServerCertVerifier,
+    name: &ServerName<'_>,
+    presented: &Presented,
+) -> ChainVerdict {
+    let Some((leaf, intermediates)) = presented.chain.split_first() else {
+        return ChainVerdict::Refused {
+            reason: "server presented no certificate".to_string(),
+        };
+    };
+    match platform.verify_server_cert(
+        leaf,
+        intermediates,
+        name,
+        &presented.ocsp_response,
+        presented.at,
+    ) {
+        Ok(_) => ChainVerdict::Trusted,
+        Err(e) => ChainVerdict::Refused {
+            reason: e.to_string(),
+        },
+    }
+}
+
+async fn apply_verdict(
+    policy: &TrustPolicy,
+    server: &ServerAddr,
+    presented: Presented,
+    verdict: ChainVerdict,
+) -> Result<(), TlsFailure> {
+    if let TrustPolicy::Decider(decider) = policy {
+        let chain = presented
+            .chain
+            .iter()
+            .map(|certificate| certificate.as_ref().to_vec())
+            .collect();
+        return ask_decider(decider.as_ref(), server, chain, verdict).await;
+    }
+    match verdict {
+        ChainVerdict::Trusted => Ok(()),
+        ChainVerdict::Refused { reason } => Err(TlsFailure::Handshake(reason)),
     }
 }
 
@@ -437,23 +517,6 @@ async fn ask_decider(
     match decider.decide(presented).await {
         TrustDecision::Accept => Ok(()),
         TrustDecision::Refuse => Err(TlsFailure::RefusedByHost),
-    }
-}
-
-/// What `chain`, the platform verifier, reaches for a certificate and the host as dialed.
-fn chain_verdict(
-    chain: &dyn ServerCertVerifier,
-    end_entity: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
-    server_name: &ServerName<'_>,
-    ocsp_response: &[u8],
-    now: UnixTime,
-) -> ChainVerdict {
-    match chain.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now) {
-        Ok(_) => ChainVerdict::Trusted,
-        Err(e) => ChainVerdict::Refused {
-            reason: e.to_string(),
-        },
     }
 }
 
@@ -508,24 +571,30 @@ pub(crate) async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     stream: IO,
     stage: Duration,
 ) -> Result<TlsStream<IO>, TlsFailure> {
-    let (config, verdict) = verified_config(trust, &server.host, provider)
-        .map_err(|e| TlsFailure::Handshake(format!("building the TLS configuration: {e}")))?;
-    let decider = match (trust, verdict) {
-        (TrustPolicy::Decider(decider), Some(verdict)) => Some((decider.as_ref(), verdict)),
-        _ => None,
-    };
-    handshake_then_decide(config, decider, server, stream, stage).await
+    handshake_then_judge(trust, server, provider, stream, stage, || {
+        rustls_platform_verifier::Verifier::new(provider.clone())
+    })
+    .await
 }
 
-type VerdictSlot = Arc<OnceLock<ChainVerdict>>;
-
-async fn handshake_then_decide<IO: AsyncRead + AsyncWrite + Unpin>(
-    config: rustls::ClientConfig,
-    decider: Option<(&dyn TrustDecider, VerdictSlot)>,
+async fn handshake_then_judge<IO, V>(
+    trust: &TrustPolicy,
     server: &ServerAddr,
+    provider: &Arc<rustls::crypto::CryptoProvider>,
     stream: IO,
     stage: Duration,
-) -> Result<TlsStream<IO>, TlsFailure> {
+    platform: impl FnOnce() -> Result<V, rustls::Error>,
+) -> Result<TlsStream<IO>, TlsFailure>
+where
+    IO: AsyncRead + AsyncWrite + Unpin,
+    V: ServerCertVerifier + 'static,
+{
+    let building = |e| TlsFailure::Handshake(format!("building the TLS configuration: {e}"));
+    let (config, recorded) = verified_config(trust, &server.host, provider).map_err(building)?;
+    let judge = match recorded {
+        Some(recorded) => Some((platform().map_err(building)?, recorded)),
+        None => None,
+    };
     let server_name = ServerName::try_from(server.host.clone()).map_err(|e| {
         TlsFailure::Handshake(format!(
             "invalid server name {:?} for SNI: {e}",
@@ -533,28 +602,30 @@ async fn handshake_then_decide<IO: AsyncRead + AsyncWrite + Unpin>(
         ))
     })?;
     let connector = TlsConnector::from(Arc::new(config));
-    let tls = match tokio::time::timeout(stage, connector.connect(server_name, stream)).await {
-        Ok(Ok(tls)) => tls,
-        Ok(Err(e)) => return Err(TlsFailure::Handshake(e.to_string())),
-        Err(_) => return Err(TlsFailure::Timeout),
+    let handshake_and_verdict = async {
+        let tls = connector
+            .connect(server_name.clone(), stream)
+            .await
+            .map_err(|e| TlsFailure::Handshake(e.to_string()))?;
+        let Some((platform, recorded)) = judge else {
+            return Ok((tls, None));
+        };
+        let presented = recorded.get().cloned().ok_or_else(|| {
+            TlsFailure::Handshake("the server's certificate was never presented".to_string())
+        })?;
+        let verdict = platform_verdict(platform, server_name, presented.clone()).await?;
+        Ok((tls, Some((presented, verdict))))
     };
-    let Some((decider, verdict)) = decider else {
-        return Ok(tls);
-    };
-    let chain = tls
-        .get_ref()
-        .1
-        .peer_certificates()
-        .unwrap_or_default()
-        .iter()
-        .map(|certificate| certificate.as_ref().to_vec())
-        .collect();
-    let verdict = verdict.get().cloned().ok_or_else(|| {
-        TlsFailure::Handshake("the server's certificate was never verified".to_string())
-    })?;
-    ask_decider(decider, server, chain, verdict).await?;
+    let (tls, judged) = tokio::time::timeout(stage, handshake_and_verdict)
+        .await
+        .map_err(|_| TlsFailure::Timeout)??;
+    if let Some((presented, verdict)) = judged {
+        apply_verdict(trust, server, presented, verdict).await?;
+    }
     Ok(tls)
 }
+
+type PresentedSlot = Arc<OnceLock<Presented>>;
 
 #[cfg(test)]
 pub(crate) fn client_config(
@@ -569,56 +640,39 @@ fn verified_config(
     trust: &TrustPolicy,
     host: &str,
     provider: &Arc<rustls::crypto::CryptoProvider>,
-) -> Result<(rustls::ClientConfig, Option<VerdictSlot>), rustls::Error> {
-    if let TrustPolicy::Decider(_) = trust {
-        let chain = rustls_platform_verifier::Verifier::new(provider.clone())?;
-        let (config, verdict) = decider_config(Arc::new(chain), provider)?;
-        return Ok((config, Some(verdict)));
-    }
-    let provider = provider.clone();
-    let builder = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()?;
-    let config = match trust {
-        TrustPolicy::Decider(_) => unreachable!("handled above"),
-        TrustPolicy::Chain => builder.with_platform_verifier()?.with_no_client_auth(),
-        TrustPolicy::Tofu(store) => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(TofuVerifier {
-                signatures: HandshakeSignatures(provider),
-                store: store.clone(),
-                host: host.to_string(),
-            }))
-            .with_no_client_auth(),
-        TrustPolicy::DangerAcceptAny => builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert { provider }))
-            .with_no_client_auth(),
+) -> Result<(rustls::ClientConfig, Option<PresentedSlot>), rustls::Error> {
+    let signatures = HandshakeSignatures(provider.clone());
+    let mut recorded = None;
+    let verifier: Arc<dyn ServerCertVerifier> = match trust {
+        TrustPolicy::Chain | TrustPolicy::Decider(_) => {
+            let presented = PresentedSlot::default();
+            recorded = Some(presented.clone());
+            Arc::new(RecordingVerifier {
+                signatures,
+                presented,
+            })
+        }
+        TrustPolicy::Tofu(store) => Arc::new(TofuVerifier {
+            signatures,
+            store: store.clone(),
+            host: host.to_string(),
+        }),
+        TrustPolicy::DangerAcceptAny => Arc::new(AcceptAnyServerCert {
+            provider: provider.clone(),
+        }),
     };
-    Ok((config, None))
-}
-
-fn decider_config(
-    chain: Arc<dyn ServerCertVerifier>,
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-) -> Result<(rustls::ClientConfig, VerdictSlot), rustls::Error> {
-    let verdict = VerdictSlot::default();
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(DeciderVerifier {
-            chain,
-            signatures: HandshakeSignatures(provider.clone()),
-            verdict: verdict.clone(),
-        }))
+        .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    Ok((config, verdict))
+    Ok((config, recorded))
 }
 
 #[derive(Debug)]
-struct DeciderVerifier {
-    chain: Arc<dyn ServerCertVerifier>,
+struct RecordingVerifier {
     signatures: HandshakeSignatures,
-    verdict: VerdictSlot,
+    presented: PresentedSlot,
 }
 
 #[derive(Debug)]
@@ -658,24 +712,23 @@ impl HandshakeSignatures {
     }
 }
 
-impl ServerCertVerifier for DeciderVerifier {
+impl ServerCertVerifier for RecordingVerifier {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
+        _server_name: &ServerName<'_>,
         ocsp_response: &[u8],
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        let verdict = chain_verdict(
-            self.chain.as_ref(),
-            end_entity,
-            intermediates,
-            server_name,
-            ocsp_response,
-            now,
-        );
-        let _ = self.verdict.set(verdict);
+        let _ = self.presented.set(Presented {
+            chain: std::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|certificate| certificate.clone().into_owned())
+                .collect(),
+            ocsp_response: ocsp_response.to_vec(),
+            at: now,
+        });
         Ok(ServerCertVerified::assertion())
     }
 
@@ -805,6 +858,16 @@ mod tests {
         CertificateDer<'static>,
         rcgen::KeyPair,
     ) {
+        localhost_chain_with(|_| {})
+    }
+
+    fn localhost_chain_with(
+        shape_leaf: impl FnOnce(&mut rcgen::CertificateParams),
+    ) -> (
+        CertificateDer<'static>,
+        CertificateDer<'static>,
+        rcgen::KeyPair,
+    ) {
         use rcgen::{
             BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer,
             KeyPair, KeyUsagePurpose,
@@ -824,6 +887,7 @@ mod tests {
         let mut leaf = CertificateParams::new(vec!["localhost".to_string()]).unwrap();
         leaf.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         leaf.use_authority_key_identifier_extension = true;
+        shape_leaf(&mut leaf);
         let leaf_key = KeyPair::generate().unwrap();
         let leaf_der = leaf.signed_by(&leaf_key, &issuer).unwrap().der().clone();
         (root_der, leaf_der, leaf_key)
@@ -861,16 +925,15 @@ mod tests {
                 rustls_platform_verifier::Verifier::new(provider.clone())
             }
             .unwrap();
-            let (config, verdict) = decider_config(Arc::new(chain), &provider).unwrap();
-            let recorder = Recorder::default();
+            let recorder = Arc::new(Recorder::default());
             let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
-            let server = ServerAddr::new("localhost", addr.port());
-            handshake_then_decide(
-                config,
-                Some((&recorder, verdict)),
-                &server,
+            handshake_then_judge(
+                &TrustPolicy::Decider(recorder.clone()),
+                &ServerAddr::new("localhost", addr.port()),
+                &provider,
                 stream,
                 Duration::from_secs(5),
+                || Ok(chain),
             )
             .await
             .unwrap();
@@ -912,9 +975,14 @@ mod tests {
         chain: &[Vec<u8>],
         root: Option<&CertificateDer<'static>>,
     ) -> Result<(), TlsFailure> {
-        evaluate_tls_chain(policy, &ServerAddr::new("localhost", 3389), chain, || {
-            Ok(platform_verifier(root))
-        })
+        evaluate_tls_chain(
+            policy,
+            &ServerAddr::new("localhost", 3389),
+            chain,
+            tokio::time::Instant::now(),
+            Duration::from_secs(60),
+            || Ok(platform_verifier(root)),
+        )
         .await
     }
 
@@ -931,14 +999,20 @@ mod tests {
             (TrustPolicy::Decider(decider.clone()), true),
         ] {
             let built = std::cell::Cell::new(false);
-            let result =
-                evaluate_tls_chain(&policy, &ServerAddr::new("localhost", 3389), &chain, || {
+            let result = evaluate_tls_chain(
+                &policy,
+                &ServerAddr::new("localhost", 3389),
+                &chain,
+                tokio::time::Instant::now(),
+                Duration::from_secs(60),
+                || {
                     built.set(true);
-                    Err(rustls::Error::General(
+                    Err::<rustls_platform_verifier::Verifier, _>(rustls::Error::General(
                         "no platform verifier here".to_string(),
                     ))
-                })
-                .await;
+                },
+            )
+            .await;
             assert_eq!(built.get(), reads, "{policy:?}");
             if reads {
                 let Err(TlsFailure::Handshake(reason)) = result else {
@@ -1004,6 +1078,8 @@ mod tests {
             &TrustPolicy::Chain,
             &ServerAddr::new("other.example.test", 3389),
             &[leaf_der.as_ref().to_vec()],
+            tokio::time::Instant::now(),
+            Duration::from_secs(60),
             || Ok(platform_verifier(Some(&root_der))),
         )
         .await;
@@ -1062,6 +1138,8 @@ mod tests {
                 &TrustPolicy::Decider(recorder.clone()),
                 &ServerAddr::new("localhost", 3390),
                 &chain,
+                tokio::time::Instant::now(),
+                Duration::from_secs(60),
                 || Ok(platform_verifier(root)),
             )
             .await;
@@ -1093,6 +1171,407 @@ mod tests {
         assert!(
             matches!(refused, Err(TlsFailure::RefusedByHost)),
             "{refused:?}"
+        );
+    }
+
+    #[derive(Debug, Clone, Default)]
+    struct ScriptedVerifier {
+        takes: Duration,
+        refuses: bool,
+        panics: bool,
+        asked: Arc<Mutex<Vec<(String, Presented)>>>,
+    }
+
+    impl ScriptedVerifier {
+        fn taking(takes: Duration) -> Self {
+            Self {
+                takes,
+                ..Self::default()
+            }
+        }
+
+        fn asked(&self) -> Vec<(String, Presented)> {
+            self.asked.lock().unwrap().clone()
+        }
+    }
+
+    impl ServerCertVerifier for ScriptedVerifier {
+        fn verify_server_cert(
+            &self,
+            end_entity: &CertificateDer<'_>,
+            intermediates: &[CertificateDer<'_>],
+            server_name: &ServerName<'_>,
+            ocsp_response: &[u8],
+            now: UnixTime,
+        ) -> Result<ServerCertVerified, rustls::Error> {
+            let chain = std::iter::once(end_entity)
+                .chain(intermediates)
+                .map(|certificate| certificate.clone().into_owned())
+                .collect();
+            self.asked.lock().unwrap().push((
+                server_name.to_str().into_owned(),
+                Presented {
+                    chain,
+                    ocsp_response: ocsp_response.to_vec(),
+                    at: now,
+                },
+            ));
+            assert!(!self.panics, "a verifier that panics");
+            std::thread::sleep(self.takes);
+            if self.refuses {
+                return Err(rustls::CertificateError::UnknownIssuer.into());
+            }
+            Ok(ServerCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!("the handshake's signatures are not the platform's to verify")
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            _: &[u8],
+            _: &CertificateDer<'_>,
+            _: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, rustls::Error> {
+            unreachable!("the handshake's signatures are not the platform's to verify")
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            unreachable!("the handshake offers the provider's schemes")
+        }
+    }
+
+    async fn serve_tls(
+        chain: Vec<CertificateDer<'static>>,
+        key: &rcgen::KeyPair,
+        ocsp_response: Vec<u8>,
+        delay: Duration,
+    ) -> (std::net::SocketAddr, tokio::task::JoinHandle<Option<usize>>) {
+        use tokio::io::AsyncReadExt;
+        let provider = default_crypto_provider();
+        let signing_key = provider
+            .key_provider
+            .load_private_key(rustls::pki_types::PrivateKeyDer::Pkcs8(
+                key.serialize_der().into(),
+            ))
+            .unwrap();
+        let mut certified = rustls::sign::CertifiedKey::new(chain, signing_key);
+        certified.ocsp = Some(ocsp_response).filter(|staple| !staple.is_empty());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(Arc::new(rustls::sign::SingleCertAndKey::from(Arc::new(
+                certified,
+            ))));
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let served = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(delay).await;
+            let mut tls = acceptor.accept(sock).await.ok()?;
+            Some(tls.read(&mut [0u8; 1]).await.unwrap_or(0))
+        });
+        (addr, served)
+    }
+
+    async fn judged_by<V: ServerCertVerifier + 'static>(
+        policy: &TrustPolicy,
+        addr: std::net::SocketAddr,
+        stage: Duration,
+        verifier: V,
+    ) -> Result<(), TlsFailure> {
+        let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        handshake_then_judge(
+            policy,
+            &ServerAddr::new("localhost", addr.port()),
+            &default_crypto_provider(),
+            stream,
+            stage,
+            || Ok(verifier),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    async fn beside_a_ticking_task<T>(work: impl Future<Output = T>) -> (T, u32, Duration) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let ticks = Arc::new(AtomicU32::new(0));
+        let counted = ticks.clone();
+        let ticking = tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                counted.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        let started = std::time::Instant::now();
+        let result = work.await;
+        let took = started.elapsed();
+        ticking.abort();
+        (result, ticks.load(Ordering::Relaxed), took)
+    }
+
+    fn eventually(condition: impl Fn() -> bool) -> bool {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    const STAGE: Duration = Duration::from_secs(1);
+    const LONGER_THAN_STAGE: Duration = Duration::from_secs(5);
+
+    fn assert_timed_out_beside_a_running_task(
+        (result, ticks, took): (Result<(), TlsFailure>, u32, Duration),
+        case: &str,
+    ) {
+        assert!(
+            matches!(result, Err(TlsFailure::Timeout)),
+            "{case}: {result:?}"
+        );
+        assert!(took < STAGE * 3, "{case}: timed out after {took:?}");
+        assert!(ticks >= 5, "{case}: the other task ran {ticks} times");
+    }
+
+    #[tokio::test]
+    async fn a_slow_platform_verifier_neither_outlasts_the_stage_nor_holds_the_thread() {
+        let (_, leaf, key) = localhost_chain();
+        let recorder = Arc::new(Recorder::default());
+        for policy in [TrustPolicy::Chain, TrustPolicy::Decider(recorder.clone())] {
+            let (addr, served) =
+                serve_tls(vec![leaf.clone()], &key, Vec::new(), Duration::ZERO).await;
+            let verifier = ScriptedVerifier::taking(LONGER_THAN_STAGE);
+            let ended =
+                beside_a_ticking_task(judged_by(&policy, addr, STAGE, verifier.clone())).await;
+            assert_timed_out_beside_a_running_task(ended, &format!("{policy:?}"));
+            assert!(eventually(|| verifier.asked().len() == 1), "{policy:?}");
+            assert_eq!(served.await.unwrap(), Some(0), "nothing was sent over TLS");
+        }
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "the decider is not asked without a verdict"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_slow_platform_verifier_does_not_outlast_the_stage_on_another_stacks_chain() {
+        let (_, leaf, _) = localhost_chain();
+        let recorder = Arc::new(Recorder::default());
+        for policy in [TrustPolicy::Chain, TrustPolicy::Decider(recorder.clone())] {
+            let verifier = ScriptedVerifier::taking(LONGER_THAN_STAGE);
+            let server = ServerAddr::new("localhost", 3389);
+            let chain = [leaf.as_ref().to_vec()];
+            let ended = beside_a_ticking_task(evaluate_tls_chain(
+                &policy,
+                &server,
+                &chain,
+                tokio::time::Instant::now(),
+                STAGE,
+                || Ok(verifier.clone()),
+            ))
+            .await;
+            assert_timed_out_beside_a_running_task(ended, &format!("{policy:?}"));
+            assert!(eventually(|| verifier.asked().len() == 1), "{policy:?}");
+        }
+        assert!(
+            recorder.0.lock().unwrap().is_empty(),
+            "the decider is not asked without a verdict"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_handshake_and_the_verdict_share_one_stage() {
+        let stage = Duration::from_millis(1500);
+        let each = Duration::from_millis(1000);
+        let (_, leaf, key) = localhost_chain();
+        let (addr, _served) = serve_tls(vec![leaf.clone()], &key, Vec::new(), each).await;
+        let verifier = ScriptedVerifier::taking(each);
+        let result = judged_by(&TrustPolicy::Chain, addr, stage, verifier.clone()).await;
+        assert!(matches!(result, Err(TlsFailure::Timeout)), "{result:?}");
+        assert!(
+            eventually(|| verifier.asked().len() == 1),
+            "the handshake fitted the stage"
+        );
+
+        let verifier = ScriptedVerifier::taking(each);
+        let result = evaluate_tls_chain(
+            &TrustPolicy::Chain,
+            &ServerAddr::new("localhost", 3389),
+            &[leaf.as_ref().to_vec()],
+            tokio::time::Instant::now() - each,
+            stage,
+            || Ok(verifier.clone()),
+        )
+        .await;
+        assert!(matches!(result, Err(TlsFailure::Timeout)), "{result:?}");
+        assert!(eventually(|| verifier.asked().len() == 1));
+    }
+
+    #[test]
+    fn dropping_the_runtime_does_not_wait_for_a_verdict_that_timed_out() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let started = std::time::Instant::now();
+        let verifier = ScriptedVerifier::taking(LONGER_THAN_STAGE);
+        let result = runtime.block_on(async {
+            let (_, leaf, key) = localhost_chain();
+            let (addr, _served) = serve_tls(vec![leaf], &key, Vec::new(), Duration::ZERO).await;
+            judged_by(&TrustPolicy::Chain, addr, STAGE, verifier.clone()).await
+        });
+        drop(runtime);
+        let took = started.elapsed();
+        assert!(matches!(result, Err(TlsFailure::Timeout)), "{result:?}");
+        assert!(eventually(|| verifier.asked().len() == 1));
+        assert!(took < STAGE * 3, "{took:?}");
+    }
+
+    #[tokio::test]
+    async fn the_platform_verifier_is_handed_what_the_server_presented() {
+        let (root, leaf, key) = localhost_chain();
+        let chain = vec![leaf, root];
+        let (addr, _served) =
+            serve_tls(chain.clone(), &key, b"stapled".to_vec(), Duration::ZERO).await;
+        let verifier = ScriptedVerifier::default();
+        let before = UnixTime::now();
+        judged_by(&TrustPolicy::Chain, addr, STAGE * 5, verifier.clone())
+            .await
+            .unwrap();
+        let asked = verifier.asked();
+        let [(name, presented)] = asked.as_slice() else {
+            panic!("asked once: {asked:?}");
+        };
+        assert_eq!(name, "localhost");
+        assert_eq!(presented.chain, chain);
+        assert_eq!(presented.ocsp_response, b"stapled");
+        assert!((before..=UnixTime::now()).contains(&presented.at));
+    }
+
+    #[tokio::test]
+    async fn a_certificate_the_platform_refuses_fails_chain_with_the_platforms_reason() {
+        let (_, leaf, key) = localhost_chain();
+        let (addr, served) = serve_tls(vec![leaf], &key, Vec::new(), Duration::ZERO).await;
+        let verifier = ScriptedVerifier {
+            refuses: true,
+            ..ScriptedVerifier::default()
+        };
+        let refused = judged_by(&TrustPolicy::Chain, addr, STAGE * 5, verifier).await;
+        assert!(
+            matches!(
+                &refused,
+                Err(TlsFailure::Handshake(reason))
+                    if reason == "invalid peer certificate: UnknownIssuer"
+            ),
+            "{refused:?}"
+        );
+        assert_eq!(served.await.unwrap(), Some(0), "nothing was sent over TLS");
+    }
+
+    #[tokio::test]
+    async fn a_platform_verifier_that_panics_refuses_the_certificate() {
+        let (_, leaf, key) = localhost_chain();
+        let (addr, served) = serve_tls(vec![leaf], &key, Vec::new(), Duration::ZERO).await;
+        let verifier = ScriptedVerifier {
+            panics: true,
+            ..ScriptedVerifier::default()
+        };
+        let refused = judged_by(&TrustPolicy::Chain, addr, STAGE * 5, verifier).await;
+        assert!(
+            matches!(&refused, Err(TlsFailure::Handshake(reason)) if reason.contains("verdict")),
+            "{refused:?}"
+        );
+        assert_eq!(served.await.unwrap(), Some(0), "nothing was sent over TLS");
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_certificates_key_fails_before_the_platform_is_asked() {
+        let (_, leaf, _) = localhost_chain();
+        let other = rcgen::KeyPair::generate().unwrap();
+        let (addr, _served) = serve_tls(vec![leaf], &other, Vec::new(), Duration::ZERO).await;
+        let verifier = ScriptedVerifier::default();
+        let refused = judged_by(&TrustPolicy::Chain, addr, STAGE * 5, verifier.clone()).await;
+        assert!(
+            matches!(&refused, Err(TlsFailure::Handshake(reason)) if reason.contains("BadSignature")),
+            "{refused:?}"
+        );
+        assert!(verifier.asked().is_empty());
+    }
+
+    #[cfg(windows)]
+    fn silent_crl_server() -> (String, Arc<std::sync::atomic::AtomicU32>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let url = format!("http://{}/{nanos}.crl", listener.local_addr().unwrap());
+        let asked = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        let count = asked.clone();
+        std::thread::spawn(move || {
+            let mut held = Vec::new();
+            for connection in listener.incoming() {
+                held.push(connection);
+                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        (url, asked)
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn a_crl_server_that_never_answers_does_not_outlast_the_stage() {
+        use std::sync::atomic::Ordering;
+        let issued = || {
+            let (url, asked) = silent_crl_server();
+            let (root, leaf, key) = localhost_chain_with(|leaf| {
+                leaf.crl_distribution_points =
+                    vec![rcgen::CrlDistributionPoint { uris: vec![url] }];
+            });
+            (root, leaf, key, asked)
+        };
+
+        let (root, leaf, key, asked) = issued();
+        let (addr, served) = serve_tls(vec![leaf], &key, Vec::new(), Duration::ZERO).await;
+        let ended = beside_a_ticking_task(judged_by(
+            &TrustPolicy::Chain,
+            addr,
+            STAGE,
+            platform_verifier(Some(&root)),
+        ))
+        .await;
+        assert_timed_out_beside_a_running_task(ended, "the rustls handshake");
+        assert!(
+            eventually(|| asked.load(Ordering::Relaxed) > 0),
+            "the CRL was asked for"
+        );
+        assert_eq!(served.await.unwrap(), Some(0), "nothing was sent over TLS");
+
+        let (root, leaf, _, asked) = issued();
+        let ended = beside_a_ticking_task(evaluate_tls_chain(
+            &TrustPolicy::Chain,
+            &ServerAddr::new("localhost", 3389),
+            &[leaf.as_ref().to_vec()],
+            tokio::time::Instant::now(),
+            STAGE,
+            || Ok(platform_verifier(Some(&root))),
+        ))
+        .await;
+        assert_timed_out_beside_a_running_task(ended, "another stack's chain");
+        assert!(
+            eventually(|| asked.load(Ordering::Relaxed) > 0),
+            "the CRL was asked for"
         );
     }
 
