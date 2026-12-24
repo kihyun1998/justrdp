@@ -16998,6 +16998,21 @@ mod tests {
             tagged(&text, "location=")
         }
 
+        pub(super) const RESTRICTED_ADMIN_MODE_YES: &str = "%%1842";
+
+        pub(super) const LOGON_PROBE: &str = "function d{\
+            Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList \
+            ('-NoProfile','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({\
+            $e=Get-WinEvent -LogName Security -MaxEvents 1 -FilterXPath (\
+            \"*[System[EventID=4624] and EventData[Data[@Name='LogonType']='10' and \
+            Data[@Name='TargetUserName']='$env:USERNAME']]\");\
+            $m=([xml]$e.ToXml()).Event.EventData.Data|?{$_.Name -eq 'RestrictedAdminMode'};\
+            Set-Clipboard \"logon=$env:USERNAME;$($m.'#text')\"}.ToString())))}";
+
+        pub(super) fn logon_of(text: String) -> Option<String> {
+            tagged(&text, "logon=")
+        }
+
         pub(super) fn pointers_of(text: String) -> Option<String> {
             tagged(&text, "pointers=")
         }
@@ -23627,6 +23642,47 @@ mod tests {
         .await
     }
 
+    async fn restricted_admin_mode_signs_in(nla: NlaPath) {
+        vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
+            let mut config = legacy_graphics_config();
+            config.restricted_admin = true;
+            config.channels = vec![justrdp::cliprdr::channel_def()];
+            let capabilities = config.capabilities.clone();
+            let options = ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                nla,
+                ..ConnectOptions::default()
+            };
+            let outcome = vm
+                .try_connect_with_options(config, |_| {}, options)
+                .await
+                .expect("connect should reach session-active");
+            let logons = vm::probe_readings(
+                outcome,
+                capabilities,
+                None,
+                vm::LOGON_PROBE,
+                "the logon",
+                vm::logon_of,
+            )
+            .await;
+            let account = std::env::var("JUSTRDP_TEST_USERNAME").expect("the user name");
+            assert_eq!(
+                logons,
+                [format!("{account};{}", vm::RESTRICTED_ADMIN_MODE_YES)]
+            );
+        })
+        .await
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                expires around 2027-01) with DisableRestrictedAdmin = 0, and JUSTRDP_TEST_* env \
+                vars"]
+    async fn restricted_admin_mode_reaches_the_desktop_on_the_real_vm() {
+        restricted_admin_mode_signs_in(NlaPath::InProcess).await
+    }
+
     #[tokio::test]
     #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
                 expires around 2027-01) and JUSTRDP_TEST_* env vars"]
@@ -25448,6 +25504,14 @@ mod tests {
                 assert_eq!(password, (0, 0), "the password entered the process");
             })
             .await
+        }
+
+        #[tokio::test]
+        #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
+                    expires around 2027-01) with DisableRestrictedAdmin = 0, and JUSTRDP_TEST_* \
+                    env vars"]
+        async fn restricted_admin_mode_reaches_the_desktop_on_the_os_credssp_path_on_the_real_vm() {
+            restricted_admin_mode_signs_in(NlaPath::OsCredSsp(OsCredential::Password)).await
         }
 
         /// A TCP relay in front of `target` for one connection, keeping the bytes the client

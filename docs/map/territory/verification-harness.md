@@ -919,6 +919,12 @@ right (2026-11-09).
     system-wide, kept as the VM's baseline; `Disable-TlsEccCurve -Name "X25519_MLKEM768"` reverts
     it. Without it `connect_negotiates_the_hybrid_group_against_the_real_win11_vm` fails
     ([TLS transport security](tls-transport-security.md)).
+  - `DisableRestrictedAdmin` = 0 (`REG_DWORD`, `HKLM\SYSTEM\CurrentControlSet\Control\Lsa`), set by
+    the maintainer on 2026-12-24 (#801), for the two `restricted_admin_mode_reaches_the_desktop_*`
+    tests. That they fail without it is inferred from the probe before it was set, in which neither
+    path signed in ([NLA / CredSSP](nla-credssp.md), Known holes); they were not run without it. They
+    also need `rdptest` in Administrators and `ConsentPromptBehaviorAdmin` = 0, since they read the
+    Security log elevated.
   - Location on (#20, 2026-12-23, the maintainer's call), kept as the VM's baseline. Without it
     `the_hosts_position_is_where_windows_says_the_session_is_on_the_real_vm` fails with
     `NoData;Denied` ([Location redirection](location-redirection.md)).

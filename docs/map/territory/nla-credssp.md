@@ -110,7 +110,22 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     - A server that announces its own names in the NTLM challenge changes nothing (measured the same
       day with a copy of `sspi` changed to announce some): the package used every entry the lookup
       found, and none saved only under an announced name, where it tried the Windows user.
-  - The Client Info PDU still carries the host's user name, and no password, as in every connect.
+  - **The mode signs in to a real server on both paths** (#801, 2026-12-24, the Windows 11 VM, .163).
+    With `DisableRestrictedAdmin` = 0 there (read in each measuring session) and the account an
+    administrator, `NlaPath::InProcess`, `OsCredential::Password` and `OsCredential::Saved` (a
+    `cmdkey /add` entry for `TERMSRV/<VM ip>`, one run, deleted after it, no kept test) each reached
+    the desktop.
+    - The proof is what PowerShell in the session reads: its own user name, and the
+      `RestrictedAdminMode` field of the logon's event 4624 in the server's Security log. It was
+      `%%1842` in every run with the mode on and `%%1843` in the two with it off. A session that
+      becomes active and paints proves nothing: a refused logon does both (Known holes).
+    - The two kept tests read both values. With the mode turned off in the test the in-process one
+      fails on `%%1843`.
+  - **The Client Info PDU carries the user name and domain the host gave, and no password, as in every
+    connect.** The same VM signed the user in, in this mode, whether the PDU held the user name alone,
+    both, or neither, on both paths (#801, 2026-12-24, one run of each at least). So nothing is left
+    out in this mode; FreeRDP leaves both out (`libfreerdp/core/info.c`, read 2026-12-24). A name
+    other than the one NLA authenticated was not tried.
 - **On Windows a host may hand NLA to the OS `CREDSSP` package** (#729, ADR-0023).
   `ConnectOptions::nla` is `NlaPath::InProcess` by default, the `sspi` path above;
   `NlaPath::OsCredSsp(OsCredential)`, `cfg(windows)` only, hands the TLS handshake and CredSSP to
@@ -436,11 +451,14 @@ defect), #689 (the maintainer's rework that fixed it).
 
 ## Known holes / open
 
-- **No logon in Restricted Admin mode has reached the desktop yet** (#801). #425 records a throwaway
-  probe of 2026-12-24: on the Win11 VM NLA passed and the session became active, and the screen then
-  refused the logon, so `RESTRICTED_ADMIN_MODE_SUPPORTED` does not promise one. The code of #798 and
-  #799 was run against the loopback server only. Whether a server takes the user name the Client
-  Info PDU carries in this mode is open with it.
+- **`RESTRICTED_ADMIN_MODE_SUPPORTED` does not promise a logon.** #425 records a throwaway probe of
+  2026-12-24, before `DisableRestrictedAdmin` was set on the Win11 VM (the value was not read then):
+  that server sent the flag, NLA passed and the session became active, and nobody was signed in. The
+  screen read "Account restrictions are preventing this user from signing in" in process and asked for
+  the password on the OS CredSSP path. The host is not told.
+- **Restricted Admin mode has signed in to one server** (#801), the Win11 VM. On the WS2019 VM (.136),
+  where the test account was not an administrator, the same probe saw a black screen and a disconnect
+  after about 31 s with error info 0x0B; the cause was not established.
 - **A wrong password was measured on one server.** Called directly against the WS2019 VM on
   2026-11-10, `run_credssp` returned `Nla` with `STATUS_LOGON_FAILURE`; with the right password
   it returned `Ok` and the 4-byte result `00 00 00 00` was read from the stream next. On
