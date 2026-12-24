@@ -776,6 +776,35 @@ fn check_orders(sets: &[CapabilitySet]) -> Result<(), ConnectConfigError> {
     Ok(())
 }
 
+/// Whether a Revision 2 cache set asks for more caches than `NumCellCaches` allows, or
+/// more entries than the per-cache maxima of [MS-RDPBCGR] 2.2.7.1.4.2.
+fn rev2_beyond_maxima(c: &capability::BitmapCacheRev2CapabilitySet) -> bool {
+    c.cells.len() > capability::BITMAP_CACHE_REV2_MAX_CELLS
+        || c.cells
+            .iter()
+            .zip(capability::BITMAP_CACHE_REV2_MAX_ENTRIES)
+            .any(|(cell, max)| cell.entries > max)
+}
+
+/// Refuse a Revision 2 cache set past the 2.2.7.1.4.2 maxima. The connect path runs this
+/// per set in [`check_capability_set`]; the session path runs it on the config it is handed,
+/// because `Orders::new` allocates one slot per entry before any PDU arrives. Five cells of
+/// `0x7FFF_FFFF` entries are a 68 GB request, and that abort is not catchable.
+pub(crate) fn check_bitmap_cache_rev2(
+    capabilities: &[CapabilitySet],
+) -> Result<(), ConnectConfigError> {
+    if capabilities
+        .iter()
+        .any(|set| matches!(set, CapabilitySet::BitmapCacheRev2(c) if rev2_beyond_maxima(c)))
+    {
+        return refuse(
+            capability::CAPSET_BITMAP_CACHE_REV2,
+            "more than five caches, or more entries than 2.2.7.1.4.2 allows",
+        );
+    }
+    Ok(())
+}
+
 fn refuse(set_type: u16, reason: &'static str) -> Result<(), ConnectConfigError> {
     Err(ConnectConfigError::CapabilitySet { set_type, reason })
 }
