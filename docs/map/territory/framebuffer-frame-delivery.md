@@ -94,8 +94,8 @@ the exact shape the map's *reference behaviour* section exists to make visible.
   pixels and from the `FrameUpdate`. A source shorter than the copied width yields no row, and one
   shorter than a stride that holds that width yields one. The stride is a bare `usize`, so its byte
   width saturates: a stride past the whole source leaves at most the one row.
-- **`blit` and `copy_rect_into` are refusals, not clips, and neither is wire-reachable.** Both
-  are `pub` and both had a total-arithmetic hole (`src_stride_px * 4` overflowing on *every*
+- **`blit` clips to the framebuffer, `copy_rect_into` refuses a rect outside it, and neither's bad
+  geometry is wire-reachable.** Both are `pub` and both had a total-arithmetic hole (`src_stride_px * 4` overflowing on *every*
   target; an out-of-range slice index on a rect outside the buffer). Their callers pass values
   a `FrameUpdate` produced, so reachability sets the priority and not the contract
   ([ADR-0012](../../adr/0012-consumption-site-totality.md) §1).
