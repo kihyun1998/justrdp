@@ -463,7 +463,12 @@ pub enum PrinterRequest {
 ///
 /// The names are the server's, and a server can send any. A name the host knows is that of a printer
 /// it announced on this connection, or one an `Added` or a `Renamed` brought since; a host changes
-/// what it keeps for no other name. Two printers announced with one name cannot be told apart here.
+/// what it keeps for no other name.
+///
+/// `Updated`, `Deleted` and `Renamed` name a printer by its name alone. Of two printers announced
+/// with one name and different drivers, each can therefore be announced with settings in the format
+/// of the other's driver: by the host on a later connect, and by the helper when the server starts
+/// the channel over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrinterSettingsChange {
     /// A user of the server installed a queue of their own on a redirected printer's port. The

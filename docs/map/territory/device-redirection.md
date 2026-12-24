@@ -604,6 +604,11 @@ capability set:**
   server; a copy that grows a file in place, or one that keeps its times, may send them.
 - What makes a server send Add, Delete or Rename Printer Cachedata is not known: the ways tried are
   above. Whether it ever sends settings for an Easy Print printer is not known either.
+- Two redirected printers of one name but different drivers can get each other's settings (#787).
+  Update, Delete and Rename Printer Cachedata carry no `DeviceId` and no driver name, and the helper
+  applies each to every printer it holds under the name, so after a new Server Announce both are
+  announced with the same settings. A host that keeps one record for a name does the same on the next
+  connect. What a server does with another driver's settings was not measured.
 - Printing was measured on WS2019 only, with `Out-Printer` as the only application, and the
   backslash name there only.
 - Smartcard, serial and USB redirection are outside #13.
