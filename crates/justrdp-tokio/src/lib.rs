@@ -472,10 +472,6 @@ pub enum ConnectFailure {
     /// Nothing was sent through the tunnel.
     #[cfg(windows)]
     OsCredSspOverGateway,
-    /// The connect was asked for [`NlaPath::OsCredSsp`] with
-    /// [`ConnectConfig::restricted_admin`] set, which that path does not run. Nothing was dialed.
-    #[cfg(windows)]
-    OsCredSspRestrictedAdmin,
 }
 
 impl std::fmt::Display for ConnectFailure {
@@ -499,11 +495,6 @@ impl std::fmt::Display for ConnectFailure {
             #[cfg(windows)]
             ConnectFailure::OsCredSspOverGateway => f.write_str(
                 "the OS CredSSP package does not run through an RD Gateway: use \
-                 NlaPath::InProcess",
-            ),
-            #[cfg(windows)]
-            ConnectFailure::OsCredSspRestrictedAdmin => f.write_str(
-                "the OS CredSSP package does not run Restricted Admin mode: use \
                  NlaPath::InProcess",
             ),
         }
@@ -668,8 +659,10 @@ pub enum NlaPath {
     ///
     /// This path covers NLA only: where the server selects TLS without NLA, the connect runs the
     /// rustls handshake as on [`NlaPath::InProcess`]. [`connect_over_gateway`] refuses it with
-    /// [`ConnectFailure::OsCredSspOverGateway`], and a connect with
-    /// [`ConnectConfig::restricted_admin`] set with [`ConnectFailure::OsCredSspRestrictedAdmin`].
+    /// [`ConnectFailure::OsCredSspOverGateway`].
+    ///
+    /// With [`ConnectConfig::restricted_admin`] set, the package authenticates the user and then
+    /// delegates empty credentials.
     #[cfg(windows)]
     OsCredSsp(OsCredential),
 }
@@ -702,8 +695,14 @@ pub enum OsCredential {
     Password,
     /// What Windows Credential Manager holds for `TERMSRV/<host>`, the host as dialed: a
     /// credential of the domain-password type, as `cmdkey /add:TERMSRV/<host>` saves it (one of
-    /// the generic type is refused by the default delegation policy). The [`Credentials`] the
-    /// connect is given are not read, and the password never enters the host's process.
+    /// the generic type is refused by the default delegation policy). The package also takes one
+    /// saved for `<host>` alone or for `*.<domain>`. The [`Credentials`] the connect is given are
+    /// not read, and the password never enters the host's process.
+    ///
+    /// With [`ConnectConfig::restricted_admin`] set, a connect to a host with no such credential
+    /// fails with [`ConnectFailure::Nla`] before TLS starts, since the package would sign in as the
+    /// Windows user instead. One saved for `*`, which matches every server, does not count. One
+    /// saved under a name of the server that the dialed host does not give is not looked for.
     Saved,
 }
 
@@ -788,10 +787,6 @@ async fn connect_inner<W: ConnectWire>(
 ) -> Result<ConnectOutcome, ConnectFailure> {
     let timeouts = options.timeouts;
     let restricted_admin = config.restricted_admin;
-    #[cfg(windows)]
-    if restricted_admin && matches!(options.nla, NlaPath::OsCredSsp(_)) {
-        return Err(ConnectFailure::OsCredSspRestrictedAdmin);
-    }
     let mut sm = ConnectStateMachine::new(config).map_err(ConnectFailure::Config)?;
     let mut transport = Transport::Absent;
     let mut dial = Some(dial);
@@ -858,6 +853,7 @@ async fn connect_inner<W: ConnectWire>(
                                 &server.host,
                                 &credentials,
                                 credential,
+                                restricted_admin,
                             ),
                         )
                         .await
@@ -24993,6 +24989,12 @@ mod tests {
         use super::vm::{self, with_vm_session};
         use super::*;
         use std::sync::{Arc, Mutex};
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_SESSION, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredDeleteW, CredWriteW,
+        };
+        use windows_sys::core::w;
+
+        use crate::os_credssp::{names_every_server, wide};
 
         /// The path [`Vm::run_os_credssp_child`](vm::Vm::run_os_credssp_child) runs.
         fn child_test() -> String {
@@ -26106,34 +26108,203 @@ mod tests {
             assert!(!stages.contains(&"nla-credssp".to_string()), "{stages:?}");
         }
 
-        /// Restricted Admin mode on the OS CredSSP path is refused before the server is dialed.
-        #[tokio::test]
-        async fn the_os_credssp_path_refuses_restricted_admin_mode_before_dialing() {
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            for credential in [OsCredential::Password, OsCredential::Saved] {
-                let config = ConnectConfig {
-                    restricted_admin: true,
+        async fn connect_as(
+            host: &str,
+            addr: SocketAddr,
+            credential: OsCredential,
+            restricted_admin: bool,
+        ) -> Result<ConnectOutcome, ConnectFailure> {
+            connect_inner(
+                ServerAddr::new(host, addr.port()),
+                dial_tcp(&addr.into()),
+                ConnectConfig {
+                    restricted_admin,
                     ..test_config()
+                },
+                domain_credentials(),
+                |_| {},
+                vm::os_credssp_options(credential, TrustPolicy::DangerAcceptAny),
+            )
+            .await
+        }
+
+        async fn connect_to_a_domain_account(
+            host: &str,
+            credential: OsCredential,
+            version: &'static rustls::SupportedProtocolVersion,
+            password: &str,
+            restricted_admin: bool,
+        ) -> (Result<ConnectOutcome, ConnectFailure>, Option<AuthIdentity>) {
+            let mode = sspi::credssp::ServerMode::Ntlm(NtlmConfig::default());
+            let (addr, served) =
+                credssp_server(&[version], mode, domain_user(password), Duration::ZERO).await;
+            let connect = connect_as(host, addr, credential, restricted_admin);
+            let served = async { served.await.ok().map(|(delegated, _tls)| delegated) };
+            tokio::time::timeout(LOOPBACK_DEADLINE, async { tokio::join!(connect, served) })
+                .await
+                .expect("the server is dialed and finishes CredSSP or closes")
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_delegates_the_credentials_and_in_restricted_admin_mode_empty_ones()
+         {
+            let given = ts_credentials(sspi::AuthIdentityBuffers::from_utf8(
+                "test", "EXAMPLE", "test",
+            ));
+            for version in TLS_VERSIONS {
+                for (restricted_admin, expected) in
+                    [(false, given.as_slice()), (true, &EMPTY_TS_CREDENTIALS)]
+                {
+                    let (connected, delegated) = connect_to_a_domain_account(
+                        "127.0.0.1",
+                        OsCredential::Password,
+                        version,
+                        "test",
+                        restricted_admin,
+                    )
+                    .await;
+                    let delegated = delegated.unwrap_or_else(|| {
+                        panic!("{version:?}, restricted_admin: {restricted_admin}: {connected:?}")
+                    });
+                    assert_eq!(
+                        ts_credentials(delegated),
+                        expected,
+                        "{version:?}, restricted_admin: {restricted_admin}"
+                    );
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_in_restricted_admin_mode_refuses_a_wrong_password() {
+            let (refused, delegated) = connect_to_a_domain_account(
+                "127.0.0.1",
+                OsCredential::Password,
+                &rustls::version::TLS13,
+                "the-right-password",
+                true,
+            )
+            .await;
+            assert!(
+                matches!(refused, Err(ConnectFailure::Nla { status: None, .. })),
+                "{refused:?}"
+            );
+            assert!(delegated.is_none(), "{delegated:?}");
+        }
+
+        #[test]
+        fn a_saved_target_that_matches_every_server_is_told_from_one_that_names_some() {
+            for (target, every) in [
+                (w!("*"), true),
+                (w!("*Session"), true),
+                (w!("*.example.test"), false),
+                (w!("TERMSRV/srv.example.test"), false),
+                (w!(""), false),
+            ] {
+                // SAFETY: `w!` makes a NUL-terminated string.
+                let found = unsafe { names_every_server(target) };
+                assert_eq!(found, every);
+            }
+        }
+
+        struct SavedForThisSession(Vec<u16>);
+
+        impl SavedForThisSession {
+            fn new(target: &str) -> Self {
+                let mut saved = Self(wide(target));
+                let mut user = wide(r"EXAMPLE\test");
+                let mut password: Vec<u16> = "test".encode_utf16().collect();
+                let credential = CREDENTIALW {
+                    Type: CRED_TYPE_DOMAIN_PASSWORD,
+                    TargetName: saved.0.as_mut_ptr(),
+                    CredentialBlobSize: size_of_val(password.as_slice()) as u32,
+                    CredentialBlob: password.as_mut_ptr().cast(),
+                    Persist: CRED_PERSIST_SESSION,
+                    UserName: user.as_mut_ptr(),
+                    ..Default::default()
                 };
-                let mut stages = Vec::new();
-                let mut options = vm::os_credssp_options(credential, TrustPolicy::DangerAcceptAny);
-                options.timeouts.stage = Duration::from_millis(300);
-                let refused = connect_with_options(
-                    listener.local_addr().unwrap(),
-                    config,
-                    test_credentials(),
-                    |s| stages.push(s.to_string()),
-                    options,
+                // SAFETY: `credential` and the buffers it points at outlive the call.
+                let written = unsafe { CredWriteW(&credential, 0) };
+                assert_ne!(written, 0, "{target}: {}", io::Error::last_os_error());
+                saved
+            }
+        }
+
+        impl Drop for SavedForThisSession {
+            fn drop(&mut self) {
+                // SAFETY: the target is a live NUL-terminated string.
+                unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0) };
+            }
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_in_restricted_admin_mode_signs_in_with_a_saved_credential() {
+            let domain = format!("justrdp-{}.example.test", std::process::id());
+            let host = format!("srv.{domain}");
+            for target in [
+                format!("TERMSRV/{host}"),
+                host.clone(),
+                format!("*.{domain}"),
+            ] {
+                let _saved = SavedForThisSession::new(&target);
+                let (connected, delegated) = connect_to_a_domain_account(
+                    &host,
+                    OsCredential::Saved,
+                    &rustls::version::TLS13,
+                    "test",
+                    true,
                 )
                 .await;
-                assert!(
-                    matches!(refused, Err(ConnectFailure::OsCredSspRestrictedAdmin)),
-                    "{credential:?}: {refused:?}"
-                );
-                assert!(stages.is_empty(), "{stages:?}");
+                let delegated = delegated.unwrap_or_else(|| panic!("{target}: {connected:?}"));
+                assert_eq!(ts_credentials(delegated), EMPTY_TS_CREDENTIALS, "{target}");
             }
-            let dialed = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
-            assert!(dialed.is_err(), "the server was dialed: {dialed:?}");
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_out_of_restricted_admin_mode_leaves_a_missing_saved_credential_to_the_package()
+         {
+            let (ended, _delegated) = connect_to_a_domain_account(
+                "nothing-saved.example.test",
+                OsCredential::Saved,
+                &rustls::version::TLS13,
+                "test",
+                false,
+            )
+            .await;
+            let reason = ended
+                .expect_err("the server closes at the latest")
+                .to_string();
+            assert!(!reason.contains("Credential Manager"), "{reason}");
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_in_restricted_admin_mode_sends_no_tls_without_a_saved_credential()
+         {
+            let (addr, _session) = session_server(&rustls::version::TLS13).await;
+            let (relay, sent) = recording_relay(addr).await;
+            let refused = tokio::time::timeout(
+                LOOPBACK_DEADLINE,
+                connect_as(
+                    "nothing-saved.example.test",
+                    relay,
+                    OsCredential::Saved,
+                    true,
+                ),
+            )
+            .await
+            .expect("the connect ends");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let sent = sent.lock().unwrap().clone();
+            assert!(!sent.is_empty(), "the Connection Request was sent");
+            assert_eq!(tls_record_types(&sent), [0u8; 0], "{refused:?}");
+            assert!(
+                matches!(
+                    &refused,
+                    Err(ConnectFailure::Nla { reason, status: None })
+                        if reason.contains("Credential Manager")
+                ),
+                "{refused:?}"
+            );
         }
 
         /// `connect_over_gateway` refuses the OS CredSSP path before anything goes through the

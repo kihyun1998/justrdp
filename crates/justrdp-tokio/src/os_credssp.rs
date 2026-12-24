@@ -30,7 +30,10 @@ use windows_sys::Win32::Security::Authentication::Identity::{
     SP_PROT_TLS1_2_CLIENT, SP_PROT_TLS1_3_CLIENT, SecBuffer, SecBufferDesc,
     SecPkgContext_StreamSizes, TLS_PARAMETERS,
 };
-use windows_sys::Win32::Security::Credentials::{CREDSSP_CRED, CredsspSubmitBufferBoth, SecHandle};
+use windows_sys::Win32::Security::Credentials::{
+    CRED_TYPE_DOMAIN_PASSWORD, CREDENTIAL_TARGET_INFORMATIONW, CREDENTIALW, CREDSSP_CRED, CredFree,
+    CredReadDomainCredentialsW, CredsspSubmitBufferBoth, SecHandle,
+};
 use windows_sys::Win32::Security::Cryptography::{
     CERT_CONTEXT, CertEnumCertificatesInStore, CertFreeCertificateContext,
 };
@@ -48,8 +51,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Wire for T {}
 
 /// `ISC_REQ_MUTUAL_AUTH` is left out: against the WS2019 VM it fails the exchange with
 /// `SEC_E_MUTUAL_AUTH_FAILED` after the server's `pubKeyAuth` (ADR-0023).
-const REQUEST: u32 = ISC_REQ_DELEGATE
-    | ISC_REQ_CONFIDENTIALITY
+const REQUEST: u32 = ISC_REQ_CONFIDENTIALITY
     | ISC_REQ_ALLOCATE_MEMORY
     | ISC_REQ_STREAM
     | ISC_REQ_MANUAL_CRED_VALIDATION;
@@ -235,10 +237,16 @@ impl OsCredSspStream {
         host: &str,
         credentials: &Credentials,
         credential: OsCredential,
+        restricted_admin: bool,
     ) -> Result<(Self, Vec<Vec<u8>>), ConnectFailure> {
         let mut channel = Channel {
             io,
-            handles: Some(Handles::acquire(credentials, credential)?),
+            handles: Some(Handles::acquire(
+                host,
+                credentials,
+                credential,
+                restricted_admin,
+            )?),
             target: wide(&credssp_spn(host)),
             certificate: Vec::new(),
             received: SessionBytes::default(),
@@ -800,6 +808,7 @@ impl AsyncWrite for OsCredSspStream {
 struct Handles {
     credential: SecHandle,
     context: Option<SecHandle>,
+    request: u32,
 }
 
 impl Drop for Handles {
@@ -824,9 +833,21 @@ struct Step {
 
 impl Handles {
     fn acquire(
+        host: &str,
         credentials: &Credentials,
         credential: OsCredential,
+        restricted_admin: bool,
     ) -> Result<Self, ConnectFailure> {
+        // Asked not to delegate, the package signs in as the Windows user where none is saved.
+        if restricted_admin && credential == OsCredential::Saved && !holds_saved_password(host) {
+            return Err(ConnectFailure::Nla {
+                reason: format!(
+                    "Windows Credential Manager holds no domain-password credential for {}",
+                    credssp_spn(host)
+                ),
+                status: None,
+            });
+        }
         let mut identity = match credential {
             OsCredential::Password => Some(Identity::new(credentials)),
             OsCredential::Saved => None,
@@ -867,6 +888,11 @@ impl Handles {
         Ok(Self {
             credential,
             context: None,
+            request: if restricted_admin {
+                REQUEST
+            } else {
+                REQUEST | ISC_REQ_DELEGATE
+            },
         })
     }
 
@@ -899,7 +925,7 @@ impl Handles {
                 &self.credential,
                 self.context.as_ref().map_or(ptr::null(), ptr::from_ref),
                 target.as_ptr(),
-                REQUEST,
+                self.request,
                 0,
                 0,
                 if input.is_empty() {
@@ -1041,6 +1067,52 @@ impl Handles {
     }
 }
 
+/// Whether Credential Manager holds a password credential the `CREDSSP` package takes for `host`,
+/// which it looks for under the SPN and under the host's own name.
+fn holds_saved_password(host: &str) -> bool {
+    [credssp_spn(host).as_str(), host]
+        .into_iter()
+        .any(|target| finds_saved_password(target, host))
+}
+
+fn finds_saved_password(target: &str, host: &str) -> bool {
+    let mut target = wide(target);
+    let mut server = wide(host);
+    let mut password_type = CRED_TYPE_DOMAIN_PASSWORD;
+    let wanted = CREDENTIAL_TARGET_INFORMATIONW {
+        TargetName: target.as_mut_ptr(),
+        DnsServerName: server.as_mut_ptr(),
+        CredTypeCount: 1,
+        CredTypes: &raw mut password_type,
+        ..Default::default()
+    };
+    let mut count = 0u32;
+    let mut found: *mut *mut CREDENTIALW = ptr::null_mut();
+    // SAFETY: `wanted` and the buffers it points at outlive the call.
+    if unsafe { CredReadDomainCredentialsW(&wanted, 0, &mut count, &mut found) } == 0 {
+        return false;
+    }
+    // SAFETY: the call succeeded, so `found` points at `count` credentials, each with a
+    // NUL-terminated target name. They are one block, freed once, after the last read.
+    unsafe {
+        let named = std::slice::from_raw_parts(found, count as usize)
+            .iter()
+            .any(|credential| !names_every_server((**credential).TargetName));
+        CredFree(found.cast());
+        named
+    }
+}
+
+/// Whether `target` is `*` or `*Session`, which match every server, and not a `*.domain`.
+///
+/// # Safety
+///
+/// `target` points at a NUL-terminated string.
+pub(crate) unsafe fn names_every_server(target: *const u16) -> bool {
+    // SAFETY: the second unit is read only where the first is not the NUL.
+    unsafe { *target == u16::from(b'*') && *target.add(1) != u16::from(b'.') }
+}
+
 /// A credentials handle of the `CREDSSP` package for the Schannel credential `tls` and the
 /// password credential `identity`, null for the saved one.
 ///
@@ -1135,7 +1207,7 @@ fn utf16(s: &str) -> Zeroizing<Vec<u16>> {
     units
 }
 
-fn wide(s: &str) -> Vec<u16> {
+pub(crate) fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 

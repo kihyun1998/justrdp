@@ -84,8 +84,32 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     and password (`write_password_credentials`, `src/credssp/ts_request/mod.rs`). The loopback tests
     encode the identity the server took from the exchange again and compare it with bytes worked out
     by hand from `[MS-CSSP]` 2.2.1.2.
-  - `NlaPath::OsCredSsp` with the mode is refused with `ConnectFailure::OsCredSspRestrictedAdmin`
-    before the dial, until #799 builds it there.
+  - On `NlaPath::OsCredSsp` the package is asked for its context without `ISC_REQ_DELEGATE` (#799).
+    Microsoft's page on `InitializeSecurityContext` for CredSSP says an empty set of credentials is
+    then delegated. The loopback tests measured it over TLS 1.2 and 1.3: the user is authenticated and
+    the `TSCredentials` are the same bytes as in process. With the mode off the flags are the ones
+    before #799.
+  - **With `OsCredential::Saved` and nothing saved for the host, the connect is refused before TLS**
+    (#799; the maintainer chose it on 2026-12-24 over documenting the package's behaviour). Without
+    `ISC_REQ_DELEGATE` the package signs in as the Windows user where it finds no saved password
+    credential, and the server gets that user's name and NTLM response. With the flag the default
+    delegation policy refuses the same connect first (0x8009035E). `ISC_REQ_USE_SUPPLIED_CREDS` did
+    not stop it. So `holds_saved_password` asks Credential Manager first.
+    - It calls `CredReadDomainCredentialsW` for `TERMSRV/<host>` and for `<host>`, password type
+      only. `CredReadW` finds the exact name alone and misses entries the package uses.
+    - Measured 2026-12-24 on Windows 11 10.0.26300 by a throwaway probe against the loopback server:
+      over the entries listed under *The credential* below and the ones the package leaves alone, the
+      two lookups together found an entry exactly where the package used one.
+    - An entry with no password or a wrong one is found, and the package then signs in with its user
+      name and fails. A certificate entry the package prefers makes it fail with no name sent, beside
+      a password entry or alone. In no measured case was an entry found and the Windows user used.
+    - Not measured: an entry for `*` or `*Session`, since every other sign-in on the machine would have
+      used it meanwhile. The lookup does not count one (`names_every_server`), so where it is the only
+      entry the connect is refused. Nor a machine with `CredentialsDelegation` policies, nor an entry
+      deleted between the lookup and the package's own.
+    - A server that announces its own names in the NTLM challenge changes nothing (measured the same
+      day with a copy of `sspi` changed to announce some): the package used every entry the lookup
+      found, and none saved only under an announced name, where it tried the Windows user.
   - The Client Info PDU still carries the host's user name, and no password, as in every connect.
 - **On Windows a host may hand NLA to the OS `CREDSSP` package** (#729, ADR-0023).
   `ConnectOptions::nla` is `NlaPath::InProcess` by default, the `sspi` path above;
@@ -98,6 +122,11 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     package takes the two apart. `OsCredential::Saved` passes no identity, and the package takes what
     Credential Manager holds for `TERMSRV/<host>`: a domain-password credential
     (`cmdkey /add`); one saved with `/generic` is refused by the default delegation policy (#728).
+    It takes other names too. With `srv.example.test` dialed it used an entry saved for
+    `TERMSRV/srv.example.test`, `srv.example.test`, `*.example.test`, `*.test`, `TERMSRV/srv` or `srv`,
+    with Restricted Admin mode on and off, and the full names and the wildcard of an IP address
+    likewise; it used no generic and no visible-password entry (measured 2026-12-24, Windows 11
+    10.0.26300, #799).
   - The Schannel credential offers TLS 1.3 and 1.2 and nothing older (#733; the maintainer chose
     the floor on 2026-12-23, over the Windows defaults, to match the rustls path). It is an
     `SCH_CREDENTIALS` whose `TLS_PARAMETERS::grbitDisabledProtocols` names every other version, so
@@ -143,8 +172,9 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     that consumed the server's Finished (measured 2026-12-16), so no cached certificate is judged
     before the server presents it.
   - The context flags are `DELEGATE | CONFIDENTIALITY | ALLOCATE_MEMORY | STREAM |
-    MANUAL_CRED_VALIDATION`. `ISC_REQ_MUTUAL_AUTH` is left out: against the WS2019 VM it fails the
-    exchange with `SEC_E_MUTUAL_AUTH_FAILED` after the server's `pubKeyAuth` (#728).
+    MANUAL_CRED_VALIDATION`, without `DELEGATE` in Restricted Admin mode (above).
+    `ISC_REQ_MUTUAL_AUTH` is left out: against the WS2019 VM it fails the exchange with
+    `SEC_E_MUTUAL_AUTH_FAILED` after the server's `pubKeyAuth` (#728).
   - The session runs over `SessionStream::OsCredSsp`: `EncryptMessage`/`DecryptMessage` at the
     `SECPKG_ATTR_STREAM_SIZES` the package reports once CredSSP completes.
   - **`SEC_I_RENEGOTIATE` starts an exchange that holds the whole channel** (#733). The socket, the
@@ -304,10 +334,10 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
 
 - `justrdp-tokio/src/lib.rs` — `run_credssp`, `drive_credssp`, `nla_failure`, `credssp_spn`, `write_ts_request`, `read_ts_request`,
   `Credentials`, the `Action::StartNla` arm, `NlaPath`, `OsCredential`,
-  `Transport::read_exact_secured`, `ConnectFailure::OsCredSspRestrictedAdmin` (#798)
+  `Transport::read_exact_secured`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
   `complete_nla`, the sealed stream), `State`, `Channel` (`renegotiate`, `close`),
-  `Exchange`, `SessionBytes`, `Unread`, `Handles`, `Identity`
+  `Exchange`, `SessionBytes`, `Unread`, `Handles`, `Identity`, `holds_saved_password`
 - `justrdp/src/connect.rs` — `Action::StartNla`, `Event::NlaComplete`,
   `ConnectStateMachine`
 - `Cargo.toml` — `sspi = "=0.24.0"`, the exact pin ADR-0004 requires (the
@@ -348,9 +378,9 @@ defect), #689 (the maintainer's rework that fixed it).
 
 - **No logon in Restricted Admin mode has reached the desktop yet** (#801). #425 records a throwaway
   probe of 2026-12-24: on the Win11 VM NLA passed and the session became active, and the screen then
-  refused the logon, so `RESTRICTED_ADMIN_MODE_SUPPORTED` does not promise one. The code of #798 was run
-  against the loopback server only. Whether a server takes the user name the Client Info PDU carries
-  in this mode is open with it.
+  refused the logon, so `RESTRICTED_ADMIN_MODE_SUPPORTED` does not promise one. The code of #798 and
+  #799 was run against the loopback server only. Whether a server takes the user name the Client
+  Info PDU carries in this mode is open with it.
 - **A wrong password was measured on one server.** Called directly against the WS2019 VM on
   2026-11-10, `run_credssp` returned `Nla` with `STATUS_LOGON_FAILURE`; with the right password
   it returned `Ok` and the 4-byte result `00 00 00 00` was read from the stream next. On
