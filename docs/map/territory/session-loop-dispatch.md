@@ -155,6 +155,13 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   updates, so the server did slide. The replay catches a wrong slide source and a wrong cache
   rule, but not an unzeroed second half, which no copy after a slide reached. No
   `PACKET_FLUSHED` arrived.
+- **A history is zeroed when it is freed, and at no other time for that reason** (#791;
+  [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md)). It costs a packet
+  nothing: the three `decompress` functions compile to the same instructions as before (release,
+  x86-64, one codegen unit). Freeing it costs once per session. Median over 500 drops after a replay
+  of the codec corpora, three runs each, before and after: 1.1–1.6 µs and 15–16 µs for MPPC 64K,
+  1.1–1.7 µs and 15–17 µs for NCRUSH, 39–47 µs and 0.82–1.03 ms for XCRUSH, whose level-1 history is
+  2,000,000 bytes.
 - **A Deactivation stops input and the share-bound requests, not channels** (#442). `[MS-RDPBCGR]`
   3.2.5.5.1: after Deactivate All *"the client MUST disable its graphics and input protocol
   handlers"*. From the moment the session leaves the active phase (a Deactivate All, or a Demand
@@ -450,7 +457,8 @@ Measured with throwaway probes and by mutating the adapter's command handler
   graphics PDU. A host dynamic channel's message passes the same two (#795). The payload is zeroed with
   each part of a message, the receive buffer in the call that delivers it, and a call that fails zeroes
   the messages it had already decoded. The receive buffer is zeroed whenever it grows or is dropped, so a
-  message that never completes leaves nothing either.
+  message that never completes leaves nothing either. A compressed cookie also stays in the bulk
+  decompressor's history, which is zeroed when it is freed (#791).
 - [A decoded field with no reader is an unstated decision](../invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md)
   — `ShareDataHeader.compressed_type` stated "must be 0 here" with no reader while `dvc.rs`
   rejected the identical class; #253 closed it in the decoder both this loop and the connect

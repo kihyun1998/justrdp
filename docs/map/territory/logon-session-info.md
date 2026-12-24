@@ -48,8 +48,9 @@ host's rather than the core's. Neither is about this PDU.
   and, encrypted or compressed, a payload of its own. The session zeroes each in the call the Save
   Session Info arrived in, decoded or not; the connect machine, when it frees them. A payload whose
   signature does not match is zeroed before it is refused. On the way out the Client Info body, its
-  frame and the HMAC's pads are `Zeroizing`. The bulk decompressor's history is not reached
-  ([Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md)).
+  frame and the HMAC's pads are `Zeroizing`. The bulk decompressor's history keeps a
+  compressed cookie while the session runs, and is zeroed when it is freed (#791,
+  [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md)).
 - **Three declared lengths are read and deliberately decide nothing** — Logon Info V2's
   `Size`, Logon Info Extended's `Length`, and each `TS_LOGON_INFO_FIELD`'s `cbFieldData`.
   Each is recorded in its decoder's doc rather than enforced, which is way #2 of

@@ -7,6 +7,8 @@
 
 use std::sync::LazyLock;
 
+use zeroize::Zeroizing;
+
 use crate::mppc::{PACKET_AT_FRONT, PACKET_COMPRESSED, PACKET_FLUSHED};
 
 /// The history size (`[MS-RDPEGDI]` 3.1.8.1.1).
@@ -159,7 +161,7 @@ impl std::error::Error for NcrushError {}
 /// One direction's NCRUSH decompressor: the history, the write position and the offset cache.
 #[derive(Debug, Clone)]
 pub struct Ncrush {
-    history: Box<[u8]>,
+    history: Zeroizing<Box<[u8]>>,
     offset: usize,
     cache: [usize; 4],
     poisoned: bool,
@@ -175,7 +177,7 @@ impl Ncrush {
     /// A decompressor with a zero-filled history at offset 0 and an empty offset cache.
     pub fn new() -> Self {
         Self {
-            history: vec![0; HISTORY_SIZE].into_boxed_slice(),
+            history: Zeroizing::new(vec![0; HISTORY_SIZE].into_boxed_slice()),
             offset: 0,
             cache: [0; 4],
             poisoned: false,

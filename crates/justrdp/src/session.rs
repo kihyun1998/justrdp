@@ -8915,6 +8915,77 @@ mod tests {
         assert_eq!(freed, 0, "decompressed");
     }
 
+    /// The Save Session Info body's bytes as NCRUSH literals and the end-of-stream marker, from
+    /// `[MS-RDPEGDI]` 3.1.8.1.4.1's Tables 1 and 2, least significant bit first.
+    fn ncrush_literals(bytes: &[u8]) -> Vec<u8> {
+        const END_OF_STREAM: (u16, usize) = (0x17ff, 13);
+        const LITERALS: [(u8, u16, usize); 21] = [
+            (0x00, 0x0004, 6),
+            (0x01, 0x0024, 6),
+            (0x03, 0x0011, 7),
+            (0x15, 0x009d, 9),
+            (0x1c, 0x01dd, 9),
+            (0x1d, 0x003d, 9),
+            (0x26, 0x01fd, 9),
+            (0x2c, 0x0043, 9),
+            (0x30, 0x0143, 9),
+            (0x3f, 0x00e3, 9),
+            (0x4b, 0x039b, 10),
+            (0x51, 0x00d3, 9),
+            (0x66, 0x01fb, 10),
+            (0x70, 0x0033, 9),
+            (0x82, 0x0073, 9),
+            (0x9b, 0x0157, 10),
+            (0xa4, 0x0337, 10),
+            (0xc9, 0x00af, 10),
+            (0xde, 0x039f, 10),
+            (0xe8, 0x003f, 10),
+            (0xf7, 0x017f, 10),
+        ];
+        let literal = |byte: &u8| {
+            let &(_, code, len) = LITERALS.iter().find(|row| row.0 == *byte).unwrap();
+            (code, len)
+        };
+        let mut bits: Vec<u8> = Vec::new();
+        for (code, len) in bytes.iter().map(literal).chain([END_OF_STREAM]) {
+            bits.extend((0..len).map(|i| (code >> i & 1) as u8));
+        }
+        bits.chunks(8)
+            .map(|chunk| chunk.iter().rev().fold(0, |byte, bit| byte << 1 | bit))
+            .collect()
+    }
+
+    #[test]
+    fn a_dropped_machine_frees_no_decompression_history_with_the_reconnect_cookie_in_it() {
+        use justrdp_codecs::xcrush::{L1_INNER_COMPRESSION, L1_NO_COMPRESSION};
+        let body = save_session_info_with_a_cookie();
+        let literals = mppc_literals(&body);
+        let level_1 = [&[L1_NO_COMPRESSION, 0], &body[..]].concat();
+        let both_levels = [
+            &[L1_INNER_COMPRESSION | L1_NO_COMPRESSION, COMPRESSED_64K],
+            &literals[..],
+        ]
+        .concat();
+        let cases: [(&str, u8, &[u8]); 5] = [
+            ("MPPC 8K", 0x20, &literals),
+            ("MPPC 64K", 0x21, &literals),
+            ("NCRUSH", 0x22, &ncrush_literals(&body)),
+            ("XCRUSH, level 1 alone", 0x23, &level_1),
+            ("XCRUSH, both levels", 0x23, &both_levels),
+        ];
+        let freed = cases.map(|(case, compressed_type, payload)| {
+            let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+            let frame = server_compressed_data_pdu(
+                share::PDU_TYPE2_SAVE_SESSION_INFO,
+                compressed_type,
+                payload,
+            );
+            takes_a_cookie(&mut sm, &[&frame]);
+            (case, freed_holding(&[&RANDOM_BITS], || drop(sm)))
+        });
+        assert_eq!(freed, cases.map(|(case, ..)| (case, 0)));
+    }
+
     #[test]
     fn a_save_session_info_that_does_not_decode_leaves_no_cookie_either() {
         let mut body = save_session_info_with_a_cookie();

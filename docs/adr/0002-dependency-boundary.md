@@ -198,3 +198,22 @@ What the choice was made on:
 
 What is zeroed, what is not, and where the next copy would appear are in
 [Freed memory holds no secret](../map/invariant/freed-memory-holds-no-secret.md).
+
+## Amendment (2026-12-24, #791): `zeroize` enters `justrdp-codecs`
+
+- Kind: **judgement**. The maintainer chose it on 2026-12-24 in #791; the maintainer reopens it.
+
+`zeroize` is now a direct dependency of `justrdp-codecs`, so the 2026-12-23 Amendment's
+"`justrdp-codecs` stays without one" ends, and so does the 2026-09-04 Amendment's "no external
+dependency at all": it is read as "none but `zeroize`". The crate was already in the graph through
+`justrdp-pdu`, and none entered `Cargo.lock` or `fuzz/Cargo.lock`.
+
+It holds the history buffers of the bulk decompressors (`Mppc`, `Ncrush`, and both levels of
+`Xcrush`). They keep the plaintext of a compressed Save Session Info, the auto-reconnect random
+included, and are zeroed when their memory is freed.
+
+What the choice was made on:
+
+- **The API is unchanged:** `zeroize`'s type is in private fields only.
+- **Not chosen:** zeroing written by hand, for the 2026-12-23 Amendment's reason.
+- **Left as it is:** ZGFX's history, which holds graphics only.

@@ -207,7 +207,7 @@ channel and the server's fallback to it. #388 adds A-law, #389 MS-ADPCM and IMA-
 - [Device redirection](device-redirection.md) — the server starts audio only with `rdpdr`
   advertised, and `rdpdr` only with `rdpsnd` requested.
 - [Bitmap codecs](bitmap-codecs.md) — `justrdp-codecs` now holds audio codecs too, and its
-  crate-level rules (no external dependency, the oracle discipline) bind them.
+  crate-level rules (no external dependency but `zeroize`, the oracle discipline) bind them.
 - [Verification harness](verification-harness.md) — the live proof depends on the VM's audio
   service, a VM state outside the repository.
 

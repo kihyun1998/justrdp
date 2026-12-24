@@ -4,6 +4,8 @@
 //! Decompression only, one direction. Packets must be fed in arrival order, and a failed packet
 //! poisons the decompressor.
 
+use zeroize::Zeroizing;
+
 use crate::mppc::{Mppc, MppcError, MppcLevel, PACKET_FLUSHED};
 
 /// `L1_COMPRESSED`: match details precede the literals.
@@ -86,7 +88,7 @@ impl std::error::Error for XcrushError {}
 /// One direction's XCRUSH decompressor: the level-1 history and the chained level-2 MPPC.
 #[derive(Debug, Clone)]
 pub struct Xcrush {
-    history: Box<[u8]>,
+    history: Zeroizing<Box<[u8]>>,
     offset: usize,
     level2: Mppc,
     poisoned: bool,
@@ -102,7 +104,7 @@ impl Xcrush {
     /// A decompressor with zero-filled histories at offset 0.
     pub fn new() -> Self {
         Self {
-            history: vec![0; HISTORY_SIZE].into_boxed_slice(),
+            history: Zeroizing::new(vec![0; HISTORY_SIZE].into_boxed_slice()),
             offset: 0,
             level2: Mppc::new(MppcLevel::Rdp5),
             poisoned: false,

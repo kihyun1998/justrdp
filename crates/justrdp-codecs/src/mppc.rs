@@ -3,6 +3,8 @@
 //! Decompression only, one direction: one [`Mppc`] holds the history buffer the server's
 //! compressor mirrors. Packets must be fed in arrival order, and a failed packet poisons it.
 
+use zeroize::Zeroizing;
+
 /// `PACKET_COMPRESSED`: the payload is MPPC-encoded.
 pub const PACKET_COMPRESSED: u8 = 0x20;
 /// `PACKET_AT_FRONT`: decompress to the start of the history buffer.
@@ -80,7 +82,7 @@ impl std::error::Error for MppcError {}
 #[derive(Debug, Clone)]
 pub struct Mppc {
     level: MppcLevel,
-    history: Box<[u8]>,
+    history: Zeroizing<Box<[u8]>>,
     offset: usize,
     poisoned: bool,
 }
@@ -90,7 +92,7 @@ impl Mppc {
     pub fn new(level: MppcLevel) -> Self {
         Self {
             level,
-            history: vec![0; level.history_size()].into_boxed_slice(),
+            history: Zeroizing::new(vec![0; level.history_size()].into_boxed_slice()),
             offset: 0,
             poisoned: false,
         }

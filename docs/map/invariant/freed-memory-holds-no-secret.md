@@ -8,6 +8,9 @@ A block of heap memory justrdp frees holds none of these secrets (#658, and #616
 - the RD Gateway's cookies (`PaaCookie`, `ChannelResponse::authn_cookie`);
 - the auto-reconnect random and the verifier derived from it
   (`ServerAutoReconnect::random_bits`, `ClientAutoReconnect::security_verifier`);
+- the plaintext in the bulk decompressors' histories (`Mppc`, `Ncrush`, and both levels of `Xcrush`),
+  where a compressed Save Session Info leaves the auto-reconnect random (#791). While the session runs
+  the history keeps it, until later data overwrites it: later packets refer back to those bytes;
 - Standard RDP Security's client random, pre-master and master secrets, session keys, MAC key and RC4
   state;
 - licensing's premaster secret, master secret and `LicenseKeys`;
@@ -33,8 +36,7 @@ array keeps it in a `Box`, and moving the type moves a pointer.
   `ClientRandom::new`, the bytes `Packet::encode` and `ClientInfo::encode_body_into` hand it, a
   dynamic channel's message once it is delivered, a `SessionCommand` still in the host's queue, and
   the frames `send_dynamic_channel` returns to a host with an adapter of its own;
-- the bulk decompressor's history (`justrdp-codecs`), which keeps the plaintext of a compressed Save
-  Session Info until later data overwrites it or the session ends, and is freed as it is;
+- ZGFX's history (`justrdp-codecs`), which holds what the EGFX channel carries: graphics;
 - what a user types: input events and the PDUs made from them;
 - a static channel's messages (clipboard, drives);
 - the RD Gateway stream's buffers once the tunnel is open. They hold the target's TLS records, but on
@@ -60,7 +62,8 @@ collecting an iterator, none of which a type at the other end can see.
   verifier out.
 - [Licensing](../territory/licensing.md): the licensing secrets, and `justrdp-security`'s keys.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md): the receive buffer, the
-  decrypted payload and the decompressed one a Save Session Info passes through.
+  decrypted payload and the decompressed one a Save Session Info passes through, and the bulk
+  decompressor's history.
 - [Virtual channels](../territory/virtual-channels.md): the two reassemblies a host dynamic channel's
   message passes through, and the PDUs, chunks and frames made from the one the host sends.
 - [WebAuthn redirection](../territory/webauthn-redirection.md): the salts in a request, the PRF's
@@ -103,6 +106,10 @@ own `Debug` prints the value.
   the buffers. Following a message that is *not* delivered found two more places: `process_bytes` drops
   its outputs when a later PDU of the same call fails, and a session runner drops the outputs behind a
   write that failed. Either could free a whole message.
+
+- **#791** (2026-12-24): the bulk decompressors' histories, which #658 had left because
+  `justrdp-codecs` had no `zeroize`. XCRUSH keeps the plaintext twice, once per level, when a packet has
+  inner compression: before the change its dropped session freed two blocks with the random in them.
 
 ## Where it will recur
 

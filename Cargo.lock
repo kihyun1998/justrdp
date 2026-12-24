@@ -1469,6 +1469,7 @@ dependencies = [
  "ironrdp-pdu",
  "justrdp-pdu",
  "proptest",
+ "zeroize",
 ]
 
 [[package]]

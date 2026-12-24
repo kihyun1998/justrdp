@@ -14,6 +14,8 @@ repository.workspace = true
 # The TS_RFX message-set parser (issue #58): the self-owned RemoteFX decoder consumes the
 # typed blocks; justrdp-pdu depends on `zeroize` alone (ADR-0002), this edge is workspace-internal.
 justrdp-pdu.workspace = true
+# The bulk decompressors' histories, zeroed when freed (#791, ADR-0002's 2026-12-24 amendment).
+zeroize.workspace = true
 
 [dev-dependencies]
 # The most overloaded entry in the workspace: all five of ADR-0011's roles, **R1 verifier**,
