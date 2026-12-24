@@ -13,7 +13,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 - [ADR-0005](../../adr/0005-tls-trust-policy.md) — chain validation against the OS
   trust store by default (`rustls-platform-verifier`), with TOFU and accept-any as
   **explicit opt-ins**; the host chooses, the core never does. Its 2026-12-11 amendment (#682)
-  adds a third opt-in, the host's own decider.
+  adds a third opt-in, the host's own decider; its 2026-12-24 amendment (#800) says where `Chain`
+  checks revocation.
 - [ADR-0002](../../adr/0002-dependency-boundary.md) — `rustls` is a leaf,
   security-critical, non-RDP dependency used verbatim, and therefore lives in the
   adapter.
@@ -105,6 +106,36 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   with `BadSignature` on TLS 1.3 and 1.2. `Chain` cannot be driven that far against a self-signed
   loopback certificate. `generate_client_random` and `generate_license_entropy` take no options and
   stay on the default provider's random source.
+- **`Chain` checks revocation only as far as the platform verifier does** (#800, ADR-0005's
+  2026-12-24 amendment). Read from rustls-platform-verifier 0.7.1's source and the
+  platforms', not measured on them:
+  - **Windows** (`verification/windows.rs`): `CertGetCertificateChain` with
+    `CERT_CHAIN_REVOCATION_CHECK_END_CERT`, so the server certificate only, with a URL retrieval
+    timeout of 10 s accumulated over the retrievals. The SSL policy check then runs with
+    `CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS`, so an unknown status passes and
+    `CRYPT_E_REVOKED` refuses.
+  - **macOS and iOS** (`verification/apple.rs`): `SecTrustEvaluateWithError` under
+    `SecPolicyCreateSSL` alone, with no revocation policy added. In Apple's published source
+    (`apple-oss-distributions/Security` at `db15acb`, Security-61901.0.87.0.1) that policy names no
+    revocation method (`SecPolicy.c`). `SecPathBuilderCheckRevocation` (`SecRevocationServer.c`)
+    then uses the stapled OCSP response, the cache and Apple's revocation database, and asks the
+    CA's responder only for an EV chain, when that database calls for it, to replace an outdated
+    cached answer, or for a CA the device is configured to check. A missing answer fails the chain
+    only where a response is required (`SecPVCPathCheckRevocationResponsesReceived`), which this
+    policy does not ask for. Which release of macOS or iOS runs that source was not established.
+  - **Android** (`CertificateVerifier.kt` in the crate's repository, at the commit 0.7.1 was
+    published from, `252e251`): from API 24, `PKIXRevocationChecker` with `ONLY_END_ENTITY` and
+    `SOFT_FAIL`. Android documents that option as passing when a network error keeps the CRL or
+    OCSP response away, and, where both are tried, only if both fail that way. A certificate that
+    names no OCSP responder is not such a failure (`RevocationChecker.java` in Android's libcore),
+    so with no stapled response it is refused if its CRL cannot be fetched or it names none, and
+    the verifier reports every such failure as `CertificateError::Revoked`. Reproduced on JDK
+    17.0.16 with the same options (2026-12-24), not on Android: an OCSP address that does not
+    answer passed, alone and beside a CRL address; a CRL address alone that does not answer, and
+    no address at all, were refused; a CRL address alone that answers passed. Other failures, an
+    OCSP responder answering with an error among them, were not established. With no stapled
+    response, a chain whose root is not one the system ships (`isKnownRoot`) skips the check.
+  - **Linux and the rest** (`verification/others.rs`): webpki, built with no CRLs, so no check.
 - **A connection through an RD Gateway has two handshakes and two policies** (#613, ADR-0005's
   2026-11-16 amendment): `GatewayOptions::trust` and `GatewayOptions::crypto_provider` for the
   gateway's handshake, `ConnectOptions::trust` and `ConnectOptions::crypto_provider` for the
@@ -214,8 +245,10 @@ behavioural question no spec section answers, and it is unrecorded.
 
 ## Known holes / open
 
-- **CRL / OCSP revocation is deliberately out of scope** (ADR-0005; tracked
-  for a future decision in epic #425) — a certificate revoked after issuance is accepted.
+- **A revoked certificate can still be accepted under `Chain`** (ADR-0005's 2026-12-24 amendment):
+  on Linux always; on Windows, macOS and iOS whenever the platform has no status for it; on Android
+  where the check is skipped or a network error is passed over (*Design model*). Nothing tells the
+  host that no status was obtained. Not run: a revoked certificate on any platform.
 - **Pin-store schema versioning** is unspecified: `FilePinStore` writes a format
   nothing versions, so a later format change has no migration path.
 - **A wrong trust decision here produces a working session and no error anywhere**, so a

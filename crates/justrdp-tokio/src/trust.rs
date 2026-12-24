@@ -36,6 +36,23 @@ pub enum TrustPolicy {
     /// using the **operating-system trust store** (`rustls-platform-verifier`). Real RDP server
     /// certificates are overwhelmingly issued by enterprise CAs that live in the OS store; a
     /// Mozilla-roots-only verifier would reject most legitimate deployments.
+    ///
+    /// Whether a **revoked** certificate is refused depends on the platform
+    /// (`rustls-platform-verifier` 0.7.1):
+    ///
+    /// - Windows checks the server certificate's revocation, over the network where needed.
+    /// - macOS and iOS check it, mostly from what the system already has: a stapled OCSP response,
+    ///   its cache and Apple's own revocation data.
+    /// - Android checks it from 7.0 (API 24), if the chain ends in a root the system ships or the
+    ///   server staples an OCSP response. A certificate from a CA the user or an administrator
+    ///   installed is otherwise not checked.
+    /// - Linux and the remaining platforms do not check it.
+    ///
+    /// On Windows, macOS and iOS a status that cannot be fetched does not refuse the certificate,
+    /// and nothing reports that it was missing. On Android that holds for a network error while
+    /// the certificate names an OCSP responder; a certificate that names none, and whose CRL is
+    /// missing or cannot be fetched, is refused as revoked. A host that needs a stricter check
+    /// makes it itself in [`TrustPolicy::Decider`].
     #[default]
     Chain,
     /// Trust-On-First-Use: pin the server's `subjectPublicKey` per host in the given

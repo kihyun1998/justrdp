@@ -24,7 +24,7 @@ Trust failures of every policy surface as the existing typed `ConnectFailure::Tl
 
 - The default-constructed connect is safe but **strict**: self-signed servers (labs, fresh VMs) no longer connect out of the box; callers choose TOFU or the danger policy deliberately. Mock-server and real-VM tests opt in at the test site rather than weakening the default.
 - The trust decision is the host's, the enforcement is ours: interactive allow-once/allow-always UX stays out of the library (hosts get the typed error plus `pin_fingerprint` to build it).
-- Out of scope, deliberately: CRL/OCSP revocation (tracked for a future decision in epic #425), RD Gateway certificates (epic #23), and pin-store schema/profile integration beyond the minimal trait.
+- Out of scope, deliberately: CRL/OCSP revocation checks of our own (what `Chain` gets from the platform verifier is in the 2026-12-24 amendment), RD Gateway certificates (epic #23), and pin-store schema/profile integration beyond the minimal trait.
 - `rustls-platform-verifier` joins the ADR-0002 dependency set as a leaf, security-critical, non-RDP crate on the rustls side of the boundary (OS bindings: `windows-sys` / Security.framework / JNI — no aws-lc, no new crypto).
 
 ## Amendment (2026-11-10, #614): the guarantee belongs to `connect`
@@ -76,11 +76,40 @@ stays the host's, as Consequences says: what to show, how to word it, and where 
 certificate is remembered.
 
 What it did not cover: the decider is not told which hop a certificate belongs to, so a host that
-judges the gateway and the target differently gives each its own decider; revocation (#425); and
-what `Tofu` pins.
+judges the gateway and the target differently gives each its own decider; revocation (the
+2026-12-24 amendment); and what `Tofu` pins.
 
 ## Amendment (2026-12-16, #728): the OS CredSSP path applies the same policy
 
 On the Windows path of [ADR-0023](0023-on-windows-a-host-may-run-nla-through-the-operating-systems-credssp-package.md) the TLS handshake is the OS package's, not rustls's. The
 adapter reads the server certificate from the package before any CredSSP message is written and
 applies `TrustPolicy` to it, so the Decision's guarantee holds for `connect` on that path too.
+
+## Amendment (2026-12-24, #800): `Chain` checks revocation where the platform verifier does
+
+- Kind: **derivation**, read from `rustls-platform-verifier` 0.7.1 and the platform sources the map
+  note names. No revoked certificate was tried on any platform, and Android's refusals were
+  reproduced on a desktop JDK only. A version bump of that crate can change it.
+
+Consequences called CRL/OCSP revocation out of scope, which read as "never checked". justrdp has no
+revocation code and no switch for it, but `Chain` takes the platform verifier's answer, and that
+answer includes revocation on some platforms:
+
+| Platform | Is the server certificate's revocation checked? | When the status cannot be obtained |
+|---|---|---|
+| Windows | Yes, over the network where needed | Accepted |
+| macOS, iOS | Yes, but mostly from what the system already has: a stapled OCSP response, its cache, Apple's own revocation data | Accepted, by Apple's published source; not run on a device |
+| Android 7.0 (API 24) and later | Yes, if the chain ends in a root the system ships or the server staples an OCSP response; otherwise no | After a network error, accepted if the certificate names an OCSP responder. If it names none and its CRL is missing or cannot be fetched, refused as revoked. Other causes not established |
+| Android before 7.0 | No | Not applicable |
+| Linux and the other platforms on the webpki backend | No | Not applicable |
+
+A certificate reported as revoked is refused, like any other certificate `Chain` does not trust.
+So a revoked certificate can still be accepted on every platform, and `Chain` does not report whether
+a status was obtained. RDP server certificates mostly come from an enterprise CA. Unless the server
+staples an OCSP response, Android does not check those, and Apple platforms normally do not ask the
+CA's responder about them.
+
+A host that needs a stricter check makes it itself in `TrustPolicy::Decider`, which is handed the
+presented chain. `ChainVerdict::Trusted` means what `Chain` means, so it does not say that a
+revocation status was obtained. The sources are in
+[TLS transport security & server trust](../map/territory/tls-transport-security.md).
