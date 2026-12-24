@@ -1177,8 +1177,8 @@ unsafe fn acquire_handle(
     }
 }
 
-/// The password credential handed to the package, as UTF-16 copies that are zeroed when this
-/// drops. Each is built at its final capacity, so no reallocation leaves a copy behind.
+/// The password credential handed to the package, as NUL-terminated UTF-16 copies that are zeroed
+/// when this drops. Each is built at its final capacity, so no reallocation leaves a copy behind.
 struct Identity {
     user: Zeroizing<Vec<u16>>,
     domain: Zeroizing<Vec<u16>>,
@@ -1201,13 +1201,11 @@ impl Identity {
         }
     }
 
+    /// The package takes a null pointer as a field that was not given, and signs in as the
+    /// Windows user where that is the user name, so an empty field is a pointer to its NUL.
     fn raw(&mut self) -> io::Result<SEC_WINNT_AUTH_IDENTITY_W> {
         let field = |s: &mut Zeroizing<Vec<u16>>| -> io::Result<(*mut u16, u32)> {
-            if s.is_empty() {
-                Ok((ptr::null_mut(), 0))
-            } else {
-                Ok((s.as_mut_ptr(), len_u32(s.len())?))
-            }
+            Ok((s.as_mut_ptr(), len_u32(s.len() - 1)?))
         };
         let (user, user_len) = field(&mut self.user)?;
         let (domain, domain_len) = field(&mut self.domain)?;
@@ -1225,8 +1223,9 @@ impl Identity {
 }
 
 fn utf16(s: &str) -> Zeroizing<Vec<u16>> {
-    let mut units = Zeroizing::new(Vec::with_capacity(s.len()));
+    let mut units = Zeroizing::new(Vec::with_capacity(s.len() + 1));
     units.extend(s.encode_utf16());
+    units.push(0);
     units
 }
 

@@ -119,7 +119,8 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     `SEC_WINNT_AUTH_IDENTITY_W` in a `CREDSSP_CRED` (`CredsspSubmitBufferBoth`, beside the
     Schannel credential), built as UTF-16 copies at their final capacity and zeroed as soon as
     `AcquireCredentialsHandleW` returns; a `DOMAIN\user` name with no domain is split, since the
-    package takes the two apart. `OsCredential::Saved` passes no identity, and the package takes what
+    package takes the two apart. An empty field goes over as a pointer to its NUL with length 0 (the
+    next bullet). `OsCredential::Saved` passes no identity, and the package takes what
     Credential Manager holds for `TERMSRV/<host>`: a domain-password credential
     (`cmdkey /add`); one saved with `/generic` is refused by the default delegation policy (#728).
     It takes other names too. With `srv.example.test` dialed it used an entry saved for
@@ -127,6 +128,24 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     with Restricted Admin mode on and off, and the full names and the wildcard of an IP address
     likewise; it used no generic and no visible-password entry (measured 2026-12-24, Windows 11
     10.0.26300, #799).
+  - **An empty field of the given credentials is passed as empty, never as a null pointer** (#799; the
+    maintainer decided on 2026-12-24 that the signed-in Windows user is never used in place of a given
+    credential, with Restricted Admin mode on or off). The package takes a null pointer as a field that
+    was not given, and for the user name puts the Windows user's in its place; Microsoft's page on
+    `SEC_WINNT_AUTH_IDENTITY_W` does not say so.
+    Measured 2026-12-24 on Windows 11 10.0.26300, on a machine in no domain, by the name the loopback
+    server was sent, the mode on and off alike:
+
+    | Empty field | As a null pointer (before) | As empty (now) |
+    |---|---|---|
+    | user name | the Windows user's name and an NTLM response; with a password given, CredSSP completes | the given domain and no name, then 0x80090304 |
+    | domain, `None` or `""` | `.` as the domain; CredSSP completes | no domain; CredSSP completes |
+    | password | the given name, then 0x80090304 | CredSSP completes, as in process |
+    | all three | the Windows user's name, then 0x80090304 | no TLS and no CredSSP: `AcquireCredentialsHandleW` answers 0x80090308 |
+
+    `sspi` in process also sends no domain for `None` and `""`, and refuses an empty user name itself
+    ("Got empty identity"). `user@domain`, and `DOMAIN\user` with `None` or `""`, reach the server as
+    before.
   - The Schannel credential offers TLS 1.3 and 1.2 and nothing older (#733; the maintainer chose
     the floor on 2026-12-23, over the Windows defaults, to match the rustls path). It is an
     `SCH_CREDENTIALS` whose `TLS_PARAMETERS::grbitDisabledProtocols` names every other version, so
@@ -520,6 +539,9 @@ defect), #689 (the maintainer's rework that fixed it).
   which start together, fail on about one fresh runner in three, so a repeat that is lost shows there
   as a test that fails now and then with 0x80090304. Not measured: a connect with
   `OsCredential::Saved`, for which the same rule holds.
+- **The OS CredSSP path has not signed in to a real server with an account that has no domain since
+  the domain goes over as empty** (#799). Until then the package sent `.` for it, and in process it goes
+  as empty too. Nor was a client in a domain measured, before or after.
 - **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
   rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
   out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both

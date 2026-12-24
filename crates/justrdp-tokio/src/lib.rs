@@ -691,7 +691,9 @@ impl NlaPath {
 pub enum OsCredential {
     /// The user name, domain and password of the [`Credentials`] the connect is given. The
     /// adapter's UTF-16 copy is zeroed once the package has taken it. A `DOMAIN\\user` user
-    /// name with no domain is split into the two.
+    /// name with no domain is split into the two. An empty field reaches the package as empty: with
+    /// no user name the connect fails with [`ConnectFailure::Nla`], and the signed-in Windows user
+    /// is never used in its place.
     Password,
     /// What Windows Credential Manager holds for `TERMSRV/<host>`, the host as dialed: a
     /// credential of the domain-password type, as `cmdkey /add:TERMSRV/<host>` saves it (one of
@@ -2305,6 +2307,7 @@ mod tests {
     use crate::gateway::tests::{cookie_never_asked, gives};
     use crate::logon_extended_body::{RANDOM_BITS, extended_body};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+    use sspi::credssp::CredentialsProxy;
     use tokio::net::TcpListener;
     use tokio_rustls::{TlsAcceptor, TlsConnector};
     use tracing_test::traced_test;
@@ -4593,7 +4596,7 @@ mod tests {
         password: String,
     }
 
-    impl sspi::credssp::CredentialsProxy for SingleUser {
+    impl CredentialsProxy for SingleUser {
         type AuthenticationData = AuthIdentity;
 
         fn auth_data_by_user(&mut self, username: &Username) -> io::Result<AuthIdentity> {
@@ -4636,7 +4639,7 @@ mod tests {
         stream: &mut S,
         mode: sspi::credssp::ServerMode,
         public_key: Vec<u8>,
-        proxy: SingleUser,
+        proxy: impl CredentialsProxy<AuthenticationData = AuthIdentity> + Send,
         after_last_reply: &[u8],
         reply_delay: Duration,
     ) -> Result<AuthIdentity, Option<u32>>
@@ -4710,7 +4713,7 @@ mod tests {
     async fn credssp_server(
         versions: &[&'static rustls::SupportedProtocolVersion],
         mode: sspi::credssp::ServerMode,
-        proxy: SingleUser,
+        proxy: impl CredentialsProxy<AuthenticationData = AuthIdentity> + Send + 'static,
         reply_delay: Duration,
     ) -> (
         SocketAddr,
@@ -26360,7 +26363,7 @@ mod tests {
             })
             .await;
             let mut stages = Vec::new();
-            let _ = connect_with_options(
+            let connected = connect_with_options(
                 addr,
                 test_config(),
                 test_credentials(),
@@ -26368,8 +26371,11 @@ mod tests {
                 vm::os_credssp_options(OsCredential::Password, TrustPolicy::DangerAcceptAny),
             )
             .await;
+            let group = tokio::time::timeout(LOOPBACK_DEADLINE, group)
+                .await
+                .unwrap_or_else(|_| panic!("no handshake reached the server: {connected:?}"));
             assert_eq!(
-                group.await.ok().flatten(),
+                group.ok().flatten(),
                 Some(rustls::NamedGroup::X25519MLKEM768),
                 "{stages:?}"
             );
@@ -26380,6 +26386,7 @@ mod tests {
             host: &str,
             addr: SocketAddr,
             credential: OsCredential,
+            credentials: Credentials,
             restricted_admin: bool,
         ) -> Result<ConnectOutcome, ConnectFailure> {
             connect_inner(
@@ -26389,7 +26396,7 @@ mod tests {
                     restricted_admin,
                     ..test_config()
                 },
-                domain_credentials(),
+                credentials,
                 |_| {},
                 vm::os_credssp_options(credential, TrustPolicy::DangerAcceptAny),
             )
@@ -26403,10 +26410,28 @@ mod tests {
             password: &str,
             restricted_admin: bool,
         ) -> (Result<ConnectOutcome, ConnectFailure>, Option<AuthIdentity>) {
+            connect_to_an_account(
+                host,
+                credential,
+                version,
+                domain_user(password),
+                domain_credentials(),
+                restricted_admin,
+            )
+            .await
+        }
+
+        async fn connect_to_an_account(
+            host: &str,
+            credential: OsCredential,
+            version: &'static rustls::SupportedProtocolVersion,
+            account: impl CredentialsProxy<AuthenticationData = AuthIdentity> + Send + 'static,
+            credentials: Credentials,
+            restricted_admin: bool,
+        ) -> (Result<ConnectOutcome, ConnectFailure>, Option<AuthIdentity>) {
             let mode = sspi::credssp::ServerMode::Ntlm(NtlmConfig::default());
-            let (addr, served) =
-                credssp_server(&[version], mode, domain_user(password), Duration::ZERO).await;
-            let connect = connect_as(host, addr, credential, restricted_admin);
+            let (addr, served) = credssp_server(&[version], mode, account, Duration::ZERO).await;
+            let connect = connect_as(host, addr, credential, credentials, restricted_admin);
             let served = async { served.await.ok().map(|(delegated, _tls)| delegated) };
             tokio::time::timeout(LOOPBACK_DEADLINE, async { tokio::join!(connect, served) })
                 .await
@@ -26556,6 +26581,7 @@ mod tests {
                     "nothing-saved.example.test",
                     relay,
                     OsCredential::Saved,
+                    domain_credentials(),
                     true,
                 ),
             )
@@ -26573,6 +26599,94 @@ mod tests {
                 ),
                 "{refused:?}"
             );
+        }
+
+        struct NamesAsked {
+            password: String,
+            asked: Arc<Mutex<Vec<String>>>,
+        }
+
+        impl CredentialsProxy for NamesAsked {
+            type AuthenticationData = AuthIdentity;
+
+            fn auth_data_by_user(&mut self, username: &Username) -> io::Result<AuthIdentity> {
+                self.asked
+                    .lock()
+                    .unwrap()
+                    .push(username.inner().to_string());
+                single_user(&self.password).auth_data_by_user(username)
+            }
+
+            fn auth_data(&mut self) -> io::Result<Vec<AuthIdentity>> {
+                single_user(&self.password).auth_data()
+            }
+        }
+
+        #[tokio::test]
+        async fn the_os_credssp_path_hands_an_empty_field_over_as_empty_and_never_the_windows_users()
+         {
+            for (username, domain, password, name, accepted) in [
+                ("test", Some("EXAMPLE"), "", r"EXAMPLE\test", true),
+                ("test", Some(""), "test", "test", true),
+                ("test", None, "test", "test", true),
+                ("test", None, "", "test", true),
+                ("", Some("EXAMPLE"), "test", r"EXAMPLE\", false),
+                (r"EXAMPLE\", None, "test", r"EXAMPLE\", false),
+                ("", None, "test", "", false),
+                ("", Some("EXAMPLE"), "", r"EXAMPLE\", false),
+                ("", Some(""), "", "", false),
+                ("", None, "", "", false),
+            ] {
+                for restricted_admin in [false, true] {
+                    let case = format!(
+                        "{username:?}, {domain:?}, {password:?}, restricted_admin: {restricted_admin}"
+                    );
+                    let asked = Arc::new(Mutex::new(Vec::new()));
+                    let account = NamesAsked {
+                        password: password.to_string(),
+                        asked: asked.clone(),
+                    };
+                    let credentials = Credentials {
+                        username: username.to_string(),
+                        password: password.to_string().into(),
+                        domain: domain.map(str::to_string),
+                    };
+                    let (connected, delegated) = connect_to_an_account(
+                        "127.0.0.1",
+                        OsCredential::Password,
+                        &rustls::version::TLS13,
+                        account,
+                        credentials,
+                        restricted_admin,
+                    )
+                    .await;
+                    let asked = asked.lock().unwrap();
+                    assert!(
+                        asked.iter().all(|sent| sent == name),
+                        "{case}: the server was sent {asked:?}"
+                    );
+                    if !accepted {
+                        assert!(delegated.is_none(), "{case}: {delegated:?}");
+                        assert!(
+                            matches!(connected, Err(ConnectFailure::Nla { status: None, .. })),
+                            "{case}: {connected:?}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(asked.len(), 1, "{case}: {connected:?}");
+                    let delegated = delegated.unwrap_or_else(|| panic!("{case}: {connected:?}"));
+                    let expected = if restricted_admin {
+                        EMPTY_TS_CREDENTIALS.to_vec()
+                    } else {
+                        ts_credentials(sspi::AuthIdentityBuffers::from_utf8(
+                            username,
+                            domain.unwrap_or_default(),
+                            password,
+                        ))
+                    };
+                    assert_eq!(ts_credentials(delegated), expected, "{case}");
+                }
+            }
         }
 
         /// `connect_over_gateway` refuses the OS CredSSP path before anything goes through the
