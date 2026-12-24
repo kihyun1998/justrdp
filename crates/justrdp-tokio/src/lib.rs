@@ -1140,6 +1140,43 @@ fn feed_session(
         .map_err(SessionFailure::Protocol)
 }
 
+struct Undelivered(std::vec::IntoIter<SessionOutput>);
+
+impl Undelivered {
+    fn holds_a_host_message(&self) -> bool {
+        self.0
+            .as_slice()
+            .iter()
+            .any(|output| matches!(output, SessionOutput::DynamicChannelData { .. }))
+    }
+}
+
+impl From<Vec<SessionOutput>> for Undelivered {
+    fn from(outputs: Vec<SessionOutput>) -> Self {
+        Self(outputs.into_iter())
+    }
+}
+
+impl Iterator for Undelivered {
+    type Item = SessionOutput;
+
+    fn next(&mut self) -> Option<SessionOutput> {
+        self.0.next()
+    }
+}
+
+impl Drop for Undelivered {
+    fn drop(&mut self) {
+        for output in self.0.as_mut_slice() {
+            if let SessionOutput::DynamicChannelData { data: bytes, .. }
+            | SessionOutput::WriteBytes(bytes) = output
+            {
+                bytes.zeroize();
+            }
+        }
+    }
+}
+
 /// How long a session runner lets a frame stay open before it releases what the frame holds
 /// ([`SessionStateMachine::release_open_frames`]).
 const OPEN_FRAME_RELEASE: Duration = Duration::from_secs(1);
@@ -1364,11 +1401,16 @@ async fn drive_session_with_input(
     let mut timer = BandwidthTimer::new();
     // Drain bytes the connect sequence already buffered (ActivationResult::leftover, handed
     // to SessionStateMachine::new) before the first socket read.
-    let mut pending = machine
-        .process_bytes(&[])
-        .map_err(SessionFailure::Protocol)?;
+    let mut pending = Undelivered::from(
+        machine
+            .process_bytes(&[])
+            .map_err(SessionFailure::Protocol)?,
+    );
     loop {
-        for output in pending.drain(..) {
+        if pending.holds_a_host_message() {
+            readbuf.zeroize();
+        }
+        for output in &mut pending {
             match output {
                 SessionOutput::Frame(frame) => {
                     tracing::trace!(
@@ -1385,7 +1427,7 @@ async fn drive_session_with_input(
                     on_cursor(&event);
                 }
                 SessionOutput::WriteBytes(bytes) => {
-                    write_frame(stream, &bytes)
+                    write_frame(stream, &Zeroizing::new(bytes))
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
@@ -1443,6 +1485,7 @@ async fn drive_session_with_input(
                     // `rdp_drdynvc` record.
                 }
                 SessionOutput::DynamicChannelData { channel, data } => {
+                    let data = Zeroizing::new(data);
                     // No event sink here either; the core keeps no per-message record.
                     let channel_id = channel.channel_id();
                     tracing::debug!(target: "rdp_drdynvc", channel_id, bytes = data.len(), "host dynamic channel message");
@@ -1460,17 +1503,17 @@ async fn drive_session_with_input(
         let resume = machine.has_pending_input();
         tokio::select! {
             () = tokio::task::yield_now(), if resume => {
-                pending = feed_session(machine, &[])?;
+                pending = feed_session(machine, &[])?.into();
             }
             () = open_frames.due(), if open_frames.armed() => {
-                pending = open_frames.release(machine);
+                pending = open_frames.release(machine).into();
             }
             received = stream.read(&mut readbuf[..]), if !resume => {
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
                         timer.bytes_arrived();
-                        pending = feed_session(machine, &readbuf[..n])?;
+                        pending = feed_session(machine, &readbuf[..n])?.into();
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "session read failed; classifying the disconnect");
@@ -1562,7 +1605,8 @@ pub enum SessionCommand {
     DynamicChannelData {
         /// The channel, as in [`SessionEvent::DynamicChannelOpened`].
         channel: justrdp::DynamicChannelHandle,
-        /// The message.
+        /// The message. The session zeroes it and the frames made from it before it frees them; a
+        /// command it never received is the host's.
         data: Vec<u8>,
     },
     /// Close an open host dynamic channel, as
@@ -1656,8 +1700,8 @@ pub enum SessionEvent {
         /// The channel: its id, and which binding of the id it is.
         channel: justrdp::DynamicChannelHandle,
     },
-    /// One whole message on a host dynamic channel. What it means, and whether anything
-    /// answers it, is the host's.
+    /// One whole message on a host dynamic channel. What it means, whether anything answers it,
+    /// and zeroing it where it carries a secret are the host's.
     DynamicChannelData {
         /// The channel, as in [`Self::DynamicChannelOpened`].
         channel: justrdp::DynamicChannelHandle,
@@ -1726,16 +1770,21 @@ async fn drive_session_with_commands(
     let mut commands_open = true;
     let mut open_frames = OpenFrameRelease::default();
     let mut timer = BandwidthTimer::new();
-    let mut pending = machine
-        .process_bytes(&[])
-        .map_err(SessionFailure::Protocol)?;
+    let mut pending = Undelivered::from(
+        machine
+            .process_bytes(&[])
+            .map_err(SessionFailure::Protocol)?,
+    );
     loop {
-        for output in pending.drain(..) {
+        if pending.holds_a_host_message() {
+            readbuf.zeroize();
+        }
+        for output in &mut pending {
             match output {
                 SessionOutput::Frame(frame) => on_frame(&frame, machine.framebuffer()),
                 SessionOutput::Cursor(event) => on_cursor(&event),
                 SessionOutput::WriteBytes(bytes) => {
-                    write_frame(stream, &bytes)
+                    write_frame(stream, &Zeroizing::new(bytes))
                         .await
                         .map_err(SessionFailure::Io)?;
                 }
@@ -1809,17 +1858,17 @@ async fn drive_session_with_commands(
                 return Ok(DisconnectReason::LocalClosed);
             }
             () = tokio::task::yield_now(), if resume => {
-                pending = feed_session(machine, &[])?;
+                pending = feed_session(machine, &[])?.into();
             }
             () = open_frames.due(), if open_frames.armed() => {
-                pending = open_frames.release(machine);
+                pending = open_frames.release(machine).into();
             }
             received = stream.read(&mut readbuf[..]), if !resume => {
                 match received {
                     Ok(0) => return Ok(machine.disconnect_reason()),
                     Ok(n) => {
                         timer.bytes_arrived();
-                        pending = feed_session(machine, &readbuf[..n])?;
+                        pending = feed_session(machine, &readbuf[..n])?.into();
                     }
                     Err(e) => {
                         tracing::debug!(error = %e, "session read failed; classifying the disconnect");
@@ -1909,9 +1958,11 @@ async fn drive_session_with_commands(
                         }
                     }
                     Some(SessionCommand::DynamicChannelData { channel, data }) => {
+                        let data = Zeroizing::new(data);
                         let channel_id = channel.channel_id();
                         match machine.send_dynamic_channel(channel, &data) {
                             Ok(frames) => {
+                                let frames: Vec<_> = frames.into_iter().map(Zeroizing::new).collect();
                                 for frame in frames {
                                     write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                                 }
@@ -19614,6 +19665,223 @@ mod tests {
             assert_eq!(freed, 0, "run_session_with_commands, {case}");
             assert_eq!(stream.reads, 2);
             assert_eq!(told, usize::from(case == "a whole PDU"));
+        }
+    }
+
+    const HOST_CHANNEL: &str = "Test::Host::Channel";
+    const SALT: [u8; 32] = *b"a salt a site gave its PRF input";
+    const PRF_OUTPUT: [u8; 32] = *b"what the PRF of the key gave out";
+
+    fn host_channel_session() -> SessionStateMachine {
+        SessionStateMachine::new(
+            justrdp::SessionConfig {
+                drdynvc_channel_id: Some(1004),
+                dynamic_channels: vec![HOST_CHANNEL.to_string()],
+                ..scrblt_session_config()
+            },
+            Vec::new(),
+        )
+        .unwrap()
+    }
+
+    fn drdynvc_frames(pdus: &[Vec<u8>]) -> Vec<u8> {
+        pdus.iter()
+            .flat_map(|pdu| justrdp_pdu::svc::encode_chunks(pdu).unwrap())
+            .flat_map(|chunk| {
+                let mcs =
+                    justrdp_pdu::mcs::encode_send_data_indication(1002, 1004, &chunk).unwrap();
+                justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&mcs)).unwrap()
+            })
+            .collect()
+    }
+
+    struct HostChannelPeer<'a> {
+        reads: &'a [Vec<u8>],
+        answers: usize,
+        fails_at: Option<usize>,
+        written: Vec<usize>,
+        waiting: Option<std::task::Waker>,
+    }
+
+    impl AsyncRead for HostChannelPeer<'_> {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            let given = buf.initialize_unfilled();
+            assert!(
+                !given.windows(SALT.len()).any(|w| w == SALT),
+                "a delivered message is still in the read buffer"
+            );
+            if let Some((read, rest)) = self.reads.split_first() {
+                self.reads = rest;
+                if read.is_empty() {
+                    cx.waker().wake_by_ref();
+                    return std::task::Poll::Pending;
+                }
+                buf.put_slice(read);
+            } else if self.written.len() < self.answers {
+                self.waiting = Some(cx.waker().clone());
+                return std::task::Poll::Pending;
+            }
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    impl AsyncWrite for HostChannelPeer<'_> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            bytes: &[u8],
+        ) -> std::task::Poll<io::Result<usize>> {
+            if self.fails_at == Some(self.written.len()) {
+                return std::task::Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            self.written.push(bytes.len());
+            if let Some(waiting) = self.waiting.take() {
+                waiting.wake();
+            }
+            std::task::Poll::Ready(Ok(bytes.len()))
+        }
+
+        fn poll_flush(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<io::Result<()>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+    }
+
+    #[test]
+    fn a_session_runner_frees_no_host_channel_message() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let request = [&[1; 600][..], &SALT, &[2; 2000], &SALT].concat();
+        let answer = [&[3; 600][..], &PRF_OUTPUT, &[4; 2000], &PRF_OUTPUT].concat();
+        let mut create = vec![0x10, 9];
+        create.extend_from_slice(HOST_CHANNEL.as_bytes());
+        create.push(0);
+        let opens = [drdynvc_capabilities_request(), drdynvc_frames(&[create])].concat();
+        let sends = drdynvc_frames(&justrdp_pdu::dvc::encode_data(9, &request).unwrap());
+        let apart = [opens.clone(), sends.clone()];
+        let together = [[&opens[..], &sends].concat()];
+        let flow = |flag| {
+            let mcs = justrdp_pdu::mcs::encode_send_data_indication(
+                1002,
+                1004,
+                &[0, 0, 0, 0, flag, 0, 0, 0],
+            )
+            .unwrap();
+            justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_data(&mcs)).unwrap()
+        };
+        let held = [[opens, flow(0x20), sends].concat(), Vec::new(), flow(0x40)];
+
+        for (case, reads, fails_at, told, wrote) in [
+            ("answered", &apart[..], None, 1, 4),
+            (
+                "the answer's second frame is not written",
+                &apart[..],
+                Some(3),
+                1,
+                3,
+            ),
+            (
+                "the answer's first frame is not written",
+                &apart[..],
+                Some(2),
+                1,
+                2,
+            ),
+            (
+                "lost to a failed write before it",
+                &together[..],
+                Some(0),
+                0,
+                0,
+            ),
+            ("answered while suspended", &held[..], None, 1, 4),
+            (
+                "the held answer's first frame is not written",
+                &held[..],
+                Some(2),
+                1,
+                2,
+            ),
+        ] {
+            let mut machine = host_channel_session();
+            let mut stream = HostChannelPeer {
+                reads,
+                answers: 4,
+                fails_at,
+                written: Vec::new(),
+                waiting: None,
+            };
+            let (tx, mut commands) = tokio::sync::mpsc::channel(1);
+            let cancel = CancellationToken::new();
+            let mut messages = 0;
+            let mut ended = None;
+            let freed = freed_holding(&[&SALT, &PRF_OUTPUT], || {
+                let session = Box::pin(run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {},
+                    |_| {},
+                    |event| {
+                        if let SessionEvent::DynamicChannelData { channel, mut data } = event {
+                            assert!(data == request);
+                            data.zeroize();
+                            messages += 1;
+                            let data = answer.clone();
+                            tx.try_send(SessionCommand::DynamicChannelData { channel, data })
+                                .unwrap();
+                        }
+                    },
+                    &mut commands,
+                    &cancel,
+                ));
+                ended = Some(runtime.block_on(session));
+            });
+            assert_eq!(freed, 0, "{case}");
+            assert_eq!((messages, stream.written.len()), (told, wrote), "{case}");
+            assert_eq!(ended.unwrap().is_err(), fails_at.is_some(), "{case}");
+        }
+
+        for (case, reads, fails_at) in [
+            ("no host to take it", &apart[..], None),
+            ("lost to a failed write before it", &together[..], Some(0)),
+        ] {
+            let mut machine = host_channel_session();
+            let mut stream = HostChannelPeer {
+                reads,
+                answers: 2,
+                fails_at,
+                written: Vec::new(),
+                waiting: None,
+            };
+            let (_tx, mut input) = tokio::sync::mpsc::channel(1);
+            let mut ended = None;
+            let freed = freed_holding(&[&SALT], || {
+                let session = Box::pin(run_session_with_input(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {},
+                    |_| {},
+                    &mut input,
+                ));
+                ended = Some(runtime.block_on(session));
+            });
+            assert_eq!(freed, 0, "run_session_with_input, {case}");
+            assert_eq!(ended.unwrap().is_err(), fails_at.is_some(), "{case}");
         }
     }
 

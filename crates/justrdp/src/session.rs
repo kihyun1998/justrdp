@@ -218,7 +218,10 @@ pub enum SessionOutput {
     PersistentBitmap(crate::PersistentBitmap),
     /// A cursor change for the host's cursor sink (issue #41).
     Cursor(CursorEvent),
-    /// Bytes the adapter must write to the socket (reactivation / drdynvc traffic).
+    /// Bytes the adapter must write to the socket (reactivation / drdynvc traffic, and the messages
+    /// held while the server had suspended channel traffic). They may hold a message given to
+    /// [`SessionStateMachine::send_dynamic_channel`], and zeroing them once they are written is the
+    /// adapter's.
     WriteBytes(Vec<u8>),
     /// The Monitor Layout the server applied (issue #766), from its Monitor Layout PDU
     /// (`[MS-RDPBCGR]` 2.2.12.1) or, on a session with the Graphics Pipeline, its Reset Graphics
@@ -309,7 +312,8 @@ pub enum SessionOutput {
         channel: DynamicChannelHandle,
     },
     /// One whole message on a host dynamic channel, reassembled from its data PDUs
-    /// (`[MS-RDPEDYC]` 3.1.5.2). What the bytes mean is the host's.
+    /// (`[MS-RDPEDYC]` 3.1.5.2). What the bytes mean is the host's, and so is zeroing them where
+    /// they carry a secret: the machine zeroes its own copies, whatever the channel.
     DynamicChannelData {
         /// The channel, as in [`Self::DynamicChannelOpened`].
         channel: DynamicChannelHandle,
@@ -692,7 +696,7 @@ pub struct SessionStateMachine {
     channels: Vec<(u16, crate::svc::Reassembler)>,
     /// Outbound virtual channel chunks and their channels, unprotected, held while the server has suspended virtual channel
     /// traffic (`CHANNEL_FLAG_SUSPEND`); `None` while it flows.
-    suspended: Option<Vec<(u16, Vec<u8>)>>,
+    suspended: Option<Vec<(u16, Zeroizing<Vec<u8>>)>>,
     /// Bytes of host messages among the held frames.
     held_bytes: usize,
     /// The Surface Commands `cmdFlags` the Confirm Active advertised.
@@ -986,12 +990,24 @@ impl SessionStateMachine {
             }
         }
         inbox.discard_front(consumed);
-        if core::mem::take(&mut self.zeroize_received) {
+        let delivered = outputs
+            .iter()
+            .any(|output| matches!(output, SessionOutput::DynamicChannelData { .. }));
+        if core::mem::take(&mut self.zeroize_received) || delivered {
             inbox.zeroize_discarded();
         }
         self.inbox = inbox;
         match error {
-            Some(e) => Err(e),
+            Some(e) => {
+                for output in &mut outputs {
+                    if let SessionOutput::DynamicChannelData { data: bytes, .. }
+                    | SessionOutput::WriteBytes(bytes) = output
+                    {
+                        bytes.zeroize();
+                    }
+                }
+                Err(e)
+            }
             None => Ok(outputs),
         }
     }
@@ -1373,7 +1389,8 @@ impl SessionStateMachine {
         };
         let user_data = decrypted.as_deref().unwrap_or(indication.user_data);
         let handled = self.on_user_data(indication.channel_id, user_data, outputs);
-        if self.zeroize_received
+        let held_host_bytes = self.drdynvc.take_held_host_bytes();
+        if (self.zeroize_received || held_host_bytes)
             && let Some(decrypted) = &mut decrypted
         {
             decrypted.zeroize();
@@ -2149,18 +2166,18 @@ impl SessionStateMachine {
     /// The frames carrying `chunks` on `channel` to write now, or none while suspended. Held
     /// chunks are protected at their release: the cipher advances in the order frames reach the
     /// socket, and other traffic flows meanwhile.
-    fn unless_suspended(
+    fn unless_suspended<C: AsRef<[u8]> + Into<Zeroizing<Vec<u8>>>>(
         &mut self,
         channel: u16,
-        chunks: impl IntoIterator<Item = Vec<u8>>,
+        chunks: Vec<C>,
     ) -> Vec<Vec<u8>> {
         if let Some(held) = &mut self.suspended {
-            held.extend(chunks.into_iter().map(|chunk| (channel, chunk)));
+            held.extend(chunks.into_iter().map(|chunk| (channel, chunk.into())));
             return Vec::new();
         }
         chunks
             .into_iter()
-            .map(|chunk| self.wrap_chunk(channel, &chunk))
+            .map(|chunk| self.wrap_chunk(channel, chunk.as_ref()))
             .collect()
     }
 
@@ -2591,6 +2608,9 @@ impl SessionStateMachine {
     /// on the drdynvc channel. While the server has suspended virtual channel traffic the frames
     /// are held instead, returned empty here, and surface as [`SessionOutput::WriteBytes`] when
     /// it resumes.
+    ///
+    /// The machine zeroes the copies it makes of `message` before it frees them. `message` itself
+    /// and the returned frames are the caller's to zero, where the message carries a secret.
     pub fn send_dynamic_channel(
         &mut self,
         channel: DynamicChannelHandle,
@@ -2620,17 +2640,21 @@ impl SessionStateMachine {
 
     /// The frames carrying drdynvc `pdus` on the drdynvc channel, or none while suspended.
     /// A host channel is open only when drdynvc was granted, so the channel ID is known.
-    fn drdynvc_frames(&mut self, pdus: &[Vec<u8>]) -> Vec<Vec<u8>> {
+    fn drdynvc_frames<P>(&mut self, pdus: &[P]) -> Vec<Vec<u8>>
+    where
+        P: AsRef<[u8]> + From<Vec<u8>> + Into<Zeroizing<Vec<u8>>>,
+    {
         let Some(drdynvc_id) = self.config.drdynvc_channel_id else {
             return Vec::new();
         };
         let chunks = pdus
             .iter()
             .flat_map(|pdu| {
-                svc::encode_chunks(pdu)
+                svc::encode_chunks(pdu.as_ref())
                     .expect("a drdynvc PDU fits one 1,600-byte chunk, far inside u32")
             })
-            .collect::<Vec<_>>();
+            .map(P::from)
+            .collect::<Vec<P>>();
         self.unless_suspended(drdynvc_id, chunks)
     }
 
@@ -8909,6 +8933,355 @@ mod tests {
         let frame = server_io_frame(&server.protect_slow_path(0, &share_data));
         let freed = freed_holding(&[&RANDOM_BITS], || {
             sm.process_bytes(&frame).unwrap_err();
+        });
+        assert_eq!(freed, 0);
+    }
+
+    const SALT: [u8; 32] = *b"a salt a site gave its PRF input";
+
+    fn request_with_a_salt() -> Vec<u8> {
+        let mut message = include_bytes!(
+            "../../justrdp-pdu/tests/fixtures/webauthn/spec-get-assertion-request.bin"
+        )
+        .to_vec();
+        let first = b"\x65first\x58\x20";
+        let at = message
+            .windows(first.len())
+            .position(|window| window == first)
+            .unwrap()
+            + first.len();
+        message[at..at + SALT.len()].copy_from_slice(&SALT);
+        message
+    }
+
+    fn dvc_fragments(message: &[u8], fragment: usize) -> Vec<Vec<u8>> {
+        let mut pdus: Vec<Vec<u8>> = Vec::new();
+        for data in message.chunks(fragment) {
+            let mut pdu = if pdus.is_empty() {
+                let [low, high] = (message.len() as u16).to_le_bytes();
+                vec![dvc::CMD_DATA_FIRST << 4 | 1 << 2, 9, low, high]
+            } else {
+                vec![dvc::CMD_DATA << 4, 9]
+            };
+            pdu.extend_from_slice(data);
+            pdus.push(pdu);
+        }
+        pdus
+    }
+
+    fn svc_chunks_of(pdu: &[u8], size: usize) -> Vec<Vec<u8>> {
+        let count = pdu.len().div_ceil(size);
+        pdu.chunks(size)
+            .enumerate()
+            .map(|(i, data)| {
+                let mut flags = 0;
+                if i == 0 {
+                    flags |= svc::CHANNEL_FLAG_FIRST;
+                }
+                if i + 1 == count {
+                    flags |= svc::CHANNEL_FLAG_LAST;
+                }
+                let mut chunk = (pdu.len() as u32).to_le_bytes().to_vec();
+                chunk.extend_from_slice(&flags.to_le_bytes());
+                chunk.extend_from_slice(data);
+                chunk
+            })
+            .collect()
+    }
+
+    fn takes_messages(sm: &mut SessionStateMachine, frames: &[Vec<u8>], sent: &[u8]) -> usize {
+        let mut told = 0;
+        for frame in frames {
+            for output in sm.process_bytes(frame).unwrap() {
+                let SessionOutput::DynamicChannelData { mut data, .. } = output else {
+                    panic!("{output:?}");
+                };
+                assert!(data == sent, "the message reached the host whole");
+                data.zeroize();
+                told += 1;
+            }
+        }
+        told
+    }
+
+    #[test]
+    fn a_host_channel_message_is_left_in_no_buffer_the_machine_frees_or_keeps() {
+        let request = request_with_a_salt();
+        let long = [&request[..], &[7; 9000], &request[..]].concat();
+        let one = |message: &[u8]| dvc::encode_data(9, message).unwrap();
+        let whole = |pdus: Vec<Vec<u8>>| -> Vec<Vec<u8>> {
+            pdus.iter()
+                .flat_map(|pdu| svc::encode_chunks(pdu).unwrap())
+                .collect()
+        };
+        type Case<'a> = (&'a str, &'a [u8], Vec<Vec<u8>>);
+        let cases: [Case; 5] = [
+            ("one PDU", &request, whole(one(&request))),
+            ("many PDUs", &long, whole(one(&long))),
+            (
+                "PDUs that grow the reassembly",
+                &request,
+                whole(dvc_fragments(&request, request.len() - 60)),
+            ),
+            (
+                "a PDU in many chunks",
+                &request,
+                svc_chunks_of(&one(&request)[0], request.len() - 60),
+            ),
+            (
+                "a PDU whose first chunk names no channel",
+                &request,
+                [svc_chunks_of(&one(&request)[0], 1)[..1].to_vec(), {
+                    let pdu = &one(&request)[0];
+                    let mut last = (pdu.len() as u32).to_le_bytes().to_vec();
+                    last.extend_from_slice(&svc::CHANNEL_FLAG_LAST.to_le_bytes());
+                    last.extend_from_slice(&pdu[1..]);
+                    vec![last]
+                }]
+                .concat(),
+            ),
+        ];
+        for (case, message, chunks) in cases {
+            for encrypted in [false, true] {
+                let (mut sm, _) = open_host_dvc(config(), 9, HOST_DVC);
+                let frames: Vec<Vec<u8>> = if encrypted {
+                    let (client, mut server) = standard_pair();
+                    sm = sm.with_standard_security(Some(client));
+                    chunks
+                        .iter()
+                        .map(|chunk| {
+                            server_channel_frame(DRDYNVC, &server.protect_slow_path(0, chunk))
+                        })
+                        .collect()
+                } else {
+                    chunks
+                        .iter()
+                        .map(|chunk| server_channel_frame(DRDYNVC, chunk))
+                        .collect()
+                };
+                let mut told = 0;
+                let freed = freed_holding(&[&SALT], || {
+                    told = takes_messages(&mut sm, &frames, message);
+                });
+                assert_eq!((told, freed), (1, 0), "{case}, encrypted: {encrypted}");
+                let inbox: Vec<u8> =
+                    core::mem::take(&mut *core::mem::take(&mut sm.inbox).into_bytes());
+                assert_eq!(
+                    freed_holding(&[&SALT], || drop(inbox)),
+                    0,
+                    "{case}, encrypted: {encrypted}, the receive buffer"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_host_channel_message_that_never_reaches_the_host_is_zeroed() {
+        let request = request_with_a_salt();
+        let fragments = dvc_fragments(&request, request.len() - 60);
+        let start = server_dvc_frames(&fragments[0]).concat();
+        let chunks = svc_chunks_of(
+            &dvc::encode_data(9, &request).unwrap()[0],
+            request.len() - 60,
+        );
+        let whole = server_dvc_data(9, &request).concat();
+        type Ends = fn(&mut SessionStateMachine, DynamicChannelHandle);
+        let cases: [(&str, Vec<u8>, Ends); 7] = [
+            ("the session ends", start.clone(), |_, _| {}),
+            ("the server closes the channel", start.clone(), |sm, _| {
+                sm.process_bytes(&server_dvc_frames(&dvc::encode_close(9)).concat())
+                    .unwrap();
+            }),
+            (
+                "the host closes the channel",
+                start.clone(),
+                |sm, channel| {
+                    sm.close_dynamic_channel(channel).unwrap();
+                },
+            ),
+            ("another message starts", start, |sm, _| {
+                sm.process_bytes(&server_dvc_frames(&[0x24, 9, 100, 0, 1]).concat())
+                    .unwrap();
+            }),
+            (
+                "the session ends inside a PDU",
+                server_channel_frame(DRDYNVC, &chunks[0]),
+                |_, _| {},
+            ),
+            (
+                "the rest of a PDU is refused",
+                server_channel_frame(DRDYNVC, &chunks[0]),
+                |sm, _| {
+                    let first = &svc::encode_chunks(&[0; 4]).unwrap()[0];
+                    sm.process_bytes(&server_channel_frame(DRDYNVC, first))
+                        .unwrap_err();
+                },
+            ),
+            (
+                "the host has closed the channel already",
+                Vec::new(),
+                |sm, channel| {
+                    sm.close_dynamic_channel(channel).unwrap();
+                },
+            ),
+        ];
+        for (case, sent, ends) in cases {
+            let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
+            let freed = freed_holding(&[&SALT], || {
+                assert_eq!(sm.process_bytes(&sent).unwrap(), []);
+                ends(&mut sm, channel);
+                if sent.is_empty() {
+                    assert_eq!(sm.process_bytes(&whole).unwrap(), []);
+                }
+                drop(sm);
+            });
+            assert_eq!(freed, 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_host_channel_message_lost_to_an_error_is_zeroed() {
+        let request = request_with_a_salt();
+        let mut length_code_3 = vec![dvc::CMD_DATA_FIRST << 4 | 3 << 2, 9];
+        length_code_3.extend_from_slice(&request);
+        let cases = [
+            (
+                "delivered in the call that fails",
+                [
+                    server_dvc_data(9, &request).concat(),
+                    server_channel_frame(DRDYNVC, &[0; 3]),
+                ]
+                .concat(),
+            ),
+            ("malformed", server_dvc_frames(&length_code_3).concat()),
+        ];
+        for (case, sent) in cases {
+            let (mut sm, _) = open_host_dvc(config(), 9, HOST_DVC);
+            let freed = freed_holding(&[&SALT], || {
+                sm.process_bytes(&sent).unwrap_err();
+            });
+            assert_eq!(freed, 0, "{case}");
+        }
+    }
+
+    #[test]
+    fn a_core_channel_message_is_not_zeroed() {
+        let mut message = 0xFFu32.to_le_bytes().to_vec();
+        message.extend_from_slice(&(8 + SALT.len() as u32).to_le_bytes());
+        message.extend_from_slice(&SALT);
+        let (client, mut server) = standard_pair();
+        let mut sm =
+            with_open_dvc(7, displaycontrol::CHANNEL_NAME).with_standard_security(Some(client));
+        let chunk = &svc::encode_chunks(&dvc::encode_data(7, &message).unwrap()[0]).unwrap()[0];
+        let frame = server_channel_frame(DRDYNVC, &server.protect_slow_path(0, chunk));
+        let freed = freed_holding(&[&SALT], || {
+            assert_eq!(sm.process_bytes(&frame).unwrap(), []);
+        });
+        assert_eq!(freed, 3, "the decrypted payload, the PDU and the message");
+    }
+
+    const PRF_OUTPUT: [u8; 32] = *b"what the PRF of the key gave out";
+
+    fn answer_with_a_prf_output() -> Vec<u8> {
+        use justrdp_pdu::webauthn::{Assertion, Ceremony, DeviceInfo, Outcome, Response};
+        let answer = Response::Ceremony(Box::new(Ceremony {
+            device: DeviceInfo {
+                hmac_secret: Some(Zeroizing::new(PRF_OUTPUT.to_vec())),
+                ..DeviceInfo::default()
+            },
+            outcome: Outcome::Assertion(Assertion {
+                credential_id: vec![1; 300],
+                authenticator_data: Zeroizing::new(PRF_OUTPUT.to_vec()),
+                signature: vec![2; 1500],
+                user: None,
+            }),
+        }));
+        let encoded = answer.encode().unwrap().to_vec();
+        assert!(dvc::encode_data(9, &encoded).unwrap().len() > 1);
+        encoded
+    }
+
+    #[test]
+    fn a_message_the_host_sends_is_left_in_no_buffer_the_machine_frees() {
+        let answer = answer_with_a_prf_output();
+        for encrypted in [false, true] {
+            let opened = || {
+                let (sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
+                if encrypted {
+                    let (client, server) = standard_pair();
+                    (
+                        sm.with_standard_security(Some(client)),
+                        channel,
+                        Some(server),
+                    )
+                } else {
+                    (sm, channel, None)
+                }
+            };
+            let flow = |server: &mut Option<justrdp_security::standard::StandardSecurity>, flag| {
+                let chunk = flag_chunk(flag);
+                match server {
+                    Some(server) => {
+                        server_channel_frame(DRDYNVC, &server.protect_slow_path(0, &chunk))
+                    }
+                    None => server_channel_frame(DRDYNVC, &chunk),
+                }
+            };
+            let suspend = crate::svc::CHANNEL_FLAG_SUSPEND;
+            let resume = crate::svc::CHANNEL_FLAG_RESUME;
+
+            let (mut sm, channel, _) = opened();
+            let freed = freed_holding(&[&PRF_OUTPUT], || {
+                for frame in sm.send_dynamic_channel(channel, &answer).unwrap() {
+                    drop(Zeroizing::new(frame));
+                }
+            });
+            assert_eq!(freed, 0, "sent, encrypted: {encrypted}");
+
+            let (mut sm, channel, mut server) = opened();
+            let (suspends, resumes) = (flow(&mut server, suspend), flow(&mut server, resume));
+            let mut released = 0;
+            let freed = freed_holding(&[&PRF_OUTPUT], || {
+                sm.process_bytes(&suspends).unwrap();
+                assert_eq!(sm.send_dynamic_channel(channel, &answer), Ok(Vec::new()));
+                for output in sm.process_bytes(&resumes).unwrap() {
+                    let SessionOutput::WriteBytes(frame) = output else {
+                        panic!("{output:?}");
+                    };
+                    drop(Zeroizing::new(frame));
+                    released += 1;
+                }
+            });
+            assert_eq!((released, freed), (2, 0), "held, encrypted: {encrypted}");
+
+            let (mut sm, channel, mut server) = opened();
+            let suspends = flow(&mut server, suspend);
+            let freed = freed_holding(&[&PRF_OUTPUT], || {
+                sm.process_bytes(&suspends).unwrap();
+                assert_eq!(sm.send_dynamic_channel(channel, &answer), Ok(Vec::new()));
+                sm.held_bytes = crate::svc::CHANNEL_MESSAGE_CAP;
+                assert_eq!(
+                    sm.send_dynamic_channel(channel, &answer),
+                    Err(DynamicChannelError::SuspendedQueueFull { channel })
+                );
+                drop(sm);
+            });
+            assert_eq!(freed, 0, "never released, encrypted: {encrypted}");
+        }
+    }
+
+    #[test]
+    fn a_held_message_released_in_a_call_that_fails_is_zeroed() {
+        let answer = answer_with_a_prf_output();
+        let (mut sm, channel) = open_host_dvc(config(), 9, HOST_DVC);
+        let flow = |flag| server_channel_frame(DRDYNVC, &flag_chunk(flag));
+        sm.process_bytes(&flow(crate::svc::CHANNEL_FLAG_SUSPEND))
+            .unwrap();
+        let malformed = server_channel_frame(DRDYNVC, &[0; 3]);
+        let fails = [flow(crate::svc::CHANNEL_FLAG_RESUME), malformed].concat();
+        let freed = freed_holding(&[&PRF_OUTPUT], || {
+            assert_eq!(sm.send_dynamic_channel(channel, &answer), Ok(Vec::new()));
+            sm.process_bytes(&fails).unwrap_err();
         });
         assert_eq!(freed, 0);
     }

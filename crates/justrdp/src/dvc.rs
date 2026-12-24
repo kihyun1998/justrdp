@@ -10,9 +10,11 @@
 
 use crate::egfx::{FrameAcknowledgeError, GraphicsProcessor};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
+use crate::receive_buffer::ReceiveBuffer;
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::displaycontrol::{self, DisplayControlPdu};
 use justrdp_pdu::dvc::{self, DvcMessage};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Refuse a Create Request with this `CreationStatus` (`E_FAIL` — any negative HRESULT
 /// refuses, MS-RDPEDYC 2.2.2.2).
@@ -332,6 +334,44 @@ enum Endpoint {
     Host(usize),
 }
 
+#[derive(Debug)]
+enum Fragments {
+    Processor(Vec<u8>),
+    Host(ReceiveBuffer),
+}
+
+impl Fragments {
+    fn new(endpoint: Endpoint, data: &[u8]) -> Self {
+        match endpoint {
+            Endpoint::Processor(_) => Self::Processor(data.to_vec()),
+            Endpoint::Host(_) => Self::Host(Zeroizing::new(data.to_vec()).into()),
+        }
+    }
+
+    fn append(&mut self, data: &[u8]) {
+        match self {
+            Self::Processor(bytes) => bytes.extend_from_slice(data),
+            Self::Host(bytes) => bytes.append(data),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Processor(bytes) => bytes.len(),
+            Self::Host(bytes) => bytes.len(),
+        }
+    }
+
+    fn into_message(self, total: usize) -> Vec<u8> {
+        let mut message = match self {
+            Self::Processor(bytes) => bytes,
+            Self::Host(bytes) => core::mem::take(&mut *bytes.into_bytes()),
+        };
+        message.truncate(total);
+        message
+    }
+}
+
 /// One open dynamic channel: its server-assigned ID, which binding of the ID it is, the endpoint
 /// that terminates it, and any fragmented message in flight (DataFirst total + accumulated
 /// bytes).
@@ -340,7 +380,7 @@ struct OpenChannel {
     channel_id: u32,
     generation: u32,
     endpoint: Endpoint,
-    reassembly: Option<(usize, Vec<u8>)>,
+    reassembly: Option<(usize, Fragments)>,
 }
 
 /// A dynamic channel name the host registered that a core processor already terminates.
@@ -372,6 +412,7 @@ pub(crate) struct Drdynvc {
     next_generation: u32,
     /// SVC chunk reassembly for the drdynvc channel itself.
     svc: crate::svc::Reassembler,
+    held_host_bytes: bool,
     /// The Display Control channel ID + server caps, recorded off the processor's output.
     display_control: Option<(u32, displaycontrol::Caps)>,
     /// The processor and channel of a message stopped at the call's allowance.
@@ -416,6 +457,7 @@ impl Drdynvc {
             open: Vec::new(),
             next_generation: 0,
             svc: crate::svc::Reassembler::new(SVC_MESSAGE_CAP),
+            held_host_bytes: false,
             display_control: None,
             paused: None,
         })
@@ -490,9 +532,39 @@ impl Drdynvc {
 
     /// Consume one MCS-delivered SVC payload on the drdynvc channel.
     pub(crate) fn on_svc_payload(&mut self, payload: &[u8]) -> Result<Vec<DvcEvent>, DvcError> {
+        self.held_host_bytes = true;
         match self.svc.push(payload)? {
-            Some(crate::svc::Reassembled::Message(message)) => self.on_dvc_pdu(&message),
-            Some(crate::svc::Reassembled::Dropped { .. }) | None => Ok(Vec::new()),
+            Some(crate::svc::Reassembled::Message(mut pdu)) => {
+                self.held_host_bytes = self.may_hold_host_bytes(&pdu);
+                let events = self.on_dvc_pdu(&pdu);
+                if self.held_host_bytes {
+                    pdu.zeroize();
+                }
+                events
+            }
+            Some(crate::svc::Reassembled::Dropped { .. }) | None => {
+                self.held_host_bytes = self
+                    .svc
+                    .in_flight()
+                    .is_some_and(|start| self.may_hold_host_bytes(start));
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    pub(crate) fn take_held_host_bytes(&mut self) -> bool {
+        core::mem::take(&mut self.held_host_bytes)
+    }
+
+    fn may_hold_host_bytes(&self, pdu: &[u8]) -> bool {
+        match DvcMessage::decode(pdu) {
+            Ok(DvcMessage::DataFirst { channel_id, .. } | DvcMessage::Data { channel_id, .. }) => {
+                !self.open.iter().any(|c| {
+                    c.channel_id == channel_id && matches!(c.endpoint, Endpoint::Processor(_))
+                })
+            }
+            Ok(DvcMessage::Unsupported { .. }) | Err(_) => true,
+            Ok(_) => false,
         }
     }
 
@@ -613,7 +685,8 @@ impl Drdynvc {
                         reason: "the messages in reassembly on one channel name exceed their cap",
                     }));
                 }
-                self.open[at].reassembly = Some((total_length as usize, data.to_vec()));
+                self.open[at].reassembly =
+                    Some((total_length as usize, Fragments::new(endpoint, data)));
                 Ok(Vec::new())
             }
             DvcMessage::Data { channel_id, data } => {
@@ -621,16 +694,17 @@ impl Drdynvc {
                     return Ok(Vec::new());
                 };
                 match open.reassembly.as_mut() {
-                    Some((total, buffer)) => {
-                        buffer.extend_from_slice(data);
-                        if buffer.len() >= *total {
-                            let total = *total;
-                            let mut buffer =
-                                open.reassembly.take().map(|(_, b)| b).unwrap_or_default();
-                            buffer.truncate(total);
-                            return self.dispatch(channel_id, buffer);
+                    Some((total, fragments)) => {
+                        fragments.append(data);
+                        if fragments.len() < *total {
+                            return Ok(Vec::new());
                         }
-                        Ok(Vec::new())
+                        let message = open
+                            .reassembly
+                            .take()
+                            .map(|(total, fragments)| fragments.into_message(total))
+                            .unwrap_or_default();
+                        self.dispatch(channel_id, message)
                     }
                     // No DataFirst in flight: the message fits one PDU.
                     None => {
@@ -695,10 +769,11 @@ impl Drdynvc {
         &self,
         channel: DynamicChannelHandle,
         message: &[u8],
-    ) -> Result<Vec<Vec<u8>>, DynamicChannelError> {
+    ) -> Result<Vec<Zeroizing<Vec<u8>>>, DynamicChannelError> {
         self.host_channel(channel)?;
-        dvc::encode_data(channel.channel_id, message)
-            .map_err(|error| DynamicChannelError::Encode { channel, error })
+        let pdus = dvc::encode_data(channel.channel_id, message)
+            .map_err(|error| DynamicChannelError::Encode { channel, error })?;
+        Ok(pdus.into_iter().map(Zeroizing::new).collect())
     }
 
     /// Drop the open host channel `channel`'s binding and return the Close PDU to send.

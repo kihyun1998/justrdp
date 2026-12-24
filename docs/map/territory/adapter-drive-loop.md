@@ -189,7 +189,11 @@ growing a third of its size.
 ## Cross-cutting invariants
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the read buffers are zeroed
-  when they are dropped, and a session runner's as soon as a Save Session Info came out of it (#658).
+  when they are dropped, and a session runner's as soon as a Save Session Info (#658) or a host dynamic
+  channel's message (#795) came out of it. The runner also zeroes the message of a
+  `SessionCommand::DynamicChannelData`, the frames made from it, and the outputs left undelivered when it
+  ends (`Undelivered`). It zeroes every `SessionOutput::WriteBytes`, since the core does not say which one
+  releases a held message; the others are the session's own short answers.
 - [The frame path carries no owned pixels](../invariant/frame-path-carries-no-owned-pixels.md)
   — the sink is invoked **synchronously** from this loop, and that is what makes the
   borrow sound; an async or deferred sink would force a copy back into the library.

@@ -193,6 +193,37 @@ glossary, which is vocabulary rather than a decision.
     and each name the host registered. A message handed to the host is no longer counted: what a
     host keeps of it is the host's to bound, or its helper's:
     [WebAuthn redirection](webauthn-redirection.md) bounds the requests that wait (#797).
+  - **A host channel's message is zeroed in every buffer before it is freed** (#795), since the core
+    does not know which carries a secret and a WebAuthn one may. That it is every host channel, not
+    only those a host would mark, is the maintainer's call (2026-12-24): it needs no new API. A core
+    processor's channel is told apart and zeroes nothing. The rest is derived:
+    - Which channel a PDU is for is known from its first bytes, so while the chunks of one are still
+      arriving the start already says whether to zero them. Data that no core processor is bound to
+      take counts as a host channel's, which covers what arrives after the host closed it, and so does
+      a PDU too short or malformed to tell.
+    - The chunk reassembly of `drdynvc` takes its declared length, at most 64 KiB, in one block, so it
+      never moves and nothing needs zeroing before the channel is known. The message reassembly may
+      declare 4 MiB, which a server need not send, so it grows as the bytes come and zeroes each block it
+      moves out of.
+    - A chunk held while the server has suspended channel traffic is zeroed whichever channel it is
+      on: the queue holds one type.
+  - **What that costs** (#795, 2026-12-24, release build, `run_session_with_commands` over a stream in
+    memory, no TLS). Eight runs each of the code before and after, alternating, with other work on the
+    machine. Each figure is the range over the runs of a run's fastest of 12 rounds:
+
+    | One message | Before | After |
+    |---|---|---|
+    | 4 MiB to the host | 2.85–4.56 ms | 4.52–6.21 ms |
+    | 4 MiB from the host | 4.02–6.19 ms | 6.65–8.51 ms |
+    | 100 bytes to the host, one a read | 0.54–0.98 µs | 2.61–3.69 µs |
+    | 100 bytes from the host | 0.42–0.73 µs | 0.47–0.62 µs |
+    | 4 MiB to Display Control | 2.80–4.06 ms | 2.51–3.53 ms |
+    | 1,500 bytes to Display Control | 0.52–0.98 µs | 0.54–0.87 µs |
+
+    By the fastest runs that is about 0.4 ms for each MiB to the host and 0.7 ms for each MiB from it. A
+    small message to the host costs about 2 µs, most of it derived to be the runner's 16 KiB read buffer,
+    which is zeroed once for each read that delivered one. The small message from the host and both
+    core-channel rows are inside the spread.
 
   **Not covered:** a host-terminated channel's protocol errors are the host's, as on a static
   channel, so ADR-0014's ladder does not reach them.
@@ -617,7 +648,7 @@ glossary, which is vocabulary rather than a decision.
   `MAX_DESKTOP_SCALE_FACTOR`, `reads_desktop_scale_factor` (#738)
 - `justrdp/src/session.rs` — `request_resize`; `justrdp/src/monitor.rs` — `ResizeError`,
   `MonitorLayout::for_resize` (#765)
-- `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `DvcError`, `Endpoint`,
+- `justrdp/src/dvc.rs` — `DisplayControlProcessor`, `OpenChannel`, `Fragments`, `DvcError`, `Endpoint`,
   `MAX_OPEN_CHANNELS_PER_PROCESSOR`, `MAX_OPEN_CHANNELS_PER_HOST_NAME`, `MAX_REASSEMBLY_PER_ENDPOINT`,
   `CoreOwnedDynamicChannel`, `DynamicChannelError`
 - `justrdp/src/session.rs` — `SessionConfig::dynamic_channels`,
@@ -1022,6 +1053,8 @@ never arrived), so they are not runs after a forced sign-out; each was repeated 
   the drdynvc version answered never reaches 3 (#287).
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) —
   chunk reassembly is attacker-controlled length arithmetic.
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — a host dynamic
+  channel's message, in the reassemblies on the way in and the PDUs, chunks and frames on the way out.
 
 ## Blast radius
 

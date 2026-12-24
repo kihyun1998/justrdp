@@ -4,6 +4,7 @@ use justrdp_pdu::DecodeError;
 use justrdp_pdu::svc::{
     CHANNEL_FLAG_FIRST, CHANNEL_FLAG_LAST, CHANNEL_FLAG_PACKET_COMPRESSED, ChannelChunk,
 };
+use zeroize::Zeroizing;
 
 /// `CHANNEL_FLAG_SUSPEND` (`[MS-RDPBCGR]` 2.2.6.1.1).
 pub(crate) const CHANNEL_FLAG_SUSPEND: u32 = 0x0000_0020;
@@ -46,7 +47,7 @@ pub(crate) struct Reassembler {
     received: usize,
     /// Whether the message in flight is over the cap and being skipped.
     dropping: bool,
-    buffer: Vec<u8>,
+    buffer: Zeroizing<Vec<u8>>,
 }
 
 impl Reassembler {
@@ -58,7 +59,7 @@ impl Reassembler {
             expected: None,
             received: 0,
             dropping: false,
-            buffer: Vec::new(),
+            buffer: Zeroizing::default(),
         }
     }
 
@@ -74,6 +75,10 @@ impl Reassembler {
     /// chunk got; in refuse mode every chunk is checked against the current cap.
     pub(crate) fn set_cap(&mut self, cap: usize) {
         self.cap = cap;
+    }
+
+    pub(crate) fn in_flight(&self) -> Option<&[u8]> {
+        self.expected.map(|_| self.buffer.as_slice())
     }
 
     /// Consume one MCS-delivered payload (`CHANNEL_PDU_HEADER` + chunk). Returns the whole
@@ -126,6 +131,9 @@ impl Reassembler {
             }
             self.expected = Some(total);
             self.dropping = over;
+            if self.over_cap == OverCap::Refuse {
+                self.buffer = Zeroizing::new(Vec::with_capacity(total));
+            }
         } else {
             match self.expected {
                 None => {
@@ -167,7 +175,7 @@ impl Reassembler {
         let complete = if self.dropping {
             dropped(total, self.cap)
         } else {
-            Reassembled::Message(core::mem::take(&mut self.buffer))
+            Reassembled::Message(core::mem::take(&mut *self.buffer))
         };
         self.reset();
         Ok(Some(complete))

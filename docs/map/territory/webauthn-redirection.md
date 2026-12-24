@@ -97,7 +97,9 @@ channel seam (ADR-0018), as it drives the location helper. #746.
   carry in their `Debug`, so a host that logs either logs them.
 - **Salts and a PRF's output are cleared when they are freed**
   ([Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md)) in the codec and
-  the helper. `process` takes the message by value for that.
+  the helper. `process` takes the message by value for that. The session zeroes its own copies of the
+  message on the way in and out, as for every host dynamic channel (#795,
+  [Virtual channels](virtual-channels.md)).
 
 ## Code
 
