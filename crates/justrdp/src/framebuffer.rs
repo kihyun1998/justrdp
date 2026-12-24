@@ -152,8 +152,10 @@ impl Framebuffer {
     }
 
     /// Copy a `copy_width × copy_height` region out of `src` (an RGBA image `src_stride_px`
-    /// pixels wide) to `(x, y)`, clipped to the framebuffer bounds, and return the resulting
-    /// dirty [`FrameUpdate`] rect — `None` when the region lies entirely outside the framebuffer.
+    /// pixels wide) to `(x, y)`, clipped to the framebuffer bounds and to the rows `src` holds, and
+    /// return the resulting dirty [`FrameUpdate`] rect — `None` when nothing is left to copy.
+    /// `src` may start partway into a row: its last row needs only the copied width, each row
+    /// before it a whole stride.
     /// The pixels are written into the retained framebuffer only; the host reads them back via
     /// [`Self::copy_rect_into`] (ADR-0010 — no owned per-region copy).
     pub fn blit(
@@ -170,13 +172,11 @@ impl Framebuffer {
             .min(src_stride_px);
         let height = usize::from(copy_height)
             .min(usize::from(self.height).saturating_sub(usize::from(y)))
-            // `saturating_mul`, not `*`: `src_stride_px` is a bare `usize` parameter, so the
-            // signature admits a stride whose byte width overflows — on **every** target, not
-            // only 32-bit ones (ADR-0012 §1; the wire cannot reach it, which sets the priority
-            // and not the contract). Saturating is also the right answer rather than merely a
-            // total one: a stride wider than the whole source yields no complete row, and
-            // `src.len() / usize::MAX` is 0, so the blit correctly reports nothing to draw.
-            .min(src.len() / src_stride_px.saturating_mul(4).max(1));
+            .min(
+                src.len()
+                    .checked_sub(width * 4)
+                    .map_or(0, |rest| rest / src_stride_px.saturating_mul(4).max(1) + 1),
+            );
         if width == 0 || height == 0 {
             return None;
         }
@@ -338,6 +338,20 @@ mod tests {
     }
 
     #[test]
+    fn blit_copies_the_last_row_of_a_source_that_starts_partway_into_a_row() {
+        let src: Vec<u8> = (0..16u8).flat_map(|i| [i, i, i, 255]).collect();
+        let mut fb =
+            Framebuffer::new(4, 4).expect("the test desktop size is within MAX_DESKTOP_DIM");
+        let update = fb.blit(1, 0, 3, 4, &src[4..], 4).unwrap();
+        assert_eq!(
+            (update.x, update.y, update.width, update.height),
+            (1, 0, 3, 4)
+        );
+        let red: Vec<u8> = fb.pixels().chunks(4).map(|p| p[0]).collect();
+        assert_eq!(red, [0, 1, 2, 3, 0, 5, 6, 7, 0, 9, 10, 11, 0, 13, 14, 15]);
+    }
+
+    #[test]
     fn region_mut_clips_to_the_framebuffer_edge() {
         let mut fb =
             Framebuffer::new(4, 3).expect("the test desktop size is within MAX_DESKTOP_DIM");
@@ -467,11 +481,17 @@ mod dimension_bounds {
         /// 32-bit question applies to a parameter no server sends but the signature admits.
         #[test]
         fn blit_is_total_over_arbitrary_geometry(
-            x in any::<u16>(),
-            y in any::<u16>(),
-            copy_width in any::<u16>(),
-            copy_height in any::<u16>(),
-            stride in prop_oneof![0usize..=8, Just(usize::MAX), Just(usize::MAX / 4), any::<usize>()],
+            x in prop_oneof![0u16..=8, any::<u16>()],
+            y in prop_oneof![0u16..=8, any::<u16>()],
+            copy_width in prop_oneof![0u16..=8, any::<u16>()],
+            copy_height in prop_oneof![0u16..=8, any::<u16>()],
+            stride in prop_oneof![
+                0usize..=8,
+                Just(usize::MAX),
+                Just(usize::MAX / 4),
+                Just(usize::MAX / 4 + 1),
+                any::<usize>(),
+            ],
             src_len in 0usize..=256,
         ) {
             let mut fb = Framebuffer::new(8, 8).expect("8x8 is within the cap");

@@ -3841,6 +3841,33 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_right_of_the_left_edge_reaches_the_surfaces_last_row() {
+        let mut p = one_surface();
+        let (mut fb, _) = flush(&mut p);
+        feed(
+            &mut p,
+            egfx::CMDID_SOLID_FILL,
+            &solid_fill_body(1, [10, 20, 30, 0], [3, 5, 16, 8]),
+        );
+        let frames = p.flush_frames(&mut fb);
+        let filled = FrameUpdate {
+            x: 3,
+            y: 5,
+            width: 13,
+            height: 3,
+        };
+        assert_eq!(frames, vec![filled]);
+        let last_row = FrameUpdate {
+            x: 0,
+            y: 7,
+            width: 16,
+            height: 1,
+        };
+        let expected = [vec![[0, 0, 0]; 3], vec![[30, 20, 10]; 13]].concat();
+        assert_eq!(rgb(&region(&fb, &last_row)), expected);
+    }
+
+    #[test]
     fn wts1_uncompressed_blits_bgrx_as_rgba() {
         let mut p = GraphicsProcessor::default();
         create_surface(&mut p, 1, 4, 4);

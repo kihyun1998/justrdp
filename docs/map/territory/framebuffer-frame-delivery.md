@@ -87,6 +87,13 @@ the exact shape the map's *reference behaviour* section exists to make visible.
 - **`region_mut` clips to the edge.** A region past the edge yields only the rows and columns on
   the framebuffer, and one wholly off it yields `None`. Its one caller, a drawing-order fill,
   passes an area `clip_blt` already clipped.
+- **`blit` counts the last row of its source by the width it copies, and each row before it by the
+  whole stride** (#804). EGFX passes a surface's pixels from the region's first one on, with the
+  surface's stride, so a region that reaches the surface's bottom at `x > 0` ends less than a stride
+  after its last row starts. Dividing the source's length by the stride dropped that row, from the
+  pixels and from the `FrameUpdate`. A source shorter than the copied width yields no row, and one
+  shorter than a stride that holds that width yields one. The stride is a bare `usize`, so its byte
+  width saturates: a stride past the whole source leaves at most the one row.
 - **`blit` and `copy_rect_into` are refusals, not clips, and neither is wire-reachable.** Both
   are `pub` and both had a total-arithmetic hole (`src_stride_px * 4` overflowing on *every*
   target; an out-of-range slice index on a rect outside the buffer). Their callers pass values
