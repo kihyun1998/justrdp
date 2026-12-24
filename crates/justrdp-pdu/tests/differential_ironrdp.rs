@@ -1123,7 +1123,14 @@ mod server_session {
     #[test]
     fn ironrdp_decodes_our_set_error_info() {
         let (logoff_by_user, idle_timeout, no_license) = (0x0000_000C, 0x0000_0003, 0x0000_0102);
-        for code in [logoff_by_user, idle_timeout, no_license] {
+        let (server_shutdown, server_reboot) = (0x0000_0019, 0x0000_001A);
+        for code in [
+            logoff_by_user,
+            idle_timeout,
+            no_license,
+            server_shutdown,
+            server_reboot,
+        ] {
             let body = errinfo::encode_set_error_info(errinfo::ErrorInfo::from_u32(code));
             let frame = share::encode_share_data(
                 SOURCE,

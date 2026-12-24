@@ -175,6 +175,20 @@ mod tests {
     }
 
     #[test]
+    fn a_server_shutdown_or_reboot_picks_no_bucket() {
+        for code in [
+            ProtocolIndependentCode::ServerShutdown,
+            ProtocolIndependentCode::ServerReboot,
+        ] {
+            assert_eq!(
+                classify(ErrorInfo::ProtocolIndependent(code)),
+                DisconnectClass::Unknown,
+                "{code:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reasons_expose_their_bucket() {
         let reason = DisconnectReason::ServerDisconnected(ServerDisconnectCause::ErrorInfo(
             ErrorInfo::from_u32(0x0000_000C),

@@ -330,6 +330,16 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   tested on the TPDU before the Data TPDU is decoded, logged at `rdp_x224` info, and classifies as `DisconnectClass::Unknown` whatever its
   reason: no X.224 13.5.3 reason names a reaction the host could take. A truncated one is a
   `SessionError::Decode`.
+- **A server's shutdown and its reboot have names but no class of their own** (#737, the maintainer's
+  call, 2026-12-24). `ERRINFO_SERVER_SHUTDOWN` (0x19) and `ERRINFO_SERVER_REBOOT` (0x1A) decode to
+  `ServerShutdown` and `ServerReboot`, and `classify` puts both in `DisconnectClass::Unknown`. A
+  class names one reaction of the host, and these two do not share one: a reboot is worth a
+  reconnect after a while, a shutdown is not. A host tells them apart by the typed code, as it does
+  for a Winlogon or CSRSS crash and out-of-memory. The option not taken was a class such as
+  `ServerDown`: a second change to a public exhaustive enum, which also raises whether the crash
+  codes move into it. FreeRDP's client reconnects after neither code (`client_auto_reconnect_ex`,
+  `client/common/client.c`, read 2026-12-24). `classify` ends in a wildcard, so a code added later
+  reaches `Unknown` with no compile error. No real server was seen sending either code.
 
 ## Code
 
@@ -356,7 +366,8 @@ one of its outputs. Neither says what the loop dispatches or in what order.
 - `justrdp-pdu/src/share.rs`, `justrdp-pdu/src/update.rs` — `ShareDataHeader`,
   `BitmapUpdate`, `BitmapData`, `PaletteUpdate`; `BitmapUpdate::encode` for a host's test
   server (#688)
-- `justrdp-pdu/src/errinfo.rs` — `ErrorInfo`, `decode_set_error_info`, `encode_set_error_info` (#688)
+- `justrdp-pdu/src/errinfo.rs` — `ErrorInfo`, `decode_set_error_info`, `encode_set_error_info` (#688),
+  `ProtocolIndependentCode` (#737)
 - `justrdp-pdu/src/share.rs` — `PDU_TYPE2_SHUTDOWN_REQUEST`, `PDU_TYPE2_SHUTDOWN_DENIED`,
   `PDU_TYPE2_SAVE_SESSION_INFO`, `PDU_TYPE2_SET_KEYBOARD_INDICATORS`, `PDU_TYPE2_PLAY_SOUND`,
   `PDU_TYPE2_MONITOR_LAYOUT` (#766); a host's test server reads a client's Shutdown Request, which

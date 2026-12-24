@@ -63,6 +63,10 @@ pub enum ProtocolIndependentCode {
     ServerWinlogonCrash,
     /// 0x0018 — the remote session's CSRSS crashed.
     ServerCsrssCrash,
+    /// 0x0019 — the server is shutting down.
+    ServerShutdown,
+    /// 0x001A — the server is rebooting.
+    ServerReboot,
 }
 
 /// The licensing `errorInfo` codes (0x0000_0100 band).
@@ -143,6 +147,8 @@ impl ErrorInfo {
             0x0000_0012 => Self::ProtocolIndependent(Pi::CloseStackOnDriverIfaceFailure),
             0x0000_0017 => Self::ProtocolIndependent(Pi::ServerWinlogonCrash),
             0x0000_0018 => Self::ProtocolIndependent(Pi::ServerCsrssCrash),
+            0x0000_0019 => Self::ProtocolIndependent(Pi::ServerShutdown),
+            0x0000_001A => Self::ProtocolIndependent(Pi::ServerReboot),
             0x0000_0100 => Self::Licensing(Lic::Internal),
             0x0000_0101 => Self::Licensing(Lic::NoLicenseServer),
             0x0000_0102 => Self::Licensing(Lic::NoLicense),
@@ -194,6 +200,8 @@ impl ErrorInfo {
                 Pi::CloseStackOnDriverIfaceFailure => 0x0000_0012,
                 Pi::ServerWinlogonCrash => 0x0000_0017,
                 Pi::ServerCsrssCrash => 0x0000_0018,
+                Pi::ServerShutdown => 0x0000_0019,
+                Pi::ServerReboot => 0x0000_001A,
             },
             Self::Licensing(c) => match c {
                 Lic::Internal => 0x0000_0100,
@@ -263,6 +271,8 @@ impl ErrorInfo {
                 }
                 Pi::ServerWinlogonCrash => "the remote session's Winlogon crashed".into(),
                 Pi::ServerCsrssCrash => "the remote session's CSRSS crashed".into(),
+                Pi::ServerShutdown => "the server is shutting down".into(),
+                Pi::ServerReboot => "the server is rebooting".into(),
             },
             Self::Licensing(c) => format!("licensing failure: {c:?}"),
             Self::ConnectionBroker(c) => format!("connection broker failure: {c:?}"),
@@ -340,6 +350,29 @@ mod tests {
             ErrorInfo::from_u32(0x0000_10E7),
             ErrorInfo::RdpSpecific(0x0000_10E7)
         );
+    }
+
+    #[test]
+    fn a_server_shutdown_and_a_reboot_are_told_apart_by_name() {
+        for (code, name, description) in [
+            (
+                0x0000_0019u32,
+                ProtocolIndependentCode::ServerShutdown,
+                "the server is shutting down",
+            ),
+            (
+                0x0000_001A,
+                ProtocolIndependentCode::ServerReboot,
+                "the server is rebooting",
+            ),
+        ] {
+            let body = code.to_le_bytes();
+            let info = decode_set_error_info(&mut ReadCursor::new(&body, "test")).unwrap();
+            assert_eq!(info, ErrorInfo::ProtocolIndependent(name));
+            assert_eq!(info.as_u32(), code);
+            assert_eq!(encode_set_error_info(info), body);
+            assert_eq!(info.description(), description);
+        }
     }
 
     #[test]
