@@ -75,6 +75,18 @@ deciding the exchange itself.
   bytes (#666), held to the same rule by `advertise::check_correlation_id`
   ([RD Gateway](rd-gateway.md)).
 
+- **Restricted Admin mode is asked for and checked here** (#798, decided in #425).
+  `ConnectConfig::restricted_admin` sets `RESTRICTED_ADMIN_MODE_REQUIRED` in the request, and the
+  confirm must carry `RESTRICTED_ADMIN_MODE_SUPPORTED` and select exactly `HYBRID` or `HYBRID_EX`,
+  or the connect fails with `ConnectError::RestrictedAdminUnsupported` before TLS. An
+  `RDP_NEG_FAILURE`, a confirm with no `RDP_NEG_RSP` and an unrequested protocol keep the errors they
+  give without the mode. The check comes before the Standard RDP Security selection, so a host that
+  opted in to both gets no connection without NLA. The selection is compared by value:
+  `PROTOCOL_RDP` is 0 and a set such as `SSL | HYBRID` contains `HYBRID`. The confirm is plaintext, so an attacker on the path can set the
+  flag; the password stays unsent all the same, since the adapter sends empty credentials from the
+  field and not from the answer ([NLA / CredSSP](nla-credssp.md)). What the flag does not promise is a
+  logon (Known holes there).
+
 - **A relay host reads the request and writes the confirm** (#668, ADR-0021).
   `x224::decode_connection_request` returns the variable part and `NegRequest::decode` reads it.
   A variable part that opens with a printable ASCII byte holds a routing token or cookie, which is
@@ -93,7 +105,8 @@ deciding the exchange itself.
   `x224::encode_connection_confirm` over `nego::encode_neg_rsp(selected, flags)` or
   `nego::encode_neg_failure(code)`. The `RDP_NEG_RSP` flags are an argument of the encoder, and
   `NegResponse::decode` keeps them as sent (#764): the connect machine reads
-  `EXTENDED_CLIENT_DATA_SUPPORTED` alone. Without it a Monitor Layout of more than one monitor fails
+  `EXTENDED_CLIENT_DATA_SUPPORTED` and, in Restricted Admin mode, `RESTRICTED_ADMIN_MODE_SUPPORTED`
+  (above). Without the first a Monitor Layout of more than one monitor fails
   the connect, and a connect that asks for network detection or the heartbeat goes on without it (#770, #773;
   [MCS / GCC channel setup](mcs-gcc-channel-setup.md)); the `RDP_NEG_FAILURE` flags
   are 0, as 2.2.1.2.2 requires. The vectors are 4.1.1 and 4.1.2 (`x224.rs`'s `tests::spec_vectors`);
@@ -134,14 +147,15 @@ deciding the exchange itself.
 
 - `justrdp-pdu/src/nego.rs` — `NegRequest`, `NegResponse`, `NegFailureCode`,
   `SecurityProtocol`, `CORRELATION_INFO_PRESENT` (#441), `NegRequest::decode`,
-  `encode_neg_rsp`, `encode_neg_failure` (#668)
+  `encode_neg_rsp`, `encode_neg_failure` (#668), `RESTRICTED_ADMIN_MODE_REQUIRED`,
+  `RESTRICTED_ADMIN_MODE_SUPPORTED` (#798)
 - `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441), `check_correlation_id`,
   which the RD Gateway transport shares (#666)
 - `justrdp-pdu/src/x224.rs` — `encode_connection_request`,
   `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631),
   `decode_connection_request`, `encode_connection_confirm` (#668)
 - `justrdp/src/connect.rs` — `ConnectStateMachine`, `Stage`, `Action::StartTls`,
-  `Stage::reads_disconnect_request` (#631), `decode_confirm`, `Action::ServerCertificate`, `ConnectStateMachine::take_standard_security`
+  `Stage::reads_disconnect_request` (#631), `ConnectError::RestrictedAdminUnsupported` (#798), `decode_confirm`, `Action::ServerCertificate`, `ConnectStateMachine::take_standard_security`
 - Stage strings: `tcp-connect`, `x224-negotiate`
 
 ## Reference behaviour

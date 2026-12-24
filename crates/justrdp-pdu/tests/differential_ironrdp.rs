@@ -46,6 +46,38 @@ fn our_connection_request_decodes_identically_in_ironrdp() {
     assert_eq!(parsed.0.protocol.bits(), protocols.bits());
 }
 
+/// Restricted Admin mode's two flags (`[MS-RDPBCGR]` 2.2.1.1.1, 2.2.1.2.1): ironrdp reads each by
+/// its name from the bytes justrdp writes.
+#[test]
+fn our_restricted_admin_flags_decode_identically_in_ironrdp() {
+    use ironrdp_pdu::nego::{RequestFlags, ResponseFlags};
+    use justrdp_pdu::nego;
+
+    let neg = NegRequest {
+        flags: nego::RESTRICTED_ADMIN_MODE_REQUIRED,
+        ..NegRequest::new(SecurityProtocol::HYBRID)
+    };
+    let frame = justrdp_pdu::tpkt::encode(
+        &justrdp_pdu::x224::encode_connection_request(&neg.encode()).unwrap(),
+    )
+    .unwrap();
+    let parsed: X224<IronRequest> = ironrdp_decode(&frame).expect("ironrdp decodes our CR");
+    assert_eq!(parsed.0.flags, RequestFlags::RESTRICTED_ADMIN_MODE_REQUIRED);
+
+    let rsp = nego::encode_neg_rsp(
+        SecurityProtocol::HYBRID,
+        nego::RESTRICTED_ADMIN_MODE_SUPPORTED,
+    );
+    let frame =
+        justrdp_pdu::tpkt::encode(&justrdp_pdu::x224::encode_connection_confirm(&rsp).unwrap())
+            .unwrap();
+    let parsed: X224<IronConfirm> = ironrdp_decode(&frame).expect("ironrdp decodes our CC");
+    let IronConfirm::Response { flags, .. } = parsed.0 else {
+        panic!("not a response: {:?}", parsed.0)
+    };
+    assert_eq!(flags, ResponseFlags::RESTRICTED_ADMIN_MODE_SUPPORTED);
+}
+
 /// `RDP_NEG_CORRELATION_INFO` (`[MS-RDPBCGR]` 2.2.1.1.2): ironrdp decodes the correlation info
 /// justrdp writes after the request, and its encoder writes the same bytes for the same fields.
 #[test]

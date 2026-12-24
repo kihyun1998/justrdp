@@ -57,6 +57,9 @@ fn write_neg_data(out: &mut Vec<u8>, ty: u8, flags: u8, value: u32) {
 const TYPE_RDP_NEG_REQ: u8 = 0x01;
 /// `TYPE_RDP_CORRELATION_INFO` — the type byte of an `RDP_NEG_CORRELATION_INFO`.
 const TYPE_RDP_CORRELATION_INFO: u8 = 0x06;
+/// `RDP_NEG_REQ` flag `RESTRICTED_ADMIN_MODE_REQUIRED` (2.2.1.1.1): the client requires
+/// credential-less logon over CredSSP, "restricted admin mode".
+pub const RESTRICTED_ADMIN_MODE_REQUIRED: u8 = 0x01;
 /// `RDP_NEG_REQ` flag `CORRELATION_INFO_PRESENT` (2.2.1.1.1): an `RDP_NEG_CORRELATION_INFO`
 /// follows the request.
 pub const CORRELATION_INFO_PRESENT: u8 = 0x08;
@@ -68,7 +71,7 @@ pub const CORRELATION_INFO_PRESENT: u8 = 0x08;
 pub struct NegRequest {
     /// Protocols the client supports (`requestedProtocols`).
     pub requested_protocols: SecurityProtocol,
-    /// `RDP_NEG_REQ` flags (e.g. restricted-admin); 0 for a plain request.
+    /// `RDP_NEG_REQ` flags (e.g. [`RESTRICTED_ADMIN_MODE_REQUIRED`]); 0 for a plain request.
     /// [`CORRELATION_INFO_PRESENT`] is set from [`Self::correlation_id`], whatever this holds.
     pub flags: u8,
     /// The `correlationId` of the `RDP_NEG_CORRELATION_INFO` that follows the request.
@@ -204,6 +207,9 @@ const TYPE_RDP_NEG_RSP: u8 = 0x02;
 /// Client Data Blocks, among them the Client Monitor Data and Client Monitor Extended Data
 /// ([`crate::gcc::ClientMonitorData`], [`crate::gcc::ClientMonitorExtendedData`]).
 pub const EXTENDED_CLIENT_DATA_SUPPORTED: u8 = 0x01;
+/// `RDP_NEG_RSP` flag `RESTRICTED_ADMIN_MODE_SUPPORTED` (2.2.1.2.1): the server supports
+/// credential-less logon over CredSSP, "restricted admin mode".
+pub const RESTRICTED_ADMIN_MODE_SUPPORTED: u8 = 0x08;
 /// `TYPE_RDP_NEG_FAILURE` — the type byte of an `RDP_NEG_FAILURE`.
 const TYPE_RDP_NEG_FAILURE: u8 = 0x03;
 

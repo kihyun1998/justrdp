@@ -54,7 +54,7 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 
 **Connection**
 - X.224 negotiation of TLS, HYBRID (NLA) and HYBRID_EX
-- NLA through CredSSP with NTLM
+- NLA through CredSSP with NTLM, and Restricted Admin mode, which hands the server no password
 - Server certificate checking against the OS trust store, with trust-on-first-use pinning
 - Licensing, client info and capability exchange through to an active session
 - A timeout for each stage; a failure names the stage it happened in (`tcp-connect`,

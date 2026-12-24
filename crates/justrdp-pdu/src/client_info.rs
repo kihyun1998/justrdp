@@ -302,8 +302,8 @@ pub struct ClientInfo {
     pub domain: String,
     /// Logon user name (may be empty under NLA).
     pub username: String,
-    /// Logon password — empty under NLA (CredSSP delegates the real credentials). Zeroed when
-    /// dropped.
+    /// Logon password — empty under NLA (CredSSP delegates the real credentials, or empty ones in
+    /// Restricted Admin mode). Zeroed when dropped.
     pub password: Zeroizing<String>,
     /// `AlternateShell` — program to run instead of explorer.
     pub alternate_shell: String,

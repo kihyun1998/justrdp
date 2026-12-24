@@ -43,6 +43,12 @@ role opens a remote administration session that needs no client access licence; 
 treats the connection as a plain one.
 _Avoid_: console session (Windows Server 2008 and later connect `/admin` to no physical console)
 
+**Restricted Admin mode**:
+A Connection in which NLA authenticates the user and then hands the server empty credentials, so the
+password does not reach it. A host asks for it through `ConnectConfig::restricted_admin`.
+_Avoid_: administrative session (mstsc's `/restrictedAdmin` asks for both; here each is asked for on
+its own)
+
 **Deactivation**:
 The stretch of a Session from the server's Deactivate All until the capability exchange and
 activation it starts complete again, during which input and share-bound requests are not sent.

@@ -157,6 +157,30 @@ pub struct ConnectConfig {
     /// (`[MS-RDPBCGR]` 2.2.1.1.2), which a server or broker records for diagnostics. `None`
     /// sends none. The values 2.2.1.1.2 rules out are refused by [`crate::advertise`].
     pub correlation_id: Option<[u8; 16]>,
+    /// Restricted Admin mode: NLA authenticates the user as usual and then hands the server empty
+    /// credentials, so the password does not reach it. `false` is the default.
+    ///
+    /// The Connection Request carries `RESTRICTED_ADMIN_MODE_REQUIRED` (`[MS-RDPBCGR]` 2.2.1.1.1).
+    /// Unless the server answers `RESTRICTED_ADMIN_MODE_SUPPORTED` and selects `HYBRID` or
+    /// `HYBRID_EX`, the connect fails before any credential is sent; it never falls back to sending
+    /// the password. The adapter that runs CredSSP reads this field too, and sends the empty
+    /// credentials.
+    ///
+    /// The error is [`ConnectError::RestrictedAdminUnsupported`] where the server selected a
+    /// protocol the host requested, or Standard RDP Security. A server that refuses the
+    /// negotiation, selects another protocol or sends no negotiation response fails the connect as
+    /// it does without the mode: [`ConnectError::NegotiationFailed`],
+    /// [`ConnectError::UnsupportedProtocol`] or [`ConnectError::Decode`].
+    ///
+    /// - The account must be an administrator of the server.
+    /// - The server must allow the mode: the `REG_DWORD` value `DisableRestrictedAdmin` is 0 under
+    ///   `HKLM\SYSTEM\CurrentControlSet\Control\Lsa`.
+    /// - A server that answers "supported" can still refuse the logon. The session then becomes
+    ///   active all the same, and the refusal shows only on the remote screen.
+    /// - The session reaches other machines as the server computer, not as the user.
+    /// - mstsc's `/restrictedAdmin` also asks for the administrative session. This field does not:
+    ///   a host that wants it sets [`Self::cluster`].
+    pub restricted_admin: bool,
     /// The Client Core Data fields the host chooses, sent as given.
     pub core: ClientCoreConfig,
     /// The host's Monitor Layout. It gives the Client Core Data its desktop size, the Virtual
@@ -258,7 +282,9 @@ impl core::fmt::Debug for LicenseEntropy {
 /// (ADR-0002; `docs/map/territory/nla-credssp.md`). Under NLA the session logs on with the
 /// CredSSP-delegated credentials, so the wire's password field is sent empty; a future
 /// autologon-over-plain-SSL feature would have to thread a password at the adapter boundary
-/// instead. The one secret here is `reconnect_cookie`'s random, which is zeroed when dropped.
+/// instead. With [`ConnectConfig::restricted_admin`] the delegated credentials are empty, and the
+/// domain and user name here are still sent. The one secret here is `reconnect_cookie`'s random,
+/// which is zeroed when dropped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClientInfoConfig {
     /// `INFO_*` flags (e.g. AUTOLOGON, MOUSE, LOGON_NOTIFY) — caller policy, within
@@ -268,7 +294,8 @@ pub struct ClientInfoConfig {
     /// Logon domain (may be empty), at most [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`]
     /// UTF-16 code units.
     pub domain: String,
-    /// Logon user name (may be empty; under NLA the delegated identity wins), at most
+    /// Logon user name (may be empty; under NLA the delegated identity wins, and with
+    /// [`ConnectConfig::restricted_admin`] there is none), at most
     /// [`crate::advertise::MAX_CLIENT_INFO_STRING_UNITS`] UTF-16 code units.
     pub username: String,
     /// Program to run instead of the shell (usually empty), at most
@@ -365,7 +392,8 @@ pub enum Action {
     /// adapter must now run the CredSSP token exchange (NLA), binding `pubKeyAuth` to
     /// `server_public_key`, and signal completion via [`Event::NlaComplete`]. The CredSSP
     /// records (`TSRequest`s) never enter this machine — `sspi` owns CredSSP and the adapter
-    /// drives the loop (ADR-0002), exactly as the TLS handshake stays in the adapter.
+    /// drives the loop (ADR-0002), exactly as the TLS handshake stays in the adapter. Where
+    /// [`ConnectConfig::restricted_admin`] is set, the credentials it delegates must be empty.
     StartNla {
         /// The protocol the server chose in the X.224 Connection Confirm.
         selected: SecurityProtocol,
@@ -671,6 +699,15 @@ pub enum ConnectError {
     /// `EXTENDED_CLIENT_DATA_SUPPORTED`, without which `[MS-RDPBCGR]` 2.2.1.3.6 forbids sending
     /// the Client Monitor Data. Nothing past the Connection Request was sent.
     ExtendedClientDataUnsupported,
+    /// [`ConnectConfig::restricted_admin`] is set and the server's `RDP_NEG_RSP` did not set
+    /// `RESTRICTED_ADMIN_MODE_SUPPORTED`, or selected something other than `HYBRID` or
+    /// `HYBRID_EX`. Nothing past the Connection Request was sent.
+    RestrictedAdminUnsupported {
+        /// The `selectedProtocol` the server sent.
+        selected: SecurityProtocol,
+        /// The `RDP_NEG_RSP` flags the server sent.
+        flags: u8,
+    },
     /// The adapter fed the machine an [`Event`] the current stage does not expect (the ordering
     /// contract on [`Event`]). Carries the stage label and the offending event kind. This is an
     /// adapter bug, not a server behavior — but it surfaces as a typed failure, never a panic.
@@ -978,7 +1015,13 @@ impl ConnectStateMachine {
                     correlation_id = self.config.correlation_id.is_some(),
                     "X.224 Connection Request sent"
                 );
+                let flags = if self.config.restricted_admin {
+                    nego::RESTRICTED_ADMIN_MODE_REQUIRED
+                } else {
+                    0
+                };
                 let neg = NegRequest {
+                    flags,
                     correlation_id: self.config.correlation_id,
                     ..NegRequest::new(self.config.requested)
                 }
@@ -1152,6 +1195,18 @@ impl ConnectStateMachine {
         }
         match self.stage {
             Stage::X224Negotiate => match decode_confirm(frame) {
+                Ok(NegResponse::Selected {
+                    protocol: selected,
+                    flags,
+                }) if self.config.restricted_admin
+                    && (flags & nego::RESTRICTED_ADMIN_MODE_SUPPORTED == 0
+                        || !matches!(
+                            selected,
+                            SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX
+                        )) =>
+                {
+                    self.fail(ConnectError::RestrictedAdminUnsupported { selected, flags })
+                }
                 Ok(NegResponse::Selected { flags, .. })
                     if self.layout.blocks.is_some()
                         && flags & nego::EXTENDED_CLIENT_DATA_SUPPORTED == 0 =>
@@ -2237,6 +2292,7 @@ pub(crate) mod tests {
             requested: requested(),
             standard_security: None,
             correlation_id: None,
+            restricted_admin: false,
             core: ClientCoreConfig {
                 version: RDP_VERSION_10_12,
                 keyboard_layout: 0x0409,
@@ -2384,6 +2440,29 @@ pub(crate) mod tests {
         expected.extend_from_slice(&id);
         expected.extend_from_slice(&[0; 16]);
         assert_eq!(sm.process(Event::Connected), vec![write_bytes(expected)]);
+    }
+
+    /// Restricted Admin mode sets `RESTRICTED_ADMIN_MODE_REQUIRED` (0x01) in the `RDP_NEG_REQ`
+    /// flags (`[MS-RDPBCGR]` 2.2.1.1.1) and changes nothing else in the Connection Request.
+    #[test]
+    fn restricted_admin_mode_sets_its_flag_in_the_connection_request() {
+        let mut sm = ConnectStateMachine::new(restricted_admin_config()).unwrap();
+        sm.start();
+        assert_eq!(
+            sm.process(Event::Connected),
+            vec![write_bytes(vec![
+                0x03, 0x00, 0x00, 0x13, // TPKT: length = 19
+                0x0E, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, // X.224 CR: LI = 14
+                0x01, 0x01, 0x08, 0x00, 0x0B, 0x00, 0x00, 0x00, // RDP_NEG_REQ, flags = 0x01
+            ])]
+        );
+    }
+
+    fn restricted_admin_config() -> ConnectConfig {
+        ConnectConfig {
+            restricted_admin: true,
+            ..config()
+        }
     }
 
     /// Wrap an 8-byte RDP negotiation structure in an X.224 Connection Confirm + TPKT, as a
@@ -3740,6 +3819,93 @@ pub(crate) mod tests {
                 selected: SecurityProtocol::HYBRID
             }],
             "one monitor needs no Extended Client Data Block"
+        );
+    }
+
+    // ---- Restricted Admin mode (#798) ----
+
+    /// `RESTRICTED_ADMIN_MODE_SUPPORTED` is 0x08 (`[MS-RDPBCGR]` 2.2.1.2.1).
+    #[test]
+    fn restricted_admin_mode_goes_on_with_a_server_that_supports_it_and_selects_nla() {
+        for selected in [SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX] {
+            for flags in [0x08, 0x1f] {
+                let mut sm = negotiating_with(restricted_admin_config());
+                let confirm = connection_confirm_with_flags(selected, flags);
+                assert_eq!(
+                    sm.process(Event::Received(&confirm)),
+                    vec![Action::StartTls { selected }],
+                    "{selected:?}, flags {flags:#04x}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn restricted_admin_mode_fails_at_a_confirm_without_the_supported_flag() {
+        for selected in [SecurityProtocol::HYBRID, SecurityProtocol::HYBRID_EX] {
+            for flags in [0x00, 0x17] {
+                let mut sm = negotiating_with(restricted_admin_config());
+                let confirm = connection_confirm_with_flags(selected, flags);
+                assert_eq!(
+                    sm.process(Event::Received(&confirm)),
+                    vec![Action::FailWith(ConnectError::RestrictedAdminUnsupported {
+                        selected,
+                        flags
+                    })]
+                );
+                assert_eq!(sm.stage(), "x224-negotiate");
+            }
+        }
+    }
+
+    /// A server that supports the mode and selects a protocol without NLA: TLS, Standard RDP
+    /// Security, or a value naming two protocols.
+    #[test]
+    fn restricted_admin_mode_fails_at_a_confirm_that_selects_no_nla() {
+        for selected in [0x00, 0x01, 0x03].map(SecurityProtocol::from_bits) {
+            let mut sm = negotiating_with(restricted_admin_config());
+            let confirm = connection_confirm_with_flags(selected, 0x1f);
+            assert_eq!(
+                sm.process(Event::Received(&confirm)),
+                vec![Action::FailWith(ConnectError::RestrictedAdminUnsupported {
+                    selected,
+                    flags: 0x1f
+                })]
+            );
+        }
+    }
+
+    /// A host that opted in to Standard RDP Security as well gets no connection without NLA.
+    #[test]
+    fn restricted_admin_mode_refuses_standard_security_a_host_opted_in_to() {
+        let mut sm = negotiating_with(ConnectConfig {
+            restricted_admin: true,
+            ..standard_config()
+        });
+        let standard = SecurityProtocol::from_bits(0);
+        let confirm = connection_confirm_with_flags(standard, 0x1f);
+        assert_eq!(
+            sm.process(Event::Received(&confirm)),
+            vec![Action::FailWith(ConnectError::RestrictedAdminUnsupported {
+                selected: standard,
+                flags: 0x1f
+            })]
+        );
+    }
+
+    /// `HYBRID_EX` was not requested: the refusal of a protocol the host did not ask for stays.
+    #[test]
+    fn restricted_admin_mode_keeps_the_refusal_of_an_unrequested_protocol() {
+        let mut sm = negotiating_with(ConnectConfig {
+            requested: SecurityProtocol::HYBRID,
+            ..restricted_admin_config()
+        });
+        let confirm = connection_confirm_with_flags(SecurityProtocol::HYBRID_EX, 0x1f);
+        assert_eq!(
+            sm.process(Event::Received(&confirm)),
+            vec![Action::FailWith(ConnectError::UnsupportedProtocol(
+                SecurityProtocol::HYBRID_EX
+            ))]
         );
     }
 

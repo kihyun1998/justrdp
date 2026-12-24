@@ -4,9 +4,9 @@
 
 Network Level Authentication: after TLS is up, a CredSSP token exchange
 (SPNEGO/NTLM, Kerberos later) authenticates the user *before* the RDP session is
-established, and delegates the credential to the server. `sspi` owns the protocol;
-this territory owns driving its loop, framing the `TSRequest`s over the TLS stream,
-and binding the exchange to the server's public key.
+established, and delegates the credential to the server, or an empty one in Restricted
+Admin mode. `sspi` owns the protocol; this territory owns driving its loop, framing the
+`TSRequest`s over the TLS stream, and binding the exchange to the server's public key.
 
 ## Governing decisions
 
@@ -74,6 +74,19 @@ and binding the exchange to the server's public key.
     an NTSTATUS built from its error type, so the tests against it compare with what it sent.
   - The peer's identity is the caller's. The account name and NTLM response are sent before
     `pubKeyAuth` is checked; only the delegated password waits for it.
+- **Restricted Admin mode delegates empty credentials** (#798, decided in #425).
+  - `ConnectConfig::restricted_admin` is the one switch: the core negotiates with it
+    ([X.224 negotiation](x224-negotiation.md)) and `connect_inner` reads the same field before it
+    hands the config to the machine, so the two cannot differ. `run_credssp` takes it as an argument,
+    since its caller ran the negotiation and holds the server's answer.
+  - `drive_credssp` passes `sspi` `CredSspMode::CredentialLess`. In 0.24.0 that authenticates with
+    the credential it is given and then writes a `TSPasswordCreds` with an empty domain, user name
+    and password (`write_password_credentials`, `src/credssp/ts_request/mod.rs`). The loopback tests
+    encode the identity the server took from the exchange again and compare it with bytes worked out
+    by hand from `[MS-CSSP]` 2.2.1.2.
+  - `NlaPath::OsCredSsp` with the mode is refused with `ConnectFailure::OsCredSspRestrictedAdmin`
+    before the dial, until #799 builds it there.
+  - The Client Info PDU still carries the host's user name, and no password, as in every connect.
 - **On Windows a host may hand NLA to the OS `CREDSSP` package** (#729, ADR-0023).
   `ConnectOptions::nla` is `NlaPath::InProcess` by default, the `sspi` path above;
   `NlaPath::OsCredSsp(OsCredential)`, `cfg(windows)` only, hands the TLS handshake and CredSSP to
@@ -291,7 +304,7 @@ and binding the exchange to the server's public key.
 
 - `justrdp-tokio/src/lib.rs` — `run_credssp`, `drive_credssp`, `nla_failure`, `credssp_spn`, `write_ts_request`, `read_ts_request`,
   `Credentials`, the `Action::StartNla` arm, `NlaPath`, `OsCredential`,
-  `Transport::read_exact_secured`
+  `Transport::read_exact_secured`, `ConnectFailure::OsCredSspRestrictedAdmin` (#798)
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream` (`handshake_tls`,
   `complete_nla`, the sealed stream), `State`, `Channel` (`renegotiate`, `close`),
   `Exchange`, `SessionBytes`, `Unread`, `Handles`, `Identity`
@@ -333,6 +346,11 @@ defect), #689 (the maintainer's rework that fixed it).
 
 ## Known holes / open
 
+- **No logon in Restricted Admin mode has reached the desktop yet** (#801). #425 records a throwaway
+  probe of 2026-12-24: on the Win11 VM NLA passed and the session became active, and the screen then
+  refused the logon, so `RESTRICTED_ADMIN_MODE_SUPPORTED` does not promise one. The code of #798 was run
+  against the loopback server only. Whether a server takes the user name the Client Info PDU carries
+  in this mode is open with it.
 - **A wrong password was measured on one server.** Called directly against the WS2019 VM on
   2026-11-10, `run_credssp` returned `Nla` with `STATUS_LOGON_FAILURE`; with the right password
   it returned `Ok` and the 4-byte result `00 00 00 00` was read from the stream next. On

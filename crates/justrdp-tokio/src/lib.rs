@@ -472,6 +472,10 @@ pub enum ConnectFailure {
     /// Nothing was sent through the tunnel.
     #[cfg(windows)]
     OsCredSspOverGateway,
+    /// The connect was asked for [`NlaPath::OsCredSsp`] with
+    /// [`ConnectConfig::restricted_admin`] set, which that path does not run. Nothing was dialed.
+    #[cfg(windows)]
+    OsCredSspRestrictedAdmin,
 }
 
 impl std::fmt::Display for ConnectFailure {
@@ -495,6 +499,11 @@ impl std::fmt::Display for ConnectFailure {
             #[cfg(windows)]
             ConnectFailure::OsCredSspOverGateway => f.write_str(
                 "the OS CredSSP package does not run through an RD Gateway: use \
+                 NlaPath::InProcess",
+            ),
+            #[cfg(windows)]
+            ConnectFailure::OsCredSspRestrictedAdmin => f.write_str(
+                "the OS CredSSP package does not run Restricted Admin mode: use \
                  NlaPath::InProcess",
             ),
         }
@@ -659,7 +668,8 @@ pub enum NlaPath {
     ///
     /// This path covers NLA only: where the server selects TLS without NLA, the connect runs the
     /// rustls handshake as on [`NlaPath::InProcess`]. [`connect_over_gateway`] refuses it with
-    /// [`ConnectFailure::OsCredSspOverGateway`].
+    /// [`ConnectFailure::OsCredSspOverGateway`], and a connect with
+    /// [`ConnectConfig::restricted_admin`] set with [`ConnectFailure::OsCredSspRestrictedAdmin`].
     #[cfg(windows)]
     OsCredSsp(OsCredential),
 }
@@ -777,6 +787,11 @@ async fn connect_inner<W: ConnectWire>(
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
     let timeouts = options.timeouts;
+    let restricted_admin = config.restricted_admin;
+    #[cfg(windows)]
+    if restricted_admin && matches!(options.nla, NlaPath::OsCredSsp(_)) {
+        return Err(ConnectFailure::OsCredSspRestrictedAdmin);
+    }
     let mut sm = ConnectStateMachine::new(config).map_err(ConnectFailure::Config)?;
     let mut transport = Transport::Absent;
     let mut dial = Some(dial);
@@ -909,6 +924,7 @@ async fn connect_inner<W: ConnectWire>(
                         server_public_key,
                         &credentials,
                         &server.host,
+                        restricted_admin,
                         Some(timeouts.stage),
                     )
                     .await?;
@@ -2029,9 +2045,9 @@ pub fn tls_key_exchange_group<IO>(stream: &TlsStream<IO>) -> Option<rustls::Name
 }
 
 /// Drive the CredSSP / NLA token exchange to completion over the (already TLS-upgraded) `stream`,
-/// binding `pubKeyAuth` to `server_public_key` and delegating `credentials` once the SPNEGO/NTLM
-/// handshake finalizes. `sspi` owns the protocol; we only shuttle its `TsRequest`s over TLS
-/// (ADR-0002; `docs/map/territory/nla-credssp.md`).
+/// binding `pubKeyAuth` to `server_public_key` and delegating `credentials`, or empty ones with
+/// `restricted_admin`, once the SPNEGO/NTLM handshake finalizes. `sspi` owns the protocol; we only
+/// shuttle its `TsRequest`s over TLS (ADR-0002; `docs/map/territory/nla-credssp.md`).
 ///
 /// [`connect`] runs this same exchange. Calling it directly is for a host that performs the
 /// X.224 exchange and TLS itself:
@@ -2043,6 +2059,10 @@ pub fn tls_key_exchange_group<IO>(stream: &TlsStream<IO>) -> Option<rustls::Name
 /// - The caller decides whether to trust the peer on `stream`. The exchange sends the account
 ///   name and the NTLM response before `pubKeyAuth` is checked; only the delegated password waits
 ///   for that check.
+/// - `restricted_admin` authenticates the user as usual and then delegates an empty user name,
+///   domain and password. Pass the [`ConnectConfig::restricted_admin`] the X.224 exchange was
+///   negotiated with, and `true` only where the server answered `RESTRICTED_ADMIN_MODE_SUPPORTED`:
+///   this function does not see that answer.
 /// - Nothing is read past the last server `TsRequest`, so what the server sends next stays on
 ///   `stream`.
 /// - `Ok(())` means the client sent its final message, not that the user was admitted. Under
@@ -2065,11 +2085,20 @@ pub async fn run_credssp<S>(
     server_public_key: Vec<u8>,
     credentials: &Credentials,
     server_name: &str,
+    restricted_admin: bool,
 ) -> Result<(), ConnectFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    drive_credssp(stream, server_public_key, credentials, server_name, None).await
+    drive_credssp(
+        stream,
+        server_public_key,
+        credentials,
+        server_name,
+        restricted_admin,
+        None,
+    )
+    .await
 }
 
 /// The CredSSP exchange behind [`run_credssp`] and [`connect`]. With `read_timeout`, each read
@@ -2080,6 +2109,7 @@ async fn drive_credssp<S>(
     server_public_key: Vec<u8>,
     credentials: &Credentials,
     server_name: &str,
+    restricted_admin: bool,
     read_timeout: Option<Duration>,
 ) -> Result<(), ConnectFailure>
 where
@@ -2088,10 +2118,15 @@ where
     // The CredSSP SPN identifies the target service; RDP uses `TERMSRV/<host>`, with the host as
     // dialed (hostname when available — the form Kerberos will require, #45).
     let spn = credssp_spn(server_name);
+    let mode = if restricted_admin {
+        CredSspMode::CredentialLess
+    } else {
+        CredSspMode::WithCredentials
+    };
     let mut client = CredSspClient::new(
         server_public_key,
         credentials.to_sspi()?,
-        CredSspMode::WithCredentials,
+        mode,
         ClientMode::Negotiate(ntlm_only_negotiate()),
         spn,
     )
@@ -2326,6 +2361,7 @@ mod tests {
                 | SecurityProtocol::HYBRID
                 | SecurityProtocol::HYBRID_EX,
             correlation_id: None,
+            restricted_admin: false,
             capabilities: justrdp_pdu::capability::default_client_capabilities(
                 &gcc::ClientCoreData::default(),
             ),
@@ -4543,7 +4579,7 @@ mod tests {
     }
 
     /// The server side of a CredSSP exchange over `stream`, driven by sspi's `CredSspServer`: the
-    /// genuine peer of the `CredSspClient` the adapter runs. Returns the delegated account name,
+    /// genuine peer of the `CredSspClient` the adapter runs. Returns the delegated credentials,
     /// or `None` if the client went away or the exchange failed, in which case the client has
     /// been sent the `TsRequest` carrying the error. `mode` is what the server takes the client's
     /// tokens as. `after_last_reply` is written in the same write as the server's last
@@ -4556,7 +4592,7 @@ mod tests {
         proxy: SingleUser,
         after_last_reply: &[u8],
         reply_delay: Duration,
-    ) -> Result<String, Option<u32>>
+    ) -> Result<AuthIdentity, Option<u32>>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
@@ -4600,9 +4636,7 @@ mod tests {
                     tokio::time::sleep(reply_delay).await;
                     stream.write_all(&out).await.unwrap();
                 }
-                Ok(ServerState::Finished(identity)) => {
-                    return Ok(identity.username.account_name().to_string());
-                }
+                Ok(ServerState::Finished(identity)) => return Ok(identity),
                 Err(error) => {
                     let Some(ts) = error.ts_request else {
                         return Err(None);
@@ -4616,9 +4650,13 @@ mod tests {
 
     type ServerTls = tokio_rustls::server::TlsStream<TcpStream>;
 
+    /// The `RDP_NEG_RSP` a WS2019 server sent to a request for TLS and CredSSP (2026-12-21): HYBRID
+    /// selected, flags 0x1F, `RESTRICTED_ADMIN_MODE_SUPPORTED` among them.
+    const NEGO_HYBRID_OF_WS2019: [u8; 8] = [0x02, 0x1F, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00];
+
     /// A loopback RDP server that speaks the whole pre-MCS sequence for real: X.224 confirm
     /// (HYBRID selected), TLS on `versions` with a throwaway cert, then a complete CredSSP exchange
-    /// driven by sspi's `CredSspServer`. The returned receiver yields the delegated account name and
+    /// driven by sspi's `CredSspServer`. The returned receiver yields the delegated credentials and
     /// the server's end of the TLS session once the server reaches `Finished`; a connection that
     /// ends before that leaves it without a value. `mode` is what the server takes the client's
     /// tokens as, and each CredSSP reply is sent `reply_delay` after the request it answers.
@@ -4629,7 +4667,7 @@ mod tests {
         reply_delay: Duration,
     ) -> (
         SocketAddr,
-        tokio::sync::oneshot::Receiver<(String, ServerTls)>,
+        tokio::sync::oneshot::Receiver<(AuthIdentity, ServerTls)>,
     ) {
         let ck = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
         let cert = ck.cert.der().clone();
@@ -4650,14 +4688,16 @@ mod tests {
             let (mut sock, _) = listener.accept().await.unwrap();
             let mut scratch = [0u8; 64];
             let _ = sock.read(&mut scratch).await.unwrap(); // plaintext Connection Request
-            sock.write_all(&confirm_frame(nego_hybrid())).await.unwrap();
+            sock.write_all(&confirm_frame(NEGO_HYBRID_OF_WS2019))
+                .await
+                .unwrap();
             let Ok(mut tls) = TlsAcceptor::from(Arc::new(config)).accept(sock).await else {
                 return;
             };
-            if let Ok(account) =
+            if let Ok(delegated) =
                 serve_credssp(&mut tls, mode, public_key, proxy, &[], reply_delay).await
             {
-                let _ = finished_tx.send((account, tls));
+                let _ = finished_tx.send((delegated, tls));
             }
         });
         (addr, finished_rx)
@@ -4680,8 +4720,8 @@ mod tests {
             credssp_server(rustls::DEFAULT_VERSIONS, mode, proxy, reply_delay).await;
         let (finished_tx, finished_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            if let Ok((account, _)) = served.await {
-                let _ = finished_tx.send(account);
+            if let Ok((delegated, _)) = served.await {
+                let _ = finished_tx.send(delegated.username.account_name().to_string());
             }
         });
         (addr, finished_rx)
@@ -5504,6 +5544,30 @@ mod tests {
         }
     }
 
+    /// The client's end of an in-memory stream, and the [`serve_credssp`] that runs on its other end
+    /// with the account `proxy`.
+    fn credssp_peer(
+        proxy: SingleUser,
+        after_last_reply: &'static [u8],
+    ) -> (
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<Result<AuthIdentity, Option<u32>>>,
+    ) {
+        let (client, mut server) = tokio::io::duplex(64 * 1024);
+        let peer = tokio::spawn(async move {
+            serve_credssp(
+                &mut server,
+                spnego_wrapped_ntlm(),
+                TEST_SERVER_KEY.to_vec(),
+                proxy,
+                after_last_reply,
+                Duration::ZERO,
+            )
+            .await
+        });
+        (client, peer)
+    }
+
     fn require_send<T: Send>(value: T) -> T {
         value
     }
@@ -5511,50 +5575,146 @@ mod tests {
     #[tokio::test]
     async fn run_credssp_completes_over_a_callers_stream_and_leaves_the_servers_next_bytes_on_it() {
         const NEXT_BYTES: [u8; 4] = [0x0B, 0xAD, 0xF0, 0x0D];
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let peer = tokio::spawn(async move {
-            serve_credssp(
-                &mut server,
-                spnego_wrapped_ntlm(),
-                TEST_SERVER_KEY.to_vec(),
-                single_user("test"),
-                &NEXT_BYTES,
-                Duration::ZERO,
-            )
-            .await
-        });
+        let (mut client, peer) = credssp_peer(single_user("test"), &NEXT_BYTES);
 
         require_send(run_credssp(
             &mut client,
             TEST_SERVER_KEY.to_vec(),
             &test_credentials(),
             "vm.example.test",
+            false,
         ))
         .await
         .unwrap();
 
-        assert_eq!(peer.await.unwrap().as_deref(), Ok("test"));
+        let delegated = peer.await.unwrap().expect("the exchange completes");
+        assert_eq!(delegated.username.account_name(), "test");
         let mut rest = Vec::new();
         client.read_to_end(&mut rest).await.unwrap();
         assert_eq!(rest, NEXT_BYTES);
+    }
+
+    /// The account of [`domain_credentials`], held by the server with `password`.
+    fn domain_user(password: &str) -> SingleUser {
+        SingleUser {
+            username: r"EXAMPLE\test".to_string(),
+            password: password.to_string(),
+        }
+    }
+
+    fn domain_credentials() -> Credentials {
+        Credentials {
+            username: "test".to_string(),
+            password: "test".to_string().into(),
+            domain: Some("EXAMPLE".to_string()),
+        }
+    }
+
+    /// `TSCredentials` (`[MS-CSSP]` 2.2.1.2) holding a `TSPasswordCreds` (2.2.1.2.1) whose domain
+    /// name, user name and password are empty.
+    const EMPTY_TS_CREDENTIALS: [u8; 25] = [
+        0x30, 0x17, // TSCredentials
+        0xA0, 0x03, 0x02, 0x01, 0x01, // credType = 1, TSPasswordCreds
+        0xA1, 0x10, 0x04, 0x0E, // credentials
+        0x30, 0x0C, // TSPasswordCreds
+        0xA0, 0x02, 0x04, 0x00, // domainName
+        0xA1, 0x02, 0x04, 0x00, // userName
+        0xA2, 0x02, 0x04, 0x00, // password
+    ];
+
+    /// The `TSCredentials` that carry `identity`.
+    fn ts_credentials(identity: impl Into<sspi::AuthIdentityBuffers>) -> Vec<u8> {
+        sspi::credssp::write_ts_credentials(
+            &sspi::CredentialsBuffers::AuthIdentity(identity.into()),
+            CredSspMode::WithCredentials,
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn run_credssp_delegates_the_credentials_and_in_restricted_admin_mode_empty_ones() {
+        for (restricted_admin, expected) in [
+            (
+                false,
+                ts_credentials(sspi::AuthIdentityBuffers::from_utf8(
+                    "test", "EXAMPLE", "test",
+                )),
+            ),
+            (true, EMPTY_TS_CREDENTIALS.to_vec()),
+        ] {
+            let (mut client, peer) = credssp_peer(domain_user("test"), &[]);
+            run_credssp(
+                &mut client,
+                TEST_SERVER_KEY.to_vec(),
+                &domain_credentials(),
+                "vm.example.test",
+                restricted_admin,
+            )
+            .await
+            .unwrap();
+            drop(client);
+            let delegated = peer.await.unwrap().expect("the exchange completes");
+            assert_eq!(
+                ts_credentials(delegated),
+                expected,
+                "restricted_admin: {restricted_admin}"
+            );
+        }
+    }
+
+    /// Restricted Admin mode still proves the password to the server: a wrong one is refused.
+    #[tokio::test]
+    async fn run_credssp_in_restricted_admin_mode_authenticates_the_user() {
+        let (mut client, peer) = credssp_peer(domain_user("the-right-password"), &[]);
+        let err = run_credssp(
+            &mut client,
+            TEST_SERVER_KEY.to_vec(),
+            &domain_credentials(),
+            "vm.example.test",
+            true,
+        )
+        .await
+        .unwrap_err();
+        let sent = peer
+            .await
+            .unwrap()
+            .expect_err("the server must refuse the logon")
+            .expect("the server answers the refusal with an errorCode");
+        assert!(
+            matches!(err, ConnectFailure::Nla { status: Some(status), .. } if status == sent),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn connect_in_restricted_admin_mode_delegates_empty_credentials() {
+        let (addr, served) = credssp_server(
+            rustls::DEFAULT_VERSIONS,
+            spnego_wrapped_ntlm(),
+            domain_user("test"),
+            Duration::ZERO,
+        )
+        .await;
+        let config = ConnectConfig {
+            restricted_admin: true,
+            ..test_config()
+        };
+        let connect = connect_danger(addr, config, domain_credentials(), |_| {});
+        let served = async { served.await.map(|(delegated, _tls)| delegated) };
+        let (_, delegated) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(connect, served)
+        })
+        .await
+        .expect("the server is dialed and finishes CredSSP or closes");
+        let delegated = delegated.expect("the server finishes CredSSP");
+        assert_eq!(ts_credentials(delegated), EMPTY_TS_CREDENTIALS);
     }
 
     #[tokio::test]
     #[traced_test]
     async fn run_credssp_reports_a_failed_logon_as_nla_and_exposes_no_password() {
         const PASSWORD: &str = "this-password-stays-out-of-logs";
-        let (mut client, mut server) = tokio::io::duplex(64 * 1024);
-        let peer = tokio::spawn(async move {
-            serve_credssp(
-                &mut server,
-                spnego_wrapped_ntlm(),
-                TEST_SERVER_KEY.to_vec(),
-                single_user("the-right-password"),
-                &[],
-                Duration::ZERO,
-            )
-            .await
-        });
+        let (mut client, peer) = credssp_peer(single_user("the-right-password"), &[]);
         let credentials = Credentials {
             username: "test".to_string(),
             password: PASSWORD.to_string().into(),
@@ -5566,6 +5726,7 @@ mod tests {
             TEST_SERVER_KEY.to_vec(),
             &credentials,
             "vm.example.test",
+            false,
         )
         .await
         .unwrap_err();
@@ -5604,6 +5765,7 @@ mod tests {
             TEST_SERVER_KEY.to_vec(),
             &test_credentials(),
             "vm.example.test",
+            false,
         )
         .await
         .unwrap_err();
@@ -5642,6 +5804,7 @@ mod tests {
             TEST_SERVER_KEY.to_vec(),
             &test_credentials(),
             "vm.example.test",
+            false,
         )
         .await
         .unwrap_err()
@@ -25941,6 +26104,36 @@ mod tests {
                 "{stages:?}"
             );
             assert!(!stages.contains(&"nla-credssp".to_string()), "{stages:?}");
+        }
+
+        /// Restricted Admin mode on the OS CredSSP path is refused before the server is dialed.
+        #[tokio::test]
+        async fn the_os_credssp_path_refuses_restricted_admin_mode_before_dialing() {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            for credential in [OsCredential::Password, OsCredential::Saved] {
+                let config = ConnectConfig {
+                    restricted_admin: true,
+                    ..test_config()
+                };
+                let mut stages = Vec::new();
+                let mut options = vm::os_credssp_options(credential, TrustPolicy::DangerAcceptAny);
+                options.timeouts.stage = Duration::from_millis(300);
+                let refused = connect_with_options(
+                    listener.local_addr().unwrap(),
+                    config,
+                    test_credentials(),
+                    |s| stages.push(s.to_string()),
+                    options,
+                )
+                .await;
+                assert!(
+                    matches!(refused, Err(ConnectFailure::OsCredSspRestrictedAdmin)),
+                    "{credential:?}: {refused:?}"
+                );
+                assert!(stages.is_empty(), "{stages:?}");
+            }
+            let dialed = tokio::time::timeout(Duration::from_millis(200), listener.accept()).await;
+            assert!(dialed.is_err(), "the server was dialed: {dialed:?}");
         }
 
         /// `connect_over_gateway` refuses the OS CredSSP path before anything goes through the
