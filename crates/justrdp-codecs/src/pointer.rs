@@ -16,6 +16,8 @@
 //! `ironrdp-graphics` as the differential oracle for 1/16/24/32 bpp. 8 bpp (palettized) is pinned
 //! by hand-computed vectors instead.
 
+use justrdp_pdu::pointer::mask_scan_line_len;
+
 use crate::color::Palette;
 
 /// Why a pointer shape failed to decode.
@@ -119,14 +121,13 @@ pub fn decode_pointer(
         xor_bpp,
     };
 
+    let and_stride = mask_scan_line_len(width, 1);
+    let xor_stride = mask_scan_line_len(width, xor_bpp);
     let (width, height) = (usize::from(width), usize::from(height));
-    // Scan lines are padded to 2-byte boundaries — for the AND mask (1 bpp) and the XOR mask
-    // (xorBpp) alike. `width * xor_bpp` ≤ 65535 × 32 always fits usize; but the `stride × height`
-    // products and the `width × height × 4` output length can exceed a 32-bit usize (width near
-    // u16::MAX — wasm32, #151), so they are checked. Different bpp overflow different products
-    // (32 bpp → xor_len; 1 bpp → out_len), so all three are guarded. On 64-bit none can overflow.
-    let and_stride = width.div_ceil(16) * 2;
-    let xor_stride = (width * usize::from(xor_bpp)).div_ceil(16) * 2;
+    // A stride always fits usize; but the `stride × height` products and the `width × height × 4`
+    // output length can exceed a 32-bit usize (width near u16::MAX — wasm32, #151), so they are
+    // checked. Different bpp overflow different products (32 bpp → xor_len; 1 bpp → out_len), so
+    // all three are guarded. On 64-bit none can overflow.
     let xor_len = xor_stride.checked_mul(height).ok_or_else(overflow)?;
     let and_len = and_stride.checked_mul(height).ok_or_else(overflow)?;
     let out_len = width

@@ -102,7 +102,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   naming `TS_COLORPOINTERATTRIBUTE.lengthXorMask` or `.lengthAndMask`, an XOR mask that is not
   `height` scan lines of `width × xorBpp` bits and an AND mask that is neither empty nor
   `height` scan lines of `width` bits, each scan line padded to 2 bytes (`[MS-RDPBCGR]`
-  2.2.9.1.1.4.4), as `justrdp_codecs::pointer::decode_pointer` does. At zero width or height
+  2.2.9.1.1.4.4), as `justrdp_codecs::pointer::decode_pointer` does: both take a scan line's
+  length from `pointer::mask_scan_line_len` (#760). At zero width or height
   the two differ: `decode_pointer` returns no pixels before it reads the masks, so it takes any,
   and the encoder takes only empty ones, since a scan line count of 0 makes 0 bytes. FreeRDP's
   reader agrees with the encoder: `s_update_read_pointer_color` (`libfreerdp/core/update.c`,

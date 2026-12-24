@@ -84,7 +84,8 @@ pixels in the frame — but nothing records that as a decision.
 - `justrdp/src/cursor.rs` — `CursorEvent`, `CursorImage`
 - `justrdp-codecs/src/pointer.rs` — `decode_pointer`, `PointerError`
 - `justrdp-pdu/src/pointer.rs` — `PointerUpdate`, `ColorPointerAttribute`,
-  `encode_pointer_attribute` (#688), `MAX_POINTER_DIMENSION`, `MAX_LARGE_POINTER_DIMENSION` (#767)
+  `encode_pointer_attribute` (#688), `MAX_POINTER_DIMENSION`, `MAX_LARGE_POINTER_DIMENSION` (#767),
+  `mask_scan_line_len` (#760)
 - `justrdp-pdu/src/capability.rs` — `LargePointerCapabilitySet` (#767)
 - `justrdp/src/advertise.rs` — `HONOURED_LARGE_POINTER_FLAGS`, `check_large_pointers` (#767)
 - `justrdp/src/session.rs` — `cursor_event_for`, `SessionOutput::Cursor`

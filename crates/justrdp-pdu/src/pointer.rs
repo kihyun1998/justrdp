@@ -37,6 +37,13 @@ pub const MAX_POINTER_DIMENSION: u16 = 96;
 /// before anything is allocated from it.
 pub const MAX_LARGE_POINTER_DIMENSION: u16 = 384;
 
+/// The bytes one scan line of a pointer mask takes: `width` pixels of `bits_per_pixel` bits,
+/// padded to 2 bytes (`[MS-RDPBCGR]` 2.2.9.1.1.4.4). The AND mask is 1 bit per pixel and the XOR
+/// mask `xorBpp`; a mask is `height` such scan lines.
+pub fn mask_scan_line_len(width: u16, bits_per_pixel: u16) -> usize {
+    (usize::from(width) * usize::from(bits_per_pixel)).div_ceil(16) * 2
+}
+
 /// TS_COLORPOINTERATTRIBUTE (2.2.9.1.1.4.4): one pointer shape as XOR color data plus a 1-bpp
 /// AND mask, with scan lines padded to 2 bytes. Note the famous field asymmetry: the **length**
 /// fields are AND-first, the **data** is XOR-first.
@@ -145,18 +152,16 @@ pub fn encode_pointer_attribute(
         "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
         color.xor_mask.len(),
     )?;
-    let padded_scan_lines = |bits_per_pixel: u16| {
-        (usize::from(color.width) * usize::from(bits_per_pixel)).div_ceil(16)
-            * 2
-            * usize::from(color.height)
+    let mask_len = |bits_per_pixel: u16| {
+        mask_scan_line_len(color.width, bits_per_pixel) * usize::from(color.height)
     };
-    if color.xor_mask.len() != padded_scan_lines(xor_bpp) {
+    if color.xor_mask.len() != mask_len(xor_bpp) {
         return Err(EncodeError::InvalidField {
             field: "TS_COLORPOINTERATTRIBUTE.lengthXorMask",
             reason: "the XOR mask is not height scan lines of width × xorBpp bits padded to 2 bytes",
         });
     }
-    if !color.and_mask.is_empty() && color.and_mask.len() != padded_scan_lines(1) {
+    if !color.and_mask.is_empty() && color.and_mask.len() != mask_len(1) {
         return Err(EncodeError::InvalidField {
             field: "TS_COLORPOINTERATTRIBUTE.lengthAndMask",
             reason: "the AND mask is not empty nor height scan lines of width bits padded to 2 bytes",

@@ -324,7 +324,8 @@ places the sequence in a state machine.
   `decode_conference_create_request` (#668), `MAX_STATIC_CHANNELS` (#671),
   `MAX_CORE_STRING_UNITS` (#674), `encode_conference_create_request` (#702),
   `ClientCoreData::encode_into` (#704), `ChannelDef::new`, `ChannelDef::name_holds_nul`,
-  `ClientNetworkData::encode_into` (#708), `ChannelDef::name_unterminated` (#710), `ServerCoreData::encode_into`,
+  `ClientNetworkData::encode_into` (#708), `ChannelDef::name_unterminated` (#710),
+  `MAX_CHANNEL_NAME_CHARS` (#760), `ServerCoreData::encode_into`,
   `ServerNetworkData::encode_into`, `ServerSecurityData::encode_into`, `ServerGccBlocks::encode`,
   `ConferenceCreateResponse::encode` (#687), `ClientMonitorData`, `MonitorDef`, `MonitorFlags`,
   `ClientMonitorExtendedData`, `MonitorAttributes`, `MAX_MONITORS` (#764), `ClientGccBlocks` (#770)

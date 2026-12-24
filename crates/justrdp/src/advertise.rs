@@ -485,8 +485,8 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
         if channel.name_unterminated() {
             return Err(ConnectConfigError::TooLong {
                 field: "channels",
-                length: 8,
-                maximum: 7,
+                length: channel.name.len(),
+                maximum: gcc::MAX_CHANNEL_NAME_CHARS,
                 unit: "characters in a channel name",
             });
         }

@@ -173,6 +173,12 @@ pub const CHANNEL_OPTION_COMPRESS: u32 = 0x0040_0000;
 pub const CHANNEL_OPTION_SHOW_PROTOCOL: u32 = 0x0020_0000;
 pub const CHANNEL_OPTION_REMOTE_CONTROL_PERSISTENT: u32 = 0x0010_0000;
 
+/// The most characters a static channel's name has: the field's 8 bytes less the null terminator
+/// (`[MS-RDPBCGR]` 2.2.1.3.4.1).
+pub const MAX_CHANNEL_NAME_CHARS: usize = 7;
+
+const CHANNEL_NAME_FIELD_LEN: usize = MAX_CHANNEL_NAME_CHARS + 1;
+
 /// A static virtual channel definition in the Client Network Data: a 7-character ANSI name
 /// (null-padded to 8 bytes on the wire) plus option bits.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -180,17 +186,17 @@ pub struct ChannelDef {
     /// The 8-byte on-wire name; the last byte is always the null terminator.
     /// [`ClientNetworkData::encode_into`] refuses one with a byte other than NUL after a NUL, and
     /// one whose last byte is not NUL.
-    pub name: [u8; 8],
+    pub name: [u8; CHANNEL_NAME_FIELD_LEN],
     /// `CHANNEL_OPTION_*` bits.
     pub options: u32,
 }
 
 impl ChannelDef {
-    /// Build a channel definition from an ASCII name of at most 7 characters.
+    /// Build a channel definition from an ASCII name of at most [`MAX_CHANNEL_NAME_CHARS`] characters.
     ///
     /// Refused with [`EncodeError::InvalidField`] when the name is not ASCII or holds U+0000,
     /// which the server reads as the name's end, and with [`EncodeError::TooLong`] when it is
-    /// past 7 characters.
+    /// longer.
     pub fn new(name: &str, options: u32) -> Result<Self, EncodeError> {
         if !name.is_ascii() {
             return Err(EncodeError::InvalidField {
@@ -198,9 +204,9 @@ impl ChannelDef {
                 reason: "not ASCII",
             });
         }
-        let mut bytes = Vec::with_capacity(8);
-        put_ansi_fixed(&mut bytes, CHANNEL_NAME_FIELD, name, 8)?;
-        let mut name = [0u8; 8];
+        let mut bytes = Vec::with_capacity(CHANNEL_NAME_FIELD_LEN);
+        put_ansi_fixed(&mut bytes, CHANNEL_NAME_FIELD, name, CHANNEL_NAME_FIELD_LEN)?;
+        let mut name = [0u8; CHANNEL_NAME_FIELD_LEN];
         name.copy_from_slice(&bytes);
         Ok(Self { name, options })
     }
@@ -208,19 +214,27 @@ impl ChannelDef {
     /// Whether a byte other than NUL follows a NUL in the name. The server reads the name up to
     /// its first NUL, so such a name is not the one written.
     pub fn name_holds_nul(&self) -> bool {
-        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        let end = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.name.len());
         self.name[end..].iter().any(|&b| b != 0)
     }
 
     /// Whether the name's last byte is not NUL, which leaves the name no terminator
     /// (`[MS-RDPBCGR]` 2.2.1.3.4.1).
     pub fn name_unterminated(&self) -> bool {
-        self.name[7] != 0
+        self.name[MAX_CHANNEL_NAME_CHARS] != 0
     }
 
     /// The channel name as a string (bytes before the first null).
     pub fn name_str(&self) -> &str {
-        let end = self.name.iter().position(|&b| b == 0).unwrap_or(8);
+        let end = self
+            .name
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(self.name.len());
         core::str::from_utf8(&self.name[..end]).unwrap_or("")
     }
 }
@@ -601,8 +615,8 @@ impl ClientNetworkData {
             if channel.name_unterminated() {
                 return Err(EncodeError::TooLong {
                     field: CHANNEL_NAME_FIELD,
-                    len: 8,
-                    max: 7,
+                    len: channel.name.len(),
+                    max: MAX_CHANNEL_NAME_CHARS,
                 });
             }
         }
@@ -626,8 +640,8 @@ impl ClientNetworkData {
         }
         let mut channels = Vec::with_capacity(count);
         for _ in 0..count {
-            let name_slice = cur.read_slice(8)?;
-            let mut name = [0u8; 8];
+            let name_slice = cur.read_slice(CHANNEL_NAME_FIELD_LEN)?;
+            let mut name = [0u8; CHANNEL_NAME_FIELD_LEN];
             name.copy_from_slice(name_slice);
             let options = cur.read_u32_le()?;
             channels.push(ChannelDef { name, options });
