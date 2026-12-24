@@ -204,19 +204,6 @@ impl Orientation {
             Self::PortraitFlipped => 270,
         }
     }
-
-    /// The orientation whose `Orientation` field value is `degrees`, or `None` for a value the
-    /// server ignores.
-    pub fn from_degrees(degrees: u32) -> Option<Self> {
-        [
-            Self::Landscape,
-            Self::Portrait,
-            Self::LandscapeFlipped,
-            Self::PortraitFlipped,
-        ]
-        .into_iter()
-        .find(|o| o.degrees() == degrees)
-    }
 }
 
 /// A monitor's `DeviceScaleFactor` (2.2.2.2.1): the three values the server does not ignore.
@@ -239,14 +226,6 @@ impl DeviceScaleFactor {
             Self::Percent140 => 140,
             Self::Percent180 => 180,
         }
-    }
-
-    /// The factor whose `DeviceScaleFactor` field value is `percent`, or `None` for a value the
-    /// server ignores.
-    pub fn from_percent(percent: u32) -> Option<Self> {
-        [Self::Percent100, Self::Percent140, Self::Percent180]
-            .into_iter()
-            .find(|f| f.percent() == percent)
     }
 }
 
