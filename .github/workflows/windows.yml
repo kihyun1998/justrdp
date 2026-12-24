@@ -10,9 +10,10 @@
 #
 # The job holds that the code and its tests compile and lint clean, and runs the OS CredSSP path's
 # tests that need no server or only a loopback one (#733). The path's other tests need the real VM
-# and are `#[ignore]`d. The rest of the crate's tests run in `test.yml`. `--all-targets` is what
-# brings the `cfg(windows)` tests in; without it only the library is checked. `--all-features`
-# matches `test.yml`'s clippy step.
+# and are `#[ignore]`d. It also runs `trust.rs`'s tests, one of which asks Windows' own certificate
+# verifier about a CRL server that never answers (#802). The rest of the crate's tests run in
+# `test.yml`. `--all-targets` is what brings the `cfg(windows)` tests in; without it only the
+# library is checked. `--all-features` matches `test.yml`'s clippy step.
 #
 # Path-filtered to what can change how `justrdp-tokio` compiles: every crate (it depends on the
 # rest of the workspace), the lockfile and manifest, and the toolchain pin.
@@ -62,3 +63,6 @@ jobs:
 
       - name: Test the OS CredSSP path without a real server
         run: cargo test --locked -p justrdp-tokio --lib os_credssp
+
+      - name: Test the trust policies against Windows' certificate verifier
+        run: cargo test --locked -p justrdp-tokio --lib trust::
