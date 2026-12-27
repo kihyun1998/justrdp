@@ -260,9 +260,12 @@ fuzz_target!(|input: Input| {
     }
 });
 
+// #777
+const DESKTOP: (u16, u16) = (256, 160);
+
 fn run(input: &Input, mut p: GraphicsProcessor) {
     // The framebuffer the session machine owns; `flush_frames` blits straight into it (#163).
-    let Ok(mut fb) = Framebuffer::new(1280, 800) else {
+    let Ok(mut fb) = Framebuffer::new(DESKTOP.0, DESKTOP.1) else {
         return;
     };
 

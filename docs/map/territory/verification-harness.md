@@ -828,6 +828,23 @@ right (2026-11-09).
   not cold starts as such. The lane now seeds from committed fixtures where one exists,
   which is a **derivation, not a second corpus**: `.github/scripts/seed_fuzz_corpus.py`
   splits the fixture at run time rather than duplicating ~900 KB into `fuzz/`.
+- **A slow target keeps its inputs short, and a faster one still does not lengthen them soon**
+  (#777). `egfx_processor` ran 56 inputs a second in the lane and ended at 25-byte inputs, too
+  short for a sequence of commands. Measured in WSL on 2026-12-28: each run, two an input, took
+  9.1 ms, of which 8.4 ms filled and freed a 1280×800 `Framebuffer` under libFuzzer's
+  instrumentation; making and freeing a `GraphicsProcessor` took 1.6 ms, most of it ClearCodec's
+  empty caches. The target now uses 256×160. That alone gave 1.2 commands an input after 60 s,
+  since libFuzzer raises its length limit slowly from the longest input it holds, so `fuzz.yml`
+  passes this target `-len_control=0`, which allows 4096 bytes from the start; a local run needs
+  the flag too. Both together, 300 s from an empty corpus, before and after at the same time on
+  one machine:
+
+  | | runs | length limit | commands an input, average and most | `cov:` | `ft:` |
+  |---|---|---|---|---|---|
+  | before | 7,329 | 17 bytes | 1.0, 2 | 1313 | 2144 |
+  | after | 18,876 | 4096 bytes | 19.8, 284 | 1560 | 5604 |
+
+  The commands are counted over the corpus each run kept.
 - **One VM is one server, and there are three.** The audio input VM (#404) drives the audio
   input tests and the few others that need Windows 11, and the GDI orders VM (#484) only the drawing-order tests; see their bullets among
   the VM-configuration dependencies. The WS2019 box advertises a fixed cap set; paths it does

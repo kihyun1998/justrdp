@@ -96,7 +96,10 @@ jobs:
       # -max_total_time bounds the run; -timeout=10 fails an input that runs >10s, which is how
       # hangs (infinite loops) are caught — the gap proptest leaves open.
       - name: Fuzz ${{ matrix.target }}
-        run: cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300 -timeout=10
+        # `-len_control=0`: #777.
+        run: >-
+          cargo +nightly fuzz run ${{ matrix.target }} -- -max_total_time=300 -timeout=10
+          ${{ matrix.target == 'egfx_processor' && '-len_control=0' || '' }}
 
       - name: Save corpus
         if: ${{ always() && !cancelled() }}
