@@ -564,6 +564,31 @@ defect), #689 (the maintainer's rework that fixed it).
   package sent `.` for it, and in process it goes as empty too. With `domain: None` it signed in to the
   WS2019 VM and reached the desktop (2026-12-24, a client in no domain, Restricted Admin mode off). A
   client in a domain was not measured, before or after.
+- **A `user@domain` name with `domain: None` goes out whole on the in-process path, and no domain
+  account has been tried** (#803). `sspi` 0.24.0 puts the whole name in the user field and leaves the
+  domain empty (`From<AuthIdentity> for AuthIdentityBuffers`); FreeRDP does the same
+  (`freerdp_parse_username_ptr`, `client/common/cmdline.c`).
+  `connect_signs_in_and_delegates_a_user_at_domain_name_whole` holds it against the loopback server.
+  - The WS2019 VM (.136) answered the same on both NLA paths, given the right password each time
+    (2026-12-28, a client in no domain, dialed by IP address, stopped before a session):
+
+    | User name, `domain: None` | In process | OS CredSSP path |
+    |---|---|---|
+    | `rdptest` | accepted | accepted |
+    | `WIN-R21QJTDL2C2\rdptest` | accepted | accepted |
+    | `rdptest@WIN-R21QJTDL2C2` | 0xC000006D (`STATUS_LOGON_FAILURE`) | 0x8009030C |
+    | `rdptest@example.test` | 0xC000006D | 0x8009030C |
+
+    That server is in no domain: the NetBIOS and DNS domain names in the NTLM challenge it sends over
+    WinRM are its own computer name. So this shows that it refuses the `@` form of a local account,
+    and not what a domain controller answers for a domain account.
+  - The loopback server refuses such a name with 0xC007030E when the account it stores is the bare
+    one. Behind SPNEGO, `sspi`'s `Negotiate::set_auth_identity` keeps only the stored accounts whose
+    name equals the one sent, in format and in parts, ignoring ASCII case. A test
+    that signs in with a `user@domain` name stores that name. The mismatch passes on the OS CredSSP path,
+    whose loopback server runs in `ServerMode::Ntlm`: that mode asks for the account by the name sent,
+    and the tests' `SingleUser` answers for any name. The in-process client cannot use that mode; it
+    is refused with 0xC0070308 whatever the name, since its tokens are SPNEGO-wrapped.
 - **No test in the repository completes a TLS 1.2 renegotiation on the OS CredSSP path**, since
   rustls's server offers none. The tests seal a HelloRequest themselves with the keys rustls hands
   out (`RecordServer`) and so cover what comes before the answer: the data behind the request, both

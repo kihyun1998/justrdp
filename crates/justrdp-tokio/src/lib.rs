@@ -4855,6 +4855,33 @@ mod tests {
         assert_eq!(delegated, "test");
     }
 
+    #[tokio::test]
+    async fn connect_signs_in_and_delegates_a_user_at_domain_name_whole() {
+        const NAME: &str = "test@example.test";
+        let account = SingleUser {
+            username: NAME.to_string(),
+            password: "test".to_string(),
+        };
+        let (addr, served) = credssp_server(
+            rustls::DEFAULT_VERSIONS,
+            spnego_wrapped_ntlm(),
+            account,
+            Duration::ZERO,
+        )
+        .await;
+        let credentials = Credentials {
+            username: NAME.to_string(),
+            password: "test".to_string().into(),
+            domain: None,
+        };
+        let connect = connect_danger(addr, test_config(), credentials, |_| {});
+        let served = async { served.await.map(|(delegated, _tls)| delegated) };
+        let (connected, delegated) = tokio::join!(connect, served);
+        let delegated = delegated
+            .unwrap_or_else(|_| panic!("the server refused the sign-in: {:?}", connected.err()));
+        assert_eq!(delegated.username.inner(), NAME);
+    }
+
     fn secret_forms(secret: &str) -> Vec<String> {
         let utf8 = secret.as_bytes().to_vec();
         let utf16le: Vec<u8> = secret.encode_utf16().flat_map(u16::to_le_bytes).collect();
