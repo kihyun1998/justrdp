@@ -247,8 +247,7 @@ pub fn encode_persistent_key_lists(keys: &[&[u64]]) -> Result<Vec<Vec<u8>>, Enco
             let end = if i == last { PERSIST_PDU_LAST } else { 0 };
             out.extend_from_slice(&[first | end, 0, 0, 0]); // bBitMask, Pad2, Pad3
             for &(_, key) in *chunk {
-                out.extend_from_slice(&(key as u32).to_le_bytes());
-                out.extend_from_slice(&((key >> 32) as u32).to_le_bytes());
+                out.extend_from_slice(&key.to_le_bytes());
             }
             out
         })

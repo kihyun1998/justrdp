@@ -119,6 +119,14 @@ like any other.
   `cargo clippy --workspace` never lints `fuzz/fuzz_targets/*.rs`, so the `Fuzz crate clippy` step
   runs `cargo clippy --locked --manifest-path fuzz/Cargo.toml --all-targets -- -D warnings` (#638).
   When it was added, one target failed it (`clippy::chunks_exact_to_as_chunks` in `audin.rs`).
+- **Clippy refuses a narrowing cast in `justrdp-pdu`'s library** (#720). `src/lib.rs` turns
+  `clippy::cast_possible_truncation` on under `cfg_attr(not(test))`, and the clippy step's `-D
+  warnings` makes it an error; the message names `try_from`. A length cast with `as` had been found
+  and fixed encoder by encoder from #670 to #717, which is why it became a check. It was on 53 sites
+  when it was turned on. Not in the manifest's `[lints]` table, which reaches the tests too, where
+  it flags 94 more. Integration tests and the other crates are not covered. Putting
+  `self.extra.len() as u16` back in `rdpsnd` turned the clippy step red, and taking it out green
+  (measured). `as` is a language operator, so neither a type nor `disallowed-methods` can refuse it.
 - **A green workspace gate does not mean each crate builds alone** (#572). Clippy
   `--all-targets` and `cargo test` compile dev targets, and under resolver 2 that is exactly
   when dev-dependency features reach the library (the Cargo book, `features.md`, "Dev-dependencies

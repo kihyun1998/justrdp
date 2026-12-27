@@ -11112,7 +11112,7 @@ mod tests {
             assert_eq!(
                 removal.last(),
                 Some(&DeviceRedirectionOutput::Send(
-                    justrdp_pdu::rdpdr::encode_device_list_remove(&[LATE])
+                    justrdp_pdu::rdpdr::encode_device_list_remove(&[LATE]).unwrap()
                 )),
                 "the removal ends with Device List Remove"
             );

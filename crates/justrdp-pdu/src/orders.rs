@@ -1048,14 +1048,14 @@ fn read_delta_points(cur: &mut ReadCursor<'_>, points: &mut [[i16; 2]]) -> Resul
 /// two when the first byte's high bit is set, the sign in its 0x40 bit.
 fn read_delta(cur: &mut ReadCursor<'_>) -> Result<i16, DecodeError> {
     let first = cur.read_u8()?;
-    let mut value = i32::from(first & 0x3F);
+    let mut value = i16::from(first & 0x3F);
     if first & 0x40 != 0 {
         value -= 0x40;
     }
     if first & 0x80 != 0 {
-        value = value * 0x100 + i32::from(cur.read_u8()?);
+        value = value * 0x100 + i16::from(cur.read_u8()?);
     }
-    Ok(value as i16)
+    Ok(value)
 }
 
 /// The present fields of one primary order, read in order.

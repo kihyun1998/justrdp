@@ -851,7 +851,8 @@ pub fn encode_wire_to_surface_1(
     out.extend_from_slice(&codec_id.to_le_bytes());
     out.push(pixel_format);
     dest_rect.write(&mut out);
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let data_len = u32_length("RDPGFX_WIRE_TO_SURFACE_PDU_1.bitmapDataLength", data.len())?;
+    out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(data);
     Ok(out)
 }
@@ -874,7 +875,8 @@ pub fn encode_wire_to_surface_2(
     out.extend_from_slice(&codec_id.to_le_bytes());
     out.extend_from_slice(&codec_context_id.to_le_bytes());
     out.push(pixel_format);
-    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    let data_len = u32_length("RDPGFX_WIRE_TO_SURFACE_PDU_2.bitmapDataLength", data.len())?;
+    out.extend_from_slice(&data_len.to_le_bytes());
     out.extend_from_slice(data);
     Ok(out)
 }
@@ -988,7 +990,8 @@ pub fn wrap_uncompressed(blob: &[u8]) -> Result<Vec<u8>, EncodeError> {
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&uncompressed_size.to_le_bytes());
     for segment in blob.chunks(SEGMENT_MAX) {
-        out.extend_from_slice(&((segment.len() + 1) as u32).to_le_bytes());
+        let size = u32_length("RDP_DATA_SEGMENT.size", segment.len() + 1)?;
+        out.extend_from_slice(&size.to_le_bytes());
         out.push(0x04);
         out.extend_from_slice(segment);
     }

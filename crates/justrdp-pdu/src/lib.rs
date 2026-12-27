@@ -10,6 +10,7 @@
     html_logo_url = "https://raw.githubusercontent.com/kihyun1998/justrdp/master/logo/icons/justrdp-icon-light-128.png",
     html_favicon_url = "https://raw.githubusercontent.com/kihyun1998/justrdp/master/logo/favicon/favicon-32.png"
 )]
+#![cfg_attr(not(test), warn(clippy::cast_possible_truncation))]
 
 pub mod audin;
 pub mod autodetect;

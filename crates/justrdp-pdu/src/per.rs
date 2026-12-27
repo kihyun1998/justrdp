@@ -35,10 +35,9 @@ pub fn write_length(
     length: usize,
 ) -> Result<(), EncodeError> {
     let length = crate::error::per_length(field, length)?;
-    if length > 0x7F {
-        out.extend_from_slice(&(length | 0x8000).to_be_bytes());
-    } else {
-        write_short_length(out, length as u8);
+    match u8::try_from(length) {
+        Ok(short @ ..=0x7F) => write_short_length(out, short),
+        _ => out.extend_from_slice(&(length | 0x8000).to_be_bytes()),
     }
     Ok(())
 }
@@ -122,12 +121,12 @@ pub fn read_u32(cur: &mut ReadCursor<'_>) -> Result<u32, DecodeError> {
 
 /// Write an unconstrained INTEGER (0..MAX) in its minimal 1/2/4-byte form.
 pub fn write_u32(out: &mut Vec<u8>, value: u32) {
-    if value <= 0xFF {
+    if let Ok(value) = u8::try_from(value) {
         write_short_length(out, 1);
-        out.push(value as u8);
-    } else if value <= 0xFFFF {
+        out.push(value);
+    } else if let Ok(value) = u16::try_from(value) {
         write_short_length(out, 2);
-        out.extend_from_slice(&(value as u16).to_be_bytes());
+        out.extend_from_slice(&value.to_be_bytes());
     } else {
         write_short_length(out, 4);
         out.extend_from_slice(&value.to_be_bytes());

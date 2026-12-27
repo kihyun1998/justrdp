@@ -151,6 +151,25 @@ hand-rolled here, but it decides the dependency, not the encoders.
   with #713 the tests check the lengths, not a 4 GiB message; writing `message.len() as u32` or
   `len as u32` in place of the checked length fails `clippy -D warnings` on the unused
   `total` or `data_len` (measured, #717).
+  **Clippy holds the rule in `justrdp-pdu`'s library since #720**: `cast_possible_truncation` is on
+  there ([Supply chain & gates](supply-chain-and-gates.md)), so a new narrowing cast fails the gate.
+  A cast the code bounds is written so it cannot cut, or allowed at its own line with the bound in
+  the attribute's `reason`. What #720 made refuse, each an `EncodeError::TooLong`:
+  `audin::encode_formats` a PDU past its 32-bit `cbSizeFormatsPacket`, and a format whose extra
+  bytes pass 65535, its 16-bit `cbSize`, which nothing else bounds in that PDU;
+  `client_info::encode_security_exchange` a `length` past 32 bits;
+  `gcc::ClientNetworkData::encode_into` a `channelCount` past 32 bits. The `rdpdr` encoders count
+  the whole message, as the clipboard's do, since each travels as one static channel message of at
+  most `u32::MAX` bytes: `encode_client_name` a `ComputerNameLen` past `u32::MAX` − 16;
+  `encode_device_list_announce` a device list past `u32::MAX` − 8 bytes, 20 a device and its data
+  (`device_list_fits`); `encode_device_list_remove` more than 1,073,741,821 IDs;
+  `encode_directory_entry` a `FileNameLength` past `u32::MAX` − 113, the same bound for both classes
+  (`directory_entry_name_fits`); `length_prefixed` a buffer past `u32::MAX` − 20;
+  `encode_volume_information` a `VolumeLabelLength` or `FileSystemNameLength` past 32 bits. The
+  tests check the lengths, not a 4 GiB message. How the core passes the `rdpdr` ones to the host is
+  in [Device redirection](device-redirection.md). The core reaches none of the others: its audio
+  input formats are the server's, taken at most once each, its Security Exchange carries one RSA
+  block, and `advertise::check` holds the channels first.
   With `capsSetCount` held, a Caps Advertise's 32-bit `pduLength` is at most 8 + 2 + 65535 × 24
   bytes; with `segmentCount` held, `wrap_uncompressed`'s `uncompressedSize` is at most
   0xFFFE0001, inside its 32 bits, and each segment's size at most 65536 (#704). The core reaches
@@ -170,7 +189,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `client_name` or `target_host` holding U+0000 (`GatewayConfigError::Nul`), each first.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
-  Nor do a Bitmap Codecs set's `codecPropertiesLength` and an audio format's `cbSize`: each
+  Nor do a Bitmap Codecs set's `codecPropertiesLength` and, in the audio output's Client Audio
+  Formats, an audio format's `cbSize`: each
   counts bytes inside the length that encloses it, which is refused first, so a codec's properties
   reach the wire at most 65511 bytes and one format's extra bytes at most 65497 (#703, measured by
   its boundary tests), and `wNumberOfFormats` counts formats of at least 18 bytes each inside
@@ -200,7 +220,7 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
   `read_octet_string`, `read_numeric_string`, `read_object_id`, `read_u16`,
   `read_padding`
-- `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670)
+- `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670), `u32_length_up_to` (#720)
 
 ## Reference behaviour
 
@@ -218,8 +238,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   gateway's bytes are framed by `packetLength` before a TPKT frame is seen.
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — its read loop is built
   on `frame_len` / `is_fastpath`.
-- [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the only consumer of BER and
-  PER.
+- [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the consumer of BER and PER, except
+  `per::write_length`, which writes a fast-path PDU's length too.
 - [X.224 negotiation](x224-negotiation.md) — the connection request/confirm framing.
 - [Virtual channels](virtual-channels.md) — chunk lengths sit inside these frames.
 - [Adapter drive loop](adapter-drive-loop.md) — decides how much to read before

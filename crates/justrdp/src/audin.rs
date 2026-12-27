@@ -252,7 +252,9 @@ impl AudioInput {
         );
         vec![
             AudioInputEvent::Send(pdu::encode_incoming_data()),
-            AudioInputEvent::Send(pdu::encode_formats(&formats)),
+            AudioInputEvent::Send(pdu::encode_formats(&formats).expect(
+                "each format is the server's, taken at most once, so the PDU is no longer than its",
+            )),
             AudioInputEvent::Negotiated(formats),
         ]
     }
@@ -420,14 +422,14 @@ mod tests {
     /// A server Sound Formats PDU; its `cbSizeFormatsPacket` is arbitrary on the wire, so the
     /// client encoding stands in.
     fn server_formats(formats: &[AudioFormat]) -> Vec<u8> {
-        encode_formats(formats)
+        encode_formats(formats).unwrap()
     }
 
     fn server_open(frames_per_packet: u32, initial_format: u32, capture: &AudioFormat) -> Vec<u8> {
         let mut out = vec![MSG_SNDIN_OPEN];
         out.extend_from_slice(&frames_per_packet.to_le_bytes());
         out.extend_from_slice(&initial_format.to_le_bytes());
-        let one = encode_formats(std::slice::from_ref(capture));
+        let one = encode_formats(std::slice::from_ref(capture)).unwrap();
         out.extend_from_slice(&one[9..]);
         out
     }
@@ -506,7 +508,7 @@ mod tests {
             events,
             [
                 AudioInputEvent::Send(pdu::encode_incoming_data()),
-                AudioInputEvent::Send(encode_formats(&expected)),
+                AudioInputEvent::Send(encode_formats(&expected).unwrap()),
                 AudioInputEvent::Negotiated(expected),
             ]
         );

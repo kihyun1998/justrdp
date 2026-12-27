@@ -102,15 +102,16 @@ impl AudioFormat {
         })
     }
 
-    pub(crate) fn encode(&self, out: &mut Vec<u8>) {
+    pub(crate) fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         out.extend_from_slice(&self.format_tag.to_le_bytes());
         out.extend_from_slice(&self.channels.to_le_bytes());
         out.extend_from_slice(&self.samples_per_sec.to_le_bytes());
         out.extend_from_slice(&self.avg_bytes_per_sec.to_le_bytes());
         out.extend_from_slice(&self.block_align.to_le_bytes());
         out.extend_from_slice(&self.bits_per_sample.to_le_bytes());
-        out.extend_from_slice(&(self.extra.len() as u16).to_le_bytes());
+        out.extend_from_slice(&u16_length("AUDIO_FORMAT.cbSize", self.extra.len())?.to_le_bytes());
         out.extend_from_slice(&self.extra);
+        Ok(())
     }
 
     /// The bytes this format takes on the wire.
@@ -284,9 +285,11 @@ pub fn decode_wave(info: &WaveInfo, message: &[u8]) -> Result<Vec<u8>, DecodeErr
     Ok(sample)
 }
 
+const BODY_SIZE_FIELD: &str = "SNDPROLOG.BodySize";
+
 /// A message with its `SNDPROLOG`.
 fn with_header(msg_type: u8, body: &[u8]) -> Result<Vec<u8>, EncodeError> {
-    let body_size = u16_length("SNDPROLOG.BodySize", body.len())?;
+    let body_size = u16_length(BODY_SIZE_FIELD, body.len())?;
     let mut out = Vec::with_capacity(4 + body.len());
     out.push(msg_type);
     out.push(0);
@@ -321,17 +324,20 @@ pub struct ClientFormats {
 /// `BodySize` carries.
 pub fn encode_client_formats(client: &ClientFormats) -> Result<Vec<u8>, EncodeError> {
     let formats_len: usize = client.formats.iter().map(AudioFormat::encoded_len).sum();
-    let mut body = Vec::with_capacity(FORMATS_FIXED_SIZE + formats_len);
+    let body_len = FORMATS_FIXED_SIZE + formats_len;
+    u16_length(BODY_SIZE_FIELD, body_len)?;
+    let count = u16_length("wNumberOfFormats", client.formats.len())?;
+    let mut body = Vec::with_capacity(body_len);
     body.extend_from_slice(&client.flags.to_le_bytes());
     body.extend_from_slice(&client.volume.to_le_bytes());
     body.extend_from_slice(&client.pitch.to_le_bytes());
     body.extend_from_slice(&0u16.to_be_bytes());
-    body.extend_from_slice(&(client.formats.len() as u16).to_le_bytes());
+    body.extend_from_slice(&count.to_le_bytes());
     body.push(0); // cLastBlockConfirmed: unused from the client
     body.extend_from_slice(&client.version.to_le_bytes());
     body.push(0);
     for format in &client.formats {
-        format.encode(&mut body);
+        format.encode(&mut body)?;
     }
     with_header(SNDC_FORMATS, &body)
 }

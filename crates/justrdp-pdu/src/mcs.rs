@@ -116,7 +116,9 @@ impl DomainParameters {
         ber::write_integer(&mut body, self.max_height);
         ber::write_integer(&mut body, self.max_mcs_pdu_size);
         ber::write_integer(&mut body, self.protocol_version);
-        ber::write_sequence_tag(out, body.len() as u16);
+        let length =
+            u16::try_from(body.len()).expect("eight INTEGERs of at most 6 bytes are 48 bytes");
+        ber::write_sequence_tag(out, length);
         out.extend_from_slice(&body);
     }
 

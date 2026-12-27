@@ -32,6 +32,14 @@ crate is pulled in — neither decides the mapping itself.
   that "works but does the wrong thing".
 - **Pause is not a key.** `pause_sequence()` returns four events; anything modelling
   it as one is wrong by construction.
+- **A wheel rotation the field cannot carry is clamped** (#720). `WheelRotationMask` is a 9-bit
+  two's complement number, so `InputEvent::Mouse::wheel_units` outside -256..=255 is written as the
+  nearest of the two ends, on the fast path and the slow path alike. Before #720 the value wrapped:
+  360 went out as 104, 256 as 0 and -300 as -44. **The clamp was the maintainer's call**
+  (2026-12-24, #720's confirm stop); not taken were splitting the rotation into several events,
+  keeping the wrap, and a separate issue. Shown with it: IronRDP master clamps in
+  `ironrdp-input`, FreeRDP's Windows client does not check, and the session already clamps
+  coordinates.
 - **Toggle state is synchronised, not inferred.** `keyboard_toggle_flags()` is
   `cfg`-split per platform in the adapter — it reads real OS state, which is why it
   lives outside the core.

@@ -141,7 +141,8 @@ fn encode_pdu(pdu_type: u16, body: &[u8]) -> Vec<u8> {
     let len = HEADER_SIZE + body.len();
     let mut out = Vec::with_capacity(len);
     out.extend_from_slice(&pdu_type.to_le_bytes());
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    let pdu_length = u32::try_from(len).expect("a body is at most 25 bytes");
+    out.extend_from_slice(&pdu_length.to_le_bytes());
     out.extend_from_slice(body);
     out
 }
@@ -154,12 +155,13 @@ pub fn encode_client_ready(protocol_version: u32) -> Vec<u8> {
 }
 
 fn push_packed(out: &mut Vec<u8>, sign_and_exponent: u8, magnitude: u32, first_byte_bits: u32) {
-    let extra = (0..3)
-        .find(|extra| magnitude >> (first_byte_bits + 8 * extra) == 0)
+    let extra = (0..3u8)
+        .find(|&extra| magnitude >> (first_byte_bits + 8 * u32::from(extra)) == 0)
         .unwrap_or(3);
-    let first = (magnitude >> (8 * extra)) as u8;
-    out.push((extra as u8) << 6 | sign_and_exponent | first);
-    out.extend_from_slice(&magnitude.to_be_bytes()[4 - extra as usize..]);
+    let bytes = magnitude.to_be_bytes();
+    let first = 3 - usize::from(extra);
+    out.push(extra << 6 | sign_and_exponent | bytes[first]);
+    out.extend_from_slice(&bytes[first + 1..]);
 }
 
 fn push_signed_integer(
@@ -195,6 +197,10 @@ fn push_float(
     while exponent > 0 && scaled(exponent) > FOUR_BYTE_FLOAT_MAX {
         exponent -= 1;
     }
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the range and the loop hold it to FOUR_BYTE_FLOAT_MAX, 26 bits, and it is rounded"
+    )]
     let mut magnitude = scaled(exponent) as u32;
     while exponent > 0 && magnitude.is_multiple_of(10) {
         magnitude /= 10;

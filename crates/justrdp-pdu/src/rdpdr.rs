@@ -6,7 +6,7 @@
 //! Announce.
 
 use crate::cursor::{ReadCursor, put_utf16_nul, read_utf16_fixed};
-use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length, u32_length_up_to};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "rdpdr";
@@ -777,6 +777,13 @@ fn decode_general(version: u32, data: &[u8]) -> Result<GeneralCapability, Decode
     })
 }
 
+/// The most bytes a message holds: each travels as one message of its static channel, whose
+/// `CHANNEL_PDU_HEADER.length` counts all of it.
+const MESSAGE_MAX: usize = u32::MAX as usize;
+const HEADER_SIZE: usize = 4;
+/// The size of a Device I/O Response's header (2.2.1.5), `RDPDR_HEADER` included.
+const IO_COMPLETION_SIZE: usize = HEADER_SIZE + 12;
+
 fn with_header(packet_id: u16, body_len: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(4 + body_len);
     out.extend_from_slice(&RDPDR_CTYP_CORE.to_le_bytes());
@@ -796,7 +803,8 @@ pub fn encode_client_announce_reply(version_minor: u16, client_id: u32) -> Vec<u
 /// A Client Name Request carrying `name` as NUL-terminated UTF-16 (2.2.2.4).
 ///
 /// Refused with [`EncodeError::InvalidField`] when `name` holds U+0000, which the server reads
-/// as its end.
+/// as its end, and with [`EncodeError::TooLong`] when the message is longer than the `u32::MAX`
+/// bytes its static channel carries.
 pub fn encode_client_name(name: &str) -> Result<Vec<u8>, EncodeError> {
     let mut out = with_header(PAKID_CORE_CLIENT_NAME, 12 + name.len() * 2 + 2);
     out.extend_from_slice(&1u32.to_le_bytes());
@@ -804,8 +812,16 @@ pub fn encode_client_name(name: &str) -> Result<Vec<u8>, EncodeError> {
     let len_at = out.len();
     out.extend_from_slice(&[0u8; 4]);
     let len = put_utf16_nul(&mut out, "DR_CORE_CLIENT_NAME_REQ.ComputerName", name)? + 2;
-    out[len_at..len_at + 4].copy_from_slice(&(len as u32).to_le_bytes());
+    out[len_at..len_at + 4].copy_from_slice(&computer_name_length(len)?.to_le_bytes());
     Ok(out)
+}
+
+fn computer_name_length(len: usize) -> Result<u32, EncodeError> {
+    u32_length_up_to(
+        "DR_CORE_CLIENT_NAME_REQ.ComputerNameLen",
+        len,
+        MESSAGE_MAX - HEADER_SIZE - 12,
+    )
 }
 
 /// A Client Core Capability Response (2.2.2.8).
@@ -849,29 +865,65 @@ pub fn encode_client_capabilities(sets: &[CapabilitySet]) -> Result<Vec<u8>, Enc
 }
 
 /// A Client Drive Device List Remove (2.2.3.2) for `device_ids`.
-pub fn encode_device_list_remove(device_ids: &[u32]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] past the 1,073,741,821 IDs one static channel message
+/// carries.
+pub fn encode_device_list_remove(device_ids: &[u32]) -> Result<Vec<u8>, EncodeError> {
+    let count = removed_device_count(device_ids.len())?;
     let mut out = with_header(PAKID_CORE_DEVICELIST_REMOVE, 4 + 4 * device_ids.len());
-    out.extend_from_slice(&(device_ids.len() as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     for id in device_ids {
         out.extend_from_slice(&id.to_le_bytes());
     }
-    out
+    Ok(out)
+}
+
+fn removed_device_count(count: usize) -> Result<u32, EncodeError> {
+    u32_length_up_to(
+        "DR_DEVICELIST_REMOVE.DeviceCount",
+        count,
+        (MESSAGE_MAX - HEADER_SIZE - 4) / 4,
+    )
 }
 
 /// A Client Device List Announce Request (2.2.2.9). The devices follow each other with no
 /// padding.
-pub fn encode_device_list_announce(devices: &[DeviceAnnounce]) -> Vec<u8> {
-    let data: usize = devices.iter().map(|d| 20 + d.device_data.len()).sum();
-    let mut out = with_header(PAKID_CORE_DEVICELIST_ANNOUNCE, 4 + data);
-    out.extend_from_slice(&(devices.len() as u32).to_le_bytes());
+///
+/// Refused as [`device_list_fits`] refuses the devices' data.
+pub fn encode_device_list_announce(devices: &[DeviceAnnounce]) -> Result<Vec<u8>, EncodeError> {
+    let list = device_list_length(devices.iter().map(|d| d.device_data.len()))?;
+    let count = u32_length("DR_CORE_DEVICELIST_ANNOUNCE_REQ.DeviceCount", devices.len())?;
+    let mut out = with_header(PAKID_CORE_DEVICELIST_ANNOUNCE, 4 + list as usize);
+    out.extend_from_slice(&count.to_le_bytes());
     for device in devices {
         out.extend_from_slice(&device.device_type.to_le_bytes());
         out.extend_from_slice(&device.device_id.to_le_bytes());
         out.extend_from_slice(&device.preferred_dos_name);
-        out.extend_from_slice(&(device.device_data.len() as u32).to_le_bytes());
+        let data_length = u32_length("DEVICE_ANNOUNCE.DeviceDataLength", device.device_data.len())?;
+        out.extend_from_slice(&data_length.to_le_bytes());
         out.extend_from_slice(&device.device_data);
     }
-    out
+    Ok(out)
+}
+
+/// Whether one Client Device List Announce Request carries devices whose `DeviceData` have these
+/// lengths.
+///
+/// Refused with [`EncodeError::TooLong`] when the message is longer than the `u32::MAX` bytes its
+/// static channel carries.
+pub fn device_list_fits(data_lens: impl IntoIterator<Item = usize>) -> Result<(), EncodeError> {
+    device_list_length(data_lens).map(drop)
+}
+
+fn device_list_length(data_lens: impl IntoIterator<Item = usize>) -> Result<u32, EncodeError> {
+    let list = data_lens.into_iter().fold(0usize, |sum, len| {
+        sum.saturating_add(len).saturating_add(20)
+    });
+    u32_length_up_to(
+        "DR_CORE_DEVICELIST_ANNOUNCE_REQ.DeviceList",
+        list,
+        MESSAGE_MAX - HEADER_SIZE - 4,
+    )
 }
 
 /// A printer's `DeviceData` (`[MS-RDPEPC]` 2.2.2.1): its `flags`, and its names as
@@ -1041,7 +1093,13 @@ pub fn encode_file_information(class: u32, file: &FileInformation) -> Option<Vec
 /// `FileFsAttributeInformation` or `FileFsFullSizeInformation`, the three WS2019 asks for, and
 /// `None` for any other. `FileFsVolumeInformation` omits its `Reserved` byte, as
 /// 2.2.3.3.6 requires, and its label length counts the terminating NUL.
-pub fn encode_volume_information(class: u32, volume: &VolumeInformation) -> Option<Vec<u8>> {
+///
+/// Refused with [`EncodeError::TooLong`] when the label or the file system's name is longer than
+/// its length field carries.
+pub fn encode_volume_information(
+    class: u32,
+    volume: &VolumeInformation,
+) -> Result<Option<Vec<u8>>, EncodeError> {
     let mut out = Vec::new();
     match class {
         FILE_FS_VOLUME_INFORMATION => {
@@ -1049,7 +1107,9 @@ pub fn encode_volume_information(class: u32, volume: &VolumeInformation) -> Opti
             label.extend_from_slice(&[0, 0]);
             out.extend_from_slice(&volume.creation_time.to_le_bytes());
             out.extend_from_slice(&volume.serial_number.to_le_bytes());
-            out.extend_from_slice(&(label.len() as u32).to_le_bytes());
+            let label_length =
+                u32_length("FileFsVolumeInformation.VolumeLabelLength", label.len())?;
+            out.extend_from_slice(&label_length.to_le_bytes());
             out.push(0);
             out.extend_from_slice(&label);
         }
@@ -1064,26 +1124,37 @@ pub fn encode_volume_information(class: u32, volume: &VolumeInformation) -> Opti
             let name = utf16_bytes(&volume.file_system);
             out.extend_from_slice(&volume.file_system_attributes.to_le_bytes());
             out.extend_from_slice(&volume.max_component_length.to_le_bytes());
-            out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            let name_length = u32_length(
+                "FileFsAttributeInformation.FileSystemNameLength",
+                name.len(),
+            )?;
+            out.extend_from_slice(&name_length.to_le_bytes());
             out.extend_from_slice(&name);
         }
-        _ => return None,
+        _ => return Ok(None),
     }
-    Some(out)
+    Ok(Some(out))
 }
 
 /// One Query Directory entry of `class` for the file `name` (2.2.3.3.10), alone in its
 /// buffer so `NextEntryOffset` is zero: `FileFullDirectoryInformation` or
 /// `FileBothDirectoryInformation`, the two WS2019 asks for, and `None` for any other. `FileBothDirectoryInformation` omits its `Reserved` byte, as 2.2.3.3.10
 /// requires, and its short name is empty.
-pub fn encode_directory_entry(class: u32, name: &str, file: &FileInformation) -> Option<Vec<u8>> {
+///
+/// Refused as [`directory_entry_name_fits`] refuses `name`.
+pub fn encode_directory_entry(
+    class: u32,
+    name: &str,
+    file: &FileInformation,
+) -> Result<Option<Vec<u8>>, EncodeError> {
     if !matches!(
         class,
         FILE_FULL_DIRECTORY_INFORMATION | FILE_BOTH_DIRECTORY_INFORMATION
     ) {
-        return None;
+        return Ok(None);
     }
     let name = utf16_bytes(name);
+    let name_length = file_name_length(name.len())?;
     let mut out = Vec::new();
     out.extend_from_slice(&0u32.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
@@ -1098,26 +1169,58 @@ pub fn encode_directory_entry(class: u32, name: &str, file: &FileInformation) ->
     out.extend_from_slice(&file.end_of_file.to_le_bytes());
     out.extend_from_slice(&file.allocation_size.to_le_bytes());
     out.extend_from_slice(&file.attributes.to_le_bytes());
-    out.extend_from_slice(&(name.len() as u32).to_le_bytes());
+    out.extend_from_slice(&name_length.to_le_bytes());
     out.extend_from_slice(&0u32.to_le_bytes());
     if class == FILE_BOTH_DIRECTORY_INFORMATION {
         out.push(0);
         out.extend_from_slice(&[0; 24]);
     }
     out.extend_from_slice(&name);
-    Some(out)
+    Ok(Some(out))
 }
+
+/// Whether a Query Directory response carries an entry named `name`, whichever class
+/// [`encode_directory_entry`] writes.
+///
+/// Refused with [`EncodeError::TooLong`] when the message is longer than the `u32::MAX` bytes its
+/// static channel carries.
+pub fn directory_entry_name_fits(name: &str) -> Result<(), EncodeError> {
+    file_name_length(2 * name.encode_utf16().count()).map(drop)
+}
+
+/// The size of a `FileBothDirectoryInformation` as 2.2.3.3.10 has it, its `FileName` aside: the
+/// larger of the two classes [`encode_directory_entry`] writes.
+const DIRECTORY_ENTRY_SIZE: usize = 93;
+
+fn file_name_length(len: usize) -> Result<u32, EncodeError> {
+    u32_length_up_to(
+        "FileNameLength",
+        len,
+        QUERY_BUFFER_MAX - DIRECTORY_ENTRY_SIZE,
+    )
+}
+
+/// The most bytes of buffer a query response carries behind its header and `Length`.
+const QUERY_BUFFER_MAX: usize = MESSAGE_MAX - IO_COMPLETION_SIZE - 4;
 
 /// A query response's body: `Length`, the buffer, and for a Query Volume Information or
 /// Query Directory response with an empty buffer the optional padding byte FreeRDP sends.
-pub fn length_prefixed(buffer: &[u8], pad_when_empty: bool) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when the response is longer than the `u32::MAX` bytes its
+/// static channel carries.
+pub fn length_prefixed(buffer: &[u8], pad_when_empty: bool) -> Result<Vec<u8>, EncodeError> {
+    let length = query_buffer_length(buffer.len())?;
     let mut out = Vec::with_capacity(5 + buffer.len());
-    out.extend_from_slice(&(buffer.len() as u32).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(buffer);
     if pad_when_empty && buffer.is_empty() {
         out.push(0);
     }
-    out
+    Ok(out)
+}
+
+fn query_buffer_length(len: usize) -> Result<u32, EncodeError> {
+    u32_length_up_to("DR_DEVICE_IOCOMPLETION Length", len, QUERY_BUFFER_MAX)
 }
 
 #[cfg(test)]
@@ -1331,7 +1434,7 @@ mod tests {
                 printer(3, 0x12, "Canon Bubble-Jet BJ-30"),
                 lpt1,
             ]),
-            expected
+            Ok(expected)
         );
     }
 
@@ -1370,7 +1473,7 @@ mod tests {
     #[test]
     fn the_spec_device_list_remove_encodes() {
         assert_eq!(
-            encode_device_list_remove(&[1]),
+            encode_device_list_remove(&[1]).unwrap(),
             [
                 0x72, 0x44, 0x4d, 0x44, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00
             ]
@@ -1395,7 +1498,7 @@ mod tests {
         .to_vec();
         assert_eq!(
             encode_device_list_announce(&[drive(3, b'E'), drive(2, b'D'), drive(1, b'C')]),
-            expected
+            Ok(expected)
         );
     }
 
@@ -1944,22 +2047,18 @@ mod tests {
             max_component_length: 255,
             ..VolumeInformation::default()
         };
-        let v = encode_volume_information(FILE_FS_VOLUME_INFORMATION, &volume).unwrap();
+        let encode = |class| encode_volume_information(class, &volume).unwrap();
+        let v = encode(FILE_FS_VOLUME_INFORMATION).unwrap();
         assert_eq!(v.len(), 17 + 6);
         assert_eq!(&v[12..16], &6u32.to_le_bytes());
         assert_eq!(&v[17..], &[b'a', 0, b'b', 0, 0, 0]);
-        let a = encode_volume_information(FILE_FS_ATTRIBUTE_INFORMATION, &volume).unwrap();
+        let a = encode(FILE_FS_ATTRIBUTE_INFORMATION).unwrap();
         assert_eq!(&a[4..8], &255u32.to_le_bytes());
         assert_eq!(&a[8..12], &8u32.to_le_bytes());
         assert_eq!(a.len(), 12 + 8);
-        assert_eq!(
-            encode_volume_information(FILE_FS_FULL_SIZE_INFORMATION, &volume)
-                .unwrap()
-                .len(),
-            32
-        );
+        assert_eq!(encode(FILE_FS_FULL_SIZE_INFORMATION).unwrap().len(), 32);
         for unmeasured in [3, 4] {
-            assert_eq!(encode_volume_information(unmeasured, &volume), None);
+            assert_eq!(encode(unmeasured), None);
         }
     }
 
@@ -1968,29 +2067,88 @@ mod tests {
     #[test]
     fn directory_entries_have_the_rdpdr_layouts() {
         let file = sample_file();
+        let encode = |class| encode_directory_entry(class, "ab", &file).unwrap();
         for (class, at) in [
             (FILE_FULL_DIRECTORY_INFORMATION, 68),
             (FILE_BOTH_DIRECTORY_INFORMATION, 93),
         ] {
-            let entry = encode_directory_entry(class, "ab", &file).unwrap();
+            let entry = encode(class).unwrap();
             assert_eq!(entry.len(), at + 4, "class {class}");
             assert_eq!(&entry[at..], &[b'a', 0, b'b', 0], "class {class}");
             assert_eq!(&entry[0..4], &[0; 4]);
             assert_eq!(&entry[60..64], &4u32.to_le_bytes(), "class {class}");
         }
-        let both = encode_directory_entry(FILE_BOTH_DIRECTORY_INFORMATION, "ab", &file).unwrap();
+        let both = encode(FILE_BOTH_DIRECTORY_INFORMATION).unwrap();
         assert_eq!(&both[40..48], &5u64.to_le_bytes(), "EndOfFile");
         assert_eq!(&both[56..60], &FILE_ATTRIBUTE_DIRECTORY.to_le_bytes());
         for unmeasured in [1, 12] {
-            assert_eq!(encode_directory_entry(unmeasured, "ab", &file), None);
+            assert_eq!(encode(unmeasured), None);
         }
     }
 
     #[test]
     fn an_empty_query_buffer_is_padded() {
-        assert_eq!(length_prefixed(&[], true), [0, 0, 0, 0, 0]);
-        assert_eq!(length_prefixed(&[], false), [0, 0, 0, 0]);
-        assert_eq!(length_prefixed(&[9], true), [1, 0, 0, 0, 9]);
+        assert_eq!(length_prefixed(&[], true).unwrap(), [0, 0, 0, 0, 0]);
+        assert_eq!(length_prefixed(&[], false).unwrap(), [0, 0, 0, 0]);
+        assert_eq!(length_prefixed(&[9], true).unwrap(), [1, 0, 0, 0, 9]);
+    }
+
+    fn too_long<T>(field: &'static str, len: usize, max: usize) -> Result<T, EncodeError> {
+        Err(EncodeError::TooLong { field, len, max })
+    }
+
+    #[test]
+    fn a_computer_name_past_what_one_channel_message_carries_is_refused() {
+        // RDPDR_HEADER 4, UnicodeFlag 4, CodePage 4, ComputerNameLen 4.
+        let most = 0xFFFF_FFFF - 16;
+        assert_eq!(computer_name_length(most), Ok(0xFFFF_FFEF));
+        assert_eq!(
+            computer_name_length(most + 1),
+            too_long("DR_CORE_CLIENT_NAME_REQ.ComputerNameLen", most + 1, most)
+        );
+    }
+
+    #[test]
+    fn a_device_list_past_what_one_channel_message_carries_is_refused() {
+        // RDPDR_HEADER 4, DeviceCount 4, then 20 for each device before its data.
+        let list = 0xFFFF_FFFF - 8;
+        let refused = |len| too_long("DR_CORE_DEVICELIST_ANNOUNCE_REQ.DeviceList", len, list);
+        assert_eq!(device_list_fits([]), Ok(()));
+        assert_eq!(device_list_fits([list - 20]), Ok(()));
+        assert_eq!(device_list_fits([list - 19]), refused(list + 1));
+        assert_eq!(device_list_fits([list - 40, 0]), Ok(()));
+        assert_eq!(device_list_fits([1, list - 40]), refused(list + 1));
+        assert_eq!(device_list_fits([usize::MAX, 1]), refused(usize::MAX));
+    }
+
+    #[test]
+    fn a_device_removal_past_what_one_channel_message_carries_is_refused() {
+        // RDPDR_HEADER 4, DeviceCount 4, then 4 for each ID.
+        let most = 1_073_741_821;
+        assert_eq!(removed_device_count(most), Ok(1_073_741_821));
+        assert_eq!(
+            removed_device_count(most + 1),
+            too_long("DR_DEVICELIST_REMOVE.DeviceCount", most + 1, most)
+        );
+    }
+
+    #[test]
+    fn a_query_answer_past_what_one_channel_message_carries_is_refused() {
+        // RDPDR_HEADER 4, DeviceId 4, CompletionId 4, IoStatus 4, Length 4.
+        let buffer = 0xFFFF_FFFF - 20;
+        assert_eq!(query_buffer_length(buffer), Ok(0xFFFF_FFEB));
+        assert_eq!(
+            query_buffer_length(buffer + 1),
+            too_long("DR_DEVICE_IOCOMPLETION Length", buffer + 1, buffer)
+        );
+        // The larger directory class holds 93 bytes before the name.
+        let name = buffer - 93;
+        assert_eq!(file_name_length(name), Ok(0xFFFF_FF8E));
+        assert_eq!(
+            file_name_length(name + 1),
+            too_long("FileNameLength", name + 1, name)
+        );
+        assert_eq!(directory_entry_name_fits("ab"), Ok(()));
     }
 
     proptest::proptest! {

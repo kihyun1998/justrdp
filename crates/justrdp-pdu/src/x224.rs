@@ -54,14 +54,14 @@ fn encode_connection_tpdu(
     field: &'static str,
     variable: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    if variable.len() > MAX_VARIABLE_LEN {
-        return Err(EncodeError::TooLong {
+    let li = u8::try_from(FIXED_PART_LEN + variable.len())
+        .ok()
+        .filter(|_| variable.len() <= MAX_VARIABLE_LEN)
+        .ok_or(EncodeError::TooLong {
             field,
             len: variable.len(),
             max: MAX_VARIABLE_LEN,
-        });
-    }
-    let li = (FIXED_PART_LEN + variable.len()) as u8;
+        })?;
     let mut tpdu = Vec::with_capacity(1 + FIXED_PART_LEN + variable.len());
     tpdu.extend_from_slice(&[
         li, code, 0x00, 0x00, // DST-REF

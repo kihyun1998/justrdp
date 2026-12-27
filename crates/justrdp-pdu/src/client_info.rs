@@ -16,7 +16,7 @@
 use crate::cursor::{
     ReadCursor, put_utf16_fixed, put_utf16_nul, read_utf16_fixed, utf16_secret, utf16_string,
 };
-use crate::error::{DecodeError, EncodeError, u16_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 use zeroize::{Zeroize, Zeroizing};
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Security Exchange PDU (`SEC_EXCHANGE_PKT`).
@@ -45,12 +45,16 @@ pub const MAC_SIGNATURE_SIZE: usize = 8;
 /// The Security Exchange PDU's data (`TS_SECURITY_PACKET`, `[MS-RDPBCGR]` 2.2.1.10.1): a basic
 /// security header, a 32-bit length, then `encrypted_client_random`, which already carries its
 /// 8 trailing zero bytes.
-pub fn encode_security_exchange(encrypted_client_random: &[u8]) -> Vec<u8> {
+///
+/// Refused with [`EncodeError::TooLong`] when `encrypted_client_random` is longer than that
+/// length carries.
+pub fn encode_security_exchange(encrypted_client_random: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    let length = u32_length("TS_SECURITY_PACKET.length", encrypted_client_random.len())?;
     let mut out = Vec::with_capacity(8 + encrypted_client_random.len());
     encode_basic_security_header(&mut out, SEC_EXCHANGE_PKT | SEC_LICENSE_ENCRYPT_SC);
-    out.extend_from_slice(&(encrypted_client_random.len() as u32).to_le_bytes());
+    out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(encrypted_client_random);
-    out
+    Ok(out)
 }
 
 /// `TS_SECURITY_HEADER` flag: the payload is a Client Info PDU (`SEC_INFO_PKT`).
@@ -272,7 +276,10 @@ pub struct ClientAutoReconnect {
 
 impl ClientAutoReconnect {
     /// `cbLen`, which 2.2.4.3 fixes at 28.
-    pub const LEN: u32 = 28;
+    pub const LEN: u32 = Self::COOKIE_LEN as u32;
+
+    /// `cbAutoReconnectCookie`, the length of the cookie [`Self::LEN`] states inside it.
+    const COOKIE_LEN: u16 = 28;
 }
 
 /// The verifier proves possession of the session's auto-reconnect random, so it is redacted
@@ -475,7 +482,7 @@ impl ClientInfo {
             // cbAutoReconnectCookie is always emitted; zero means "no cookie".
             None => out.extend_from_slice(&0u16.to_le_bytes()),
             Some(cookie) => {
-                out.extend_from_slice(&(ClientAutoReconnect::LEN as u16).to_le_bytes());
+                out.extend_from_slice(&ClientAutoReconnect::COOKIE_LEN.to_le_bytes());
                 out.extend_from_slice(&ClientAutoReconnect::LEN.to_le_bytes());
                 out.extend_from_slice(&cookie.version.to_le_bytes());
                 out.extend_from_slice(&cookie.logon_id.to_le_bytes());

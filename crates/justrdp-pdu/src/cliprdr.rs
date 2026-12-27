@@ -681,7 +681,7 @@ pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError
         out.extend_from_slice(&file.last_write_time.to_le_bytes());
         let size = file.size.unwrap_or(0);
         out.extend_from_slice(&((size >> 32) as u32).to_le_bytes());
-        out.extend_from_slice(&(size as u32).to_le_bytes());
+        out.extend_from_slice(&((size & 0xFFFF_FFFF) as u32).to_le_bytes());
         put_utf16_fixed(
             &mut out,
             "CLIPRDR_FILEDESCRIPTOR.fileName",
@@ -716,7 +716,7 @@ pub fn encode_file_contents_request(request: &FileContentsRequest) -> Vec<u8> {
         request.stream_id,
         request.index,
         flags,
-        position as u32,
+        (position & 0xFFFF_FFFF) as u32,
         (position >> 32) as u32,
         len,
     ] {

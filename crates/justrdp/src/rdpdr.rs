@@ -12,7 +12,7 @@
 //! footnote 1), so a host that wants drives or printers requests both. Nothing has to answer
 //! `rdpsnd`.
 
-use justrdp_pdu::DecodeError;
+use justrdp_pdu::{DecodeError, EncodeError};
 
 use crate::device_names::{DeviceNames, is_device_path};
 use crate::rdpexps;
@@ -116,6 +116,9 @@ pub enum PrinterError {
     /// The printer takes XPS, and [`DeviceRedirection::note_registered_channels`] was not given
     /// both Easy Print channels.
     EasyPrintChannelsMissing,
+    /// The announcement of the devices the host redirects, this one added, is longer than the
+    /// `u32::MAX` bytes its message carries.
+    Encode(EncodeError),
 }
 
 /// Why [`DeviceRedirection::new`] or [`DeviceRedirection::add_drive`] refused.
@@ -128,6 +131,9 @@ pub enum DriveError {
     DuplicateId(u32),
     /// The computer name holds U+0000, which the server reads as its end.
     ComputerName,
+    /// The announcement of the devices the host redirects, this one added, or the message
+    /// holding the computer name, is longer than the `u32::MAX` bytes one message carries.
+    Encode(EncodeError),
 }
 
 /// Why [`DeviceRedirection::remove_drive`] or [`DeviceRedirection::remove_printer`] refused.
@@ -539,7 +545,7 @@ pub struct DirectoryEntry {
 }
 
 /// Why a `respond_*` method refused the host's answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RespondError {
     /// No request waits under that `completion_id`.
     NotRequested,
@@ -548,6 +554,10 @@ pub enum RespondError {
     /// The answer holds more bytes than the read asked for, or counts more than the write
     /// carried.
     TooLong,
+    /// The answer cannot be encoded: a volume's label or file system name, or the name of a listed
+    /// entry, makes the response longer than the `u32::MAX` bytes its message carries. The request
+    /// still waits.
+    Encode(EncodeError),
 }
 
 /// A request waiting for the host, and what its answer needs.
@@ -662,7 +672,8 @@ impl DeviceRedirection {
     /// Announce. `random_client_id` is a fresh random value the host draws: it is the
     /// `ClientId` sent to a server older than version 12, which 3.2.5.1.3 requires to be random.
     ///
-    /// Refused with [`DriveError::ComputerName`] when `computer_name` holds U+0000, and as
+    /// Refused with [`DriveError::ComputerName`] when `computer_name` holds U+0000, with
+    /// [`DriveError::Encode`] when it is longer than its message carries, and as
     /// [`DeviceRedirection::add_drive`] refuses for each drive.
     pub fn new(
         computer_name: impl Into<String>,
@@ -673,6 +684,7 @@ impl DeviceRedirection {
         if computer_name.contains('\0') {
             return Err(DriveError::ComputerName);
         }
+        pdu::encode_client_name(&computer_name).map_err(DriveError::Encode)?;
         let mut helper = Self {
             computer_name,
             devices: Vec::with_capacity(drives.len()),
@@ -703,6 +715,8 @@ impl DeviceRedirection {
         }
         let device_names = drive.device_names;
         let announce = drive_announce(drive)?;
+        self.room_for(announce.device_data.len(), None)
+            .map_err(DriveError::Encode)?;
         Ok(self.add_device(announce, DeviceKind::Drive { device_names }, None))
     }
 
@@ -746,6 +760,8 @@ impl DeviceRedirection {
             uses_xps: false,
         };
         let announce = printer_announce(&printer, port)?;
+        self.room_for(announce.device_data.len(), None)
+            .map_err(PrinterError::Encode)?;
         Ok(self.add_device(announce, kind, Some(printer)))
     }
 
@@ -760,6 +776,16 @@ impl DeviceRedirection {
             .position(device_id, |kind| matches!(kind, DeviceKind::Printer { .. }))
             .ok_or(RemoveError::UnknownPrinter)?;
         self.remove_device(at)
+    }
+
+    fn room_for(&self, data_len: usize, replaced: Option<usize>) -> Result<(), EncodeError> {
+        let held = self
+            .devices
+            .iter()
+            .enumerate()
+            .filter(|&(at, _)| Some(at) != replaced)
+            .map(|(_, device)| device.announce.device_data.len());
+        pdu::device_list_fits(held.chain([data_len]))
     }
 
     fn holds(&self, device_id: u32) -> bool {
@@ -778,7 +804,8 @@ impl DeviceRedirection {
         let announce_now = self.logged_on && !self.terminated;
         let outputs = if announce_now {
             vec![DeviceRedirectionOutput::Send(
-                pdu::encode_device_list_announce(std::slice::from_ref(&announce)),
+                pdu::encode_device_list_announce(std::slice::from_ref(&announce))
+                    .expect("room_for found room for this device and every one held"),
             )]
         } else {
             Vec::new()
@@ -859,7 +886,7 @@ impl DeviceRedirection {
         self.removed.push((device_id, kind));
         if state == DeviceState::Accepted {
             outputs.push(DeviceRedirectionOutput::Send(
-                pdu::encode_device_list_remove(&[device_id]),
+                pdu::encode_device_list_remove(&[device_id]).expect("one ID fits a message"),
             ));
         }
         Ok(outputs)
@@ -1025,27 +1052,23 @@ impl DeviceRedirection {
         completion_id: u32,
         answer: Result<&VolumeInformation, u32>,
     ) -> Result<Vec<u8>, RespondError> {
-        let pending =
-            self.take_pending(completion_id, |k| matches!(k, PendingKind::Volume { .. }))?;
-        let PendingKind::Volume { class } = pending.kind else {
-            unreachable!("take_pending matched a Volume")
+        let at = self.pending_at(completion_id, |k| matches!(k, PendingKind::Volume { .. }))?;
+        let PendingKind::Volume { class } = self.pending[at].kind else {
+            unreachable!("pending_at matched a Volume")
         };
-        Ok(match answer {
-            Ok(volume) => {
-                let buffer = pdu::encode_volume_information(class, volume)
-                    .expect("only an implemented class is asked for");
-                complete(
-                    &pending,
-                    STATUS_SUCCESS,
-                    &pdu::length_prefixed(&buffer, true),
-                )
-            }
-            Err(status) => complete(
-                &pending,
-                status,
-                pdu::failure_body(pdu::IRP_MJ_QUERY_VOLUME_INFORMATION),
-            ),
-        })
+        let body = match answer {
+            Ok(volume) => pdu::encode_volume_information(class, volume)
+                .map(|buffer| buffer.expect("only an implemented class is asked for"))
+                .and_then(|buffer| pdu::length_prefixed(&buffer, true))
+                .map_err(RespondError::Encode)?,
+            Err(_) => pdu::failure_body(pdu::IRP_MJ_QUERY_VOLUME_INFORMATION).to_vec(),
+        };
+        let pending = self.pending.remove(at);
+        Ok(complete(
+            &pending,
+            answer.err().unwrap_or(STATUS_SUCCESS),
+            &body,
+        ))
     }
 
     /// The answer to [`DriveRequest::QueryInformation`]: the file's information, or the
@@ -1068,7 +1091,8 @@ impl DeviceRedirection {
                 complete(
                     &pending,
                     STATUS_SUCCESS,
-                    &pdu::length_prefixed(&buffer, false),
+                    &pdu::length_prefixed(&buffer, false)
+                        .expect("a file's information is at most 36 bytes"),
                 )
             }
             Err(status) => complete(
@@ -1087,13 +1111,22 @@ impl DeviceRedirection {
         completion_id: u32,
         answer: Result<Vec<DirectoryEntry>, u32>,
     ) -> Result<Vec<u8>, RespondError> {
-        let pending =
-            self.take_pending(completion_id, |k| matches!(k, PendingKind::Listing { .. }))?;
-        let PendingKind::Listing { class, ref pattern } = pending.kind else {
-            unreachable!("take_pending matched a Listing")
+        let at = self.pending_at(completion_id, |k| matches!(k, PendingKind::Listing { .. }))?;
+        let PendingKind::Listing { class, ref pattern } = self.pending[at].kind else {
+            unreachable!("pending_at matched a Listing")
         };
-        let entries = match answer {
-            Ok(entries) => entries,
+        let matched = answer.map(|entries| {
+            entries
+                .into_iter()
+                .filter(|entry| matches_pattern(pattern, &entry.name))
+                .collect::<VecDeque<_>>()
+        });
+        for entry in matched.iter().flatten() {
+            pdu::directory_entry_name_fits(&entry.name).map_err(RespondError::Encode)?;
+        }
+        let pending = self.pending.remove(at);
+        let matched = match matched {
+            Ok(matched) => matched,
             Err(status) => {
                 return Ok(complete(
                     &pending,
@@ -1102,10 +1135,6 @@ impl DeviceRedirection {
                 ));
             }
         };
-        let matched: VecDeque<_> = entries
-            .into_iter()
-            .filter(|entry| matches_pattern(pattern, &entry.name))
-            .collect();
         let Some(file) = self.file_mut(pending.device_id, pending.file_id) else {
             return Ok(complete(
                 &pending,
@@ -1146,7 +1175,7 @@ impl DeviceRedirection {
                 }
                 outputs.push(Send(pdu::encode_client_announce_reply(version, client_id)));
                 outputs.push(Send(pdu::encode_client_name(&self.computer_name).expect(
-                    "DeviceRedirection::new refuses a computer name holding U+0000",
+                    "DeviceRedirection::new refuses a computer name its message cannot carry",
                 )));
                 outputs
             }
@@ -1192,7 +1221,10 @@ impl DeviceRedirection {
                 if announced.is_empty() {
                     return Vec::new();
                 }
-                vec![Send(pdu::encode_device_list_announce(&announced))]
+                vec![Send(
+                    pdu::encode_device_list_announce(&announced)
+                        .expect("room_for found room for every device held"),
+                )]
             }
             RdpdrPdu::DeviceAnnounceResponse {
                 device_id,
@@ -1206,7 +1238,10 @@ impl DeviceRedirection {
                     let device = self.devices.remove(at);
                     self.removed.push((device_id, device.kind));
                     return if accepted {
-                        vec![Send(pdu::encode_device_list_remove(&[device_id]))]
+                        vec![Send(
+                            pdu::encode_device_list_remove(&[device_id])
+                                .expect("one ID fits a message"),
+                        )]
                     } else {
                         Vec::new()
                     };
@@ -1320,10 +1355,28 @@ impl DeviceRedirection {
     }
 
     fn change_printer(&mut self, name: &str, change: impl Fn(&mut Printer)) {
-        for device in &mut self.devices {
-            if let Some(printer) = device.printer.as_mut().filter(|p| p.name == name) {
-                change(printer);
-                device.announce.device_data = printer_data(printer);
+        for at in 0..self.devices.len() {
+            let named = self.devices[at].printer.as_ref().filter(|p| p.name == name);
+            let Some(mut printer) = named.cloned() else {
+                continue;
+            };
+            change(&mut printer);
+            let changed = printer_data(&printer).and_then(|data| {
+                self.room_for(data.len(), Some(at))?;
+                Ok(data)
+            });
+            match changed {
+                Ok(data) => {
+                    let device = &mut self.devices[at];
+                    device.announce.device_data = data;
+                    device.printer = Some(printer);
+                }
+                Err(error) => tracing::warn!(
+                    target: "rdp_rdpdr",
+                    device_id = printer.device_id,
+                    %error,
+                    "the server's change to a printer does not fit its announcement and is not kept"
+                ),
             }
         }
     }
@@ -1523,7 +1576,9 @@ impl DeviceRedirection {
                 self.set_information(request, length, info, device_names)
             }
             (pdu::IRP_MJ_QUERY_VOLUME_INFORMATION, IoBody::QueryVolumeInformation { class }) => {
-                if pdu::encode_volume_information(class, &VolumeInformation::default()).is_none() {
+                if let Ok(None) =
+                    pdu::encode_volume_information(class, &VolumeInformation::default())
+                {
                     return reject(STATUS_NOT_SUPPORTED);
                 }
                 self.ask(
@@ -1802,7 +1857,7 @@ impl DeviceRedirection {
         if !file.directory {
             return refuse(request, STATUS_NOT_A_DIRECTORY);
         }
-        if pdu::encode_directory_entry(class, "", &FileInformation::default()).is_none() {
+        if let Ok(None) = pdu::encode_directory_entry(class, "", &FileInformation::default()) {
             return refuse(request, STATUS_NOT_SUPPORTED);
         }
         if !initial {
@@ -1911,6 +1966,15 @@ impl DeviceRedirection {
         completion_id: u32,
         fits: impl FnOnce(&PendingKind) -> bool,
     ) -> Result<Pending, RespondError> {
+        let at = self.pending_at(completion_id, fits)?;
+        Ok(self.pending.remove(at))
+    }
+
+    fn pending_at(
+        &self,
+        completion_id: u32,
+        fits: impl FnOnce(&PendingKind) -> bool,
+    ) -> Result<usize, RespondError> {
         let at = self
             .pending
             .iter()
@@ -1919,7 +1983,7 @@ impl DeviceRedirection {
         if !fits(&self.pending[at].kind) {
             return Err(RespondError::WrongKind);
         }
-        Ok(self.pending.remove(at))
+        Ok(at)
     }
 
     /// Answer every waiting request `which` selects with `STATUS_CANCELLED`.
@@ -2013,14 +2077,16 @@ fn next_entry(pending: &Pending, class: u32, file: &mut OpenFile, none_left: u32
     match file.listing.pop_front() {
         Some(entry) => {
             let buffer = pdu::encode_directory_entry(class, &entry.name, &entry.info)
+                .expect("respond_listing refuses a name no entry carries")
                 .expect("only an implemented class is asked for");
-            complete(
-                pending,
-                STATUS_SUCCESS,
-                &pdu::length_prefixed(&buffer, true),
-            )
+            let body = pdu::length_prefixed(&buffer, true)
+                .expect("respond_listing refuses a name no entry carries");
+            complete(pending, STATUS_SUCCESS, &body)
         }
-        None => complete(pending, none_left, &pdu::length_prefixed(&[], true)),
+        None => {
+            let body = pdu::length_prefixed(&[], true).expect("an empty buffer fits a message");
+            complete(pending, none_left, &body)
+        }
     }
 }
 
@@ -2202,11 +2268,11 @@ fn printer_announce(printer: &Printer, port: u32) -> Result<DeviceAnnounce, Prin
         device_type: pdu::RDPDR_DTYP_PRINT,
         device_id: printer.device_id,
         preferred_dos_name,
-        device_data: printer_data(printer),
+        device_data: printer_data(printer).map_err(PrinterError::Encode)?,
     })
 }
 
-fn printer_data(printer: &Printer) -> Vec<u8> {
+fn printer_data(printer: &Printer) -> Result<Vec<u8>, EncodeError> {
     let mut flags = 0;
     if printer.default {
         flags |= pdu::RDPDR_PRINTER_ANNOUNCE_FLAG_DEFAULTPRINTER;
@@ -2220,7 +2286,6 @@ fn printer_data(printer: &Printer) -> Vec<u8> {
         &printer.name,
         &printer.settings,
     )
-    .expect("the names hold no U+0000, and every field fits a u32 length")
 }
 
 #[cfg(test)]
@@ -2388,6 +2453,7 @@ mod tests {
             sent(&announce),
             vec![
                 pdu::encode_device_list_announce(&[drive_announce(drive(1, "justrdp")).unwrap()])
+                    .unwrap()
                     .as_slice()
             ]
         );
@@ -3107,7 +3173,7 @@ mod tests {
     }
 
     fn announce(id: u32, name: &str) -> Vec<u8> {
-        pdu::encode_device_list_announce(&[drive_announce(drive(id, name)).unwrap()])
+        pdu::encode_device_list_announce(&[drive_announce(drive(id, name)).unwrap()]).unwrap()
     }
 
     /// A drive added after User Logged On is announced alone, at once (3.2.5.1.9), and its
@@ -3157,6 +3223,7 @@ mod tests {
                     drive_announce(drive(1, "justrdp")).unwrap(),
                     drive_announce(drive(2, "late")).unwrap(),
                 ])
+                .unwrap()
                 .as_slice()
             ]
         );
@@ -3174,6 +3241,31 @@ mod tests {
             h.add_drive(drive(1, "again")),
             Err(DriveError::DuplicateId(1))
         );
+    }
+
+    /// Each device takes 20 bytes and its data of the 0xFFFF_FFF7 the list has after the
+    /// message's header and count. A drive's data is its name and a NUL.
+    #[test]
+    fn a_device_is_refused_when_one_announcement_cannot_carry_every_device_held() {
+        const LIST: usize = 0xFFFF_FFF7;
+        let refused = |len| {
+            Err(EncodeError::TooLong {
+                field: "DR_CORE_DEVICELIST_ANNOUNCE_REQ.DeviceList",
+                len,
+                max: LIST,
+            })
+        };
+        let none = DeviceRedirection::new("host", Vec::new(), 7).unwrap();
+        assert_eq!(none.room_for(LIST - 20, None), Ok(()));
+        assert_eq!(none.room_for(LIST - 19, None), refused(LIST + 1));
+
+        let two = DeviceRedirection::new("host", vec![drive(1, "abc"), drive(2, "d")], 7).unwrap();
+        let held = 20 + 4 + 20 + 2;
+        assert_eq!(two.room_for(LIST - held - 20, None), Ok(()));
+        assert_eq!(two.room_for(LIST - held - 19, None), refused(LIST + 1));
+        let others = 20 + 2;
+        assert_eq!(two.room_for(LIST - others - 20, Some(0)), Ok(()));
+        assert_eq!(two.room_for(LIST - others - 19, Some(0)), refused(LIST + 1));
     }
 
     /// Removing an accepted drive cancels what the host owes on it, closes its files for the
@@ -3202,7 +3294,7 @@ mod tests {
                     file_id: file,
                     delete: false
                 },
-                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[1])),
+                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[1]).unwrap()),
             ])
         );
         // A request crossing the removal is failed, not left unanswered, a Set Information
@@ -3277,7 +3369,7 @@ mod tests {
         assert_eq!(
             h.process(&device_reply(2, STATUS_SUCCESS)),
             vec![DeviceRedirectionOutput::Send(
-                pdu::encode_device_list_remove(&[2])
+                pdu::encode_device_list_remove(&[2]).unwrap()
             )]
         );
         assert_eq!(
@@ -3459,14 +3551,16 @@ mod tests {
             label: "justrdp".to_string(),
             ..VolumeInformation::default()
         };
-        let buffer = pdu::encode_volume_information(class, &volume).unwrap();
+        let buffer = pdu::encode_volume_information(class, &volume)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             h.respond_volume(2, Ok(&volume)),
             Ok(pdu::encode_io_completion(
                 1,
                 2,
                 STATUS_SUCCESS,
-                &pdu::length_prefixed(&buffer, true)
+                &pdu::length_prefixed(&buffer, true).unwrap()
             ))
         );
         assert_eq!(
@@ -3488,7 +3582,7 @@ mod tests {
                 1,
                 4,
                 STATUS_SUCCESS,
-                &pdu::length_prefixed(&buffer, false)
+                &pdu::length_prefixed(&buffer, false).unwrap()
             ))
         );
         assert_eq!(
@@ -3527,9 +3621,12 @@ mod tests {
                 0,
                 STATUS_SUCCESS,
                 &pdu::length_prefixed(
-                    &pdu::encode_directory_entry(class, &e.name, &e.info).unwrap(),
+                    &pdu::encode_directory_entry(class, &e.name, &e.info)
+                        .unwrap()
+                        .unwrap(),
                     true,
-                ),
+                )
+                .unwrap(),
             )
         };
         let with_id = |mut m: Vec<u8>, id: u32| {
@@ -4437,7 +4534,7 @@ mod tests {
                     device_id: 2,
                     job_id
                 },
-                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2])),
+                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2]).unwrap()),
             ])
         );
         assert_eq!(h.respond_write(1, Ok(4)), Err(RespondError::NotRequested));
@@ -4485,7 +4582,7 @@ mod tests {
         assert_eq!(
             h.process(&device_reply(2, STATUS_SUCCESS)),
             vec![DeviceRedirectionOutput::Send(
-                pdu::encode_device_list_remove(&[2])
+                pdu::encode_device_list_remove(&[2]).unwrap()
             )]
         );
         h.add_printer(printer(2, "again")).unwrap();
@@ -4591,7 +4688,7 @@ mod tests {
         assert_eq!(
             h.remove_printer(3),
             Ok(vec![DeviceRedirectionOutput::Send(
-                pdu::encode_device_list_remove(&[3])
+                pdu::encode_device_list_remove(&[3]).unwrap()
             )])
         );
         assert_eq!(h.respond_write(1, Ok(1)).map(|_| ()), Ok(()));
@@ -4620,7 +4717,7 @@ mod tests {
                     device_id: 2,
                     job_id: other
                 },
-                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2])),
+                DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[2]).unwrap()),
             ]
         );
     }

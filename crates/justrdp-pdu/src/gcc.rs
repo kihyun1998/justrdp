@@ -12,7 +12,7 @@
 //! This module only serializes; it never decides a flag.
 
 use crate::cursor::{HOLDS_NUL, ReadCursor, put_ansi_fixed, put_utf16_fixed, read_utf16_fixed};
-use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
+use crate::error::{DecodeError, EncodeError, u16_length, u32_length, u32_length_up_to};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -603,7 +603,8 @@ impl ClientNetworkData {
     /// Refused, `out` untouched, at the first channel whose name is not the one the server reads:
     /// with [`EncodeError::InvalidField`] when it holds a byte other than NUL after a NUL
     /// ([`ChannelDef::name_holds_nul`]), and with [`EncodeError::TooLong`] when its last byte is
-    /// not NUL, an 8-character name ([`ChannelDef::name_unterminated`]).
+    /// not NUL, an 8-character name ([`ChannelDef::name_unterminated`]). Refused with
+    /// [`EncodeError::TooLong`] too, `out` untouched, past `u32::MAX` channels.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         for channel in &self.channels {
             if channel.name_holds_nul() {
@@ -620,7 +621,8 @@ impl ClientNetworkData {
                 });
             }
         }
-        out.extend_from_slice(&(self.channels.len() as u32).to_le_bytes());
+        let count = u32_length("TS_UD_CS_NET.channelCount", self.channels.len())?;
+        out.extend_from_slice(&count.to_le_bytes());
         for channel in &self.channels {
             out.extend_from_slice(&channel.name);
             out.extend_from_slice(&channel.options.to_le_bytes());
@@ -719,7 +721,7 @@ impl ClientClusterData {
 pub const MAX_MONITORS: usize = 16;
 
 /// The size of one `TS_MONITOR_DEF` and of one `TS_MONITOR_ATTRIBUTES`.
-const MONITOR_ENTRY_LEN: usize = 20;
+const MONITOR_ENTRY_LEN: u32 = 20;
 
 /// `flags` of a `TS_MONITOR_DEF` (`[MS-RDPBCGR]` 2.2.1.3.6.1). Every bit is kept as the caller
 /// or the client set it.
@@ -837,7 +839,7 @@ impl ClientMonitorExtendedData {
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let count = monitor_count("TS_UD_CS_MONITOR_EX.monitorCount", self.attributes.len())?;
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&(MONITOR_ENTRY_LEN as u32).to_le_bytes());
+        out.extend_from_slice(&MONITOR_ENTRY_LEN.to_le_bytes());
         out.extend_from_slice(&count.to_le_bytes());
         for a in &self.attributes {
             for value in [
@@ -860,7 +862,7 @@ impl ClientMonitorExtendedData {
     pub fn decode(body: &[u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(body, "client monitor extended data");
         cur.read_u32_le()?; // flags (reserved)
-        if cur.read_u32_le()? != MONITOR_ENTRY_LEN as u32 {
+        if cur.read_u32_le()? != MONITOR_ENTRY_LEN {
             return Err(DecodeError::InvalidField {
                 field: "TS_UD_CS_MONITOR_EX.monitorAttributeSize",
                 reason: "not 20",
@@ -883,14 +885,7 @@ impl ClientMonitorExtendedData {
 }
 
 pub(crate) fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
-    if len > MAX_MONITORS {
-        return Err(EncodeError::TooLong {
-            field,
-            len,
-            max: MAX_MONITORS,
-        });
-    }
-    Ok(len as u32)
+    u32_length_up_to(field, len, MAX_MONITORS)
 }
 
 pub(crate) fn read_monitor_count(

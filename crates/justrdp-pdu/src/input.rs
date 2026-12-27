@@ -17,7 +17,7 @@
 
 use crate::DecodeError;
 use crate::cursor::ReadCursor;
-use crate::fastpath;
+use crate::{fastpath, per};
 
 /// `pointerFlags`: the wheel rotation is negative (toward the user).
 pub const PTRFLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
@@ -166,9 +166,10 @@ pub enum InputEvent {
     Mouse {
         /// `PTRFLAGS_*` bits (move/buttons/wheel selectors).
         flags: u16,
-        /// Signed wheel rotation; folded into the low 9 bits of the wire flags exactly as
-        /// MS-RDPBCGR specifies (magnitude truncated to a byte, sign as
-        /// [`PTRFLAGS_WHEEL_NEGATIVE`]). Ignored unless a wheel flag is set.
+        /// Signed wheel rotation, written as the 9-bit two's complement `WheelRotationMask` of
+        /// the wire flags, whose sign bit is [`PTRFLAGS_WHEEL_NEGATIVE`]. A value outside
+        /// -256..=255, the range nine bits carry, is clamped to it. Ignored unless a wheel flag
+        /// is set.
         wheel_units: i16,
         /// Absolute x in desktop coordinates.
         x: u16,
@@ -189,18 +190,13 @@ pub enum InputEvent {
 }
 
 impl InputEvent {
-    /// The on-wire `pointerFlags` of a mouse event: caller flags plus the wheel rotation
-    /// folded into the low 9 bits (magnitude truncated to a byte, sign bit separate).
+    /// The on-wire `pointerFlags` of a mouse event: caller flags plus the wheel rotation,
+    /// clamped to what the low 9 bits carry.
     fn mouse_wire_flags(flags: u16, wheel_units: i16) -> u16 {
         if flags & (PTRFLAGS_WHEEL | PTRFLAGS_HWHEEL) == 0 {
             return flags;
         }
-        let negative = if wheel_units < 0 {
-            PTRFLAGS_WHEEL_NEGATIVE
-        } else {
-            0
-        };
-        flags | negative | u16::from(wheel_units as u8)
+        flags | wheel_units.clamp(-256, 255) as u16 & PTRFLAGS_WHEEL_ROTATION_MASK
     }
 
     /// Append the fast-path form (event header byte + payload).
@@ -375,8 +371,9 @@ impl InputEvent {
 /// If `events` is empty or holds more than 255 events — the per-PDU bounds of the wire format.
 /// Callers batching larger streams split them first (the session machine does).
 pub fn encode_fastpath_input(events: &[InputEvent]) -> Vec<u8> {
+    let count = u8::try_from(events.len()).unwrap_or(0);
     assert!(
-        (1..=255).contains(&events.len()),
+        count != 0,
         "a fast-path input PDU carries 1-255 events, got {}",
         events.len()
     );
@@ -384,24 +381,22 @@ pub fn encode_fastpath_input(events: &[InputEvent]) -> Vec<u8> {
     for event in events {
         event.encode_fastpath(&mut body);
     }
-    let (header_events, explicit_count) = if events.len() <= 15 {
-        (events.len() as u8, None)
+    let (header_events, explicit_count) = if count <= 15 {
+        (count, None)
     } else {
-        (0, Some(events.len() as u8))
+        (0, Some(count))
     };
     let extra = usize::from(explicit_count.is_some());
     // The length field covers the entire PDU including itself; adding the second length byte
     // can only grow the total, never shrink it back under the one-byte boundary.
     let mut total = 2 + extra + body.len();
-    let mut out = Vec::with_capacity(total + 1);
-    out.push(header_events << 2); // action 0 | numEvents | flags 0
-    if total <= 0x7F {
-        out.push(total as u8);
-    } else {
+    if total > 0x7F {
         total += 1;
-        out.push(0x80 | (total >> 8) as u8);
-        out.push(total as u8);
     }
+    let mut out = Vec::with_capacity(total);
+    out.push(header_events << 2); // action 0 | numEvents | flags 0
+    per::write_length(&mut out, "TS_FP_INPUT_PDU.length", total)
+        .expect("255 events of at most 7 bytes are at most 1789 bytes");
     if let Some(count) = explicit_count {
         out.push(count);
     }
@@ -470,13 +465,14 @@ pub fn decode_fastpath_input(frame: &[u8]) -> Result<Vec<InputEvent>, DecodeErro
 ///
 /// If `events` is empty or holds more than 65535 events (the `numEvents` field width).
 pub fn encode_slowpath_input_body(events: &[InputEvent]) -> Vec<u8> {
+    let count = u16::try_from(events.len()).unwrap_or(0);
     assert!(
-        (1..=usize::from(u16::MAX)).contains(&events.len()),
+        count != 0,
         "a slow-path input PDU carries 1-65535 events, got {}",
         events.len()
     );
     let mut out = Vec::new();
-    out.extend_from_slice(&(events.len() as u16).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2Octets
     for event in events {
         event.encode_slowpath(&mut out);
@@ -580,6 +576,49 @@ mod tests {
         fn fastpath_input_round_trips(events in proptest::collection::vec(arb_event(), 1..=40)) {
             let pdu = encode_fastpath_input(&events);
             prop_assert_eq!(decode_fastpath_input(&pdu).unwrap(), events);
+        }
+
+        #[test]
+        fn a_fastpath_wheel_rotation_reads_back_as_the_nearest_the_field_carries(
+            wheel_units in any::<i16>(),
+        ) {
+            let pdu = encode_fastpath_input(&[wheel(PTRFLAGS_WHEEL, wheel_units)]);
+            prop_assert_eq!(
+                decode_fastpath_input(&pdu).unwrap(),
+                [wheel(PTRFLAGS_WHEEL, wheel_units.clamp(-256, 255))]
+            );
+        }
+    }
+
+    fn wheel(flags: u16, wheel_units: i16) -> InputEvent {
+        InputEvent::Mouse {
+            flags,
+            wheel_units,
+            x: 10,
+            y: 20,
+        }
+    }
+
+    #[test]
+    fn a_wheel_rotation_past_its_nine_bits_is_clamped_on_both_transports() {
+        for (wheel_units, rotation) in [
+            (255, 0x00FF),
+            (256, 0x00FF),
+            (360, 0x00FF),
+            (i16::MAX, 0x00FF),
+            (-256, 0x0100),
+            (-257, 0x0100),
+            (-300, 0x0100),
+            (i16::MIN, 0x0100),
+        ] {
+            for flag in [PTRFLAGS_WHEEL, PTRFLAGS_HWHEEL] {
+                let event = [wheel(flag, wheel_units)];
+                let expected = (flag | rotation).to_le_bytes();
+                let fast = encode_fastpath_input(&event);
+                assert_eq!(fast[3..5], expected, "fast-path {wheel_units}");
+                let slow = encode_slowpath_input_body(&event);
+                assert_eq!(slow[10..12], expected, "slow-path {wheel_units}");
+            }
         }
     }
 

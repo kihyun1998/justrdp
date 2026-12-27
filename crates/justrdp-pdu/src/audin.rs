@@ -4,7 +4,7 @@
 //! channel's [`AudioFormat`].
 
 use crate::cursor::ReadCursor;
-use crate::error::DecodeError;
+use crate::error::{DecodeError, EncodeError, u32_length};
 pub use crate::rdpsnd::AudioFormat;
 
 /// The dynamic channel name (2.1).
@@ -101,16 +101,28 @@ pub fn encode_version(version: u32) -> Vec<u8> {
 
 /// The client's Sound Formats PDU (2.2.2.2), with no `ExtraData`, so `cbSizeFormatsPacket` is the
 /// whole PDU's length.
-pub fn encode_formats(formats: &[AudioFormat]) -> Vec<u8> {
-    let len = FORMATS_FIXED_SIZE + formats.iter().map(AudioFormat::encoded_len).sum::<usize>();
-    let mut out = Vec::with_capacity(len);
+///
+/// Refused with [`EncodeError::TooLong`] when a format's `extra` is past the 65535 bytes its
+/// `cbSize` carries, or the PDU past the `u32::MAX` bytes `cbSizeFormatsPacket` does.
+pub fn encode_formats(formats: &[AudioFormat]) -> Result<Vec<u8>, EncodeError> {
+    let formats_len = formats.iter().map(AudioFormat::encoded_len).sum();
+    let packet_size = formats_packet_size(formats_len)?;
+    let count = u32_length("MSG_SNDIN_FORMATS.NumFormats", formats.len())?;
+    let mut out = Vec::with_capacity(FORMATS_FIXED_SIZE + formats_len);
     out.push(MSG_SNDIN_FORMATS);
-    out.extend_from_slice(&(formats.len() as u32).to_le_bytes());
-    out.extend_from_slice(&(len as u32).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&packet_size.to_le_bytes());
     for format in formats {
-        format.encode(&mut out);
+        format.encode(&mut out)?;
     }
-    out
+    Ok(out)
+}
+
+fn formats_packet_size(formats_len: usize) -> Result<u32, EncodeError> {
+    u32_length(
+        "MSG_SNDIN_FORMATS.cbSizeFormatsPacket",
+        FORMATS_FIXED_SIZE + formats_len,
+    )
 }
 
 /// The Open Reply PDU (2.2.2.4) with this `HRESULT`.
@@ -264,8 +276,43 @@ mod tests {
     fn the_specs_client_formats_are_the_server_formats_re_encoded() {
         let server = formats(ServerPdu::decode(&hex(SERVER_FORMATS)).unwrap());
         let client = hex(CLIENT_FORMATS);
-        assert_eq!(encode_formats(&server), client[..667]);
+        assert_eq!(encode_formats(&server).unwrap(), client[..667]);
         assert_eq!(formats(ServerPdu::decode(&client).unwrap()), server);
+    }
+
+    #[test]
+    fn a_format_whose_extra_bytes_its_cb_size_cannot_count_is_refused() {
+        let format = |extra: usize| AudioFormat {
+            extra: vec![0xAB; extra],
+            ..formats(ServerPdu::decode(&hex(SERVER_FORMATS)).unwrap()).remove(0)
+        };
+        let most = [format(0xFFFF)];
+        let message = encode_formats(&most).unwrap();
+        // The PDU's 9 fixed bytes, then the format's 18, whose last two are cbSize.
+        assert_eq!(&message[25..27], &[0xFF, 0xFF]);
+        assert_eq!(formats(ServerPdu::decode(&message).unwrap()), most);
+        assert_eq!(
+            encode_formats(&[format(0x1_0000)]).map(|message| message.len()),
+            Err(EncodeError::TooLong {
+                field: "AUDIO_FORMAT.cbSize",
+                len: 0x1_0000,
+                max: 0xFFFF,
+            })
+        );
+    }
+
+    #[test]
+    fn a_formats_pdu_past_its_32_bit_size_is_refused() {
+        assert_eq!(formats_packet_size(0xFFFF_FFFF - 9), Ok(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            formats_packet_size(0xFFFF_FFFF - 8),
+            Err(EncodeError::TooLong {
+                field: "MSG_SNDIN_FORMATS.cbSizeFormatsPacket",
+                len: 0x1_0000_0000,
+                max: 0xFFFF_FFFF,
+            })
+        );
     }
 
     #[test]

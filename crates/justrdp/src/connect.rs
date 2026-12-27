@@ -1692,7 +1692,8 @@ impl ConnectStateMachine {
             && let Some(encrypted) = self.encrypted_client_random.take()
         {
             actions.push(
-                self.send_clear(&client_info::encode_security_exchange(&encrypted))
+                client_info::encode_security_exchange(&encrypted)
+                    .and_then(|exchange| self.send_clear(&exchange))
                     .expect("the encrypted client random is at most a 512-byte modulus plus 8"),
             );
         }
@@ -6439,7 +6440,7 @@ pub(crate) mod tests {
         let encrypted = encrypt_client_random(&ClientRandom::new(STANDARD_RANDOM), &key).unwrap();
         assert_eq!(
             **exchange,
-            frame_io(&client_info::encode_security_exchange(&encrypted))
+            frame_io(&client_info::encode_security_exchange(&encrypted).unwrap())
         );
 
         let pdu = standard_peer()

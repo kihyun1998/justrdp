@@ -126,7 +126,7 @@ impl PacketHeader {
         let packet_type = cur.read_u16_le()?;
         let _reserved = cur.read_u16_le()?;
         let packet_length = cur.read_u32_le()?;
-        if packet_length < HEADER_LEN as u32 {
+        if (packet_length as usize) < HEADER_LEN {
             return Err(DecodeError::InvalidField {
                 field: "HTTP_PACKET_HEADER.packetLength",
                 reason: "shorter than the 8-byte header",

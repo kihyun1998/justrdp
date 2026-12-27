@@ -45,11 +45,14 @@ impl core::ops::BitOr for SecurityProtocol {
     }
 }
 
-const NEG_DATA_LEN: usize = 8;
+const NEG_DATA_LEN: u16 = 8;
+
+/// `length` of an `RDP_NEG_CORRELATION_INFO`, which 2.2.1.1.2 fixes at 36.
+const CORRELATION_INFO_LENGTH: u16 = 36;
 
 fn write_neg_data(out: &mut Vec<u8>, ty: u8, flags: u8, value: u32) {
     out.extend_from_slice(&[ty, flags]);
-    out.extend_from_slice(&(NEG_DATA_LEN as u16).to_le_bytes());
+    out.extend_from_slice(&NEG_DATA_LEN.to_le_bytes());
     out.extend_from_slice(&value.to_le_bytes());
 }
 
@@ -80,9 +83,9 @@ pub struct NegRequest {
 
 impl NegRequest {
     /// Size of an `RDP_NEG_REQ` on the wire (fixed by the spec).
-    pub const ENCODED_LEN: usize = NEG_DATA_LEN;
+    pub const ENCODED_LEN: usize = NEG_DATA_LEN as usize;
     /// Size of an `RDP_NEG_CORRELATION_INFO` on the wire (fixed by the spec).
-    pub const CORRELATION_INFO_LEN: usize = 36;
+    pub const CORRELATION_INFO_LEN: usize = CORRELATION_INFO_LENGTH as usize;
 
     /// A plain request advertising `protocols` with no flags set and no correlation id.
     pub fn new(protocols: SecurityProtocol) -> Self {
@@ -108,7 +111,7 @@ impl NegRequest {
         );
         if let Some(id) = self.correlation_id {
             out.extend_from_slice(&[TYPE_RDP_CORRELATION_INFO, 0x00]);
-            out.extend_from_slice(&(Self::CORRELATION_INFO_LEN as u16).to_le_bytes());
+            out.extend_from_slice(&CORRELATION_INFO_LENGTH.to_le_bytes());
             out.extend_from_slice(&id);
             out.extend_from_slice(&[0; 16]); // reserved
         }
@@ -273,7 +276,7 @@ impl NegResponse {
 /// Encode an `RDP_NEG_RSP` (2.2.1.2.1) selecting `selected`, with `flags` as given: the
 /// Connection Confirm variable part a relay host answers a client with (ADR-0021).
 pub fn encode_neg_rsp(selected: SecurityProtocol, flags: u8) -> Vec<u8> {
-    let mut out = Vec::with_capacity(NEG_DATA_LEN);
+    let mut out = Vec::with_capacity(NegRequest::ENCODED_LEN);
     write_neg_data(&mut out, TYPE_RDP_NEG_RSP, flags, selected.bits());
     out
 }
@@ -281,7 +284,7 @@ pub fn encode_neg_rsp(selected: SecurityProtocol, flags: u8) -> Vec<u8> {
 /// Encode an `RDP_NEG_FAILURE` (2.2.1.2.2) carrying `code`, with the flags 2.2.1.2.2 fixes at 0:
 /// the Connection Confirm variable part a relay host refuses a client with (ADR-0021).
 pub fn encode_neg_failure(code: NegFailureCode) -> Vec<u8> {
-    let mut out = Vec::with_capacity(NEG_DATA_LEN);
+    let mut out = Vec::with_capacity(NegRequest::ENCODED_LEN);
     write_neg_data(&mut out, TYPE_RDP_NEG_FAILURE, 0, code.0);
     out
 }

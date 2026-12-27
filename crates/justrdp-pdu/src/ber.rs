@@ -24,14 +24,13 @@ const TAG_SEQUENCE: u8 = 0x10;
 
 /// Write a BER definite length (short form ≤ 0x7F, else `0x81`/`0x82` long forms).
 pub fn write_length(out: &mut Vec<u8>, length: u16) {
-    if length > 0xFF {
-        out.push(0x82);
-        out.extend_from_slice(&length.to_be_bytes());
-    } else if length > 0x7F {
-        out.push(0x81);
-        out.push(length as u8);
-    } else {
-        out.push(length as u8);
+    match u8::try_from(length) {
+        Ok(short @ ..=0x7F) => out.push(short),
+        Ok(long) => out.extend_from_slice(&[0x81, long]),
+        Err(_) => {
+            out.push(0x82);
+            out.extend_from_slice(&length.to_be_bytes());
+        }
     }
 }
 
@@ -110,20 +109,15 @@ pub fn read_sequence_tag(cur: &mut ReadCursor<'_>) -> Result<u16, DecodeError> {
 /// oracle's thresholds: an extra leading byte appears when the high bit would be set).
 pub fn write_integer(out: &mut Vec<u8>, value: u32) {
     out.push(CLASS_UNIVERSAL | PC_PRIMITIVE | TAG_INTEGER);
-    if value < 0x80 {
-        write_length(out, 1);
-        out.push(value as u8);
-    } else if value < 0x8000 {
-        write_length(out, 2);
-        out.extend_from_slice(&(value as u16).to_be_bytes());
-    } else if value < 0x0080_0000 {
-        write_length(out, 3);
-        out.push((value >> 16) as u8);
-        out.extend_from_slice(&((value & 0xFFFF) as u16).to_be_bytes());
-    } else {
-        write_length(out, 4);
-        out.extend_from_slice(&value.to_be_bytes());
-    }
+    let bytes = value.to_be_bytes();
+    let (length, content) = match value {
+        0..0x80 => (1, &bytes[3..]),
+        0x80..0x8000 => (2, &bytes[2..]),
+        0x8000..0x0080_0000 => (3, &bytes[1..]),
+        _ => (4, &bytes[..]),
+    };
+    write_length(out, length);
+    out.extend_from_slice(content);
 }
 
 /// Read an INTEGER of 1–4 content bytes as an unsigned value.
@@ -261,6 +255,39 @@ mod tests {
         assert_eq!(out, vec![0x7F, 0x65, 0x0F]);
         let mut cur = ReadCursor::new(&out, "t");
         assert_eq!(read_application_tag(&mut cur, 0x65).unwrap(), 0x0F);
+    }
+
+    /// X.690 8.1.3: one octet to 127, else a count of the length octets with bit 8 set.
+    #[test]
+    fn a_length_takes_the_fewest_octets_that_hold_it() {
+        for (length, octets) in [
+            (0x7F, &[0x7F][..]),
+            (0x80, &[0x81, 0x80]),
+            (0xFF, &[0x81, 0xFF]),
+            (0x100, &[0x82, 0x01, 0x00]),
+        ] {
+            let mut out = Vec::new();
+            write_length(&mut out, length);
+            assert_eq!(out, octets, "length {length:#X}");
+        }
+    }
+
+    /// X.690 8.3: the fewest octets whose two's complement is the value, so one more where the
+    /// high bit would read as a sign.
+    #[test]
+    fn an_integer_takes_the_fewest_octets_that_keep_it_positive() {
+        for (value, octets) in [
+            (0x7F, &[0x02, 1, 0x7F][..]),
+            (0x80, &[0x02, 2, 0x00, 0x80]),
+            (0x7FFF, &[0x02, 2, 0x7F, 0xFF]),
+            (0x8000, &[0x02, 3, 0x00, 0x80, 0x00]),
+            (0x007F_FFFF, &[0x02, 3, 0x7F, 0xFF, 0xFF]),
+            (0x0080_0000, &[0x02, 4, 0x00, 0x80, 0x00, 0x00]),
+        ] {
+            let mut out = Vec::new();
+            write_integer(&mut out, value);
+            assert_eq!(out, octets, "value {value:#X}");
+        }
     }
 
     #[test]

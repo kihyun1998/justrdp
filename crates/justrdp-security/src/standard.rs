@@ -815,7 +815,7 @@ mod tests {
              0000000000000000",
         );
         assert_eq!(
-            hex(&encode_security_exchange(&encrypted)),
+            hex(&encode_security_exchange(&encrypted).unwrap()),
             format!("0102000048000000{}", hex(&encrypted))
         );
     }

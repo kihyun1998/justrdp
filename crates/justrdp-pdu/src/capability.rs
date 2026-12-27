@@ -551,13 +551,14 @@ pub struct BitmapCacheRev2CapabilitySet {
 
 impl BitmapCacheRev2CapabilitySet {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        if self.cells.len() > BITMAP_CACHE_REV2_MAX_CELLS {
-            return Err(EncodeError::TooLong {
+        let count = u8::try_from(self.cells.len())
+            .ok()
+            .filter(|_| self.cells.len() <= BITMAP_CACHE_REV2_MAX_CELLS)
+            .ok_or(EncodeError::TooLong {
                 field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
                 len: self.cells.len(),
                 max: BITMAP_CACHE_REV2_MAX_CELLS,
-            });
-        }
+            })?;
         if let Some(cell) = self
             .cells
             .iter()
@@ -571,7 +572,7 @@ impl BitmapCacheRev2CapabilitySet {
         }
         out.extend_from_slice(&self.cache_flags.to_le_bytes());
         out.push(0); // pad2
-        out.push(self.cells.len() as u8);
+        out.push(count);
         for index in 0..BITMAP_CACHE_REV2_MAX_CELLS {
             let cell = self.cells.get(index).copied().unwrap_or_default();
             let info = cell.entries | (u32::from(cell.persistent) << 31);
@@ -813,7 +814,12 @@ impl BitmapCodecsCapabilitySet {
         for codec in &self.codecs {
             out.extend_from_slice(&codec.guid);
             out.push(codec.id);
-            out.extend_from_slice(&(codec.properties.len() as u16).to_le_bytes());
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "a set these bytes push past 65535 is refused by its lengthCapability"
+            )]
+            let properties_length = codec.properties.len() as u16;
+            out.extend_from_slice(&properties_length.to_le_bytes());
             out.extend_from_slice(&codec.properties);
         }
         Ok(())

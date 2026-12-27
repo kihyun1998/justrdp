@@ -248,6 +248,19 @@ host keep from one connect to the next (#787).
   `DeviceRedirection::new` refuses one holding U+0000 with `DriveError::ComputerName`, a variant
   `add_drive` never returns, and `encode_client_name` refuses it too (#707; the variant was the
   maintainer's call, 2026-12-14).
+- **A device, a computer name, a volume or a listing that a message cannot carry is refused before
+  anything changes** (#720). Each message is one static channel message of at most `u32::MAX` bytes,
+  and User Logged On announces every held device in one. So `add_drive` and `add_printer` refuse a
+  device when the announcement of all the devices held and it would pass that (`DriveError::Encode`,
+  `PrinterError::Encode`), and `new` a computer name past its message. `respond_volume` refuses a
+  label or file system name, and `respond_listing` a matched entry's name, with
+  `RespondError::Encode`, and the request keeps waiting. A printer's settings change comes from the
+  server, so there is no host call to refuse: one whose announcement would not fit is not kept, with
+  a `rdp_rdpdr` warning. The tests check the sum of the devices held, not that `add_drive` and
+  `add_printer` ask for it, the refusals of the names or that warning, which need about 4 GiB of
+  data. **`respond_read` does not check this**: a read of a `Length` within 19 bytes of `u32::MAX`,
+  answered in full, takes the request off the list and makes a message `svc::encode_chunks` refuses
+  (run in #720's review). The bounds are in [Wire framing](wire-framing.md).
 - **The host answers facts; the helper speaks the wire.** A Create reaches the host as
   `DriveRequest::Open`, Query Volume Information as `QueryVolume`, Query Information as
   `QueryInformation`, a first Query Directory as `ListDirectory`, a Read as `Read`, a Write
@@ -382,7 +395,8 @@ host keep from one connect to the next (#787).
   `encode_client_capabilities`, `encode_device_list_announce`, `encode_device_list_remove`,
   `encode_io_completion`,
   `encode_file_information`, `encode_volume_information`, `encode_directory_entry`,
-  `length_prefixed`, `failure_body`, `is_known_major`, `IO_CODE1_ALWAYS_SET`,
+  `length_prefixed`, `device_list_fits`, `directory_entry_name_fits`, `failure_body`,
+  `is_known_major`, `IO_CODE1_ALWAYS_SET`,
   `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`,
   `encode_printer_data`, `PrinterCacheData`, `RDPDR_CTYP_PRN`,
   `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`

@@ -174,11 +174,11 @@ fn read_var(cur: &mut ReadCursor<'_>, code: u8, field: &'static str) -> Result<u
 
 /// The minimal `cbId`/`Sp` width code for `value`, and the encoder for it.
 fn push_var(out: &mut Vec<u8>, value: u32) -> u8 {
-    if value <= 0xFF {
-        out.push(value as u8);
+    if let Ok(value) = u8::try_from(value) {
+        out.push(value);
         0
-    } else if value <= 0xFFFF {
-        out.extend_from_slice(&(value as u16).to_le_bytes());
+    } else if let Ok(value) = u16::try_from(value) {
+        out.extend_from_slice(&value.to_le_bytes());
         1
     } else {
         out.extend_from_slice(&value.to_le_bytes());
