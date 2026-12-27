@@ -326,7 +326,8 @@ impl<W: ConnectWire> Transport<W> {
 /// system's package; they never enter the sans-IO core (no secrets in the pure machine — ADR-0002).
 #[derive(Clone)]
 pub struct Credentials {
-    /// The account name without domain, e.g. `"rdptest"`.
+    /// The account name, e.g. `"rdptest"`. Where `domain` is `None` it may name its domain itself,
+    /// as `DOMAIN\user` or `user@domain`.
     pub username: String,
     /// The account password, zeroed when this value drops. A copy the host made before handing
     /// it over, or a buffer the `String` left behind by reallocating, is not reached.
