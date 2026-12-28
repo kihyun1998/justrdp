@@ -700,8 +700,8 @@ glossary, which is vocabulary rather than a decision.
 **A resize at 150 percent is honoured (#356, 2026-10-01).** PowerShell in the session, per-monitor
 DPI aware, read `GetDpiForMonitor` at the origin: 96 before, 144 after a Monitor Layout to
 1280x1024 with `DesktopScaleFactor` 150; the same run at 100 percent read 96 after
-(`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`). The session that reads it is
-`vm::dpi_readings`, which #738's connect-time test shares.
+(`a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm`). `vm::probe_session` reads it
+with `vm::DPI_PROBE`, as #738's connect-time test does.
 
 **WS2019 shows a session resized from one monitor to two both of them, and ignores a layout it does
 not take (#765, 2026-12-22).** 192.168.136.136, legacy graphics, `MaxNumMonitors` 16, connected at
@@ -709,7 +709,9 @@ not take (#765, 2026-12-22).** 192.168.136.136, legacy graphics, `MaxNumMonitors
 answered with DeactivateAll in 4 ms and a Demand Active of 2304x800, and `Screen.AllScreens` read
 `-1024,100,1024,600` and `0,0,1280,800` primary, where it had read `0,0,1280,800` alone
 (`a_resize_to_two_monitors_shows_the_server_both_on_the_real_vm`, `vm::SCREENS_PROBE`), and the
-same test read the same on the second WS2019 box, 192.168.136.131. Other
+same test read the same on the second WS2019 box, 192.168.136.131. The probe reads in a new
+PowerShell process each time: read again in the same one after a resize, `AllScreens` gave the
+monitors from before it. Other
 layouts around a 1280x800 primary at the origin, sent by temporary probes, the refusals above not
 yet written where they would have stopped one:
 

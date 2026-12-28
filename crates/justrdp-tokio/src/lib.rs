@@ -16569,9 +16569,15 @@ mod tests {
         /// screen #182 had trained everyone to expect.
         const SIGN_OUT: &str = "shutdown /l /f";
 
-        /// PowerShell input that defines `d`, which copies `dpi=<x>` for the monitor at the
-        /// origin: its effective DPI, read per-monitor aware.
-        pub(super) const DPI_PROBE: &str = "Add-Type -Namespace W -Name U -MemberDefinition '\
+        #[derive(Clone, Copy)]
+        pub(super) struct Probe {
+            script: &'static str,
+            what: &'static str,
+            pick: fn(String) -> Option<String>,
+        }
+
+        pub(super) const DPI_PROBE: Probe = Probe {
+            script: "Add-Type -Namespace W -Name U -MemberDefinition '\
             [DllImport(\"user32.dll\")] public static extern \
             IntPtr SetThreadDpiAwarenessContext(IntPtr c);\
             [DllImport(\"user32.dll\")] public static extern \
@@ -16580,7 +16586,10 @@ mod tests {
             int GetDpiForMonitor(IntPtr m, int t, out uint x, out uint y);';\
             function d{[W.U]::SetThreadDpiAwarenessContext([IntPtr]-4)|out-null;\
             $x=0;$y=0;[W.U]::GetDpiForMonitor([W.U]::MonitorFromPoint(0,1),0,[ref]$x,[ref]$y)|out-null;\
-            Set-Clipboard \"dpi=$x\"}";
+            Set-Clipboard \"dpi=$x\"}",
+            what: "DPI",
+            pick: dpi_of,
+        };
 
         /// How long one DPI reading waits for its text.
         pub(super) const DPI_DEADLINE: Duration = Duration::from_secs(60);
@@ -17003,55 +17012,24 @@ mod tests {
             while readings.try_recv().is_ok() {}
         }
 
-        /// Run the session `outcome` opened, open PowerShell, define `d` from [`DPI_PROBE`]
-        /// and read the effective DPI over the clipboard (the connect must join `cliprdr`).
-        /// With `resize`, wait for Display Control, send its layout, wait for a frame at its
-        /// Virtual Desktop size and read again. Returns the readings in order.
-        pub(super) async fn dpi_readings(
-            outcome: ConnectOutcome,
-            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
-        ) -> Vec<String> {
-            probe_readings(outcome, capabilities, resize, DPI_PROBE, "DPI", dpi_of).await
-        }
-
-        /// PowerShell input that defines `d`, which copies `screens=` and, per monitor the
-        /// server's session sees, `x,y,width,height,primary` separated by `;`, from
-        /// `System.Windows.Forms.Screen.AllScreens` (#764). Each `d` reads in a new process: read
-        /// again in the same PowerShell after a resize, `AllScreens` gave the monitors from before
-        /// it (#765).
-        pub(super) const SCREENS_PROBE: &str = "function d{$s=powershell -NoProfile {\
+        pub(super) const SCREENS_PROBE: Probe = Probe {
+            script: "function d{$s=powershell -NoProfile {\
             Add-Type -AssemblyName System.Windows.Forms;\
             [System.Windows.Forms.Screen]::AllScreens|ForEach-Object{\
             '{0},{1},{2},{3},{4}' -f $_.Bounds.X,$_.Bounds.Y,$_.Bounds.Width,$_.Bounds.Height,\
-            [int]$_.Primary}};Set-Clipboard ('screens='+($s -join ';'))}";
+            [int]$_.Primary}};Set-Clipboard ('screens='+($s -join ';'))}",
+            what: "screens",
+            pick: screens_of,
+        };
 
-        /// The monitors in a `screens=` reading, sorted, each `x,y,width,height,primary`.
-        pub(super) fn screens_of(text: String) -> Option<String> {
+        fn screens_of(text: String) -> Option<String> {
             let mut screens: Vec<&str> = text.strip_prefix("screens=")?.trim().split(';').collect();
             screens.sort_unstable();
             Some(screens.join(";"))
         }
 
-        /// [`dpi_readings`] with another probe: `probe` defines `d`, and `pick` takes a reading
-        /// out of the text `d` copies.
-        pub(super) async fn probe_readings(
-            outcome: ConnectOutcome,
-            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-            resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
-            probe: &'static str,
-            what: &'static str,
-            pick: fn(String) -> Option<String>,
-        ) -> Vec<String> {
-            probe_session(outcome, capabilities, None, resize, probe, what, pick)
-                .await
-                .readings
-        }
-
-        /// PowerShell input that defines `d`, which shows a full-screen window under the pointer with
-        /// a 96×96 cursor and then a 384×384 one, blue in the top-left quarter and red elsewhere, its
-        /// hotspot at the centre, and then copies `pointers=shown` (#767).
-        pub(super) const LARGE_POINTER_PROBE: &str = "function d{\
+        pub(super) const LARGE_POINTER_PROBE: Probe = Probe {
+            script: "function d{\
             Add-Type -AssemblyName System.Windows.Forms,System.Drawing;\
             foreach($n in 96,384){$b=[Drawing.Bitmap]::new($n,$n);\
             $g=[Drawing.Graphics]::FromImage($b);$g.Clear('Red');\
@@ -17060,7 +17038,10 @@ mod tests {
             $f.TopMost=$true;$f.Cursor=[Windows.Forms.Cursor]::new($b.GetHicon());$f.Show();\
             foreach($k in 1..15){[Windows.Forms.Application]::DoEvents();\
             [Windows.Forms.Cursor]::Position=[Drawing.Point]::new(400+$k,300);Start-Sleep -m 100};\
-            $f.Close()};Set-Clipboard 'pointers=shown'}";
+            $f.Close()};Set-Clipboard 'pointers=shown'}",
+            what: "end of the large pointer probe",
+            pick: |text| tagged(&text, "pointers="),
+        };
 
         pub(super) trait ChannelHost {
             fn name(&self) -> &'static str;
@@ -17336,44 +17317,40 @@ mod tests {
             }
         }
 
-        pub(super) fn webauthn_of(text: String) -> Option<String> {
-            tagged(&text, "webauthn=")
-        }
+        pub(super) const WEBAUTHN_PROBE: Probe = Probe {
+            script: include_str!("../tests/fixtures/webauthn-probe.ps1"),
+            what: "webauthn",
+            pick: |text| tagged(&text, "webauthn="),
+        };
 
-        pub(super) const LOCATION_PROBE: &str = "function d{\
+        pub(super) const LOCATION_PROBE: Probe = Probe {
+            script: "function d{\
             Add-Type -AssemblyName System.Device;\
             $w=[Device.Location.GeoCoordinateWatcher]::new('High');\
             [void]$w.TryStart($true,[TimeSpan]::FromSeconds(10));\
             for($n=0;$w.Position.Location.IsUnknown -and $n -lt 40;$n++){Start-Sleep -m 500};\
             $p=$w.Position.Location;\
             Set-Clipboard ('location='+(($w.Status,$w.Permission,$p.Latitude,$p.Longitude,\
-            $p.Altitude,$p.Speed,$p.Course,$p.HorizontalAccuracy) -join ';'))}";
-
-        pub(super) fn location_of(text: String) -> Option<String> {
-            tagged(&text, "location=")
-        }
+            $p.Altitude,$p.Speed,$p.Course,$p.HorizontalAccuracy) -join ';'))}",
+            what: "location",
+            pick: |text| tagged(&text, "location="),
+        };
 
         pub(super) const RESTRICTED_ADMIN_MODE_YES: &str = "%%1842";
 
-        pub(super) const LOGON_PROBE: &str = "function d{\
+        pub(super) const LOGON_PROBE: Probe = Probe {
+            script: "function d{\
             Start-Process powershell -Verb RunAs -WindowStyle Hidden -ArgumentList \
             ('-NoProfile','-EncodedCommand',[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes({\
             $e=Get-WinEvent -LogName Security -MaxEvents 1 -FilterXPath (\
             \"*[System[EventID=4624] and EventData[Data[@Name='LogonType']='10' and \
             Data[@Name='TargetUserName']='$env:USERNAME']]\");\
             $m=([xml]$e.ToXml()).Event.EventData.Data|?{$_.Name -eq 'RestrictedAdminMode'};\
-            Set-Clipboard \"logon=$env:USERNAME;$($m.'#text')\"}.ToString())))}";
+            Set-Clipboard \"logon=$env:USERNAME;$($m.'#text')\"}.ToString())))}",
+            what: "the logon",
+            pick: |text| tagged(&text, "logon="),
+        };
 
-        pub(super) fn logon_of(text: String) -> Option<String> {
-            tagged(&text, "logon=")
-        }
-
-        pub(super) fn pointers_of(text: String) -> Option<String> {
-            tagged(&text, "pointers=")
-        }
-
-        /// A server's layout as [`screens_of`] gives a `screens=` reading, which measures from the
-        /// primary monitor.
         pub(super) fn screens_in(layout: &justrdp::ServerMonitorLayout) -> String {
             let primary = layout
                 .monitors
@@ -17399,15 +17376,12 @@ mod tests {
             pub(super) shapes: Vec<justrdp::CursorImage>,
         }
 
-        /// [`probe_readings`], and what else the session handed the host.
         pub(super) async fn probe_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
             mut host: Option<&mut dyn ChannelHost>,
             resize: Option<(justrdp::MonitorLayout, (u16, u16))>,
-            probe: &'static str,
-            what: &'static str,
-            pick: fn(String) -> Option<String>,
+            probe: Probe,
         ) -> ProbedSession {
             use justrdp::cliprdr::{Clipboard, ClipboardOutput};
             use justrdp_pdu::cliprdr::{
@@ -17487,7 +17461,7 @@ mod tests {
                         };
                         start_menu_run(&input_tx, &frames, desktop, "powershell").await?;
                         await_desktop(&frames, MENU_DEADLINE).await?;
-                        if probe.contains('\n') {
+                        if probe.script.contains('\n') {
                             let list = clipboard_in_driver
                                 .lock()
                                 .unwrap()
@@ -17504,13 +17478,14 @@ mod tests {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             type_line("iex(gcb -Raw)").await?;
                         } else {
-                            type_line(probe).await?;
+                            type_line(probe.script).await?;
                         }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         drain_stale(&mut texts);
                         type_line("d").await?;
-                        let mut readings =
-                            vec![next_reading(&mut texts, DPI_DEADLINE, what, pick).await?];
+                        let mut readings = vec![
+                            next_reading(&mut texts, DPI_DEADLINE, probe.what, probe.pick).await?,
+                        ];
 
                         if let Some((layout, _)) = resize {
                             commands_tx
@@ -17527,8 +17502,10 @@ mod tests {
                             await_desktop(&frames, DESKTOP_DEADLINE).await?;
                             drain_stale(&mut texts);
                             type_line("d").await?;
-                            readings
-                                .push(next_reading(&mut texts, DPI_DEADLINE, what, pick).await?);
+                            readings.push(
+                                next_reading(&mut texts, DPI_DEADLINE, probe.what, probe.pick)
+                                    .await?,
+                            );
                         }
                         await_desktop(&frames, MENU_DEADLINE).await?;
                         Ok(readings)
@@ -17608,7 +17585,7 @@ mod tests {
                                         }
                                     }
                                     ClipboardOutput::DataRequested { .. } => {
-                                        let text = encode_unicode_text(probe);
+                                        let text = encode_unicode_text(probe.script);
                                         for data in clipboard.respond(Some(&text)).unwrap() {
                                             send(data);
                                         }
@@ -24023,9 +24000,6 @@ mod tests {
         .await;
     }
 
-    /// Real-VM acceptance for #356: a resize at 150 percent is honoured. PowerShell reads the
-    /// primary monitor's effective DPI before and after a Monitor Layout carrying
-    /// `DesktopScaleFactor` 150 ([`vm::dpi_readings`]).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm() {
@@ -24045,16 +24019,21 @@ mod tests {
                     .as_primary()
                     .with_scale(150, DeviceScaleFactor::Percent100),
             ]);
-            let dpi = vm::dpi_readings(outcome, capabilities, Some((layout, (1280, 1024)))).await;
+            let dpi = vm::probe_session(
+                outcome,
+                capabilities,
+                None,
+                Some((layout, (1280, 1024))),
+                vm::DPI_PROBE,
+            )
+            .await
+            .readings;
             eprintln!("#356: effective DPI {dpi:?} before and after the 150% resize");
             assert_eq!(dpi, ["96", "144"], "150 percent is 144 DPI");
         })
         .await
     }
 
-    /// Real-VM acceptance for #767: a connect with the Large Pointer set receives a 96×96 cursor and a
-    /// 384×384 one as the server's session draws them ([`vm::LARGE_POINTER_PROBE`]). It drives the
-    /// Windows 11 VM: Windows Server 2019 sends no shape past 96×96.
     #[tokio::test]
     #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
                 expires around 2027-01) and JUSTRDP_TEST_* env vars"]
@@ -24073,16 +24052,8 @@ mod tests {
                 }));
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let probed = vm::probe_session(
-                outcome,
-                capabilities,
-                None,
-                None,
-                vm::LARGE_POINTER_PROBE,
-                "end of the large pointer probe",
-                vm::pointers_of,
-            )
-            .await;
+            let probed =
+                vm::probe_session(outcome, capabilities, None, None, vm::LARGE_POINTER_PROBE).await;
             assert_eq!(probed.readings, ["shown"]);
             let sizes: Vec<_> = probed.shapes.iter().map(|s| (s.width, s.height)).collect();
             for side in [96u16, 384] {
@@ -24122,15 +24093,9 @@ mod tests {
                 .try_connect_with_options(config, |_| {}, options)
                 .await
                 .expect("connect should reach session-active");
-            let logons = vm::probe_readings(
-                outcome,
-                capabilities,
-                None,
-                vm::LOGON_PROBE,
-                "the logon",
-                vm::logon_of,
-            )
-            .await;
+            let logons = vm::probe_session(outcome, capabilities, None, None, vm::LOGON_PROBE)
+                .await
+                .readings;
             let account = std::env::var("JUSTRDP_TEST_USERNAME").expect("the user name");
             assert_eq!(
                 logons,
@@ -24181,8 +24146,6 @@ mod tests {
                 Some(&mut host),
                 None,
                 vm::LOCATION_PROBE,
-                "location",
-                vm::location_of,
             )
             .await;
             eprintln!("#20: {:?}; Windows says {:?}", host.events, probed.readings);
@@ -24230,9 +24193,7 @@ mod tests {
                 capabilities,
                 Some(&mut host),
                 None,
-                include_str!("../tests/fixtures/webauthn-probe.ps1"),
-                "webauthn",
-                vm::webauthn_of,
+                vm::WEBAUTHN_PROBE,
             )
             .await;
             eprintln!("#746: {:?}", host.asked);
@@ -24278,9 +24239,6 @@ mod tests {
         .await
     }
 
-    /// Real-VM acceptance for #738: a connect whose Client Core Data carries a 150 percent
-    /// desktop scale starts the session at 150 percent. The connect joins no `drdynvc`, so no
-    /// Display Control resize can be sent; the effective DPI is read by [`vm::dpi_readings`].
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_connect_at_150_percent_starts_the_server_at_150_percent_on_the_real_vm() {
@@ -24304,18 +24262,15 @@ mod tests {
                     .all(|c| c.name != "drdynvc"),
                 "no Display Control channel can exist"
             );
-            let dpi = vm::dpi_readings(outcome, capabilities, None).await;
+            let dpi = vm::probe_session(outcome, capabilities, None, None, vm::DPI_PROBE)
+                .await
+                .readings;
             eprintln!("#738: effective DPI {dpi:?} after a connect at 150%");
             assert_eq!(dpi, ["144"], "150 percent is 144 DPI");
         })
         .await
     }
 
-    /// Real-VM acceptance for #764: a connect with a Monitor Layout of two monitors opens a
-    /// session whose server sees both, at the positions and sizes asked for. The host's layout
-    /// puts its primary at (100, 50), so the connect moves both monitors by (-100, -50): the
-    /// server reads the primary at (0, 0) and the second at (1280, 100). The monitors are read
-    /// on the server from `Screen.AllScreens` ([`vm::SCREENS_PROBE`]).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_connect_with_two_monitors_opens_a_session_with_both_on_the_real_vm() {
@@ -24335,25 +24290,15 @@ mod tests {
                 (2304, 800),
                 "the Virtual Desktop encloses both"
             );
-            let screens = vm::probe_readings(
-                outcome,
-                capabilities,
-                None,
-                vm::SCREENS_PROBE,
-                "screens",
-                vm::screens_of,
-            )
-            .await;
+            let screens = vm::probe_session(outcome, capabilities, None, None, vm::SCREENS_PROBE)
+                .await
+                .readings;
             eprintln!("#764: the server sees {screens:?}");
             assert_eq!(screens, ["0,0,1280,800,1;1280,100,1024,600,0"]);
         })
         .await
     }
 
-    /// Real-VM acceptance for #765: a session connected with one monitor and resized to two shows
-    /// the server both. The host's layout puts its primary second and at (1124, 50), so the
-    /// resize moves both monitors by (-1124, -50). The monitors are read on the server before and
-    /// after ([`vm::SCREENS_PROBE`]).
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_to_two_monitors_shows_the_server_both_on_the_real_vm() {
@@ -24372,15 +24317,15 @@ mod tests {
                 Monitor::new(100, 150, 1024, 600),
                 Monitor::new(1124, 50, 1280, 800).as_primary(),
             ]);
-            let screens = vm::probe_readings(
+            let screens = vm::probe_session(
                 outcome,
                 capabilities,
+                None,
                 Some((layout, (2304, 800))),
                 vm::SCREENS_PROBE,
-                "screens",
-                vm::screens_of,
             )
-            .await;
+            .await
+            .readings;
             eprintln!("#765: the server sees {screens:?} before and after the resize");
             assert_eq!(
                 screens,
@@ -24393,16 +24338,12 @@ mod tests {
         .await
     }
 
-    /// Real-VM acceptance for #766 without the Graphics Pipeline: the server's Monitor Layout PDU
-    /// tells the host each layout, once in the connect and once in the resize's reactivation.
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn the_host_learns_the_servers_monitor_layout_on_the_real_vm() {
         the_host_learns_the_servers_monitor_layout(gcc::ClientEarlyCapabilityFlags::empty()).await
     }
 
-    /// Real-VM acceptance for #766 with the Graphics Pipeline, where a resize brings the layout in
-    /// a Reset Graphics PDU.
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn the_host_learns_the_servers_monitor_layout_with_egfx_on_the_real_vm() {
@@ -24412,9 +24353,6 @@ mod tests {
         .await
     }
 
-    /// Connect with two monitors and resize to two others, one of them left of the primary, with
-    /// `flags` beside `SUPPORT_MONITOR_LAYOUT_PDU`: the layouts the host is handed are the ones the
-    /// server reads ([`vm::SCREENS_PROBE`]).
     async fn the_host_learns_the_servers_monitor_layout(flags: gcc::ClientEarlyCapabilityFlags) {
         use justrdp::{Monitor, ServerMonitor, cliprdr};
 
@@ -24452,8 +24390,6 @@ mod tests {
                 None,
                 Some((resize, (2080, 1024))),
                 vm::SCREENS_PROBE,
-                "screens",
-                vm::screens_of,
             )
             .await;
             eprintln!("#766: the server sees {screens:?}; the host got {connected:?}, {layouts:?}");
