@@ -431,7 +431,8 @@ glossary, which is vocabulary rather than a decision.
   policy. **A server Format List that does not decode is answered with `CB_RESPONSE_FAIL`**
   and surfaced as `FormatListRejected`, because `[MS-RDPECLIP]` 3.1.5.2.2 says a failure
   response MUST be sent; any other undecodable message stays an error, but for the server's requests
-  that are answered with a failure (below). Neither reference sends
+  that are answered with a failure and the answer to a file list request still waiting, which is
+  `FileListFailed` (both below). Neither reference sends
   it: FreeRDP and IronRDP return the error and answer nothing. **Sending it now was the
   maintainer's call (2026-09-23)**, shown three options: build it in #321, defer it to #322,
   or record the references' behaviour and drop it. Anything else the helper does not decode is
