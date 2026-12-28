@@ -6,7 +6,7 @@
 //! Announce.
 
 use crate::cursor::{ReadCursor, put_utf16_nul, read_utf16_fixed};
-use crate::error::{DecodeError, EncodeError, u16_length, u32_length, u32_length_up_to};
+use crate::error::{DecodeError, EncodeError, length_up_to, u16_length, u32_length};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "rdpdr";
@@ -817,7 +817,7 @@ pub fn encode_client_name(name: &str) -> Result<Vec<u8>, EncodeError> {
 }
 
 fn computer_name_length(len: usize) -> Result<u32, EncodeError> {
-    u32_length_up_to(
+    length_up_to(
         "DR_CORE_CLIENT_NAME_REQ.ComputerNameLen",
         len,
         MESSAGE_MAX - HEADER_SIZE - 12,
@@ -879,7 +879,7 @@ pub fn encode_device_list_remove(device_ids: &[u32]) -> Result<Vec<u8>, EncodeEr
 }
 
 fn removed_device_count(count: usize) -> Result<u32, EncodeError> {
-    u32_length_up_to(
+    length_up_to(
         "DR_DEVICELIST_REMOVE.DeviceCount",
         count,
         (MESSAGE_MAX - HEADER_SIZE - 4) / 4,
@@ -919,7 +919,7 @@ fn device_list_length(data_lens: impl IntoIterator<Item = usize>) -> Result<u32,
     let list = data_lens.into_iter().fold(0usize, |sum, len| {
         sum.saturating_add(len).saturating_add(20)
     });
-    u32_length_up_to(
+    length_up_to(
         "DR_CORE_DEVICELIST_ANNOUNCE_REQ.DeviceList",
         list,
         MESSAGE_MAX - HEADER_SIZE - 4,
@@ -1193,7 +1193,7 @@ pub fn directory_entry_name_fits(name: &str) -> Result<(), EncodeError> {
 const DIRECTORY_ENTRY_SIZE: usize = 93;
 
 fn file_name_length(len: usize) -> Result<u32, EncodeError> {
-    u32_length_up_to(
+    length_up_to(
         "FileNameLength",
         len,
         QUERY_BUFFER_MAX - DIRECTORY_ENTRY_SIZE,
@@ -1220,7 +1220,7 @@ pub fn length_prefixed(buffer: &[u8], pad_when_empty: bool) -> Result<Vec<u8>, E
 }
 
 fn query_buffer_length(len: usize) -> Result<u32, EncodeError> {
-    u32_length_up_to("DR_DEVICE_IOCOMPLETION Length", len, QUERY_BUFFER_MAX)
+    length_up_to("DR_DEVICE_IOCOMPLETION Length", len, QUERY_BUFFER_MAX)
 }
 
 #[cfg(test)]

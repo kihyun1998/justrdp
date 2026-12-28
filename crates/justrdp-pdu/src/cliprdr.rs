@@ -5,7 +5,7 @@
 //! Response.
 
 use crate::cursor::{ReadCursor, put_utf16_fixed, put_utf16_nul, refuse_nul};
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, length_up_to};
 
 /// The static channel name (2.1).
 pub const CHANNEL_NAME: &str = "cliprdr";
@@ -490,14 +490,7 @@ fn with_header(msg_type: u16, msg_flags: u16, body: &[&[u8]]) -> Result<Vec<u8>,
 const MAX_DATA_LEN: usize = u32::MAX as usize - HEADER_SIZE;
 
 fn data_len(len: usize) -> Result<u32, EncodeError> {
-    u32::try_from(len)
-        .ok()
-        .filter(|_| len <= MAX_DATA_LEN)
-        .ok_or(EncodeError::TooLong {
-            field: "CLIPRDR_HEADER.dataLen",
-            len,
-            max: MAX_DATA_LEN,
-        })
+    length_up_to("CLIPRDR_HEADER.dataLen", len, MAX_DATA_LEN)
 }
 
 /// The bytes of `message` after its header's `dataLen`, which [`ClipboardPdu::decode`] skips.
@@ -695,14 +688,7 @@ pub fn encode_file_list(files: &[FileDescriptor]) -> Result<Vec<u8>, EncodeError
 const MAX_FILE_LIST_ITEMS: usize = (MAX_DATA_LEN - 4) / FILE_DESCRIPTOR_SIZE;
 
 fn file_list_count(count: usize) -> Result<u32, EncodeError> {
-    u32::try_from(count)
-        .ok()
-        .filter(|_| count <= MAX_FILE_LIST_ITEMS)
-        .ok_or(EncodeError::TooLong {
-            field: "CLIPRDR_FILELIST.cItems",
-            len: count,
-            max: MAX_FILE_LIST_ITEMS,
-        })
+    length_up_to("CLIPRDR_FILELIST.cItems", count, MAX_FILE_LIST_ITEMS)
 }
 
 /// Encode a File Contents Request PDU.

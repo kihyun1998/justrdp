@@ -220,7 +220,7 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,
   `read_octet_string`, `read_numeric_string`, `read_object_id`, `read_u16`,
   `read_padding`
-- `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670), `u32_length_up_to` (#720)
+- `justrdp-pdu/src/error.rs` — `DecodeError`, `EncodeError` (#670), `length_up_to` (#720)
 
 ## Reference behaviour
 

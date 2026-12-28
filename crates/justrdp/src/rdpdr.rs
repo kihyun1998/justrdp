@@ -554,9 +554,9 @@ pub enum RespondError {
     /// The answer holds more bytes than the read asked for, or counts more than the write
     /// carried.
     TooLong,
-    /// The answer cannot be encoded: a volume's label or file system name, or the name of a listed
-    /// entry, makes the response longer than the `u32::MAX` bytes its message carries. The request
-    /// still waits.
+    /// The answer cannot be encoded: the bytes read, a volume's label or file system name, or the
+    /// name of a listed entry, make the response longer than the `u32::MAX` bytes its message
+    /// carries. The request still waits.
     Encode(EncodeError),
 }
 
@@ -644,7 +644,7 @@ struct OpenFile {
 /// The client side of one device redirection channel.
 #[derive(Debug, Clone)]
 pub struct DeviceRedirection {
-    computer_name: String,
+    client_name_message: Vec<u8>,
     devices: Vec<HeldDevice>,
     /// The `ClientId` used when the server's version is below 12, from the host's randomness.
     random_client_id: u32,
@@ -684,9 +684,10 @@ impl DeviceRedirection {
         if computer_name.contains('\0') {
             return Err(DriveError::ComputerName);
         }
-        pdu::encode_client_name(&computer_name).map_err(DriveError::Encode)?;
+        let client_name_message =
+            pdu::encode_client_name(&computer_name).map_err(DriveError::Encode)?;
         let mut helper = Self {
-            computer_name,
+            client_name_message,
             devices: Vec::with_capacity(drives.len()),
             random_client_id,
             announced_as: None,
@@ -956,15 +957,16 @@ impl DeviceRedirection {
         {
             return Err(RespondError::TooLong);
         }
+        let body = match answer {
+            Ok(data) => pdu::length_prefixed(data, false).map_err(RespondError::Encode)?,
+            Err(_) => pdu::failure_body(pdu::IRP_MJ_READ).to_vec(),
+        };
         let pending = self.pending.remove(at);
-        Ok(match answer {
-            Ok(data) => {
-                let mut body = (data.len() as u32).to_le_bytes().to_vec();
-                body.extend_from_slice(data);
-                complete(&pending, STATUS_SUCCESS, &body)
-            }
-            Err(status) => complete(&pending, status, pdu::failure_body(pdu::IRP_MJ_READ)),
-        })
+        Ok(complete(
+            &pending,
+            answer.err().unwrap_or(STATUS_SUCCESS),
+            &body,
+        ))
     }
 
     /// The answer to [`DriveRequest::Write`] and [`PrinterRequest::Write`]: how many bytes were
@@ -1174,9 +1176,7 @@ impl DeviceRedirection {
                     }
                 }
                 outputs.push(Send(pdu::encode_client_announce_reply(version, client_id)));
-                outputs.push(Send(pdu::encode_client_name(&self.computer_name).expect(
-                    "DeviceRedirection::new refuses a computer name its message cannot carry",
-                )));
+                outputs.push(Send(self.client_name_message.clone()));
                 outputs
             }
             RdpdrPdu::ServerCapabilities(sets) => {
@@ -2369,18 +2369,21 @@ mod tests {
         assert_eq!(def.options, CHANNEL_OPTION_INITIALIZED);
     }
 
-    /// Server Announce is answered with the Client Announce Reply and the Client Name, the reply
-    /// echoing a version-12-or-later server's ClientId.
+    /// Each Server Announce is answered with the Client Announce Reply and the Client Name, the
+    /// reply echoing a version-12-or-later server's ClientId.
     #[test]
     fn server_announce_is_answered_with_reply_and_name() {
-        let outputs = helper().process(&server_announce(0x0d, 7));
-        assert_eq!(
-            sent(&outputs),
-            vec![
-                pdu::encode_client_announce_reply(0x0d, 7).as_slice(),
-                pdu::encode_client_name("host").unwrap().as_slice(),
-            ]
-        );
+        let mut h = helper();
+        for client_id in [7, 8] {
+            let outputs = h.process(&server_announce(0x0d, client_id));
+            assert_eq!(
+                sent(&outputs),
+                vec![
+                    pdu::encode_client_announce_reply(0x0d, client_id).as_slice(),
+                    pdu::encode_client_name("host").unwrap().as_slice(),
+                ]
+            );
+        }
     }
 
     /// Below version 12 the ClientId is the host's random value, and the version never exceeds
@@ -2684,6 +2687,11 @@ mod tests {
                 STATUS_ACCESS_DENIED,
                 &[0; 4]
             ))
+        );
+        h.process(&read(4, file, 0, 8));
+        assert_eq!(
+            h.respond_read(4, Ok(b"")),
+            Ok(pdu::encode_io_completion(1, 4, STATUS_SUCCESS, &[0; 4]))
         );
         assert_eq!(
             h.respond_information(3, Ok(&FileInformation::default())),

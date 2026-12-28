@@ -4,7 +4,7 @@
 //! `RDP_NEG_RSP` structures in the TPDU *variable part*, so they are counted in the LI byte.
 
 use crate::cursor::ReadCursor;
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, length_up_to};
 
 /// Connection Request TPDU code (client → server).
 pub const CONNECTION_REQUEST: u8 = 0xE0;
@@ -13,9 +13,9 @@ pub const CONNECTION_CONFIRM: u8 = 0xD0;
 
 /// Bytes after the LI octet in a CR/CC TPDU before the variable part: code(1) + DST-REF(2) +
 /// SRC-REF(2) + class(1).
-const FIXED_PART_LEN: usize = 6;
+const FIXED_PART_LEN: u8 = 6;
 
-const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN;
+const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN as usize;
 
 /// Encode an X.224 Connection Request TPDU carrying `variable` (e.g. an `RDP_NEG_REQ`) as its
 /// variable part. Returns the raw TPDU bytes; the caller wraps them in TPKT.
@@ -54,15 +54,8 @@ fn encode_connection_tpdu(
     field: &'static str,
     variable: &[u8],
 ) -> Result<Vec<u8>, EncodeError> {
-    let li = u8::try_from(FIXED_PART_LEN + variable.len())
-        .ok()
-        .filter(|_| variable.len() <= MAX_VARIABLE_LEN)
-        .ok_or(EncodeError::TooLong {
-            field,
-            len: variable.len(),
-            max: MAX_VARIABLE_LEN,
-        })?;
-    let mut tpdu = Vec::with_capacity(1 + FIXED_PART_LEN + variable.len());
+    let li = FIXED_PART_LEN + length_up_to::<u8>(field, variable.len(), MAX_VARIABLE_LEN)?;
+    let mut tpdu = Vec::with_capacity(1 + usize::from(li));
     tpdu.extend_from_slice(&[
         li, code, 0x00, 0x00, // DST-REF
         0x00, 0x00, // SRC-REF
@@ -110,14 +103,14 @@ fn decode_connection_tpdu<'a>(
         });
     }
     // Skip the rest of the fixed part (DST-REF, SRC-REF, class) — the code byte is already read.
-    cur.read_slice(FIXED_PART_LEN - 1)?;
+    cur.read_slice(usize::from(FIXED_PART_LEN) - 1)?;
     // LI counts the fixed part plus the variable part; the remainder is the variable part.
-    let variable_len = li
-        .checked_sub(FIXED_PART_LEN)
-        .ok_or(DecodeError::InvalidField {
-            field: "x224.li",
-            reason: "shorter than the fixed TPDU header",
-        })?;
+    let variable_len =
+        li.checked_sub(usize::from(FIXED_PART_LEN))
+            .ok_or(DecodeError::InvalidField {
+                field: "x224.li",
+                reason: "shorter than the fixed TPDU header",
+            })?;
     cur.read_slice(variable_len)
 }
 

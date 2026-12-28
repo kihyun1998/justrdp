@@ -371,12 +371,13 @@ impl InputEvent {
 /// If `events` is empty or holds more than 255 events — the per-PDU bounds of the wire format.
 /// Callers batching larger streams split them first (the session machine does).
 pub fn encode_fastpath_input(events: &[InputEvent]) -> Vec<u8> {
-    let count = u8::try_from(events.len()).unwrap_or(0);
-    assert!(
-        count != 0,
-        "a fast-path input PDU carries 1-255 events, got {}",
-        events.len()
-    );
+    let count = match u8::try_from(events.len()) {
+        Ok(count @ 1..) => count,
+        Ok(0) | Err(_) => panic!(
+            "a fast-path input PDU carries 1-255 events, got {}",
+            events.len()
+        ),
+    };
     let mut body = Vec::new();
     for event in events {
         event.encode_fastpath(&mut body);
@@ -465,12 +466,13 @@ pub fn decode_fastpath_input(frame: &[u8]) -> Result<Vec<InputEvent>, DecodeErro
 ///
 /// If `events` is empty or holds more than 65535 events (the `numEvents` field width).
 pub fn encode_slowpath_input_body(events: &[InputEvent]) -> Vec<u8> {
-    let count = u16::try_from(events.len()).unwrap_or(0);
-    assert!(
-        count != 0,
-        "a slow-path input PDU carries 1-65535 events, got {}",
-        events.len()
-    );
+    let count = match u16::try_from(events.len()) {
+        Ok(count @ 1..) => count,
+        Ok(0) | Err(_) => panic!(
+            "a slow-path input PDU carries 1-65535 events, got {}",
+            events.len()
+        ),
+    };
     let mut out = Vec::new();
     out.extend_from_slice(&count.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2Octets
@@ -843,6 +845,24 @@ mod tests {
     #[should_panic(expected = "1-255 events")]
     fn fastpath_rejects_an_empty_batch() {
         encode_fastpath_input(&[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "1-255 events, got 256")]
+    fn fastpath_rejects_a_batch_past_its_count() {
+        encode_fastpath_input(&vec![InputEvent::Sync { toggle_flags: 0 }; 256]);
+    }
+
+    #[test]
+    #[should_panic(expected = "1-65535 events, got 0")]
+    fn slowpath_rejects_an_empty_batch() {
+        encode_slowpath_input_body(&[]);
+    }
+
+    #[test]
+    #[should_panic(expected = "1-65535 events, got 65536")]
+    fn slowpath_rejects_a_batch_past_its_count() {
+        encode_slowpath_input_body(&vec![InputEvent::Sync { toggle_flags: 0 }; 65536]);
     }
 
     fn indicators(body: &[u8]) -> Result<KeyboardIndicators, crate::DecodeError> {

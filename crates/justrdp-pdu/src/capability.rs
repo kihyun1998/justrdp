@@ -8,7 +8,7 @@
 //! and is never refused.
 
 use crate::cursor::ReadCursor;
-use crate::error::u16_length;
+use crate::error::{length_up_to, u16_length};
 use crate::{DecodeError, EncodeError};
 
 /// `capabilitySetType`: General.
@@ -551,14 +551,11 @@ pub struct BitmapCacheRev2CapabilitySet {
 
 impl BitmapCacheRev2CapabilitySet {
     fn encode_body(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
-        let count = u8::try_from(self.cells.len())
-            .ok()
-            .filter(|_| self.cells.len() <= BITMAP_CACHE_REV2_MAX_CELLS)
-            .ok_or(EncodeError::TooLong {
-                field: "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
-                len: self.cells.len(),
-                max: BITMAP_CACHE_REV2_MAX_CELLS,
-            })?;
+        let count: u8 = length_up_to(
+            "TS_BITMAPCACHE_CAPABILITYSET_REV2.NumCellCaches",
+            self.cells.len(),
+            BITMAP_CACHE_REV2_MAX_CELLS,
+        )?;
         if let Some(cell) = self
             .cells
             .iter()

@@ -12,7 +12,7 @@
 //! This module only serializes; it never decides a flag.
 
 use crate::cursor::{HOLDS_NUL, ReadCursor, put_ansi_fixed, put_utf16_fixed, read_utf16_fixed};
-use crate::error::{DecodeError, EncodeError, u16_length, u32_length, u32_length_up_to};
+use crate::error::{DecodeError, EncodeError, length_up_to, u16_length, u32_length};
 use crate::nego::SecurityProtocol;
 use crate::per;
 
@@ -885,7 +885,7 @@ impl ClientMonitorExtendedData {
 }
 
 pub(crate) fn monitor_count(field: &'static str, len: usize) -> Result<u32, EncodeError> {
-    u32_length_up_to(field, len, MAX_MONITORS)
+    length_up_to(field, len, MAX_MONITORS)
 }
 
 pub(crate) fn read_monitor_count(
