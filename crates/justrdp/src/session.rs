@@ -1477,7 +1477,7 @@ impl SessionStateMachine {
             && server_redirection::redirects(&redirection)
         {
             self.redirected = true;
-            outputs.push(SessionOutput::Redirected(Box::new(redirection)));
+            outputs.push(SessionOutput::Redirected(redirection));
         }
         Ok(())
     }

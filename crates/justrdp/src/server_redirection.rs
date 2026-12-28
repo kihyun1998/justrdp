@@ -19,9 +19,9 @@ pub const DEFAULT_REDIRECTION_LIMIT: u32 = 4;
 ///
 /// ```
 /// # use justrdp::ConnectConfig;
-/// # use justrdp::server_redirection::{RedirectionChain, RedirectionLimitReached, ServerRedirection};
+/// # use justrdp::server_redirection::{RedirectionChain, RedirectionRefused, ServerRedirection};
 /// # fn next(config: ConnectConfig, redirection: &ServerRedirection)
-/// #     -> Result<ConnectConfig, RedirectionLimitReached> {
+/// #     -> Result<ConnectConfig, RedirectionRefused> {
 /// let mut chain = RedirectionChain::new();
 /// // For each redirection the server answers a connection with:
 /// let next_config = chain.next_config(config, redirection)?;
@@ -57,10 +57,14 @@ impl RedirectionChain {
     }
 
     /// The configuration of the connection `redirection` asks for, from `config`, the one of the
-    /// connection it ended. Being sent to the same server twice is no error; only the limit ends a
-    /// chain.
+    /// connection it ended.
     ///
-    /// Three things change (`[MS-RDPBCGR]` 3.2.5.13.1):
+    /// Past the limit there is none, and there is none where the server sent a
+    /// [`ServerRedirection::tsv_url`] other than the `tsv://` [`ConnectConfig::routing_token`] in
+    /// `config`: `[MS-RDPBCGR]` 2.2.13.1 has the client disconnect then. A token of another kind, or
+    /// none, is compared with nothing. Being sent to the same server twice is no error.
+    ///
+    /// Four things change (3.2.5.13.1):
     ///
     /// - [`ConnectConfig::routing_token`] is the server's `LoadBalanceInfo`, or `None` when it sent
     ///   none.
@@ -69,6 +73,8 @@ impl RedirectionChain {
     ///   request for session 0, the administrative session, stays.
     /// - The user name and the domain in [`ConnectConfig::client_info`] are the ones
     ///   [`ServerRedirection::next_account`] gives.
+    /// - The auto-reconnect cookie in it is taken out: it resumes a session on the server that issued
+    ///   it.
     ///
     /// Everything else goes to the next server as `config` has it. What must be new for every
     /// connection is the host's to renew, here as on any connect: [`crate::LicenseConfig::entropy`]
@@ -78,12 +84,19 @@ impl RedirectionChain {
         &mut self,
         config: ConnectConfig,
         redirection: &ServerRedirection,
-    ) -> Result<ConnectConfig, RedirectionLimitReached> {
+    ) -> Result<ConnectConfig, RedirectionRefused> {
         if self.followed >= self.limit {
-            return Err(RedirectionLimitReached { limit: self.limit });
+            return Err(RedirectionRefused::LimitReached { limit: self.limit });
+        }
+        if !tsv_url_is_the_token(
+            redirection.tsv_url.as_deref(),
+            config.routing_token.as_deref(),
+        ) {
+            return Err(RedirectionRefused::TsvUrlMismatch);
         }
         self.followed += 1;
         let mut client_info = config.client_info;
+        client_info.reconnect_cookie = None;
         (client_info.username, client_info.domain) =
             redirection.next_account(&client_info.username, &client_info.domain);
         Ok(ConnectConfig {
@@ -93,6 +106,21 @@ impl RedirectionChain {
             ..config
         })
     }
+}
+
+fn tsv_url_is_the_token(tsv_url: Option<&[u8]>, routing_token: Option<&[u8]>) -> bool {
+    let (Some(tsv_url), Some(token)) = (tsv_url, routing_token) else {
+        return true;
+    };
+    let token = token.strip_suffix(b"\r\n").unwrap_or(token);
+    if !token.starts_with(b"tsv://") {
+        return true;
+    }
+    let (units, _odd_byte) = tsv_url.as_chunks::<2>();
+    let units = units.iter().copied().map(u16::from_le_bytes);
+    char::decode_utf16(units.take_while(|&unit| unit != 0))
+        .collect::<Result<String, _>>()
+        .is_ok_and(|url| url.as_bytes() == token)
 }
 
 fn sent(field: &Option<String>) -> Option<&str> {
@@ -117,24 +145,35 @@ fn cluster_for(asked: Option<ClientClusterData>, session_id: u32) -> Option<Clie
     })
 }
 
-/// A [`RedirectionChain`] was asked for one redirection more than its limit.
+/// Why [`RedirectionChain::next_config`] built no configuration. The connection is over either way,
+/// and the chain has not counted the redirection as followed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RedirectionLimitReached {
-    /// The limit.
-    pub limit: u32,
+pub enum RedirectionRefused {
+    /// The chain has followed as many redirections as its limit allows.
+    LimitReached {
+        /// The limit.
+        limit: u32,
+    },
+    /// The server's `TsvUrl` is not the `tsv://` routing token the client connected with, and
+    /// `[MS-RDPBCGR]` 2.2.13.1 has the client disconnect then.
+    TsvUrlMismatch,
 }
 
-impl core::fmt::Display for RedirectionLimitReached {
+impl core::fmt::Display for RedirectionRefused {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(
-            f,
-            "the server redirected the client more than {} times in a row",
-            self.limit
-        )
+        match self {
+            Self::LimitReached { limit } => write!(
+                f,
+                "the server redirected the client more than {limit} times in a row"
+            ),
+            Self::TsvUrlMismatch => f.write_str(
+                "the server redirected the client with a TsvUrl other than its routing token",
+            ),
+        }
     }
 }
 
-impl core::error::Error for RedirectionLimitReached {}
+impl core::error::Error for RedirectionRefused {}
 
 /// Where a [`RedirectionTarget`]'s address comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +259,7 @@ pub(crate) fn read(
     leg: &'static str,
     security_flags: u16,
     user_data: &[u8],
-) -> Result<Option<ServerRedirection>, DecodeError> {
+) -> Result<Option<Box<ServerRedirection>>, DecodeError> {
     let redirection = if security_flags & SEC_REDIRECTION_PKT != 0 {
         Some(ServerRedirection::decode(user_data)?)
     } else {
@@ -235,7 +274,7 @@ pub(crate) fn read(
             "Server Redirection"
         );
     }
-    Ok(redirection)
+    Ok(redirection.map(Box::new))
 }
 
 pub(crate) fn redirects(redirection: &ServerRedirection) -> bool {
@@ -245,6 +284,8 @@ pub(crate) fn redirects(redirection: &ServerRedirection) -> bool {
 mod tests {
     use super::*;
     use crate::connect::tests::config;
+    use justrdp_pdu::session_info::ServerAutoReconnect;
+    use zeroize::Zeroizing;
 
     const REDIRECTABLE: ClusterFlags = ClusterFlags::from_bits(0x15);
     const REDIRECTABLE_TO_A_SESSION: ClusterFlags = ClusterFlags::from_bits(0x17);
@@ -280,7 +321,15 @@ mod tests {
         let own = ("rdptest", "WORKGROUP");
         assert_eq!(next(own, Some(""), Some("")), row("rdptest", "WORKGROUP"));
         assert_eq!(next(own, Some("alice"), None), row("alice", "WORKGROUP"));
-        assert_eq!(next(own, Some("CORP\\alice"), None), row("CORP\\alice", ""));
+        for name in ["CORP\\alice", "alice@corp.example.test"] {
+            for sent_domain in [None, Some(""), Some("CORP"), Some("OTHER")] {
+                assert_eq!(
+                    next(own, Some(name), sent_domain),
+                    row(name, ""),
+                    "{name} with {sent_domain:?}"
+                );
+            }
+        }
         let qualified = ("LAB\\rdptest", "");
         assert_eq!(next(qualified, None, None), row("LAB\\rdptest", ""));
         assert_eq!(next(qualified, None, Some("CORP")), row("rdptest", "CORP"));
@@ -348,6 +397,99 @@ mod tests {
     }
 
     #[test]
+    fn a_reconnect_cookie_is_not_sent_to_the_next_server() {
+        let mut config = config();
+        config.client_info.reconnect_cookie = Some(ServerAutoReconnect {
+            version: 1,
+            logon_id: 7,
+            random_bits: Box::new(Zeroizing::new([0x5A; 16])),
+        });
+        let mut expected = config.clone();
+        expected.client_info.reconnect_cookie = None;
+        assert_eq!(next(&config, &ServerRedirection::default()), expected);
+    }
+
+    #[test]
+    fn a_tsv_url_other_than_the_token_the_client_used_is_refused() {
+        let utf16 =
+            |text: &str| -> Vec<u8> { text.encode_utf16().flat_map(u16::to_le_bytes).collect() };
+        const TOKEN: &str = "tsv://MS Terminal Services Plugin.1.Sessions";
+        let refuses = |token: Option<&str>, tsv_url: Option<Vec<u8>>| {
+            let config = ConnectConfig {
+                routing_token: token.map(|token| token.as_bytes().to_vec()),
+                ..config()
+            };
+            let redirection = ServerRedirection {
+                tsv_url,
+                ..ServerRedirection::default()
+            };
+            let mut chain = RedirectionChain::new();
+            let answer = chain.next_config(config, &redirection);
+            assert_eq!(chain.followed(), u32::from(answer.is_ok()));
+            if let Err(refused) = &answer {
+                assert_eq!(*refused, RedirectionRefused::TsvUrlMismatch);
+            }
+            answer.is_err()
+        };
+        let ended = format!("{TOKEN}\r\n");
+        for token in [TOKEN, &ended] {
+            for same in [
+                TOKEN.to_string(),
+                format!("{TOKEN}\0"),
+                format!("{TOKEN}\0more"),
+            ] {
+                assert!(!refuses(Some(token), Some(utf16(&same))), "{same:?}");
+            }
+            for other in [
+                "",
+                "tsv://MS Terminal Services Plugin.1.Other",
+                "tsv://MS Terminal Services Plugin.1.sessions",
+                "tsv://MS Terminal Services Plugin.1.Session",
+                "tsv://MS Terminal Services Plugin.1.Sessions2",
+                "tsv://MS Terminal Services Plugin.1.Sessions\r\n",
+            ] {
+                assert!(refuses(Some(token), Some(utf16(other))), "{other:?}");
+            }
+            assert!(refuses(Some(token), Some(TOKEN.as_bytes().to_vec())));
+            assert!(!refuses(Some(token), None), "the server sent none");
+        }
+        let unpaired: Vec<u8> = [utf16("tsv://"), vec![0x00, 0xD8]].concat();
+        assert!(refuses(Some("tsv://\u{FFFD}"), Some(unpaired)));
+        for token in [None, Some("Cookie: msts=1.2.3\r\n"), Some("TSV://x")] {
+            assert!(
+                !refuses(token, Some(utf16("Cookie: mstshash=alice"))),
+                "{token:?} is no tsv:// token"
+            );
+        }
+    }
+
+    #[test]
+    fn a_refused_tsv_url_leaves_the_limit_as_it_was() {
+        let config = ConnectConfig {
+            routing_token: Some(b"tsv://x".to_vec()),
+            ..config()
+        };
+        let mismatch = ServerRedirection {
+            tsv_url: Some(Vec::new()),
+            ..ServerRedirection::default()
+        };
+        let mut chain = RedirectionChain::with_limit(1);
+        assert_eq!(
+            chain.next_config(config.clone(), &mismatch),
+            Err(RedirectionRefused::TsvUrlMismatch)
+        );
+        assert!(
+            chain
+                .next_config(config.clone(), &ServerRedirection::default())
+                .is_ok()
+        );
+        assert_eq!(
+            chain.next_config(config, &mismatch),
+            Err(RedirectionRefused::LimitReached { limit: 1 })
+        );
+    }
+
+    #[test]
     fn the_session_asked_for_is_the_servers_or_none() {
         const SESSION_ONLY: ClusterFlags = ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID;
         let administrative = cluster(REDIRECTABLE_TO_A_SESSION, 0);
@@ -393,7 +535,7 @@ mod tests {
             for _ in 0..2 {
                 assert_eq!(
                     chain.next_config(config(), &same_server),
-                    Err(RedirectionLimitReached { limit })
+                    Err(RedirectionRefused::LimitReached { limit })
                 );
                 assert_eq!(chain.followed(), limit);
             }

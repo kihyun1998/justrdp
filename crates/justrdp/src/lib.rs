@@ -81,8 +81,8 @@ pub use justrdp_pdu::heartbeat::Heartbeat;
 // `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 pub use server_redirection::{
-    RedirectionChain, RedirectionFlags, RedirectionLimitReached, RedirectionPassword,
-    RedirectionTarget, RedirectionTargetSource, ServerRedirection,
+    RedirectionChain, RedirectionFlags, RedirectionPassword, RedirectionRefused, RedirectionTarget,
+    RedirectionTargetSource, ServerRedirection,
 };
 pub use session::{
     ChannelSendError, OutputControlError, ServerAnnouncement, SessionConfig, SessionError,

@@ -51,7 +51,9 @@ the same Session after a break)
 
 **Routing token**:
 Bytes in front of the X.224 Connection Request that tell a load balancer or a broker which server takes
-the Connection. They come from a Server redirection or from the host, and justrdp reads nothing in them.
+the Connection. They come from a Server redirection or from the host and go out unchanged. justrdp compares
+one that begins with `tsv://` with the `TsvUrl` a Server redirection answers with, and reads nothing else in
+them.
 _Avoid_: cookie (`mstshash`, the user name in the same place, and the auto-reconnect cookie are others)
 
 **Restricted Admin mode**:

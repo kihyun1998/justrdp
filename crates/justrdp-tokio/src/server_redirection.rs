@@ -94,11 +94,13 @@ pub(crate) mod tests {
             next(own(), None, Some("CORP")),
             row("rdptest", Some("CORP"))
         );
-        assert_eq!(
-            next(own(), Some("CORP\\alice"), None),
-            row("CORP\\alice", None),
-            "a name that brings its own domain"
-        );
+        for sent_domain in [None, Some("CORP"), Some("OTHER")] {
+            assert_eq!(
+                next(own(), Some("CORP\\alice"), sent_domain),
+                row("CORP\\alice", None),
+                "a name that brings its own domain, with {sent_domain:?}"
+            );
+        }
 
         let qualified = || credentials("LAB\\rdptest", None);
         assert_eq!(next(qualified(), None, None), row("LAB\\rdptest", None));

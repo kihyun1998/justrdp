@@ -14,7 +14,7 @@ The build plan offered two validation options: (a) chain-of-trust, recommended f
 
 Implement **both**, expose the choice as a public `TrustPolicy` on the adapter's `ConnectOptions`, and make **chain validation the default**:
 
-1. **`Chain` (default)** — chain + SAN/hostname validation against the host *as the caller dialed it* (the `ServerAddr` name #43 threaded to TLS SNI), via the **operating-system trust store** (`rustls-platform-verifier`), not `webpki-roots`: real RDP server certificates are overwhelmingly issued by enterprise/AD CAs that live in the OS store and would all be rejected by a Mozilla-roots-only verifier.
+1. **`Chain` (default)** — chain + SAN/hostname validation against `ServerAddr::host` (the name #43 threaded to TLS SNI, whatever address was dialed), via the **operating-system trust store** (`rustls-platform-verifier`), not `webpki-roots`: real RDP server certificates are overwhelmingly issued by enterprise/AD CAs that live in the OS store and would all be rejected by a Mozilla-roots-only verifier.
 2. **`Tofu(Arc<dyn PinStore>)`** — per-host pinning of the certificate's inner `subjectPublicKey` (the same material CredSSP's `pubKeyAuth` binds to, extracted by the same function). First use stores; a changed key fails the handshake naming the host and both SHA-256 fingerprints and never overwrites the pin. The store is a trait (host-owned persistence); `MemoryPinStore` and a minimal `FilePinStore` ship in the adapter. Unlike accept-any, TOFU really verifies handshake signatures — a pin is only meaningful if the peer proves possession of the key.
 3. **`DangerAcceptAny`** — the slice-2 behavior, danger-named, reachable only by explicit construction, never via `Default`. A CI test asserts the default policy is chain validation (the "cannot silently ship" guard #36 demanded).
 
@@ -55,8 +55,8 @@ A desktop host that shows its user the target's certificate could not do it thro
 `Chain` refuses what the user would accept, `Tofu` pins without asking, and each decides inside
 rustls' synchronous verifier, which cannot wait for a person. `TrustPolicy::Decider` holds the
 host's `TrustDecider`, whose decision is a boxed future. The handshake records `Chain`'s verdict for
-the host as dialed without failing on it, still verifies the server's signatures with the leaf's
-key, and once it completes the decider is handed the host and port as dialed, the chain the server
+`ServerAddr::host` without failing on it, still verifies the server's signatures with the leaf's
+key, and once it completes the decider is handed `ServerAddr`'s host and port, the chain the server
 presented (DER, leaf first) and that verdict. Nothing is sent over TLS before it answers, so
 credentials still never reach a peer the host has not accepted. Under Standard RDP Security the
 same decider gets the server's certificate, marked as such, with no verdict.

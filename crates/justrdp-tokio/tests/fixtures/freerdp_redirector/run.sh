@@ -32,14 +32,14 @@ start() {
 }
 
 for at in connect session; do
-    start "$port" --report "$dir/$at.log" --at "$at" --address 127.0.0.1 \
+    start "$port" --at "$at" --address 127.0.0.1 \
         --fqdn target.example.test --token 3640205228.15629.0000 --user alice --domain CORP \
         --password "sent by the server" --session 7
     port=$((port + 1))
 done
 start "$port" --report "$dir/target.log"
 if [ -n "$real" ]; then
-    start $((port + 1)) --report "$dir/real.log" --at connect --address "$real"
+    start $((port + 1)) --at connect --address "$real"
 fi
 echo "serving from port $1"
 wait

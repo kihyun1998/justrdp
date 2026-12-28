@@ -50,6 +50,8 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 | `JUSTRDP_TEST_GATEWAY_IDLE`(선택) | 설정하면 RD Gateway 테스트가 세션에 아무것도 보내지 않고 기다립니다. 게이트웨이가 정한 유휴 시간으로 세션이 끝나야 통과합니다. 게이트웨이의 연결 권한 부여 정책에 유휴 시간이 있어야 합니다. 이때는 `JUSTRDP_TEST_SERVER`를 대상 서버의 VM으로 맞춰야 합니다. 테스트가 끝난 뒤 그 변수가 가리키는 VM(비어 있으면 .136)에서 세션을 로그오프하기 때문입니다 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
+| `JUSTRDP_REDIRECTOR` | Server Redirection 테스트가 접속할 서버의 `주소:포트`. 서버는 저장소의 `crates/justrdp-tokio/tests/fixtures/freerdp_redirector/`에 있고, 실행 방법은 그 폴더의 README에 있습니다 |
+| `JUSTRDP_REDIRECTOR_LOG` | 그 서버가 두 번째 연결의 내용을 적는 `target.log`의 경로 |
 | `JUSTRDP_WRITE_CONNECT_FIXTURES` | 연결 fixture를 의도적으로 다시 쓸 때만 |
 
 나머지 `JUSTRDP_*_CAPTURE_*` 변수는 corpus를 캡처하는 도구용입니다. `rg JUSTRDP_ crates/justrdp-tokio/src`로 전체 목록을 볼 수 있습니다.

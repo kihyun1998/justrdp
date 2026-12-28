@@ -1556,7 +1556,7 @@ impl ConnectStateMachine {
                 && let Some(redirection) =
                     server_redirection::read("connect", 0, data).map_err(ConnectError::Decode)?
             {
-                return Ok(Inbound::Redirection(Box::new(redirection)));
+                return Ok(Inbound::Redirection(redirection));
             }
             return Ok(Inbound::Clear);
         };
@@ -1587,7 +1587,7 @@ impl ConnectStateMachine {
             && let Some(redirection) = server_redirection::read("connect", pdu.flags, &payload)
                 .map_err(ConnectError::Decode)?
         {
-            return Ok(Inbound::Redirection(Box::new(redirection)));
+            return Ok(Inbound::Redirection(redirection));
         }
         if keep_header {
             let mut out =

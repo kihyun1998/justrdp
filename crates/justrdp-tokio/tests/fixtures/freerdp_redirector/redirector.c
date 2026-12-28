@@ -117,8 +117,9 @@ static void report(freerdp_peer* peer)
 /* Runs between licensing and the Demand Active PDU, which FALSE keeps back while the peer closes. */
 static BOOL on_capabilities(freerdp_peer* peer)
 {
-	report(peer);
-	if (options.at && strcmp(options.at, "connect") == 0)
+	if (!options.at)
+		report(peer);
+	else if (strcmp(options.at, "connect") == 0)
 	{
 		require(redirect(peer), "sending the redirection");
 		return FALSE;
@@ -210,8 +211,8 @@ static void parse(int argc, char** argv)
 			require(FALSE, name);
 	}
 	require(argc % 2 == 1, "pairing each option with a value");
-	require(options.port && options.cert && options.key && options.report,
-	        "finding --port, --cert, --key and --report");
+	require(options.port && options.cert && options.key && (options.report || options.at),
+	        "finding --port, --cert, --key and one of --report and --at");
 	require(!options.at || strcmp(options.at, "connect") == 0 || strcmp(options.at, "session") == 0,
 	        "--at");
 }

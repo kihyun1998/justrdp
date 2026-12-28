@@ -31,9 +31,9 @@ use crate::ServerAddr;
 /// reaches NLA, so credentials are never exposed to an unauthenticated peer.
 #[derive(Debug, Clone, Default)]
 pub enum TrustPolicy {
-    /// Chain-of-trust + SAN/hostname validation against the host **as the caller dialed it**,
-    /// using the **operating-system trust store** (`rustls-platform-verifier`). Real RDP server
-    /// certificates are overwhelmingly issued by enterprise CAs that live in the OS store; a
+    /// Chain-of-trust + SAN/hostname validation against [`ServerAddr::host`], whatever address was
+    /// dialed, using the **operating-system trust store** (`rustls-platform-verifier`). Real RDP
+    /// server certificates are overwhelmingly issued by enterprise CAs that live in the OS store; a
     /// Mozilla-roots-only verifier would reject most legitimate deployments.
     ///
     /// The certificate is judged once the rustls handshake has completed and before anything else
@@ -74,7 +74,7 @@ pub enum TrustPolicy {
     DangerAcceptAny,
     /// The host decides, taking as long as it needs: once the handshake has completed, and
     /// before anything else is sent, the [`TrustDecider`] is handed the presented certificate
-    /// and the [`ChainVerdict`] [`TrustPolicy::Chain`] reaches for the host as dialed, and
+    /// and the [`ChainVerdict`] [`TrustPolicy::Chain`] reaches for [`ServerAddr::host`], and
     /// accepts or refuses it. A certificate the operating system trusts is not accepted on the
     /// library's own: it reaches the decider with [`ChainVerdict::Trusted`].
     ///
@@ -120,8 +120,9 @@ pub enum TrustDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PresentedCertificate {
-    /// The host as the caller dialed it: the name TLS SNI carries and
-    /// [`ChainVerdict`] was reached for.
+    /// [`ServerAddr::host`]: the name TLS SNI carries and [`ChainVerdict`] was reached for. The
+    /// address dialed can be another one
+    /// ([`ConnectOptions::dial_address`](crate::ConnectOptions::dial_address)).
     pub host: String,
     /// The port as the caller gave it. Through an RD Gateway the target's port is not dialed
     /// (`connect_over_gateway`), and this is the one its `ServerAddr` holds.
@@ -177,7 +178,7 @@ pub enum CertificateKind {
 }
 
 /// What chain validation against the operating-system trust store, [`TrustPolicy::Chain`]'s
-/// check, reached for a presented certificate and the host as dialed.
+/// check, reached for a presented certificate and [`ServerAddr::host`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChainVerdict {
     /// `Chain` would have accepted it.
@@ -189,7 +190,7 @@ pub enum ChainVerdict {
     },
 }
 
-/// Where TOFU pins live, keyed by the host **as the caller dialed it** (the same string that
+/// Where TOFU pins live, keyed by [`ServerAddr::host`] as the caller wrote it (the same string that
 /// reaches TLS SNI and the CredSSP SPN). The pin is the certificate's inner `subjectPublicKey`
 /// — the same material CredSSP's `pubKeyAuth` binds to, extracted by
 /// [`justrdp::tls::extract_subject_public_key`]. The library itself does no file I/O beyond the
@@ -384,7 +385,7 @@ pub fn pin_fingerprint(pin: &[u8]) -> String {
 /// Apply `policy` to a certificate chain a TLS stack other than rustls presented, the OS
 /// CredSSP package's (ADR-0023), as [`tls_handshake`] applies it to the one rustls was presented.
 /// `chain` is DER, leaf first. `platform` builds the verifier that reaches
-/// [`TrustPolicy::Chain`]'s verdict for the host as dialed, and for [`TrustPolicy::Decider`] the
+/// [`TrustPolicy::Chain`]'s verdict for `ServerAddr::host`, and for [`TrustPolicy::Decider`] the
 /// verdict it is handed. The verdict has what is left of `stage` since `started`.
 #[cfg(any(windows, test))]
 pub(crate) async fn evaluate_tls_chain<V: ServerCertVerifier + 'static>(
@@ -456,7 +457,7 @@ async fn platform_verdict(
     })
 }
 
-/// What `platform` reaches for what the server presented and the host as dialed.
+/// What `platform` reaches for what the server presented and `ServerAddr::host`.
 fn chain_verdict(
     platform: &dyn ServerCertVerifier,
     name: &ServerName<'_>,
@@ -763,7 +764,7 @@ impl ServerCertVerifier for RecordingVerifier {
 struct TofuVerifier {
     signatures: HandshakeSignatures,
     store: Arc<dyn PinStore>,
-    /// The host as dialed — the pin-store key (kept verbatim rather than re-derived from the
+    /// `ServerAddr::host` — the pin-store key (kept verbatim rather than re-derived from the
     /// rustls `ServerName`, so the store key always matches what the caller wrote).
     host: String,
 }
@@ -1072,7 +1073,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chain_checks_another_stacks_chain_for_the_host_as_dialed() {
+    async fn chain_checks_another_stacks_chain_for_the_server_name() {
         let (root_der, leaf_der, _) = localhost_chain();
         let refused = evaluate_tls_chain(
             &TrustPolicy::Chain,

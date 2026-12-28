@@ -204,6 +204,12 @@ screen that carries the orders. Traps, each measured once:
   Updates (and 2 fast-path New Pointers), measured from a session capture on 2026-10-16. That is
   the screen the order slices compare against.
 
+**A server that redirects** (#820). No VM here sends a Server Redirection PDU, so
+`justrdp-tokio/tests/fixtures/freerdp_redirector/` holds a small server on FreeRDP's server library that does,
+and that reports what the redirected client then connects with. `run.sh` builds and serves it in WSL; its
+README has the ports, the commands and the variables (`JUSTRDP_REDIRECTOR`, `JUSTRDP_REDIRECTOR_LOG`). What it
+proved is in [Server redirection](server-redirection.md).
+
 **What FreeRDP sends, not only what it receives** (#306). `/dump:record,file:<path>` writes every
 PDU **before TLS**, in both directions, as records of `u64` tick, `u8` direction, `u32` CRC,
 `u64` length and the bytes. For a client the direction byte reads inverted: `1` marks what the

@@ -117,9 +117,9 @@ pub struct ServerRedirection {
     pub target_fqdn: Option<String>,
     /// `TargetNetBiosName`: the target's NetBIOS name.
     pub target_netbios_name: Option<String>,
-    /// `TsvUrl`, as the server sent it. 2.2.13.1 has the client compare it with the `tsv://` routing
-    /// token it connected with, and disconnect when they differ. That is the host's to do: nothing
-    /// here compares them.
+    /// `TsvUrl`, as the server sent it: the `tsv://` routing token the client connected with, where
+    /// it had one. 2.2.13.1 has the client compare the two and disconnect when they differ, and
+    /// `RedirectionChain::next_config` in `justrdp` refuses the redirection then.
     pub tsv_url: Option<Vec<u8>>,
     /// `RedirectionGuid`, as the server sent it: Base64 in UTF-16.
     pub redirection_guid: Option<Vec<u8>>,
@@ -198,22 +198,21 @@ impl ServerRedirection {
     /// that is not empty.
     ///
     /// A user name can hold its domain itself, as `DOMAIN\user` or `user@domain`. One the server
-    /// sent without a `Domain` leaves the domain empty, and one it sent a `Domain` for loses its own.
+    /// sent leaves the domain empty, whether or not it sent a `Domain` too. The present one, kept
+    /// because the server sent none, loses its own to a `Domain` the server sent.
     pub fn next_account(&self, user_name: &str, domain: &str) -> (String, String) {
         let sent = |field: &Option<String>| field.clone().filter(|text| !text.is_empty());
+        let (own_account, own_domain) = account_and_domain(user_name, domain);
         match (sent(&self.user_name), sent(&self.domain)) {
             (None, None) => (user_name.to_string(), domain.to_string()),
-            (Some(next_user_name), Some(next_domain)) => (next_user_name, next_domain),
-            (None, Some(next_domain)) => {
-                let (account, _) = account_and_domain(user_name, domain);
-                (account.to_string(), next_domain)
+            (None, Some(next_domain)) => (own_account.to_string(), next_domain),
+            (Some(next_user_name), _) if next_user_name.contains(['\\', '@']) => {
+                (next_user_name, String::new())
             }
-            (Some(next_user_name), None) => {
-                let is_qualified = next_user_name.contains(['\\', '@']);
-                let (_, own_domain) = account_and_domain(user_name, domain);
-                let next_domain = if is_qualified { "" } else { own_domain };
-                (next_user_name, next_domain.to_string())
-            }
+            (Some(next_user_name), next_domain) => (
+                next_user_name,
+                next_domain.unwrap_or_else(|| own_domain.to_string()),
+            ),
         }
     }
 

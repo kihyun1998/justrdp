@@ -77,6 +77,8 @@ host's rather than the core's. Neither is about this PDU.
   `ClientInfoConfig::reconnect_cookie`. The Client Info PDU then carries `Version` and
   `LogonId` echoed and `SecurityVerifier = HMAC-MD5(ArcRandomBits, 32 × 0x00)`, since 5.5 has
   the client random assumed zero under Enhanced RDP Security. The random itself never goes out.
+  A [server redirection](server-redirection.md) ends that: `RedirectionChain::next_config` takes the cookie
+  out, so it is not sent to the server a redirection names.
   Three calls here are the **maintainer's**, not derivations: `ARC_SC` rather than `ARC_CS`
   crosses the seam (2026-09-21, on ADR-0001's mechanism/policy split); `Version` is echoed
   rather than fixed at 1 (FreeRDP's behaviour, IronRDP's differs); and

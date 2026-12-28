@@ -34,7 +34,17 @@ The maintainer's decisions in #24, which #820 builds:
   (`RedirectionChain`): twice the two hops seen with GNOME's remote login. Being sent to the same
   address twice is no loop, since a broker redirects to itself with a token.
 - **The routing token is opaque.** It goes out as it came, and a host may give one for its first
-  connection too. Only its length and its end are checked.
+  connection too. Only its length and its end are checked, and a `tsv://` one against the `TsvUrl` that
+  comes back (next).
+- **A `TsvUrl` that is not the token the client used ends the chain** (`next_config`,
+  `RedirectionRefused::TsvUrlMismatch`). 2.2.13.1 has the client disconnect when the two differ. They are
+  compared only where the ended connection's token, its closing CR LF aside, begins with `tsv://` and the
+  server sent the field: a Windows broker was seen to put the client's `mstshash` cookie there when the
+  client sent no token (reported in `IronRDP` pull request 2208, not measured here). The URL is read as
+  UTF-16 up to its first null and compared exactly, case included. The spec names no encoding for the field.
+- **The auto-reconnect cookie does not go to the next server** (`next_config`). It is a secret between the
+  client and the session on the server that issued it (5.5), and the next server is one the first one
+  chose. A server that finds no usable cookie signs in with the credentials (3.3.5.3.11).
 - **The certificate in the packet is information.** The host may compare it in its own trust decision;
   nothing trusts it by itself.
 
@@ -63,7 +73,9 @@ What the implementation settled:
   lone surrogates. A wrong guess is no failure: `Opaque` keeps the bytes.
 - **One rule makes the next account** (`next_account`), for the Client Info PDU and for the NLA sign-in: the
   server's user name and domain, each where sent and not empty. A user name that brings its domain with it
-  (`CORP\alice`, `alice@corp`) and comes without a `Domain` leaves no other domain beside it.
+  (`CORP\alice`, `alice@corp`) leaves no domain beside it, even where a `Domain` came too: `sspi` refuses
+  `CORP\alice` together with a domain (`mixed username format`, measured in #820). No server has been seen
+  sending that pair.
 - **The order of the targets** (`targets`): `TargetNetAddress`, then `TargetNetAddresses` without
   repeats, then the FQDN, then the NetBIOS name. The host may take them in another order.
 - **A token together with an address goes to the address, and the original server is the last target.**
@@ -89,7 +101,8 @@ What the implementation settled:
 - **What the decoder forgives, and what not.** The closing `Pad` may be missing, a string may lack its
   null, and a stated `Length` may be longer than the packet by no more than that pad. An odd string
   length, a field cut short and Base64 that is none are errors. A certificate container without an X.509
-  element in DER gives no certificate.
+  element in DER gives no certificate. The certificate's Base64 may be broken into lines and lack its
+  padding, since the references read such text too (below); the stricter decoder in `websocket.rs` refuses it.
 
 ## Code
 
@@ -99,8 +112,9 @@ What the implementation settled:
 - `justrdp-pdu/src/redirection_packet.rs` — `packet`, `enhanced`: the packets three crates' tests build
 - `justrdp-pdu/src/nego.rs` — `encode_after_routing_token`
 - `justrdp-pdu/src/gcc.rs` — `ClusterFlags`, `REDIRECTION_VERSION_MASK`
-- `justrdp/src/server_redirection.rs` — `RedirectionChain`, `DEFAULT_REDIRECTION_LIMIT`, `targets`,
-  `RedirectionTarget`, `RedirectionTargetSource`
+- `justrdp/src/server_redirection.rs` — `RedirectionChain`, `next_config`, `RedirectionRefused`,
+  `tsv_url_is_the_token`, `DEFAULT_REDIRECTION_LIMIT`, `targets`, `RedirectionTarget`,
+  `RedirectionTargetSource`
 - `justrdp/src/connect.rs` — `Action::Redirected`, `routing_token`
 - `justrdp/src/session.rs` — `SessionOutput::Redirected`, `on_redirection`
 - `justrdp/src/disconnect.rs` — `DisconnectReason::Redirected`
@@ -146,6 +160,18 @@ nothing here says that Windows farms are supported.
 FreeRDP also reads a password without the mark as a cookie always, which it sends to the next server in the
 Client Info PDU, and puts the session ID in only when it is not 0. Its server API can send a token only as `Cookie: msts=…` with a CR LF.
 
+**The cookie, the `TsvUrl` and the certificate's Base64 in the references** (source read 2026-12-28, FreeRDP
+3.33.1 and IronRDP `446575d6`):
+
+- *Auto-reconnect cookie.* FreeRDP goes back to the settings the connection began with before it applies a
+  redirection (`rdp_reset_runtime_settings`), so a cookie received since is gone. IronRDP drops the cookie
+  when it follows one.
+- *`TsvUrl`.* Both read it as UTF-16 up to the first null, compare it exactly with the load-balancing
+  information the client was configured with, and do not follow the redirection when they differ. Both
+  compare whatever kind of token that is; justrdp compares a `tsv://` one only.
+- *Base64.* FreeRDP decodes the certificate line by line, split at CR and LF. IronRDP skips CR, LF, spaces, tabs and
+  nulls, and takes text without its padding.
+
 ## Cross-cutting invariants
 
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) — the
@@ -167,6 +193,8 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
 - [Adapter drive loop](adapter-drive-loop.md) — a connect failure, an event, a disconnect reason and the address
   to dial.
 - [NLA / CredSSP authentication](nla-credssp.md) — the next sign-in's user name, domain and SPN.
+- [Logon & Save Session Info](logon-session-info.md) — the auto-reconnect cookie it hands out is taken out of
+  the next configuration.
 - [TLS transport security & trust](tls-transport-security.md) — the name the target's certificate is
   checked against is not the address dialed.
 
@@ -178,7 +206,7 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
   (#823).
 - Nothing follows a redirection by itself; automatic reconnect is not built either.
 - An `Opaque` password cannot be sent on, though 2.2.13.1 has an unmarked one passed to the target: the core
-  sends no password (ADR-0002), and `Credentials` holds text.
-- The comparison 2.2.13.1 asks of the client, `TsvUrl` against the `tsv://` token it connected with, is left to
-  the host. `tsv_url` and `redirection_guid` reach it as the server sent them.
+  sends no password (ADR-0002), and `Credentials` holds text. Whether a real farm needs it is looked at in
+  #823.
+- No capture of a `TsvUrl` is at hand, so its comparison rests on the spec and the two references.
 - **A Windows farm is unmeasured** (above).
