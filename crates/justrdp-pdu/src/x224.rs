@@ -15,7 +15,8 @@ pub const CONNECTION_CONFIRM: u8 = 0xD0;
 /// SRC-REF(2) + class(1).
 const FIXED_PART_LEN: u8 = 6;
 
-const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN as usize;
+/// The most bytes the variable part of a Connection Request or Connection Confirm holds.
+pub const MAX_VARIABLE_LEN: usize = 254 - FIXED_PART_LEN as usize;
 
 /// Encode an X.224 Connection Request TPDU carrying `variable` (e.g. an `RDP_NEG_REQ`) as its
 /// variable part. Returns the raw TPDU bytes; the caller wraps them in TPKT.

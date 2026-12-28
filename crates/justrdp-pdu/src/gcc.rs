@@ -671,6 +671,17 @@ impl ClusterFlags {
     pub const REDIRECTED_SESSION_ID_FIELD_VALID: Self = Self(0x0000_0002);
     /// The client is logged on with a smart card (`REDIRECTED_SMARTCARD`).
     pub const REDIRECTED_SMARTCARD: Self = Self(0x0000_0040);
+    /// `ServerSessionRedirectionVersionMask`: the bits that hold the `REDIRECTION_VERSION*` value.
+    pub const REDIRECTION_VERSION_MASK: Self = Self(0x0000_003C);
+    /// `REDIRECTION_VERSION3`, as mstsc sends it from RDP 5.1. This and the versions below go beside
+    /// [`Self::REDIRECTION_SUPPORTED`].
+    pub const REDIRECTION_VERSION3: Self = Self(0x02 << 2);
+    /// `REDIRECTION_VERSION4`, as mstsc sends it from RDP 6.0.
+    pub const REDIRECTION_VERSION4: Self = Self(0x03 << 2);
+    /// `REDIRECTION_VERSION5`, as mstsc sends it from RDP 7.0.
+    pub const REDIRECTION_VERSION5: Self = Self(0x04 << 2);
+    /// `REDIRECTION_VERSION6`, as mstsc sends it from RDP 8.0.
+    pub const REDIRECTION_VERSION6: Self = Self(0x05 << 2);
 
     /// The raw bitmask.
     pub const fn bits(self) -> u32 {

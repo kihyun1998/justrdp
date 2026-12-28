@@ -45,6 +45,9 @@ pub enum DisconnectReason {
     /// The transport ended (EOF or a broken connection) with no server-supplied reason, no
     /// RD Gateway close status and no RD Gateway idle timeout.
     UnexpectedDisconnect,
+    /// The server redirected the client to another server, which the session gave the host first
+    /// ([`SessionOutput::Redirected`](crate::SessionOutput::Redirected)).
+    Redirected,
     /// The host ended the session locally (cancellation) — not a disconnect at all.
     LocalClosed,
 }
@@ -84,6 +87,7 @@ impl DisconnectReason {
             })
             | DisconnectReason::GatewayClosed { .. }
             | DisconnectReason::UnexpectedDisconnect
+            | DisconnectReason::Redirected
             | DisconnectReason::LocalClosed => DisconnectClass::Unknown,
             DisconnectReason::GatewayIdleTimeout { .. } => DisconnectClass::Timeout,
         }

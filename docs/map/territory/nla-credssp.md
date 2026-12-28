@@ -444,6 +444,8 @@ defect), #689 (the maintainer's rework that fixed it).
   the HYBRID_EX extra read is expected.
 - [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the stage that follows; an
   NLA failure surfaces as a stage-named connect failure, not an MCS error.
+- [Server redirection](server-redirection.md) — names the user and the domain of the next sign-in
+  (`Credentials::redirected`), and the SPN is that target's name, not the address dialed.
 - [Supply chain & gates](supply-chain-and-gates.md) — the fork bridge is a
   dependency-graph fact with a removal obligation attached.
 - [Verification harness](verification-harness.md) — the full-CredSSP tests against sspi's own

@@ -43,6 +43,17 @@ role opens a remote administration session that needs no client access licence; 
 treats the connection as a plain one.
 _Avoid_: console session (Windows Server 2008 and later connect `/admin` to no physical console)
 
+**Server redirection**:
+A server's instruction to end the Connection and connect to another server, or to the same one with a
+Routing token. The core reports it and stops; the host decides whether to follow it.
+_Avoid_: redirection alone (drives, printers and ports are redirected too), reconnect (which goes back to
+the same Session after a break)
+
+**Routing token**:
+Bytes in front of the X.224 Connection Request that tell a load balancer or a broker which server takes
+the Connection. They come from a Server redirection or from the host, and justrdp reads nothing in them.
+_Avoid_: cookie (`mstshash`, the user name in the same place, and the auto-reconnect cookie are others)
+
 **Restricted Admin mode**:
 A Connection in which NLA authenticates the user and then hands the server empty credentials, so the
 password does not reach it. A host asks for it through `ConnectConfig::restricted_admin`.

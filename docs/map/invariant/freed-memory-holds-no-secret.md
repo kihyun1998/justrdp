@@ -5,6 +5,7 @@
 A block of heap memory justrdp frees holds none of these secrets (#658, and #616 for the first):
 
 - the host's password (`Credentials::password`, `ClientInfo::password`);
+- the password a server sends with a redirection (`RedirectionPassword`, #820);
 - the RD Gateway's cookies (`PaaCookie`, `ChannelResponse::authn_cookie`);
 - the auto-reconnect random and the verifier derived from it
   (`ServerAutoReconnect::random_bits`, `ClientAutoReconnect::security_verifier`);
@@ -60,6 +61,8 @@ collecting an iterator, none of which a type at the other end can see.
   WebSocket frame, and the `authnCookie`, from the read buffer to the decoded field.
 - [Logon & Save Session Info](../territory/logon-session-info.md): the reconnect random in, the
   verifier out.
+- [Server redirection](../territory/server-redirection.md): the packet's password, from the read buffer to
+  the event or the failure that hands it to the host.
 - [Licensing](../territory/licensing.md): the licensing secrets, and `justrdp-security`'s keys.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md): the receive buffer, the
   decrypted payload and the decompressed one a Save Session Info passes through, and the bulk
@@ -114,6 +117,11 @@ own `Debug` prints the value up to `zeroize` 1.9.0. From 1.9.1 it does not, but 
   `justrdp-codecs` had no `zeroize`. XCRUSH keeps the plaintext twice, once per level, when a packet has
   inner compression: before the change its dropped session freed two blocks with the random in them.
 
+- **#820** (2026-12-28): the password in a Server Redirection, on the way #658 had closed for the reconnect
+  cookie: the session zeroes its receive buffer and the decrypted payload in the call that brought the
+  packet, the connect machine when it frees them, and a session runner its read buffer when it returns. The
+  capture files hold it in clear, as they hold every byte the server sent.
+
 ## Where it will recur
 
 - A new PDU, or a new field, that carries a key, a cookie or a password.
@@ -122,8 +130,8 @@ own `Debug` prints the value up to `zeroize` 1.9.0. From 1.9.1 it does not, but 
 - A `Zeroizing` field in a type that derives `Debug`.
 - An early return that drops what was already decoded or not yet written.
 - A zeroing put on a path every PDU takes. It cannot be optimised out, so the session zeroes its
-  receive buffers only in a call that brought a Save Session Info or delivered a host dynamic channel's
-  message, and the gateway stream its read and write buffers only while the tunnel opens. A helper that
+  receive buffers only in a call that brought a Save Session Info or a redirection, or delivered a host dynamic
+  channel's message, and the gateway stream its read and write buffers only while the tunnel opens. A helper that
   returns a `Zeroizing` puts that cost on every caller.
 - A `Zeroizing<Vec<u8>>` or a `Zeroizing` array for a large or a busy buffer. `zeroize` clears a `Vec`, an
   array or a boxed slice an element at a time, on drop too, and only a plain slice in bulk (from 1.9.2).

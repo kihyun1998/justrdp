@@ -486,3 +486,10 @@ path = "fuzz_targets/webauthn.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "server_redirection"
+path = "fuzz_targets/server_redirection.rs"
+test = false
+doc = false
+bench = false

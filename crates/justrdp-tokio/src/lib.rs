@@ -48,6 +48,7 @@ mod gateway_auth;
 #[cfg(windows)]
 mod os_credssp;
 mod secret_bytes;
+mod server_redirection;
 mod trust;
 mod websocket;
 pub use gateway::{
@@ -436,8 +437,9 @@ impl std::fmt::Debug for Credentials {
     }
 }
 
-/// The server endpoint to dial, preserving the host **exactly as the caller wrote it** — a DNS
-/// name or an IP literal. Resolution to socket addresses happens at dial time; the original form
+/// The server endpoint, preserving the host **exactly as the caller wrote it** — a DNS
+/// name or an IP literal. It is dialed too, unless [`ConnectOptions::dial_address`] names another
+/// address. Resolution to socket addresses happens at dial time; the original form
 /// is kept because three consumers depend on it and must agree on the same name:
 ///
 /// 1. **TLS SNI** — the rustls `ServerName` in the ClientHello (a DNS name when dialed by name).
@@ -447,7 +449,7 @@ impl std::fmt::Debug for Credentials {
 ///    the name the user intended to reach, not whatever it resolved to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerAddr {
-    /// Hostname or IP literal, as dialed.
+    /// Hostname or IP literal, as the caller wrote it.
     pub host: String,
     /// TCP port (RDP default 3389).
     pub port: u16,
@@ -513,6 +515,13 @@ pub enum ConnectFailure {
         /// pin refusal included.
         refused_by_host: bool,
     },
+    /// The server redirected the client to another server (`[MS-RDPBCGR]` 2.2.13) before the
+    /// session was active, and the connection is closed. Nothing went wrong: whether to follow is the
+    /// host's, with [`justrdp::RedirectionChain`] for the next configuration,
+    /// [`justrdp::server_redirection::targets`] for the addresses to try,
+    /// [`ConnectOptions::dial_address`] to dial one of them under another name, and
+    /// [`Credentials::redirected`] for the sign-in.
+    Redirected(Box<justrdp::ServerRedirection>),
     /// A connect stage exceeded its timeout; carries the stage name.
     Timeout {
         /// The stage that timed out (e.g. `"tcp-connect"`, `"tls-handshake"`).
@@ -555,6 +564,9 @@ impl std::fmt::Display for ConnectFailure {
             ConnectFailure::Protocol(e) => write!(f, "protocol error: {e:?}"),
             ConnectFailure::TlsHandshake { reason, .. } => {
                 write!(f, "TLS handshake failed: {reason}")
+            }
+            ConnectFailure::Redirected(_) => {
+                f.write_str("the server redirected the client to another server")
             }
             ConnectFailure::Timeout { stage } => write!(f, "timed out during stage {stage}"),
             ConnectFailure::Nla { reason, .. } => write!(f, "NLA authentication failed: {reason}"),
@@ -693,6 +705,21 @@ pub struct ConnectOptions {
     /// Which code runs NLA, and so where the password is held while it runs. The default,
     /// [`NlaPath::InProcess`], is the only path off Windows.
     pub nla: NlaPath,
+    /// The IP address or host name to dial in place of [`ServerAddr::host`], on the same port.
+    /// `None`, the default, dials the host itself. [`ServerAddr::host`] stays the name in the TLS
+    /// SNI, in the CredSSP SPN and that the certificate is checked against, so a server reached by an
+    /// address is still held to its own name: a [`justrdp::RedirectionTarget`]'s `address` goes here
+    /// and its `server_name` there. [`connect_over_gateway`] dials nothing and does not read it.
+    pub dial_address: Option<String>,
+}
+
+impl ConnectOptions {
+    fn endpoint(&self, server: &ServerAddr) -> ServerAddr {
+        ServerAddr {
+            host: self.dial_address.as_ref().unwrap_or(&server.host).clone(),
+            port: server.port,
+        }
+    }
 }
 
 impl Default for ConnectOptions {
@@ -702,6 +729,7 @@ impl Default for ConnectOptions {
             trust: TrustPolicy::default(),
             crypto_provider: trust::default_crypto_provider(),
             nla: NlaPath::default(),
+            dial_address: None,
         }
     }
 }
@@ -764,7 +792,7 @@ pub enum OsCredential {
     /// no user name the connect fails with [`ConnectFailure::Nla`], and the signed-in Windows user
     /// is never used in its place.
     Password,
-    /// What Windows Credential Manager holds for `TERMSRV/<host>`, the host as dialed: a
+    /// What Windows Credential Manager holds for `TERMSRV/<host>`, [`ServerAddr::host`]: a
     /// credential of the domain-password type, as `cmdkey /add:TERMSRV/<host>` saves it (one of
     /// the generic type is refused by the default delegation policy). The package also takes one
     /// saved for `<host>` alone or for `*.<domain>`. The [`Credentials`] the connect is given are
@@ -773,7 +801,7 @@ pub enum OsCredential {
     /// With [`ConnectConfig::restricted_admin`] set, a connect to a host with no such credential
     /// fails with [`ConnectFailure::Nla`] before TLS starts, since the package would sign in as the
     /// Windows user instead. One saved for `*`, which matches every server, does not count. One
-    /// saved under a name of the server that the dialed host does not give is not looked for.
+    /// saved under another name of the server than [`ServerAddr::host`] is not looked for.
     Saved,
 }
 
@@ -787,7 +815,7 @@ pub async fn connect_with_options(
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
     let server = server.into();
-    let dial = dial_tcp(&server);
+    let dial = dial_tcp(&options.endpoint(&server));
     connect_inner(server, dial, config, credentials, on_stage, options).await
 }
 
@@ -846,9 +874,24 @@ fn configure_session_socket(s: &TcpStream) -> io::Result<()> {
     name = "connect",
     skip(dial, config, credentials, on_stage, options),
     fields(host = %server.host, port = server.port),
-    err,
 )]
 async fn connect_inner<W: ConnectWire>(
+    server: ServerAddr,
+    dial: impl Future<Output = io::Result<W>>,
+    config: ConnectConfig,
+    credentials: Credentials,
+    on_stage: impl FnMut(&str),
+    options: ConnectOptions,
+) -> Result<ConnectOutcome, ConnectFailure> {
+    let connected = connect_stages(server, dial, config, credentials, on_stage, options).await;
+    match &connected {
+        Ok(_) | Err(ConnectFailure::Redirected(_)) => {}
+        Err(failure) => tracing::error!(error = %failure),
+    }
+    connected
+}
+
+async fn connect_stages<W: ConnectWire>(
     server: ServerAddr,
     dial: impl Future<Output = io::Result<W>>,
     config: ConnectConfig,
@@ -1081,6 +1124,9 @@ async fn connect_inner<W: ConnectWire>(
                     queue.extend(sm.process(Event::BandwidthElapsed { elapsed_ms }));
                     announce_stage(&mut sm, &mut announced, &mut on_stage);
                 }
+                Action::Redirected { redirection } => {
+                    return Err(ConnectFailure::Redirected(redirection));
+                }
                 Action::FailWith(e) => return Err(ConnectFailure::Protocol(e)),
             }
         }
@@ -1143,7 +1189,8 @@ const CONNECT_CAPTURE_FILE: &str = "JUSTRDP_CONNECT_CAPTURE_FILE";
 ///
 /// **Server-to-client only**, because this is the read path: the Client Info PDU carrying the
 /// password crosses the same socket in the other direction and never reaches here. A capture is
-/// therefore safe to commit as a fixture.
+/// therefore safe to commit as a fixture, unless the server sent a Server Redirection, whose packet
+/// can hold a password.
 ///
 /// Best-effort: every IO error is swallowed, so capture can never perturb a connect.
 fn capture_connect_chunk(bytes: &[u8]) {
@@ -1197,7 +1244,7 @@ const SESSION_CAPTURE_FILE: &str = "JUSTRDP_SESSION_CAPTURE_FILE";
 /// `tpkt::frame_len` fails on the partial head — rather than decoding something wrong.
 ///
 /// Server-to-client only, best-effort, and every IO error is swallowed, for the same three
-/// reasons the connect capture gives.
+/// reasons the connect capture gives, with the same exception for a Server Redirection.
 fn capture_session_chunk(bytes: &[u8]) {
     append_capture(SESSION_CAPTURE_FILE, bytes);
 }
@@ -1455,7 +1502,9 @@ fn settle_session_end(
 /// host's ([`SessionTransport::host_sends`]), its input and commands but not
 /// [`SessionCommand::AcknowledgeFrame`], and only those restart that timeout.
 /// Any other failed read is [`DisconnectReason::UnexpectedDisconnect`], a gateway close with
-/// status 0 included, and any other failed write is [`SessionFailure::Io`]. Protocol violations
+/// status 0 included, and any other failed write is [`SessionFailure::Io`]. A Server Redirection
+/// ends it at once as [`DisconnectReason::Redirected`], and where to is told only by
+/// [`run_session_with_commands`] ([`SessionEvent::Redirected`]). Protocol violations
 /// still surface as `Err`. The future may also simply be dropped (the caller owns cancellation);
 /// the machine is borrowed, so the caller keeps access to its framebuffer afterwards.
 ///
@@ -1566,6 +1615,9 @@ async fn drive_session_with_input(
                     // emitted the `rdp_save_session_info` record, so re-logging it would only
                     // say it twice. A host that wants the session ID or the reconnect cookie
                     // uses run_session_with_commands.
+                }
+                SessionOutput::Redirected(_) => {
+                    return Ok(DisconnectReason::Redirected);
                 }
                 SessionOutput::KeyboardIndicators(_) => {
                     // As for Save Session Info: no event sink here, and the core already
@@ -1757,6 +1809,10 @@ pub enum SessionEvent {
     /// password is treated, and note that
     /// [`SaveSessionInfo`](justrdp_pdu::session_info::SaveSessionInfo)'s `Debug` redacts it.
     SaveSessionInfo(justrdp_pdu::session_info::SaveSessionInfo),
+    /// The server redirected the client to another server (`[MS-RDPBCGR]` 2.2.13). It is the last
+    /// event: the runner then returns [`DisconnectReason::Redirected`] without waiting for the
+    /// server to close. What to do with it is the host's, as with [`ConnectFailure::Redirected`].
+    Redirected(Box<justrdp::ServerRedirection>),
     /// The server's view of the keyboard locks (`[MS-RDPBCGR]` 2.2.8.2.1.1, issue #305). Driving
     /// LEDs from it, or not, is the host's.
     KeyboardIndicators(justrdp_pdu::input::KeyboardIndicators),
@@ -1839,6 +1895,7 @@ pub enum SessionEvent {
 /// `on_event` receives session milestones ([`SessionEvent::Deactivated`],
 /// [`SessionEvent::Reactivated`], [`SessionEvent::DisplayControlReady`],
 /// [`SessionEvent::ShutdownDenied`], [`SessionEvent::SaveSessionInfo`],
+/// [`SessionEvent::Redirected`],
 /// [`SessionEvent::KeyboardIndicators`], [`SessionEvent::PlaySound`],
 /// [`SessionEvent::MonitorLayout`], [`SessionEvent::NetworkCharacteristics`],
 /// [`SessionEvent::Heartbeat`], [`SessionEvent::PersistentBitmap`],
@@ -1911,6 +1968,10 @@ async fn drive_session_with_commands(
                 SessionOutput::SaveSessionInfo(info) => {
                     readbuf.zeroize();
                     on_event(SessionEvent::SaveSessionInfo(info));
+                }
+                SessionOutput::Redirected(redirection) => {
+                    on_event(SessionEvent::Redirected(redirection));
+                    return Ok(DisconnectReason::Redirected);
                 }
                 SessionOutput::KeyboardIndicators(indicators) => {
                     on_event(SessionEvent::KeyboardIndicators(indicators));
@@ -2403,6 +2464,9 @@ mod freed_blocks;
 #[cfg(test)]
 #[path = "../../justrdp-pdu/src/logon_extended_body.rs"]
 mod logon_extended_body;
+#[cfg(test)]
+#[path = "../../justrdp-pdu/src/redirection_packet.rs"]
+mod redirection_packet;
 
 #[cfg(test)]
 mod tests {
@@ -2488,7 +2552,7 @@ mod tests {
     /// A full connect config for the tests: SSL|HYBRID|HYBRID_EX advertised, a modest GCC core,
     /// two static channels, and explicitly chosen early-capability flags (caller policy — set
     /// here, in the host layer, exactly as the anti-hardcode rule demands).
-    fn test_config() -> ConnectConfig {
+    pub(crate) fn test_config() -> ConnectConfig {
         let core = justrdp::ClientCoreConfig {
             version: gcc::RDP_VERSION_10_12,
             keyboard_layout: 0x0409,
@@ -2516,6 +2580,7 @@ mod tests {
                 | SecurityProtocol::HYBRID
                 | SecurityProtocol::HYBRID_EX,
             correlation_id: None,
+            routing_token: None,
             restricted_admin: false,
             capabilities: justrdp_pdu::capability::default_client_capabilities(
                 &gcc::ClientCoreData::default(),
@@ -2566,7 +2631,7 @@ mod tests {
     }
 
     /// A captured X.224 Connection Confirm carrying an 8-byte RDP negotiation structure.
-    fn confirm_frame(nego: [u8; 8]) -> Vec<u8> {
+    pub(crate) fn confirm_frame(nego: [u8; 8]) -> Vec<u8> {
         let mut cc = vec![0x0E, 0xD0, 0x00, 0x00, 0x00, 0x00, 0x00];
         cc.extend_from_slice(&nego);
         justrdp_pdu::tpkt::encode(&cc).unwrap()
@@ -4030,7 +4095,7 @@ mod tests {
         response
     }
 
-    fn session_active_script(
+    pub(crate) fn session_active_script(
         config: &ConnectConfig,
         security: &[u8],
         mut protect: impl FnMut(u16, &[u8]) -> Vec<u8>,
@@ -4156,7 +4221,7 @@ mod tests {
 
     /// A payload as it goes out without Standard RDP Security, behind a basic security header where
     /// it has `flags`.
-    fn clear_wire(flags: u16, payload: &[u8]) -> Vec<u8> {
+    pub(crate) fn clear_wire(flags: u16, payload: &[u8]) -> Vec<u8> {
         let mut wire = Vec::new();
         if flags != 0 {
             client_info::encode_basic_security_header(&mut wire, flags);
@@ -15085,7 +15150,7 @@ mod tests {
 
     /// Assemble the [`justrdp::SessionConfig`] from a connect outcome, the server's part through
     /// [`justrdp::ServerAnnouncement::from_capabilities`].
-    fn session_config_from(
+    pub(crate) fn session_config_from(
         outcome: &ConnectOutcome,
         capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
     ) -> justrdp::SessionConfig {
@@ -20120,7 +20185,7 @@ mod tests {
     const SESSION_MESSAGE_CHANNEL: u16 = 1006;
 
     /// A session with a message channel, [`SESSION_MESSAGE_CHANNEL`].
-    fn detecting_session() -> SessionStateMachine {
+    pub(crate) fn detecting_session() -> SessionStateMachine {
         SessionStateMachine::new(
             justrdp::SessionConfig {
                 message_channel_id: Some(SESSION_MESSAGE_CHANNEL),
@@ -21943,6 +22008,57 @@ mod tests {
         );
         let colours = colour_count(&screen.framebuffer);
         assert!(colours > 16, "near-monochrome: {colours} colours");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389, JUSTRDP_TEST_* env vars, and \
+                tests/fixtures/freerdp_redirector redirecting to that VM from the port after \
+                JUSTRDP_REDIRECTOR's three"]
+    async fn a_redirection_to_the_real_vm_paints_its_desktop() {
+        vm::with_vm_session(|vm| async move {
+            let (host, port) = crate::server_redirection::tests::redirector();
+            let options = |dial_address| ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                dial_address,
+                ..ConnectOptions::default()
+            };
+            let config = legacy_graphics_config();
+            let mut first = config.clone();
+            first.requested = SecurityProtocol::SSL;
+            let failure = connect_with_options(
+                ServerAddr::new(host.clone(), port + 3),
+                first,
+                test_credentials(),
+                |_| {},
+                options(None),
+            )
+            .await
+            .unwrap_err();
+            let ConnectFailure::Redirected(redirection) = failure else {
+                panic!("not redirected: {failure}");
+            };
+            let next = justrdp::RedirectionChain::new()
+                .next_config(config, &redirection)
+                .unwrap();
+            let target = justrdp::server_redirection::targets(&redirection, &host, &host).remove(0);
+            assert_eq!(target.address, vm.addr().ip().to_string());
+            assert_eq!(target.server_name, target.address);
+            let session_capabilities = next.capabilities.clone();
+            let outcome = vm
+                .try_connect_with_options(next, |_| {}, options(Some(target.address)))
+                .await
+                .unwrap();
+            let desktop = settle(outcome, session_capabilities, Vec::new()).await;
+            assert_eq!(desktop.selected, SecurityProtocol::HYBRID_EX, "with NLA");
+            let colours = colour_count(&desktop.framebuffer);
+            eprintln!(
+                "{} frames, {colours} colours, dump {}",
+                desktop.frames.len(),
+                dump_ppm(&desktop.framebuffer, "justrdp-820-redirected.ppm").display()
+            );
+            assert!(colours > 16, "near-monochrome: {colours} colours");
+        })
+        .await;
     }
 
     /// Issue #484: the GDI orders VM's logon screen, painted in bitmap updates for a TLS-only

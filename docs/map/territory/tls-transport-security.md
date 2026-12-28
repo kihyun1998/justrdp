@@ -65,7 +65,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   amendment). The handshake verifies the server's signatures with the provider through
   `HandshakeSignatures`, the piece `TofuVerifier` shares, since the host's decision means something
   only if the peer holds the leaf's key. The platform verifier, `Chain`'s own, then reaches its
-  verdict on the host as dialed (next bullet).
+  verdict on `ServerAddr::host` (next bullet).
   `tls_handshake`, the one place
   both the target's and the gateway's handshake run, hands the decider the chain the server
   presented and that verdict, outside `timeout(stage, …)`, before `Event::TlsEstablished`
@@ -187,7 +187,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   (#729). `evaluate_tls_chain` takes the DER chain `SECPKG_ATTR_REMOTE_CERT_CONTEXT` returns (the
   leaf, then the other certificates of its store) and applies the same policy the rustls verifiers
   apply, through the pieces they share: `Chain` asks the platform verifier for `chain_verdict` on
-  the host as dialed, with the rest of the chain as intermediates; `Tofu` runs `check_pin`, the
+  `ServerAddr::host`, with the rest of the chain as intermediates; `Tofu` runs `check_pin`, the
   `subjectPublicKey` pin `TofuVerifier` checks, so a pin taken on one path holds on the other;
   `Decider` is handed `CertificateKind::Tls { chain, verdict }`; `DangerAcceptAny` accepts. A
   refusal is `TlsHandshake`, `refused_by_host` set for the decider's, as on the rustls path. It runs
@@ -260,6 +260,8 @@ behavioural question no spec section answers, and it is unrecorded.
   key; a change to what `extract_subject_public_key` returns breaks the binding.
 - [X.224 negotiation](x224-negotiation.md) — decides whether this runs at all and
   under which protocol.
+- [Server redirection](server-redirection.md) — a target is dialed by address and its certificate checked
+  against another name (`ConnectOptions::dial_address`).
 - [Adapter drive loop](adapter-drive-loop.md) — owns the `Transport` switch from
   plaintext to TLS stream, so every later write goes through code this territory
   changed.

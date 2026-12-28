@@ -46,7 +46,10 @@ pub mod pointer;
 pub mod rdpdr;
 pub mod rdpexps;
 pub mod rdpsnd;
+#[cfg(test)]
+mod redirection_packet;
 pub mod rfx;
+pub mod server_redirection;
 pub mod session_info;
 pub mod share;
 pub mod sound;

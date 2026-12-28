@@ -19,6 +19,7 @@ use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
 use crate::receive_buffer::ReceiveBuffer;
 use crate::secret_bytes::SecretBytes;
+use crate::server_redirection::{self, ServerRedirection};
 use justrdp_codecs::color::{self, Palette};
 use justrdp_codecs::{nscodec, planar, pointer as pointer_codec, rle};
 use justrdp_pdu::capability::{self, CapabilitySet};
@@ -37,7 +38,6 @@ use zeroize::{Zeroize, Zeroizing};
 const NOT_SHARE_OR_CHANNEL_DATA: u16 = justrdp_pdu::client_info::SEC_AUTODETECT_REQ
     | justrdp_pdu::client_info::SEC_TRANSPORT_REQ
     | justrdp_pdu::client_info::SEC_HEARTBEAT
-    | justrdp_pdu::client_info::SEC_REDIRECTION_PKT
     | justrdp_pdu::client_info::SEC_LICENSE_PKT;
 
 /// The server's Demand Active capability sets as the session acts on them. The default announces
@@ -265,6 +265,12 @@ pub enum SessionOutput {
     /// It comes only on a session with a [`SessionConfig::message_channel_id`]. The last one the
     /// server sent during the connect is [`crate::ActivationResult::heartbeat`].
     Heartbeat(crate::Heartbeat),
+    /// The server redirected the client to another server (`[MS-RDPBCGR]` 2.2.13), and the session
+    /// is over: always the last output of its call, and no later call gives any. Close the socket,
+    /// and connect to the target or not, as the host decides
+    /// ([`RedirectionChain`](crate::server_redirection::RedirectionChain)). A password in it is
+    /// zeroed when dropped.
+    Redirected(Box<ServerRedirection>),
     /// The Display Control channel is open and the server's caps arrived:
     /// [`SessionStateMachine::request_resize`] is valid from now on.
     DisplayControlReady,
@@ -693,6 +699,7 @@ pub struct SessionStateMachine {
     ultimatum_reason: Option<u8>,
     /// The reason from a received X.224 Disconnect Request TPDU.
     disconnect_request_reason: Option<u8>,
+    redirected: bool,
     /// The drdynvc transport + Display Control state (slice-8).
     drdynvc: Drdynvc,
     /// Chunk reassembly for each host static channel, keyed by MCS channel ID.
@@ -822,6 +829,7 @@ impl SessionStateMachine {
             error_info: None,
             ultimatum_reason: None,
             disconnect_request_reason: None,
+            redirected: false,
             drdynvc,
             channels,
             suspended: None,
@@ -842,7 +850,9 @@ impl SessionStateMachine {
     /// status or its idle timeout, reports it in place of that last answer
     /// ([`DisconnectReason::GatewayClosed`], [`DisconnectReason::GatewayIdleTimeout`]).
     pub fn disconnect_reason(&self) -> DisconnectReason {
-        if let Some(info) = self.error_info {
+        if self.redirected {
+            DisconnectReason::Redirected
+        } else if let Some(info) = self.error_info {
             DisconnectReason::ServerDisconnected(ServerDisconnectCause::ErrorInfo(info))
         } else if let Some(reason) = self.ultimatum_reason {
             DisconnectReason::ServerDisconnected(ServerDisconnectCause::ProviderUltimatum {
@@ -912,6 +922,9 @@ impl SessionStateMachine {
     /// update's paint budget, nor past a [`SessionOutput::BandwidthMeasureStopped`], and keeps the
     /// rest; [`Self::has_pending_input`] then says so, and a call with no bytes continues.
     pub fn process_bytes(&mut self, bytes: &[u8]) -> Result<Vec<SessionOutput>, SessionError> {
+        if self.redirected {
+            return Ok(Vec::new());
+        }
         self.inbox.append(bytes);
         self.call_spent = 0;
         self.paused = false;
@@ -988,6 +1001,10 @@ impl SessionStateMachine {
                 }
             }
             consumed += frame_len;
+            if self.redirected {
+                consumed = inbox.len();
+                break;
+            }
             // A slow-path Orders Update stopped at the budget: its frame is spent.
             if self.orders.has_pending() {
                 self.paused = true;
@@ -1389,6 +1406,10 @@ impl SessionStateMachine {
                     );
                     return Ok(());
                 }
+                if pdu.flags & justrdp_pdu::client_info::SEC_REDIRECTION_PKT != 0 {
+                    let payload = SecretBytes::from(pdu.payload);
+                    return self.on_redirection(pdu.flags, &payload, outputs);
+                }
                 Some(pdu.payload)
             }
             None => {
@@ -1439,10 +1460,26 @@ impl SessionStateMachine {
                 tracing::debug!(target: "rdp_flow_control", "T.128 Flow PDU ignored");
                 Ok(())
             }
-            // Anything else mid-session (e.g. a Server Redirect, the broker epic) is
-            // unsupported but well-formed at this layer: skipped.
+            share::PDU_TYPE_SERVER_REDIRECT => self.on_redirection(0, user_data, outputs),
             _ => Ok(()),
         }
+    }
+
+    fn on_redirection(
+        &mut self,
+        security_flags: u16,
+        user_data: &[u8],
+        outputs: &mut Vec<SessionOutput>,
+    ) -> Result<(), SessionError> {
+        self.zeroize_received = true;
+        if let Some(redirection) = server_redirection::read("session", security_flags, user_data)
+            .map_err(SessionError::Decode)?
+            && server_redirection::redirects(&redirection)
+        {
+            self.redirected = true;
+            outputs.push(SessionOutput::Redirected(Box::new(redirection)));
+        }
+        Ok(())
     }
 
     /// Handle a Share Data PDU: decompress its body through the connection's bulk context,
@@ -2689,10 +2726,14 @@ impl SessionStateMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::connect::tests::{carries_the_cookie, save_session_info_with_a_cookie};
+    use crate::connect::tests::{
+        NOREDIRECT, REDIRECTED_PASSWORD, a_redirection, carries_the_cookie,
+        save_session_info_with_a_cookie,
+    };
     use crate::freed_blocks::freed_holding;
     use crate::logon_extended_body::RANDOM_BITS;
     use crate::monitor::tests::{at, wire_monitor};
+    use crate::redirection_packet::{enhanced, packet, utf16};
     use crate::{Monitor, MonitorLayoutError};
     use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
     use justrdp_pdu::dvc;
@@ -8916,6 +8957,140 @@ mod tests {
         );
         let freed = freed_holding(&[&RANDOM_BITS], || takes_a_cookie(&mut sm, &[&frame]));
         assert_eq!(freed, 0, "decompressed");
+    }
+
+    fn takes_a_redirection(sm: &mut SessionStateMachine, chunks: &[&[u8]]) -> Vec<SessionOutput> {
+        let mut outputs = Vec::new();
+        for chunk in chunks {
+            outputs.extend(sm.process_bytes(chunk).unwrap());
+        }
+        assert!(matches!(outputs.as_slice(), [SessionOutput::Redirected(_)]));
+        outputs
+    }
+
+    fn ends_redirected(sm: &mut SessionStateMachine, chunks: &[&[u8]]) {
+        let outputs = takes_a_redirection(sm, chunks);
+        let [SessionOutput::Redirected(redirection)] = outputs.as_slice() else {
+            panic!("{outputs:?}");
+        };
+        assert_eq!(
+            **redirection,
+            ServerRedirection::decode(&a_redirection()).unwrap()
+        );
+        assert!(!format!("{outputs:?}").contains("horse"), "{outputs:?}");
+        assert!(!sm.has_pending_input());
+        assert_eq!(sm.disconnect_reason(), DisconnectReason::Redirected);
+        let logon = server_data_pdu(
+            share::PDU_TYPE2_SAVE_SESSION_INFO,
+            &save_session_info_with_a_cookie(),
+        );
+        assert_eq!(sm.process_bytes(&logon), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_redirection_reaches_the_host_and_ends_the_session() {
+        let pdu = server_io_frame(&enhanced(&a_redirection()));
+        let twice = [&pdu[..], &pdu].concat();
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        ends_redirected(&mut sm, &[&twice]);
+
+        let logoff_by_user = 0x0000_000Cu32.to_le_bytes();
+        let error_info = server_data_pdu(share::PDU_TYPE2_SET_ERROR_INFO, &logoff_by_user);
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        ends_redirected(&mut sm, &[&error_info, &twice]);
+    }
+
+    #[test]
+    fn a_redirection_under_standard_security_ends_the_session_in_both_forms() {
+        for (flags, pdu) in [
+            (
+                justrdp_pdu::client_info::SEC_REDIRECTION_PKT,
+                a_redirection(),
+            ),
+            (0, enhanced(&a_redirection())),
+        ] {
+            let (mut sm, mut server) = standard_machine();
+            let frame = server_io_frame(&server.protect_slow_path(flags, &pdu));
+            ends_redirected(&mut sm, &[&frame]);
+        }
+    }
+
+    #[test]
+    fn a_redirection_that_redirects_nothing_leaves_the_session_as_it_is() {
+        let notice = packet(0, NOREDIRECT, &[]);
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        let (mut standard, mut server) = standard_machine();
+        let flag = justrdp_pdu::client_info::SEC_REDIRECTION_PKT;
+        let protected = server_io_frame(&server.protect_slow_path(flag, &notice));
+        for (sm, frame) in [
+            (&mut sm, server_io_frame(&enhanced(&notice))),
+            (&mut standard, protected),
+        ] {
+            assert_eq!(sm.process_bytes(&frame), Ok(Vec::new()));
+            assert_eq!(
+                sm.disconnect_reason(),
+                DisconnectReason::UnexpectedDisconnect
+            );
+        }
+        ends_redirected(&mut sm, &[&server_io_frame(&enhanced(&a_redirection()))]);
+    }
+
+    #[test]
+    fn a_malformed_redirection_ends_the_session_with_an_error() {
+        let whole = a_redirection();
+        let cut = &whole[..whole.len() - 40];
+        let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+        let (mut standard, mut server) = standard_machine();
+        let flag = justrdp_pdu::client_info::SEC_REDIRECTION_PKT;
+        let protected = server_io_frame(&server.protect_slow_path(flag, cut));
+        for (sm, frame) in [
+            (&mut sm, server_io_frame(&enhanced(cut))),
+            (&mut standard, protected),
+        ] {
+            assert!(matches!(
+                sm.process_bytes(&frame),
+                Err(SessionError::Decode(
+                    justrdp_pdu::DecodeError::NotEnoughBytes { .. }
+                ))
+            ));
+        }
+    }
+
+    #[test]
+    fn a_redirected_password_is_left_in_no_buffer_the_session_frees_or_keeps() {
+        let password = utf16(REDIRECTED_PASSWORD);
+        let needles: [&[u8]; 2] = [&password, REDIRECTED_PASSWORD.as_bytes()];
+        let pdu = server_io_frame(&enhanced(&a_redirection()));
+        let split = pdu.len() - 20;
+        let follows = [&pdu[..], &pdu].concat();
+        let cases: [(&str, Vec<&[u8]>); 3] = [
+            ("whole", vec![&pdu]),
+            ("split", vec![&pdu[..split], &pdu[split..]]),
+            ("another behind it", vec![&follows]),
+        ];
+        let kept_in = |sm: &mut SessionStateMachine| {
+            let inbox: Vec<u8> = core::mem::take(&mut *core::mem::take(&mut sm.inbox).into_bytes());
+            freed_holding(&needles, || drop(inbox))
+        };
+        for (case, chunks) in cases {
+            let mut sm = SessionStateMachine::new(config(), Vec::new()).unwrap();
+            let freed = freed_holding(&needles, || drop(takes_a_redirection(&mut sm, &chunks)));
+            assert_eq!(freed, 0, "{case}");
+            assert_eq!(kept_in(&mut sm), 0, "{case}: the receive buffer");
+        }
+
+        for (flags, pdu) in [
+            (
+                justrdp_pdu::client_info::SEC_REDIRECTION_PKT,
+                a_redirection(),
+            ),
+            (0, enhanced(&a_redirection())),
+        ] {
+            let (mut sm, mut server) = standard_machine();
+            let frame = server_io_frame(&server.protect_slow_path(flags, &pdu));
+            let freed = freed_holding(&needles, || drop(takes_a_redirection(&mut sm, &[&frame])));
+            assert_eq!(freed, 0, "decrypted, flags {flags:#x}");
+        }
     }
 
     /// The Save Session Info body's bytes as NCRUSH literals and the end-of-stream marker, from

@@ -9,8 +9,8 @@ Connection Confirm carrying either a Negotiation Response (the *selected* protoc
 — TLS, HYBRID, HYBRID_EX) or a Negotiation Failure code. Everything downstream —
 which transport wraps the socket, whether NLA runs at all, whether an Early User
 Authorization Result PDU arrives — is decided here, by one byte the server picks. The
-request's other optional fields, a load-balancing cookie or routing token, are not sent; they
-belong to server redirection (#24).
+request may also start with a routing token, from a server redirection or the host
+([Server redirection](server-redirection.md)). The `mstshash` cookie is not sent.
 
 ## Governing decisions
 
@@ -224,6 +224,8 @@ on has never been written down for this territory.
   map.
 - [PDU constants & flag tables](pdu-constants.md) — the protocol bits are constants
   there, and a wrong bit fails the connection silently rather than loudly.
+- [Server redirection](server-redirection.md) — its routing token goes in front of the request, in the
+  same 248 bytes as the correlation id.
 
 ## Known holes / open
 

@@ -201,7 +201,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
   any list the session was built with. Its consequence: under TLS, a list whose Confirm Active is
   in (0x7FFF − 12, 0x7FFF] bytes passes `check`, which counts no header there, and is refused by
   `SessionStateMachine::new` once the connect has finished.
-- **`STATUSINFO` stays refused, and the Status Info PDU belongs to server redirection (#24) — the
+- **`STATUSINFO` stays refused, and the Status Info PDU belongs to server redirection (#823) — the
   maintainer's call** (#440, 2026-10-13). Its status codes (2.2.5.2) are broker and VM-pool
   progress: finding, loading and redirecting to a destination (0x401–0x404), a VM loading, waking
   or starting (0x501–0x505). The spec does not place the PDU in the sequence, and 0x404 belongs to
@@ -210,7 +210,7 @@ Deactivation–Reactivation, which is how a resize actually happens.
   stage (one run, with every skipped data PDU printed). FreeRDP's handler decodes it into a
   callback with no connection-state check, unlike its IME Status handler. If one ever arrives
   during licensing, the connect fails today, because the licensing step accepts nothing without
-  `SEC_LICENSE_PKT`; that window is #24's too.
+  `SEC_LICENSE_PKT` but a [server redirection](server-redirection.md); that window is #823's too.
 - **The defaults advertise NSCodec over Set Surface Bits, with a Multifragment Update set**
   (#150). Adding them to `default_client_capabilities` was the maintainer's call, made on
   the build plan's *"advertise everything we can handle"* (since superseded by ADR-0016) and

@@ -39,6 +39,7 @@ pub mod rdpexps;
 pub mod rdpsnd;
 mod receive_buffer;
 mod secret_bytes;
+pub mod server_redirection;
 pub mod session;
 mod svc;
 pub mod tls;
@@ -79,6 +80,10 @@ pub use justrdp_pdu::autodetect::NetworkCharacteristicsResult;
 pub use justrdp_pdu::heartbeat::Heartbeat;
 // `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
+pub use server_redirection::{
+    RedirectionChain, RedirectionFlags, RedirectionLimitReached, RedirectionPassword,
+    RedirectionTarget, RedirectionTargetSource, ServerRedirection,
+};
 pub use session::{
     ChannelSendError, OutputControlError, ServerAnnouncement, SessionConfig, SessionError,
     SessionOutput, SessionStateMachine,
@@ -119,6 +124,9 @@ mod freed_blocks;
 #[cfg(test)]
 #[path = "../../justrdp-pdu/src/logon_extended_body.rs"]
 mod logon_extended_body;
+#[cfg(test)]
+#[path = "../../justrdp-pdu/src/redirection_packet.rs"]
+mod redirection_packet;
 
 /// Installs tracing-test's log capture as the global subscriber before the test harness starts
 /// any test thread, so no callsite can be registered while it is half installed (#535).

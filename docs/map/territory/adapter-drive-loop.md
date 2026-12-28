@@ -235,6 +235,8 @@ growing a third of its size.
   every VM test live here.
 - [RD Gateway](rd-gateway.md) — the second wire `connect_inner` runs over, and the stream a
   session inside a tunnel reads and writes.
+- [Server redirection](server-redirection.md) — ends a connect as `ConnectFailure::Redirected` and a session
+  as an event and a reason; `ConnectOptions::dial_address` dials its target.
 
 ## Known holes / open
 

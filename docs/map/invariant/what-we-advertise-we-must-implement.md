@@ -72,6 +72,8 @@ about what we owe; both start at the same bytes.
   (#321): a format announced is a Format Data Request the server may send.
 - [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md) — the early capability
   flags, where advertising `SUPPORT_DYN_VC_GFX_PROTOCOL` is what makes EGFX exist at all.
+- [Server redirection](../territory/server-redirection.md) — the Client Cluster Data's
+  `REDIRECTION_SUPPORTED` and version invite the Server Redirection PDU (#745, #820).
 - [Pointer & cursor](../territory/pointer-cursor.md) — the Large Pointer set's 384×384 flag invites
   the Fast-Path Large Pointer Update (#767).
 - [Drawing orders](../territory/drawing-orders.md) — a Revision 2 bitmap cache obliges MemBlt
@@ -140,9 +142,9 @@ rather than by capability:
 
 - **#745** — the Client Cluster Data's `REDIRECTION_SUPPORTED` and redirection version, which
   mstsc sets on every connect, advertise the Server Redirection PDU (`[MS-RDPBCGR]` 2.2.1.3.5),
-  which the core does not build. The host's Cluster block goes out verbatim, and
-  `advertise::check` refuses every `Flags` bit but `REDIRECTED_SESSIONID_FIELD_VALID`; see
-  [MCS / GCC channel setup](../territory/mcs-gcc-channel-setup.md).
+  which the core did not take, so `advertise::check` refused both. Since #820 the core decodes the PDU
+  and ends the connection with it, and both pass, the version only beside the flag; see
+  [Server redirection](../territory/server-redirection.md). `REDIRECTED_SMARTCARD` stays refused.
 
 - **#354** — the default Sound set's `SOUND_FLAG_BEEPS`, whose 2.2.7.1.11 obligation is the
   Play Sound PDU, which the session skipped. Now decoded and surfaced as

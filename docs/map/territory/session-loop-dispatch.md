@@ -26,7 +26,7 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   `ShutdownDenied` · `SaveSessionInfo` · `KeyboardIndicators` · `PlaySound` · `ChannelData` ·
   `ChannelMessageDropped` · `DynamicChannelOpened` · `DynamicChannelData` ·
   `DynamicChannelClosed` · `GraphicsFrameEnded` · `MonitorLayout` ·
-  `NetworkCharacteristics` · `Heartbeat` (the live list is `SessionOutput` in `session.rs`). Anything the
+  `NetworkCharacteristics` · `Heartbeat` · `Redirected` (the live list is `SessionOutput` in `session.rs`). Anything the
   host cannot learn from one of these, it cannot learn at all
   — which is the argument #228 turned on: a `pduType2` that falls into the catch-all
   (**skipped, cursor unread** — the arm never decoded anything, whatever its comment said
@@ -512,6 +512,7 @@ Measured with throwaway probes and by mutating the adapter's command handler
   `pduType2` this loop dispatches that the connect leg dispatches too.
 - [Input & platform scancode tables](input-scancodes.md) — `KeyboardIndicators`, the
   server's lock state in the Synchronize event's bits; session leg only, by the maintainer's call.
+- [Server redirection](server-redirection.md) — the one output after which the loop takes nothing more.
 
 ## Known holes / open
 
@@ -521,7 +522,7 @@ Measured with throwaway probes and by mutating the adapter's command handler
   alone ([drawing orders](drawing-orders.md)); every other order is unbuilt (epic #22).
 - Auto-reconnect on transient disconnect is unbuilt. When to reconnect is the host's
   reconnect strategy; the cookie it needs shipped in #306.
-- Status Info has no arm: its flag stays refused and the PDU belongs to server redirection (#24;
+- Status Info has no arm: its flag stays refused and the PDU belongs to server redirection (#823;
   [Capability exchange & activation](capability-exchange-activation.md)). Refresh Rect and Suppress
   Output are sent since #438.
   Set Keyboard IME Status is skipped on purpose (Reference behaviour).

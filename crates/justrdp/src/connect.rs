@@ -8,11 +8,13 @@
 use crate::advertise::ConnectConfigError;
 use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use crate::receive_buffer::ReceiveBuffer;
+use crate::server_redirection::{self, ServerRedirection};
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::gcc::{ClientGccBlocks, ClientNetworkData, ServerEarlyCapabilityFlags};
 use justrdp_pdu::nego::{self, NegFailureCode, NegRequest, NegResponse, SecurityProtocol};
+use justrdp_pdu::server_redirection::has_enhanced_packet_flags;
 use justrdp_pdu::{EncodeError, finalization, gcc, license, mcs, share, tpkt, x224};
 use justrdp_security::license_crypto;
 use justrdp_security::standard::{
@@ -157,6 +159,15 @@ pub struct ConnectConfig {
     /// (`[MS-RDPBCGR]` 2.2.1.1.2), which a server or broker records for diagnostics. `None`
     /// sends none. The values 2.2.1.1.2 rules out are refused by [`crate::advertise`].
     pub correlation_id: Option<[u8; 16]>,
+    /// The routing token to send in front of the `RDP_NEG_REQ` in the X.224 Connection Request
+    /// (`[MS-RDPBCGR]` 2.2.1.1), by which a load balancer or broker picks the server: from a Server
+    /// Redirection's `LoadBalanceInfo`, or from wherever the host has one for its first connection.
+    /// `None` sends none.
+    ///
+    /// It goes out unchanged, and in clear text, with the CR LF it must end with added where it has
+    /// none. One that does not fit the request, or that a CR LF would end early, is refused by
+    /// [`crate::advertise`].
+    pub routing_token: Option<Vec<u8>>,
     /// Restricted Admin mode: NLA authenticates the user as usual and then hands the server empty
     /// credentials, so the password does not reach it. `false` is the default.
     ///
@@ -205,11 +216,17 @@ pub struct ConnectConfig {
     /// and a server that selects this protection is then refused.
     pub standard_security: Option<ClientRandom>,
     /// The Client Cluster Data (`[MS-RDPBCGR]` 2.2.1.3.5), sent verbatim right after the Core
-    /// block; `None` sends none. Its `flags` may hold only
-    /// [`gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID`]: the redirection bits ask for
-    /// Server Redirection, which the core does not handle, and are refused by
-    /// [`crate::advertise`]. A host asks for the administrative session, as mstsc's `/admin`
-    /// does, with that flag and `redirected_session_id` 0: the one field in which mstsc's
+    /// block; `None` sends none.
+    ///
+    /// A host that follows a Server Redirection ([`Action::Redirected`],
+    /// [`crate::SessionOutput::Redirected`]) says so with
+    /// [`gcc::ClusterFlags::REDIRECTION_SUPPORTED`] and a version, such as
+    /// [`gcc::ClusterFlags::REDIRECTION_VERSION5`]. [`crate::advertise`] refuses a version without that
+    /// flag, and [`gcc::ClusterFlags::REDIRECTED_SMARTCARD`].
+    ///
+    /// A host asks for the administrative session, as mstsc's `/admin` does, with
+    /// [`gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID`] and `redirected_session_id` 0: the one
+    /// field in which mstsc's
     /// `/admin` Connect-Initial differs from its plain one (measured in
     /// `docs/map/territory/mcs-gcc-channel-setup.md`, where a server without the RD Session Host
     /// role is recorded giving a new session either way).
@@ -431,6 +448,14 @@ pub enum Action {
     /// That measurement stopped, and the adapter must answer with [`Event::BandwidthElapsed`],
     /// ahead of any further [`Event::Received`].
     BandwidthMeasureStopped,
+    /// Terminal: the server redirected the client to another server (`[MS-RDPBCGR]` 2.2.13) before
+    /// the session was active. The connect is over without a failure: close the socket, and
+    /// connect to the target or not, as the host decides
+    /// ([`RedirectionChain`](crate::server_redirection::RedirectionChain)).
+    Redirected {
+        /// What the server sent. A password in it is zeroed when dropped.
+        redirection: Box<ServerRedirection>,
+    },
     /// The connect attempt failed; surface this error and tear down.
     FailWith(ConnectError),
 }
@@ -470,6 +495,10 @@ impl core::fmt::Debug for Action {
                 .finish(),
             Self::BandwidthMeasureStarted => f.write_str("BandwidthMeasureStarted"),
             Self::BandwidthMeasureStopped => f.write_str("BandwidthMeasureStopped"),
+            Self::Redirected { redirection } => f
+                .debug_struct("Redirected")
+                .field("redirection", redirection)
+                .finish(),
             Self::FailWith(error) => f.debug_tuple("FailWith").field(error).finish(),
         }
     }
@@ -839,10 +868,8 @@ impl Stage {
 /// The server PDUs the connect does not read on the I/O channel: they are neither licensing nor
 /// share data, whether or not they arrive encrypted. An Auto-Detect Request is answered on the
 /// message channel.
-const NOT_FOR_THE_CONNECT_SEQUENCE: u16 = client_info::SEC_AUTODETECT_REQ
-    | client_info::SEC_TRANSPORT_REQ
-    | client_info::SEC_HEARTBEAT
-    | client_info::SEC_REDIRECTION_PKT;
+const NOT_FOR_THE_CONNECT_SEQUENCE: u16 =
+    client_info::SEC_AUTODETECT_REQ | client_info::SEC_TRANSPORT_REQ | client_info::SEC_HEARTBEAT;
 
 /// What the security layer made of one inbound PDU.
 enum Inbound {
@@ -852,6 +879,7 @@ enum Inbound {
     Decrypted(Zeroizing<Vec<u8>>),
     /// A PDU the connect sequence does not read.
     Ignored,
+    Redirection(Box<ServerRedirection>),
 }
 
 /// The sans-IO RDP connect state machine. Construct it with [`ConnectStateMachine::new`], kick
@@ -1016,6 +1044,7 @@ impl ConnectStateMachine {
                     step = "request",
                     requested = format_args!("{:#x}", self.config.requested.bits()),
                     correlation_id = self.config.correlation_id.is_some(),
+                    routing_token = self.config.routing_token.is_some(),
                     "X.224 Connection Request sent"
                 );
                 let flags = if self.config.restricted_admin {
@@ -1023,15 +1052,19 @@ impl ConnectStateMachine {
                 } else {
                     0
                 };
-                let neg = NegRequest {
+                let routing_token = self.config.routing_token.as_deref().unwrap_or_default();
+                let variable = NegRequest {
                     flags,
                     correlation_id: self.config.correlation_id,
                     ..NegRequest::new(self.config.requested)
                 }
-                .encode();
-                let frame = x224::encode_connection_request(&neg)
+                .encode_after_routing_token(routing_token);
+                let frame = x224::encode_connection_request(&variable)
                     .and_then(|tpdu| tpkt::encode(&tpdu))
-                    .expect("the core's RDP_NEG_REQ and correlation info are at most 44 bytes");
+                    .expect(
+                        "advertise::check holds the routing token to the room the RDP_NEG_REQ and \
+                         the correlation info leave",
+                    );
                 vec![write_bytes(frame)]
             }
             (stage, Event::Received(bytes))
@@ -1337,6 +1370,13 @@ impl ConnectStateMachine {
             Inbound::Ignored => Ok(Vec::new()),
             Inbound::Clear => step(self, ind.user_data),
             Inbound::Decrypted(data) => step(self, &data),
+            Inbound::Redirection(redirection) => {
+                if !server_redirection::redirects(&redirection) {
+                    return Ok(Vec::new());
+                }
+                self.stage = self.stage.done();
+                Ok(vec![Action::Redirected { redirection }])
+            }
         }
     }
 
@@ -1512,6 +1552,12 @@ impl ConnectStateMachine {
             } else {
                 frame_len
             });
+            if (!keep_header || has_enhanced_packet_flags(data))
+                && let Some(redirection) =
+                    server_redirection::read("connect", 0, data).map_err(ConnectError::Decode)?
+            {
+                return Ok(Inbound::Redirection(Box::new(redirection)));
+            }
             return Ok(Inbound::Clear);
         };
         let pdu = security
@@ -1536,14 +1582,21 @@ impl ConnectStateMachine {
             );
             return Ok(Inbound::Ignored);
         }
+        let payload = Zeroizing::new(pdu.payload);
+        if pdu.flags & client_info::SEC_LICENSE_PKT == 0
+            && let Some(redirection) = server_redirection::read("connect", pdu.flags, &payload)
+                .map_err(ConnectError::Decode)?
+        {
+            return Ok(Inbound::Redirection(Box::new(redirection)));
+        }
         if keep_header {
             let mut out =
-                Vec::with_capacity(client_info::BASIC_SECURITY_HEADER_LEN + pdu.payload.len());
+                Vec::with_capacity(client_info::BASIC_SECURITY_HEADER_LEN + payload.len());
             client_info::encode_basic_security_header(&mut out, pdu.flags);
-            out.extend_from_slice(&pdu.payload);
+            out.extend_from_slice(&payload);
             return Ok(Inbound::Decrypted(out.into()));
         }
-        Ok(Inbound::Decrypted(pdu.payload.into()))
+        Ok(Inbound::Decrypted(payload))
     }
 
     /// Whether the machine asked for Standard RDP Security and is waiting for the server's choice
@@ -2278,6 +2331,9 @@ pub(crate) mod tests {
     use crate::freed_blocks::freed_holding;
     use crate::logon_extended_body::{RANDOM_BITS, extended_body};
     use crate::monitor::tests::{at, wire_monitor};
+    use crate::redirection_packet::{
+        LOAD_BALANCE_INFO, PASSWORD, USERNAME, enhanced, packet, utf16,
+    };
     use justrdp_pdu::gcc::{
         CHANNEL_OPTION_INITIALIZED, COLOR_DEPTH_8BPP, CONNECTION_TYPE_LAN, ChannelDef,
         ClientEarlyCapabilityFlags, HIGH_COLOR_DEPTH_24BPP, KEYBOARD_TYPE_IBM_ENHANCED,
@@ -2300,6 +2356,7 @@ pub(crate) mod tests {
             requested: requested(),
             standard_security: None,
             correlation_id: None,
+            routing_token: None,
             restricted_admin: false,
             core: ClientCoreConfig {
                 version: RDP_VERSION_10_12,
@@ -2464,6 +2521,34 @@ pub(crate) mod tests {
                 0x01, 0x01, 0x08, 0x00, 0x0B, 0x00, 0x00, 0x00, // RDP_NEG_REQ, flags = 0x01
             ])]
         );
+    }
+
+    #[test]
+    fn a_routing_token_rides_the_connection_request_unchanged() {
+        let sent_for = |routing_token: &[u8]| {
+            let mut sm = ConnectStateMachine::new(ConnectConfig {
+                routing_token: Some(routing_token.to_vec()),
+                ..config()
+            })
+            .unwrap();
+            sm.start();
+            sm.process(Event::Connected)
+        };
+        assert_eq!(
+            sent_for(b"tsv://a\r\n"),
+            vec![write_bytes(vec![
+                0x03, 0x00, 0x00, 0x1C, 0x17, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x00, b't', b's', b'v',
+                b':', b'/', b'/', b'a', b'\r', b'\n', 0x01, 0x00, 0x08, 0x00, 0x0B, 0x00, 0x00,
+                0x00,
+            ])]
+        );
+        let longest = [&[b'a'; 238][..], b"\r\n"].concat();
+        let sent = sent_for(&longest);
+        let [Action::WriteBytes(frame)] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        assert_eq!(frame[4], 254);
+        assert_eq!(frame[11..251], longest[..]);
     }
 
     fn restricted_admin_config() -> ConnectConfig {
@@ -3416,6 +3501,163 @@ pub(crate) mod tests {
         sm.inbox.append(&info);
         let leftover = core::mem::take(&mut sm.inbox).into_bytes();
         assert_eq!(freed_holding(&[&RANDOM_BITS], || drop(leftover)), 0);
+    }
+
+    pub(crate) fn a_redirection() -> Vec<u8> {
+        packet(
+            7,
+            0,
+            &[
+                (LOAD_BALANCE_INFO, b"Cookie: msts=1.2.3\r\n".to_vec()),
+                (USERNAME, utf16("alice")),
+                (PASSWORD, utf16(REDIRECTED_PASSWORD)),
+            ],
+        )
+    }
+
+    pub(crate) const NOREDIRECT: u32 = 0x0000_0080;
+    pub(crate) const REDIRECTED_PASSWORD: &str = "correct horse battery staple";
+
+    fn assert_redirected(sm: &mut ConnectStateMachine, frame: &[u8], stage: &str) {
+        let actions = sm.process(Event::Received(&[frame, frame].concat()));
+        let [Action::Redirected { redirection }] = actions.as_slice() else {
+            panic!("{stage}: {actions:?}");
+        };
+        assert_eq!(
+            **redirection,
+            ServerRedirection::decode(&a_redirection()).unwrap()
+        );
+        assert!(!format!("{actions:?}").contains("horse"), "{actions:?}");
+        assert_eq!(sm.stage(), stage);
+        assert!(
+            matches!(
+                sm.process(Event::Received(frame)).as_slice(),
+                [Action::FailWith(ConnectError::UnexpectedEvent { .. })]
+            ),
+            "{stage}: the connect is over"
+        );
+    }
+
+    #[test]
+    fn a_redirection_ends_the_connect_in_every_stage_past_the_client_info() {
+        for mut sm in [licensing(), capability_waiting(), finalizing()] {
+            let stage = sm.stage();
+            assert_redirected(
+                &mut sm,
+                &server_io_frame(&enhanced(&a_redirection())),
+                stage,
+            );
+        }
+    }
+
+    #[test]
+    fn a_redirection_under_standard_security_ends_the_connect_in_both_forms() {
+        for (flags, pdu) in [
+            (client_info::SEC_REDIRECTION_PKT, a_redirection()),
+            (0, enhanced(&a_redirection())),
+        ] {
+            for past_licensing in [false, true] {
+                let (mut sm, _) = standard_joined();
+                let mut peer = standard_peer();
+                if past_licensing {
+                    let alert = license_alert(license::STATUS_VALID_CLIENT);
+                    let alert = peer.protect_slow_path(client_info::SEC_LICENSE_PKT, &alert[4..]);
+                    sm.process(Event::Received(&server_io_frame(&alert)));
+                }
+                let stage = sm.stage();
+                let pdu = server_io_frame(&peer.protect_slow_path(flags, &pdu));
+                assert_redirected(&mut sm, &pdu, stage);
+            }
+        }
+    }
+
+    #[test]
+    fn a_redirection_that_redirects_nothing_does_not_end_the_connect() {
+        let pdu = server_io_frame(&enhanced(&packet(0, NOREDIRECT, &[])));
+        let mut sm = licensing();
+        assert_eq!(sm.process(Event::Received(&pdu)), []);
+        let alert = server_io_frame(&license_alert(license::STATUS_VALID_CLIENT));
+        assert_eq!(sm.process(Event::Received(&alert)), []);
+        assert_eq!(sm.process(Event::Received(&pdu)), []);
+        let demand = server_io_frame(&server_demand_active(1920, 1080));
+        assert_eq!(
+            sm.process(Event::Received(&demand)),
+            expected_confirm_and_batch(1920, 1080)
+        );
+        assert_eq!(sm.process(Event::Received(&pdu)), []);
+        finish_activation(sm);
+    }
+
+    #[test]
+    fn a_malformed_redirection_fails_the_connect() {
+        let whole = a_redirection();
+        let cut = enhanced(&whole[..whole.len() - 40]);
+        for mut sm in [licensing(), capability_waiting(), finalizing()] {
+            let actions = sm.process(Event::Received(&server_io_frame(&cut)));
+            assert!(
+                matches!(
+                    actions.as_slice(),
+                    [Action::FailWith(ConnectError::Decode(
+                        justrdp_pdu::DecodeError::NotEnoughBytes { .. }
+                    ))]
+                ),
+                "{actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_licensing_pdu_shaped_like_a_redirection_header_is_still_licensing() {
+        let mut alert = license_alert(license::STATUS_VALID_CLIENT);
+        alert[2] = 0x1A;
+        let mut sm = licensing();
+        assert_eq!(sm.process(Event::Received(&server_io_frame(&alert))), []);
+        assert_eq!(sm.stage(), capability_waiting().stage());
+
+        let body = [
+            &license_alert(license::STATUS_VALID_CLIENT)[8..],
+            &[0; 10][..],
+        ]
+        .concat();
+        let padded = license_message(license::MSG_ERROR_ALERT, &body);
+        assert_eq!(padded[6], 0x1A, "wMsgSize where a pduType would be");
+        let pdu = standard_peer().protect_slow_path(client_info::SEC_LICENSE_PKT, &padded[4..]);
+        let (mut sm, _) = standard_joined();
+        assert_eq!(sm.process(Event::Received(&server_io_frame(&pdu))), []);
+        assert_eq!(sm.stage(), capability_waiting().stage());
+    }
+
+    #[test]
+    fn a_redirected_password_is_left_in_no_freed_memory() {
+        let password = utf16(REDIRECTED_PASSWORD);
+        let needles: [&[u8]; 2] = [&password, REDIRECTED_PASSWORD.as_bytes()];
+        let pdu = server_io_frame(&enhanced(&a_redirection()));
+        let split = pdu.len() - 20;
+        for chunks in [vec![&pdu[..]], vec![&pdu[..split], &pdu[split..]]] {
+            let mut sm = finalizing();
+            let freed = freed_holding(&needles, || {
+                let actions: Vec<_> = chunks
+                    .iter()
+                    .flat_map(|chunk| sm.process(Event::Received(chunk)))
+                    .collect();
+                assert!(matches!(actions.as_slice(), [Action::Redirected { .. }]));
+                drop(actions);
+                drop(sm);
+            });
+            assert_eq!(freed, 0, "{} chunks", chunks.len());
+        }
+
+        let (mut sm, _) = standard_joined();
+        let pdu =
+            standard_peer().protect_slow_path(client_info::SEC_REDIRECTION_PKT, &a_redirection());
+        let pdu = server_io_frame(&pdu);
+        let freed = freed_holding(&needles, || {
+            let actions = sm.process(Event::Received(&pdu));
+            assert!(matches!(actions.as_slice(), [Action::Redirected { .. }]));
+            drop(actions);
+            drop(sm);
+        });
+        assert_eq!(freed, 0, "under Standard RDP Security");
     }
 
     /// The `autoReconnectCookie` the machine writes for `config`, read back by ironrdp.

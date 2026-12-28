@@ -45,6 +45,8 @@ impl core::ops::BitOr for SecurityProtocol {
     }
 }
 
+const CR_LF: &[u8] = b"\r\n";
+
 const NEG_DATA_LEN: u16 = 8;
 const NEG_RESPONSE_LEN: usize = NEG_DATA_LEN as usize;
 
@@ -118,6 +120,18 @@ impl NegRequest {
         out
     }
 
+    /// The Connection Request variable part with `routing_token` in front of the request
+    /// (2.2.1.1): the token as given, the CR LF it must end with added where it has none. An empty
+    /// token is none.
+    pub fn encode_after_routing_token(&self, routing_token: &[u8]) -> Vec<u8> {
+        let ending: &[u8] = if routing_token.is_empty() || routing_token.ends_with(CR_LF) {
+            b""
+        } else {
+            CR_LF
+        };
+        [routing_token, ending, &self.encode()].concat()
+    }
+
     /// Decode the Connection Request variable part a client sent
     /// ([`crate::x224::decode_connection_request`]), as a relay host reads it (ADR-0021).
     ///
@@ -167,7 +181,7 @@ impl NegRequest {
 fn skip_routing_token_or_cookie(variable: &[u8]) -> Result<&[u8], DecodeError> {
     match variable.first() {
         Some(0x20..=0x7E) => {
-            let end = variable.windows(2).position(|pair| pair == b"\r\n").ok_or(
+            let end = variable.windows(2).position(|pair| pair == CR_LF).ok_or(
                 DecodeError::InvalidField {
                     field: "x224.cookie",
                     reason: "routing token or cookie without its CR LF",
@@ -463,6 +477,30 @@ mod tests {
             req.encode(),
             [0x01, 0x01, 0x08, 0x00, 0x02, 0x00, 0x00, 0x00]
         );
+    }
+
+    #[test]
+    fn a_routing_token_goes_in_front_of_the_request_ending_in_one_cr_lf() {
+        let request = NegRequest {
+            correlation_id: Some(ID),
+            ..NegRequest::new(SecurityProtocol::HYBRID)
+        };
+        for (token, sent) in [
+            (
+                &b"Cookie: msts=1.2.3\r\n"[..],
+                &b"Cookie: msts=1.2.3\r\n"[..],
+            ),
+            (b"Cookie: msts=1.2.3", b"Cookie: msts=1.2.3\r\n"),
+            (b"tsv://x\r", b"tsv://x\r\r\n"),
+            (b"\xFF\x00", b"\xFF\x00\r\n"),
+            (b"", b""),
+        ] {
+            assert_eq!(
+                request.encode_after_routing_token(token),
+                [sent, &request.encode()[..]].concat(),
+                "{token:02x?}"
+            );
+        }
     }
 
     fn neg_req(flags: u8, requested: u32) -> Vec<u8> {

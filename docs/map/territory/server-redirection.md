@@ -1,0 +1,184 @@
+# Server redirection
+
+## What it is
+
+A server's instruction to connect somewhere else: the Server Redirection PDU (`[MS-RDPBCGR]` 2.2.13,
+3.2.5.13). A broker, a load-balanced farm or a gateway to user sessions sends it in place of a
+desktop, with any of a routing token, a session ID, addresses and names of the target, a user name, a
+domain, a password and the target's certificate. The client ends the connection and makes a new one.
+
+justrdp decodes the PDU, ends the connection and tells the host. The host decides whether to follow it,
+and connects again itself (#820). What helps it is here too: the next connection's configuration, the
+list of targets, the count of redirections in a row, and an address to dial apart from the name to
+check.
+
+## Governing decisions
+
+**None.** No ADR is about redirection.
+
+Adjacent but not governing: [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) makes
+`REDIRECTION_SUPPORTED` the host's flag and the core's to honour;
+[ADR-0005](../../adr/0005-tls-trust-policy.md) leaves trust in the target to the host;
+[ADR-0002](../../adr/0002-dependency-boundary.md) keeps the user's password out of
+the core, so the next sign-in is built in the adapter.
+
+## Design model
+
+The maintainer's decisions in #24, which #820 builds:
+
+- **The host reconnects.** Nothing in justrdp follows a redirection by itself.
+- **The user's password goes to the next server only when the host passes it again**, as the argument of
+  `Credentials::redirected`. The server's user name and domain replace the first ones, each where the
+  server sent one that is not empty.
+- **The limit is on redirections in a row**, 4 by default and the host's to change
+  (`RedirectionChain`): twice the two hops seen with GNOME's remote login. Being sent to the same
+  address twice is no loop, since a broker redirects to itself with a token.
+- **The routing token is opaque.** It goes out as it came, and a host may give one for its first
+  connection too. Only its length and its end are checked.
+- **The certificate in the packet is information.** The host may compare it in its own trust decision;
+  nothing trusts it by itself.
+
+What the implementation settled:
+
+- **Both forms are read, by what the bytes say.** Under Enhanced Security the PDU is a share control
+  header of type 0xA, two pad bytes and the packet (2.2.13.3). Under Standard RDP Security it is the
+  packet behind a security header with `SEC_REDIRECTION_PKT` (2.2.13.2). FreeRDP's server sends the
+  enhanced form under Standard Security too, encrypted and without that flag, so both are looked for
+  there.
+- **It can stand in for any PDU after the Client Info.** While licensing runs with no security layer, the
+  first two bytes are a security header's flags to licensing and a share control header to redirection. So
+  there a PDU is read as a redirection only where the packet's own `Flags`, at offset 8, hold 0x0400, and
+  under Standard Security only without `SEC_LICENSE_PKT`.
+- **It ends the connection in both legs.** While connecting, the machine returns `Action::Redirected` and
+  is done, and `connect` returns `ConnectFailure::Redirected`. In a session,
+  `SessionOutput::Redirected` is the last output: what arrived behind it is dropped, a later call gives
+  nothing, and the reason is `DisconnectReason::Redirected`. `DisconnectReason` is `Copy`, so it names
+  no target; the event does. A runner without events gives only the reason.
+- **`LB_NOREDIRECT` leaves the connection as it is.** The packet is information then (2.2.13.1). It is
+  decoded, so a malformed one is still an error, and logged; the host is not told.
+- **A password is one of three things** (`RedirectionPassword`). With `LB_PASSWORD_IS_PK_ENCRYPTED` it is
+  a blob that only RDSTLS can carry (`Rdstls`, #821). Without the mark it is `Text` when it is whole
+  UTF-16 with a null at its end alone and no control character, and `Opaque` otherwise. The spec calls the
+  field a clear text password or a cookie, and marks neither; the two dumps in 4.5 and 4.6 hold 120 bytes with
+  lone surrogates. A wrong guess is no failure: `Opaque` keeps the bytes.
+- **One rule makes the next account** (`next_account`), for the Client Info PDU and for the NLA sign-in: the
+  server's user name and domain, each where sent and not empty. A user name that brings its domain with it
+  (`CORP\alice`, `alice@corp`) and comes without a `Domain` leaves no other domain beside it.
+- **The order of the targets** (`targets`): `TargetNetAddress`, then `TargetNetAddresses` without
+  repeats, then the FQDN, then the NetBIOS name. The host may take them in another order.
+- **A token together with an address goes to the address, and the original server is the last target.**
+  2.2.13.1 has the token used when no address is sent and a reconnection takes place, so without an address
+  the original server is the first target: the load balancer in front of it reads the token. The token
+  is in the next configuration either way. The references differ (below).
+- **The name to check is the best one the server sent**: the FQDN, else the NetBIOS name, else the address.
+  `ConnectOptions::dial_address` is dialed in place of `ServerAddr::host`, which stays the name in SNI, in the
+  SPN and for the certificate. It is an option and not a part of `ServerAddr`, because an RD Gateway takes a
+  `ServerAddr` as well and dials nothing itself. The packet names no port, so the first one stays.
+- **Session ID 0 names no session.** A session ID from an earlier hop is then taken out with its flag,
+  while the host's own request for session 0, the
+  [administrative session](mcs-gcc-channel-setup.md), stays.
+- **Redirection versions 1 to 6 are honoured, and only beside `REDIRECTION_SUPPORTED`.** The version picks no
+  field the decoder lacks. mstsc sends 6 (measured in #745,
+  [MCS / GCC channel setup](mcs-gcc-channel-setup.md)). FreeRDP sends 5: its source says 6 needs
+  multitransport. Off is the default, as no `cluster` block is sent unless the host gives one.
+- **The token's limits.** The Connection Request holds 248 variable bytes, 8 of them the `RDP_NEG_REQ` and
+  36 a correlation id when there is one, so a token has 240 or 204, its CR LF counted. The CR LF is added
+  where the token has none. A CR LF inside it is refused, because the server would take the token as
+  ended there and read the rest as the negotiation request. `advertise::check` refuses both before
+  anything is dialed.
+- **What the decoder forgives, and what not.** The closing `Pad` may be missing, a string may lack its
+  null, and a stated `Length` may be longer than the packet by no more than that pad. An odd string
+  length, a field cut short and Base64 that is none are errors. A certificate container without an X.509
+  element in DER gives no certificate.
+
+## Code
+
+- `justrdp-pdu/src/server_redirection.rs` — `ServerRedirection`, `RedirectionFlags`,
+  `RedirectionPassword`, `decode`, `decode_enhanced`, `has_enhanced_packet_flags`, `next_account`,
+  `x509_element`, `is_clear_text`
+- `justrdp-pdu/src/redirection_packet.rs` — `packet`, `enhanced`: the packets three crates' tests build
+- `justrdp-pdu/src/nego.rs` — `encode_after_routing_token`
+- `justrdp-pdu/src/gcc.rs` — `ClusterFlags`, `REDIRECTION_VERSION_MASK`
+- `justrdp/src/server_redirection.rs` — `RedirectionChain`, `DEFAULT_REDIRECTION_LIMIT`, `targets`,
+  `RedirectionTarget`, `RedirectionTargetSource`
+- `justrdp/src/connect.rs` — `Action::Redirected`, `routing_token`
+- `justrdp/src/session.rs` — `SessionOutput::Redirected`, `on_redirection`
+- `justrdp/src/disconnect.rs` — `DisconnectReason::Redirected`
+- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `check_routing_token`, `RoutingTokenEndsEarly`
+- `justrdp-tokio/src/server_redirection.rs` — `redirected`,
+  `freerdp_redirects_to_its_second_server_under_tls`,
+  `freerdp_redirects_to_its_second_server_under_standard_security`
+- `justrdp-tokio/src/lib.rs` — `ConnectFailure`, `SessionEvent`, `dial_address`,
+  `a_redirection_to_the_real_vm_paints_its_desktop`
+- `justrdp-tokio/tests/fixtures/freerdp_redirector/redirector.c` — `redirect`, `on_capabilities`, `on_activate`: the
+  server that sends the PDU
+- `fuzz/fuzz_targets/server_redirection.rs` — `decode`, `decode_enhanced`
+
+## Reference behaviour
+
+**The specification's dumps.** 4.5 (Standard) and 4.6 (Enhanced) decode to the values printed beside
+them: session 2, the user `administrator`, a domain, an address and the list of them, the target's two names, and
+the 120-byte password that is no text. Neither holds a routing token.
+
+**FreeRDP's server library sends it and takes the answer** (2026-12-28, 3.33.1,
+`tests/fixtures/freerdp_redirector/`). Four runs passed: while connecting and in the active session, each
+under TLS and under Standard RDP Security. The second server reported, for each,
+`user=alice domain=CORP cluster=0x13 session=7` and the token without its CR LF, which its reader takes off
+(`nego_read_request_token_or_cookie`). The packet comes between licensing and the Demand Active in the
+first case, and right after the Font Map in the second.
+
+**The same server redirected to the WS2019 VM** (2026-12-28), by address alone: the second connection signed in
+with NLA and painted the desktop. This shows that a Windows server accepts such a connection. The packet
+was FreeRDP's.
+
+**No Windows server has been seen sending one.** That takes a farm with a connection broker, which this
+project has no lab for. What a farm sends, and whether it takes what justrdp answers, is unmeasured, so
+nothing here says that Windows farms are supported.
+
+**Where the clients differ** (read for #24 and #820):
+
+| | Order of targets | Where a token leads |
+|---|---|---|
+| justrdp | addresses, FQDN, NetBIOS name | the address if one was sent, then the original server |
+| FreeRDP 3.33.1 | FQDN, address, NetBIOS name | the original server, even with an address |
+| IronRDP | addresses, then names | the target, with the token |
+
+FreeRDP also reads a password without the mark as a cookie always, which it sends to the next server in the
+Client Info PDU, and puts the session ID in only when it is not 0. Its server API can send a token only as `Cookie: msts=…` with a CR LF.
+
+## Cross-cutting invariants
+
+- [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) — the
+  Cluster flag and its version invite this PDU, which is why they were refused until #820.
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — eleven optional fields,
+  each behind a length from the wire, one a list of strings and one Base64. Two properties and a fuzz target.
+- [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the packet can hold a
+  password, so the buffers it came through are zeroed on both legs, decoded or not.
+
+## Blast radius
+
+- [X.224 negotiation](x224-negotiation.md) — the routing token shares the Connection Request's 248 bytes with
+  the correlation id.
+- [MCS / GCC channel setup](mcs-gcc-channel-setup.md) — the Cluster block carries the flag, the version and
+  the session ID.
+- [Licensing](licensing.md) — a redirection may come in place of a licensing PDU, and the two are told apart by
+  their bytes.
+- [Session loop & PDU dispatch](session-loop-dispatch.md) — a new output, and one that ends the loop.
+- [Adapter drive loop](adapter-drive-loop.md) — a connect failure, an event, a disconnect reason and the address
+  to dial.
+- [NLA / CredSSP authentication](nla-credssp.md) — the next sign-in's user name, domain and SPN.
+- [TLS transport security & trust](tls-transport-security.md) — the name the target's certificate is
+  checked against is not the address dialed.
+
+## Known holes / open
+
+- RDSTLS, the protocol that carries a `Rdstls` password, is not built (#821).
+- Redirection for a connection through an RD Gateway is not worked out (#822).
+- The Server Status Info PDU, a broker's progress before it redirects, is refused at the advertisement
+  (#823).
+- Nothing follows a redirection by itself; automatic reconnect is not built either.
+- An `Opaque` password cannot be sent on, though 2.2.13.1 has an unmarked one passed to the target: the core
+  sends no password (ADR-0002), and `Credentials` holds text.
+- The comparison 2.2.13.1 asks of the client, `TsvUrl` against the `tsv://` token it connected with, is left to
+  the host. `tsv_url` and `redirection_guid` reach it as the server sent them.
+- **A Windows farm is unmeasured** (above).

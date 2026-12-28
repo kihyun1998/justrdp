@@ -161,6 +161,7 @@ whose frames carry this crate's basic security header around test-built bodies.
   identity the licensing exchange assumes.
 - [Verification harness](verification-harness.md) — `differential_license_crypto`
   is the only proof this crypto is right, and it compares against `ironrdp`.
+- [Server redirection](server-redirection.md) — may arrive in this exchange's place, and is looked for first.
 
 ## Known holes / open
 

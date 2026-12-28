@@ -1,8 +1,9 @@
 //! What the connect layer may advertise: the allow-lists [`check`] holds a [`ConnectConfig`]
 //! against before the connection starts (ADR-0016 Decision 3). The config still reaches the
 //! wire verbatim; an advertisement the core cannot honour is refused instead of sent, and so
-//! is a correlation id `[MS-RDPBCGR]` 2.2.1.1.2 rules out, and a Client Info string, client name,
-//! channel list or Confirm Active longer than the wire carries.
+//! is a correlation id `[MS-RDPBCGR]` 2.2.1.1.2 rules out, a routing token a CR LF ends early, and a
+//! routing token, Client Info string, client name, channel list or Confirm Active longer than the
+//! wire carries.
 //!
 //! Every list here names what the core handles, so it grows as the core implements more.
 
@@ -10,8 +11,8 @@ use crate::connect::ConnectConfig;
 use justrdp_pdu::capability::{self, CapabilitySet};
 use justrdp_pdu::client_info::{self, ClientInfoFlags};
 use justrdp_pdu::gcc::{self, ClientEarlyCapabilityFlags};
-use justrdp_pdu::nego::SecurityProtocol;
-use justrdp_pdu::per;
+use justrdp_pdu::nego::{NegRequest, SecurityProtocol};
+use justrdp_pdu::{per, x224};
 use justrdp_security::standard::SLOW_PATH_HEADER_LEN;
 
 /// The `earlyCapabilityFlags` the core honours.
@@ -80,10 +81,14 @@ pub const HONOURED_CLIENT_INFO_FLAGS: ClientInfoFlags = ClientInfoFlags::from_bi
         | ClientInfoFlags::VIDEO_DISABLE.bits(),
 );
 
-/// The Client Cluster Data `Flags` the core honours: the session id request alone. The
-/// redirection bits and version advertise Server Redirection, which the core does not handle.
-pub const HONOURED_CLUSTER_FLAGS: gcc::ClusterFlags =
-    gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID;
+/// The Client Cluster Data `Flags` the core honours: the session id request, and Server Redirection
+/// with its version bits, which [`check`] holds to the versions `[MS-RDPBCGR]` 2.2.1.3.5 names.
+/// `REDIRECTED_SMARTCARD` is not among them.
+pub const HONOURED_CLUSTER_FLAGS: gcc::ClusterFlags = gcc::ClusterFlags::from_bits(
+    gcc::ClusterFlags::REDIRECTED_SESSION_ID_FIELD_VALID.bits()
+        | gcc::ClusterFlags::REDIRECTION_SUPPORTED.bits()
+        | gcc::ClusterFlags::REDIRECTION_VERSION_MASK.bits(),
+);
 
 /// The static channel `options` the core honours.
 pub const HONOURED_CHANNEL_OPTIONS: u32 = gcc::CHANNEL_OPTION_INITIALIZED
@@ -188,8 +193,14 @@ pub enum ConnectConfigError {
     EarlyCapabilityFlags(ClientEarlyCapabilityFlags),
     /// Client Info `flags` outside [`HONOURED_CLIENT_INFO_FLAGS`]: the refused bits.
     ClientInfoFlags(ClientInfoFlags),
-    /// Client Cluster Data `Flags` outside [`HONOURED_CLUSTER_FLAGS`]: the refused bits.
+    /// Client Cluster Data `Flags` outside [`HONOURED_CLUSTER_FLAGS`], or a redirection version that
+    /// is no `REDIRECTION_VERSION*` or has no
+    /// [`REDIRECTION_SUPPORTED`](gcc::ClusterFlags::REDIRECTION_SUPPORTED) beside it: the refused
+    /// bits.
     ClusterFlags(gcc::ClusterFlags),
+    /// A [`ConnectConfig::routing_token`] with a CR LF before its end. The server would take the
+    /// token as ended there and read what follows as the negotiation request.
+    RoutingTokenEndsEarly,
     /// A GCC Client Core Data colour-depth field outside [`HONOURED_HIGH_COLOR_DEPTHS`],
     /// [`HONOURED_POST_BETA2_COLOR_DEPTHS`] or [`HONOURED_SUPPORTED_COLOR_DEPTHS`].
     ColorDepth {
@@ -283,6 +294,9 @@ impl core::fmt::Display for ConnectConfigError {
                 "Client Cluster Data flags {:#010x} cannot be honoured",
                 bits.bits()
             ),
+            Self::RoutingTokenEndsEarly => {
+                write!(f, "routing_token holds a CR LF before its end")
+            }
             Self::ColorDepth { field, value } => {
                 write!(f, "{field} {value:#06x} cannot be honoured")
             }
@@ -420,6 +434,30 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
     Ok(())
 }
 
+fn check_routing_token(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
+    let token = config.routing_token.as_deref().unwrap_or_default();
+    let unended = token.strip_suffix(b"\r\n").unwrap_or(token);
+    if unended.windows(2).any(|pair| pair == b"\r\n") {
+        return Err(ConnectConfigError::RoutingTokenEndsEarly);
+    }
+    let request = NegRequest {
+        correlation_id: config.correlation_id,
+        ..NegRequest::new(config.requested)
+    };
+    let request_length = request.encode().len();
+    let length = request.encode_after_routing_token(token).len() - request_length;
+    let maximum = x224::MAX_VARIABLE_LEN - request_length;
+    if length > maximum {
+        return Err(ConnectConfigError::TooLong {
+            field: "routing_token",
+            length,
+            maximum,
+            unit: "bytes with the CR LF it ends with",
+        });
+    }
+    Ok(())
+}
+
 /// Refuse the first advertisement in `config` the core cannot honour, or the first value longer
 /// than its place on the wire carries: a Client Info string past its [`MAX_CLIENT_INFO_STRING_UNITS`]
 /// or [`MAX_CLIENT_ADDRESS_UNITS`], a `core.client_name` past [`MAX_CLIENT_NAME_UNITS`], a
@@ -437,7 +475,10 @@ pub fn check_correlation_id(id: [u8; 16]) -> Result<(), ConnectConfigError> {
 /// 65535 pixels a side, or for more than one monitor under the 200 pixels a side `[MS-RDPBCGR]`
 /// 2.2.1.3.6 allows or past the [`crate::framebuffer::MAX_DESKTOP_DIM`] the session's framebuffer
 /// holds ([`ConnectConfigError::MonitorLayout`]); and Client Cluster Data `Flags` outside
-/// [`HONOURED_CLUSTER_FLAGS`] ([`ConnectConfigError::ClusterFlags`]); and
+/// [`HONOURED_CLUSTER_FLAGS`], or a redirection version there that is none of the six or stands without
+/// `REDIRECTION_SUPPORTED` ([`ConnectConfigError::ClusterFlags`]); and a
+/// [`ConnectConfig::routing_token`] longer than the Connection Request holds, or with a CR LF before
+/// its end ([`ConnectConfigError::RoutingTokenEndsEarly`]); and
 /// [`ConnectConfig::restricted_admin`] with neither `HYBRID` nor `HYBRID_EX` in
 /// [`ConnectConfig::requested`] ([`ConnectConfigError::RestrictedAdminWithoutNla`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
@@ -452,8 +493,15 @@ pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
             ClientEarlyCapabilityFlags::from_bits(early),
         ));
     }
+    check_routing_token(config)?;
     if let Some(cluster) = config.cluster {
-        let refused = cluster.flags.bits() & !HONOURED_CLUSTER_FLAGS.bits();
+        let version = cluster.flags.bits() & gcc::ClusterFlags::REDIRECTION_VERSION_MASK.bits();
+        let honoured_version = cluster
+            .flags
+            .contains(gcc::ClusterFlags::REDIRECTION_SUPPORTED)
+            && version <= gcc::ClusterFlags::REDIRECTION_VERSION6.bits();
+        let refused = cluster.flags.bits() & !HONOURED_CLUSTER_FLAGS.bits()
+            | if honoured_version { 0 } else { version };
         if refused != 0 {
             return Err(ConnectConfigError::ClusterFlags(
                 gcc::ClusterFlags::from_bits(refused),
@@ -1507,7 +1555,7 @@ mod tests {
     }
 
     #[test]
-    fn every_cluster_flag_but_the_session_id_bit_is_refused() {
+    fn a_cluster_flag_or_redirection_version_the_core_cannot_honour_is_refused() {
         let mut config = config();
         assert_eq!(config.cluster, None);
         assert_eq!(check(&config), Ok(()));
@@ -1521,9 +1569,26 @@ mod tests {
         for bit in (0..32).map(|n| 1u32 << n) {
             assert_eq!(
                 check(&with(bit, 0)).is_ok(),
-                bit == 0x0000_0002,
+                matches!(bit, 0x0000_0001 | 0x0000_0002),
                 "Cluster flags {bit:#010x}"
             );
+        }
+        for version in 0..16u32 {
+            for others in [0x01, 0x03] {
+                assert_eq!(
+                    check(&with(version << 2 | others, 0)).is_ok(),
+                    version <= 5,
+                    "REDIRECTION_VERSION{} beside {others:#x}",
+                    version + 1
+                );
+            }
+            for others in [0x00, 0x02] {
+                assert_eq!(
+                    check(&with(version << 2 | others, 0)).is_ok(),
+                    version == 0,
+                    "a version without REDIRECTION_SUPPORTED, beside {others:#x}"
+                );
+            }
         }
         assert_eq!(check(&with(0, 0)), Ok(()));
         assert_eq!(
@@ -1535,13 +1600,61 @@ mod tests {
             flags: gcc::ClusterFlags::from_bits(0x0000_0017),
             redirected_session_id: 0,
         });
-        assert_eq!(
-            check(&config),
-            Err(ConnectConfigError::ClusterFlags(
-                gcc::ClusterFlags::from_bits(0x0000_0015)
-            )),
-            "mstsc's /admin flags: the error names the refused bits alone"
-        );
+        assert_eq!(check(&config), Ok(()), "mstsc's /admin flags");
+        for (flags, refused) in [(0x57, 0x40), (0x1B, 0x18), (0x16, 0x14)] {
+            assert_eq!(
+                check(&with(flags, 0)),
+                Err(ConnectConfigError::ClusterFlags(
+                    gcc::ClusterFlags::from_bits(refused)
+                )),
+                "{flags:#x}: the error names the refused bits alone"
+            );
+        }
+    }
+
+    #[test]
+    fn a_routing_token_that_does_not_fit_the_connection_request_is_refused() {
+        for (correlation_id, room) in [(None, 240), (Some([0x11; 16]), 204)] {
+            let with = |routing_token: Vec<u8>| ConnectConfig {
+                correlation_id,
+                routing_token: Some(routing_token),
+                ..self::config()
+            };
+            let too_long = |length| {
+                Err(ConnectConfigError::TooLong {
+                    field: "routing_token",
+                    length,
+                    maximum: room,
+                    unit: "bytes with the CR LF it ends with",
+                })
+            };
+            let ended = |len: usize| [&vec![b'a'; len - 2][..], b"\r\n"].concat();
+            assert_eq!(check(&with(ended(room))), Ok(()));
+            assert_eq!(check(&with(ended(room + 1))), too_long(room + 1));
+            assert_eq!(check(&with(vec![b'a'; room - 2])), Ok(()));
+            assert_eq!(check(&with(vec![b'a'; room - 1])), too_long(room + 1));
+            assert_eq!(check(&with(Vec::new())), Ok(()));
+        }
+    }
+
+    #[test]
+    fn a_routing_token_that_a_cr_lf_ends_early_is_refused() {
+        let with = |routing_token: &[u8]| {
+            check(&ConnectConfig {
+                routing_token: Some(routing_token.to_vec()),
+                ..self::config()
+            })
+        };
+        for token in [&b"a\r\nb"[..], b"a\r\nb\r\n", b"a\r\n\r\n", b"\r\na"] {
+            assert_eq!(
+                with(token),
+                Err(ConnectConfigError::RoutingTokenEndsEarly),
+                "{token:02x?}"
+            );
+        }
+        for token in [&b"a\rb\nc"[..], b"a\n\r", b"a\r\n", b"\r\n"] {
+            assert_eq!(with(token), Ok(()), "{token:02x?}");
+        }
     }
 
     /// `highColorDepth` and `postBeta2ColorDepth`, over every value: of the depths 2.2.1.3.2

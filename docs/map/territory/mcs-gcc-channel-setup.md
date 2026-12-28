@@ -260,11 +260,12 @@ places the sequence in a state machine.
   block, so the Connect-Initial is the one sent before #745 byte for byte (compared on
   `config()`'s frame, 397 bytes, 2026-12-21). A host asks for the administrative session with
   `REDIRECTED_SESSIONID_FIELD_VALID` (0x02) and `RedirectedSessionID` 0; that bit is all that
-  mstsc's `/admin` changes (Reference behaviour). `advertise::check` refuses every other bit
-  (`HONOURED_CLUSTER_FLAGS`): `REDIRECTION_SUPPORTED` and the redirection version, which mstsc
-  sets on every connect, advertise the Server Redirection PDU, which is not built, and
-  `REDIRECTED_SMARTCARD` belongs to a redirected connection. A nonzero `RedirectedSessionID` passes
-  as the host wrote it; the spec allows it, and no server's answer to one is measured.  `ClientClusterData` keeps `Flags` whole as `ClusterFlags`, the version bits included, as
+  mstsc's `/admin` changes (Reference behaviour). `REDIRECTION_SUPPORTED` and a redirection version
+  from 1 to 6, which mstsc sets on every connect, advertise the Server Redirection PDU and pass since
+  #820 ([Server redirection](server-redirection.md)); a version without that flag, a higher one and
+  `REDIRECTED_SMARTCARD` are refused by `advertise::check` (`HONOURED_CLUSTER_FLAGS`). A nonzero
+  `RedirectedSessionID` passes as the host wrote it, and is what a redirected connection sends. FreeRDP's
+  server library reads it; no Windows server's answer to one is measured. `ClientClusterData` keeps `Flags` whole as `ClusterFlags`, the version bits included, as
   FreeRDP 3.33.1 reads it (`gcc_read_client_cluster_data`), so a relay host forwards what the
   client sent. `ironrdp-pdu` 0.11.1 splits off the version and refuses one above 6 (`cluster_data.rs`);
   justrdp reads any. Like the Security block, a body past its 8 bytes is not refused; FreeRDP
@@ -631,6 +632,8 @@ recorded.
 - [Wire framing primitives](wire-framing.md) — BER/PER readers are the substrate.
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — answers the message channel this phase
   opened, through the same `message_channel::receive` (#770).
+- [Server redirection](server-redirection.md) — the Cluster block advertises it, and carries the session ID
+  of the connection that follows one.
 
 ## Known holes / open
 

@@ -19,13 +19,15 @@ pub const PDU_TYPE_CONFIRM_ACTIVE: u16 = 0x3;
 pub const PDU_TYPE_DEACTIVATE_ALL: u16 = 0x6;
 /// `pduType` low nibble: Data PDU (a Share Data header follows).
 pub const PDU_TYPE_DATA: u16 = 0x7;
-/// `pduType` low nibble: Server Redirection PDU (broker; future epic).
+/// `pduType` low nibble: Server Redirection PDU, which
+/// [`crate::server_redirection::ServerRedirection::decode_enhanced`] reads: its packet starts two
+/// bytes into what [`ShareControlHeader::decode`] takes for the `shareID`.
 pub const PDU_TYPE_SERVER_REDIRECT: u16 = 0xA;
 
 /// `TS_PROTOCOL_VERSION` — the high bits of `pduType`; always `0x0010` on the wire.
 const PROTOCOL_VERSION: u16 = 0x0010;
 /// Mask isolating the PDU type nibble from `pduType`.
-const PDU_TYPE_MASK: u16 = 0x000F;
+pub(crate) const PDU_TYPE_MASK: u16 = 0x000F;
 
 /// `compressedType` flag: the payload is bulk-compressed (`PACKET_COMPRESSED`, 2.2.8.1.1.1.2).
 pub const PACKET_COMPRESSED: u8 = 0x20;

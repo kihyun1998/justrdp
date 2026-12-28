@@ -80,6 +80,13 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 - Asking the server to redraw a region or to pause and resume graphics (Refresh Rect, Suppress
   Output)
 
+**Server Redirection**
+- The host is told when a server sends the client to another one, while connecting or in a session, with
+  the target's addresses, names and certificate. The host reconnects:
+  `justrdp::server_redirection` builds the next configuration, and `ConnectOptions::dial_address` dials an
+  address while the certificate is checked against a name
+- Tested against a server on FreeRDP's library. A Windows farm with a connection broker is untested
+
 **Input and channels**
 - Keyboard (scancodes), mouse and lock-key sync, sent fast-path when the server supports it
 - Static and dynamic virtual channels. Any static channel the core does not handle is passed to
