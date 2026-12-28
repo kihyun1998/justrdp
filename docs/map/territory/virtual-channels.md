@@ -430,7 +430,8 @@ glossary, which is vocabulary rather than a decision.
   `CB_RESPONSE_OK` before it is surfaced as `RemoteFormatList`, because the answer carries no
   policy. **A server Format List that does not decode is answered with `CB_RESPONSE_FAIL`**
   and surfaced as `FormatListRejected`, because `[MS-RDPECLIP]` 3.1.5.2.2 says a failure
-  response MUST be sent; any other undecodable message stays an error. Neither reference sends
+  response MUST be sent; any other undecodable message stays an error, but for the server's requests
+  that are answered with a failure (below). Neither reference sends
   it: FreeRDP and IronRDP return the error and answer nothing. **Sending it now was the
   maintainer's call (2026-09-23)**, shown three options: build it in #321, defer it to #322,
   or record the references' behaviour and drop it. Anything else the helper does not decode is
@@ -452,7 +453,8 @@ glossary, which is vocabulary rather than a decision.
     dropped by the same order: one still owed to a cancelled request is taken off the count and
     the current wait goes on; otherwise it ends the current wait. The maintainer chose this over
     a drop that always ends the current wait, which lost the next request's answer when a
-    cancelled one was still owed (#756). A new Monitor Ready forgets the count. A server
+    cancelled one was still owed (#756). A new Monitor Ready starts the initialization sequence over,
+    so the count, every wait and every lock from before it are forgotten. A server
     that never answered a cancelled request would have the next request's answer skipped in its
     place; nothing handles that, because each request is answered.
     `request` also refuses a format the server's latest Format List does not hold
@@ -508,7 +510,8 @@ glossary, which is vocabulary rather than a decision.
     `request_file_list` sends the Lock Clipboard Data and then the Format Data Request, and
     returns the lock's id at once. So no lock exists that the host has not asked for and
     cannot release. A list that fails or does not decode releases its own lock
-    (`FileListFailed`). FreeRDP locks every announcement before answering it, and IronRDP
+    (`FileListFailed`); one the host cancels keeps its lock for the host to release, even when its
+    late answer does not decode. FreeRDP locks every announcement before answering it, and IronRDP
     locks after answering; the VM announces a copy twice, so both take locks nobody asked for.
     #324's first version locked on the announcement and leaked exactly those.
   - **The file list.** It arrives as `FileList { clip_data_id, files }`. A plain `request` of
@@ -517,8 +520,10 @@ glossary, which is vocabulary rather than a decision.
     nonzero `streamId` no pending request uses, as both references do, and pairs the answer by
     it (`FileSize` / `FileRange`). A response for an unknown stream is skipped and recorded. A
     size that is not 8 bytes, or a range longer than was asked for, arrives as a failure, as in
-    IronRDP. A range past 2 GiB needs `CB_HUGE_FILE_SUPPORT_ENABLED` on both sides, as
-    `[MS-RDPECLIP]` 2.2.5.3 asks.
+    IronRDP. A response that does not decode is an error, and ends the wait of the request whose
+    `streamId` it carries. A range that starts at 2 GiB or later needs
+    `CB_HUGE_FILE_SUPPORT_ENABLED` on both sides, as `[MS-RDPECLIP]` 2.2.5.3 asks: it bounds the
+    offset, not the range's end.
   - **Releasing.** A new server list takes a new lock and releases nothing; `release` sends the
     Unlock. FreeRDP unlocks every old entry on the next list, and IronRDP expires locks after
     60 s idle or 2 h in all. Neither fits a core with no clock, and the first would break a
@@ -602,7 +607,8 @@ glossary, which is vocabulary rather than a decision.
   - **Refused without reaching the host, with a failed response, and the session goes on**
     (ADR-0009): an unknown lock, an index past the list, a `streamId` the host still owes an
     answer to, and every request while the server has refused this side's latest Format List,
-    which 3.1.5.4.7 makes a MUST; IronRDP drops its file list on that refusal. IronRDP falls
+    which 3.1.5.4.7 makes a MUST; IronRDP drops its file list on that refusal. So is a request that
+    does not decode, as long as its `streamId` can be read; without one it is an error. IronRDP falls
     back to the current list for an unknown lock, which 3.1.5.4.6 does not allow ("the locked
     File Stream data ... MUST be used"); FreeRDP fails it, as here. **A range at 2 GiB or later
     without huge-file support is served**: 2.2.5.3 makes that bound a SHOULD on the sender, so

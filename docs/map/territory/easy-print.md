@@ -41,7 +41,9 @@ host's windows (#786).
 - **A ticket answer's `Result` is the driver's own `HRESULT`** (3.2.5.2), where `XPSRD` wraps a Win32
   error. `respond_ticket_document` takes the code beside the document because a validation succeeds
   with `S_PT_NO_CONFLICT` (0x40001) or `S_PT_CONFLICT_RESOLVED` (0x40002). The other ticket answers are
-  `S_OK` or a failure, and a failure given as a Win32 code is wrapped, so it never reads as a success.
+  `S_OK` or a failure, and a failure given as a Win32 code is wrapped, so it never reads as a success. On
+  both channels the wrapping is `HRESULT_FROM_WIN32` (`[MS-ERREF]` 2.1.2), which leaves a failed `HRESULT`
+  as it is; a failure without a code is `E_FAIL`.
 - **Bind Printer ties a `TSVCTKT` channel to a printer** (3.2.5.2.1.3), as Initialize Printer does on
   `XPSRD`. Get Supported Versions comes before it and names its own printer, so it ties nothing; the
   channel is still closed when that printer is removed. A ticket request before Bind Printer, or after
@@ -49,15 +51,18 @@ host's windows (#786).
   specification does not cover it, and closes a channel for that on `XPSRD` only (3.2.5.3.1).
 - **One `XPSRD` channel, one printer.** Initialize Printer names the printer by its `device_id`, and later
   requests on that channel mean it. The server opens a channel for each printer, closes one and
-  opens another for the same printer, and may send Initialize Printer again. A request before it, or
+  opens another for the same printer, and may send Initialize Printer again; the late failure of one it
+  has replaced does not undo the later one. A request before it, or
   after one that failed, closes the channel (3.2.5.3.1).
 - **Answers are paired by a `request_id` the helper gives, not by `MessageId`**: Windows 11 sends
-  `MessageId` 0 on every request (measured below).
+  `MessageId` 0 on every request (measured below). Two printers' requests may carry the same one anyway.
+  **Derivation**: it is unique within an interface only (3.1.1), and each channel has a default interface of
+  its own (2.2.1).
 - **What closes a channel**: a message that does not parse, an `InterfaceId` that is not the
-  channel's default 0 (3.1.5.1), any message after Interface Release (3.1.5.2.2.2), and a request
-  before Initialize Printer. Only that channel closes, and what the host owes on it is no longer
-  awaited. A removed printer's channels are closed by `EasyPrint::printer_removed`, since 3.1.1 has
-  the client deactivate them before the ID is used again.
+  channel's default 0 (3.1.5.1), any message after Interface Release, which itself gets no reply
+  (3.1.5.2.2.2), and a request before Initialize Printer. Only that channel closes, and what the host owes
+  on it is no longer awaited. A removed printer's channels are closed by `EasyPrint::printer_removed`, since
+  3.1.1 has the client deactivate them before the ID is used again.
 - **A dialog is answered twice.** `respond_dialog` says at once whether the host shows it, and
   `report_document_properties` or `report_printer_properties` says what came of it, whenever the
   window closes, under the same `request_id`. The result is a request of the client's own, on the
@@ -71,10 +76,10 @@ host's windows (#786).
   `NotRequested`. **Derivation**: 3.2.5.3.3.2.5 has the client cancel "immediately" and does not say
   whether a result follows. A cancel or a move that finds no dialog is `S_OK` too, since it may cross
   the result; a request not answered yet fails with `ERROR_CANCELLED` first.
-- **One dialog of a kind on a channel.** A cancel and a move name no dialog, so a second one is failed
-  with `HRESULT_FROM_WIN32(ERROR_BUSY)`. A callback of 0, or one another dialog of the channel uses,
-  is `E_INVALIDARG`: its messages could not be told from others. **Derivations**; the specification
-  covers neither.
+- **One dialog of a kind on a channel.** A cancel (2.2.4.3.1.5, 2.2.4.3.2.5) and a move name no dialog, so a
+  second one is failed with `HRESULT_FROM_WIN32(ERROR_BUSY)`. A callback of 0, or one another dialog of the
+  channel uses, is `E_INVALIDARG`: its messages could not be told from others. **Derivations**; the
+  specification covers neither.
 - **`CloseDialog` also comes when the dialog's channel closes, its printer is removed or the server
   releases its callback.** `EasyPrint::closed` returns those outputs. A release of the channel's own
   interface leaves a dialog shown alone, since 3.1.5.2.2.2 disables only the interface named.
@@ -87,13 +92,16 @@ host's windows (#786).
   desktop, and a host that shows the session in a window adds the window's place. It is signed, though the fields are not, since a window may be left of or above
   the desktop. **Derivation**: no negative position was measured.
 - **What is answered without the host**: Interface Query and an unlisted function with the bare
-  header (3.1.5.2.1.2, 3.1.5.1), on both channels. An Interface Query's GUID is
+  header (3.1.5.2.1.2, 3.1.5.1), on both channels and before Initialize Printer too. A dialog's callback
+  takes an Interface Query as well, since either side may query or release an interface (2.2.2). The GUID is
   not kept, since the client implements no interface to be asked for, but one too short to hold it does
   not parse.
 - **An answer past the size the server stated is not cut.** Convert Devmode gives the size needed
-  with `ERROR_INSUFFICIENT_BUFFER` (3.2.5.3.2.4), Get Device Capability fails its return value, and
+  with `ERROR_INSUFFICIENT_BUFFER` (3.2.5.3.2.4), Get Device Capability fails its return value (-1), and
   Document Properties does the same unless `fMode` is 0, where its return value is the size
-  (2.2.4.2.8). A Get Device Capability with no room asks for the count alone.
+  (2.2.4.2.8, 3.2.5.3.2.8). Otherwise Document Properties returns 0 with `fMode` 0 and 1 with any other, or
+  0 there when the user canceled; a failed driver call is -1 for both requests. A Get Device Capability with
+  no room asks for the count alone.
 - **At most `MAX_PENDING_REQUESTS` (16) of a channel's requests wait for the host**, a dialog's result
   the server has not replied to counted among them; one past them is
   failed with `ERROR_NO_SYSTEM_RESOURCES`, and one that is an Initialize Printer or a Bind Printer

@@ -56,7 +56,6 @@ const IDOK: i32 = 1;
 const IDCANCEL: i32 = 2;
 const CALLBACK_MESSAGE_ID: u32 = 0;
 const NO_LIMIT: u32 = u32::MAX;
-/// The return value of a failed `DeviceCapabilities` or `DocumentProperties`.
 const DRIVER_CALL_FAILED: i32 = -1;
 
 /// What one call to [`EasyPrint`] produced.
@@ -251,7 +250,6 @@ impl core::fmt::Display for EasyPrintRespondError {
 
 impl core::error::Error for EasyPrintRespondError {}
 
-/// Which interface a channel carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Interface {
     PrinterDriver,
@@ -262,22 +260,17 @@ enum Interface {
 struct Channel {
     handle: DynamicChannelHandle,
     interface: Interface,
-    /// The printer the last Initialize Printer or Bind Printer named, unless that failed, or on a
-    /// ticket channel not bound the one Get Supported Versions named.
     printer: Option<NamedPrinter>,
-    /// Whether the server released the channel's interface.
     released: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct NamedPrinter {
     device_id: u32,
-    /// The request that named it.
     request_id: u64,
     bound: bool,
 }
 
-/// A request waiting for the host, and what its answer needs.
 #[derive(Debug, Clone, Copy)]
 struct Pending {
     request_id: u64,
@@ -448,7 +441,6 @@ impl EasyPrint {
         }
     }
 
-    /// 3.1.5.2.2.1: an interface no longer needed is released.
     fn callback_message(
         &mut self,
         at: usize,
@@ -730,7 +722,6 @@ impl EasyPrint {
         }
     }
 
-    /// 3.1.5.2.2.2: only the released interface is disabled.
     fn release(&mut self, at: usize) -> Vec<EasyPrintOutput> {
         let channel = &mut self.channels[at];
         channel.released = true;
@@ -1169,8 +1160,6 @@ fn before_initialize() -> DecodeError {
     }
 }
 
-/// `HRESULT_FROM_WIN32` (`[MS-ERREF]` 2.1.2), which leaves a failed `HRESULT` as it is, and
-/// `E_FAIL` for a failure without a code.
 fn hresult(error_code: u32) -> u32 {
     match error_code {
         0 => E_FAIL,
@@ -1179,8 +1168,6 @@ fn hresult(error_code: u32) -> u32 {
     }
 }
 
-/// The reply that says a request of this kind failed with `error_code`, a Win32 error or a failed
-/// `HRESULT`.
 fn failure(header: &RequestHeader, kind: PendingKind, error_code: u32) -> Vec<u8> {
     let result = hresult(error_code);
     match kind {
@@ -1293,7 +1280,6 @@ mod tests {
         );
     }
 
-    /// A helper with printer 5 initialized on the returned channel.
     fn initialized() -> (EasyPrint, DynamicChannelHandle) {
         let mut h = EasyPrint::default();
         let channel = handle(9);
@@ -1391,8 +1377,6 @@ mod tests {
         assert_eq!(h.process(second, &message(4, 0x101, &[])), close(second));
     }
 
-    /// The failure of an Initialize Printer the server has replaced does not undo the later one,
-    /// whether that names another printer or the same.
     #[test]
     fn a_late_failure_leaves_the_printer_named_since() {
         for later in [6, 5] {
@@ -1409,7 +1393,6 @@ mod tests {
         }
     }
 
-    /// A refused Initialize Printer is a failed one: its printer was never put to the host.
     #[test]
     fn an_initialize_past_the_limit_leaves_its_channel_without_a_printer() {
         let (mut h, channel) = initialized();
@@ -1463,7 +1446,6 @@ mod tests {
         );
     }
 
-    /// 3.2.5.3.2.4: an output longer than `cbProvided` is not sent, and `cbNeeded` is its length.
     #[test]
     fn convert_devmode_is_answered() {
         let (mut h, channel) = initialized();
@@ -1565,8 +1547,6 @@ mod tests {
         );
     }
 
-    /// 2.2.4.2.8 and 3.2.5.3.2.8: with `fMode` 0 the return value is 0, or the size a devmode too
-    /// long needs; with any other it is 1, 0 when the user canceled, or -1.
     #[test]
     fn document_properties_are_answered() {
         use DocumentPropertiesAnswer::{Canceled, Devmode};
@@ -1663,8 +1643,6 @@ mod tests {
         );
     }
 
-    /// 3.1.5.1 and 3.1.5.2.1.2: an Interface Query and a `FunctionId` the interface does not list
-    /// get the header alone, before Initialize Printer too.
     #[test]
     fn an_interface_query_and_an_unlisted_function_are_unsupported() {
         let mut h = EasyPrint::default();
@@ -1789,8 +1767,6 @@ mod tests {
         shown(&mut h, channel, SHOW_DOCUMENT, 3);
     }
 
-    /// 3.2.5.3.3.2.3: settings longer than `OutputDevModeSize` are not sent, and the return value is
-    /// their length.
     #[test]
     fn document_properties_without_settings_to_send_say_why() {
         use DocumentPropertiesAnswer::{Canceled, Devmode};
@@ -1859,7 +1835,6 @@ mod tests {
         }
     }
 
-    /// 2.2.4.3.1.5 and 2.2.4.3.2.5: a cancel names no dialog but its kind.
     #[test]
     fn a_dialog_is_canceled_by_its_kind() {
         let (mut h, channel) = initialized();
@@ -2039,7 +2014,6 @@ mod tests {
         }
     }
 
-    /// 2.2.2: either side may release an interface, and any interface takes a query.
     #[test]
     fn a_callback_the_server_releases_ends_its_dialog() {
         let (mut h, channel) = initialized();
@@ -2059,7 +2033,6 @@ mod tests {
         assert!(is_over(&mut h, request_id));
     }
 
-    /// 3.1.5.2.2.2 disables the released interface alone.
     #[test]
     fn a_dialog_shown_outlives_the_driver_interface() {
         let (mut h, channel) = initialized();
@@ -2267,8 +2240,6 @@ mod tests {
         }
     }
 
-    /// An absent document is `is_null_flag` 1, an empty one is present, and the driver's own success
-    /// code (`S_PT_NO_CONFLICT` here) is not replaced.
     #[test]
     fn a_ticket_document_is_answered_as_the_driver_gave_it() {
         const S_PT_NO_CONFLICT: u32 = 0x0004_0001;
@@ -2385,8 +2356,6 @@ mod tests {
         assert_eq!(h.process(channel, &message(4, 0x105, &[])), close(channel));
     }
 
-    /// 3.1.1: a removed printer's channels are closed, one bound to it and one where the server has
-    /// only asked for its versions too.
     #[test]
     fn a_removed_printers_ticket_channels_are_closed() {
         let (mut h, channel) = bound();
@@ -2418,7 +2387,6 @@ mod tests {
         assert!(h.respond_device_namespace(request_id, Ok(None)).is_ok());
     }
 
-    /// 3.2.5.3.1: such a request is ignored and the channel closed.
     #[test]
     fn a_request_before_initialize_printer_closes_the_channel() {
         for (function_id, payload) in [
@@ -2473,7 +2441,6 @@ mod tests {
         }
     }
 
-    /// 3.1.5.2.2.2: a Release gets no reply and disables the interface.
     #[test]
     fn a_released_interface_takes_no_more_messages() {
         let (mut h, channel) = initialized();
@@ -2489,8 +2456,6 @@ mod tests {
         );
     }
 
-    /// The server numbers each channel's messages on its own, so two printers' requests may carry
-    /// the same `MessageId`.
     #[test]
     fn two_printers_are_answered_on_their_own_channels() {
         let (mut h, first) = initialized();
@@ -2511,7 +2476,6 @@ mod tests {
         );
     }
 
-    /// Measured on Windows 11: it closes a printer's channel and opens another for the printer.
     #[test]
     fn a_printer_may_come_back_on_another_channel() {
         let (mut h, first) = initialized();
@@ -2562,8 +2526,6 @@ mod tests {
         );
     }
 
-    /// A request past the most kept waiting fails with `ERROR_NO_SYSTEM_RESOURCES`, on its channel
-    /// alone.
     #[test]
     fn requests_kept_waiting_are_bounded_on_each_channel() {
         let (mut h, channel) = initialized();

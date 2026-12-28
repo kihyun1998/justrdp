@@ -45,7 +45,6 @@ pub const MAX_SERVER_LOCKS: usize = 100;
 /// request past it is answered with a failure.
 pub const MAX_PENDING_SERVER_REQUESTS: usize = 100;
 
-/// The ID this side gives `FileGroupDescriptorW`, or the next one the host's formats leave free.
 const LOCAL_FILE_LIST_FORMAT: u32 = 0xC0FE;
 
 /// The Client Network Data entry for the clipboard channel.
@@ -256,31 +255,23 @@ fn bad_format_name(formats: &[Format]) -> Option<usize> {
     formats.iter().position(|f| f.name.contains('\0'))
 }
 
-/// A Format Data Response this side owes the server, in the order the requests came.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Owed {
-    /// The host answers it.
     Host,
-    /// Data the helper answered with, sent once every answer before it has gone out.
     Ready(Arc<[u8]>),
-    /// This many failures in a row, sent once every answer before them has gone out.
     Refused(usize),
 }
 
-/// Files the host announced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AnnouncedList {
     id: u32,
-    /// How many files the list holds.
     count: usize,
-    /// The list as `CLIPRDR_FILELIST` data.
     encoded: Arc<[u8]>,
 }
 
 /// The client side of one clipboard channel.
 #[derive(Debug, Clone)]
 pub struct Clipboard {
-    /// The host chose not to offer file transfer.
     without_file_transfer: bool,
     device_names: DeviceNames,
     server_flags: u32,
@@ -290,29 +281,19 @@ pub struct Clipboard {
     local_list_refused: bool,
     remote_format_ids: Vec<u32>,
     requested: Option<u32>,
-    /// Requests cancelled before their answer arrived, whose answers are still to be skipped.
     cancelled: usize,
-    /// `Some(lock)` while `requested` is a [`Clipboard::request_file_list`].
     requested_file_list: Option<Option<u32>>,
     owed: VecDeque<Owed>,
-    /// The ID of `FileGroupDescriptorW` in the server's latest Format List.
     file_list_format: Option<u32>,
-    /// Every lock taken and not yet released.
     held_locks: Vec<u32>,
     last_clip_data_id: u32,
-    /// File Contents Requests waiting for their response.
     file_requests: Vec<(u32, FileContentsOp)>,
     last_stream_id: u32,
-    /// Every file list the host announced that is still served.
     announced: Vec<AnnouncedList>,
-    /// The id of the file list on the host's clipboard now.
     current_files: Option<u32>,
-    /// The ID of `FileGroupDescriptorW` in this side's latest Format List.
     local_file_list_format: Option<u32>,
     last_list_id: u32,
-    /// Server File Contents Requests the host has not answered.
     serving: Vec<(u32, FileContentsOp)>,
-    /// Each server lock's `clipDataId` and the host file list it holds.
     server_locks: Vec<(u32, u32)>,
 }
 
@@ -630,8 +611,6 @@ impl Clipboard {
         self.requested.take()
     }
 
-    /// Whether the next Format Data Response is owed to a cancelled request, counting it as
-    /// arrived when it is.
     fn skip_cancelled_response(&mut self) -> bool {
         if self.cancelled == 0 {
             return false;
@@ -641,15 +620,11 @@ impl Clipboard {
         true
     }
 
-    /// Make `list_id` the host's current file list, returning the one it replaced when no
-    /// server lock holds it.
     fn replace_current_files(&mut self, list_id: Option<u32>) -> Option<u32> {
         let old = core::mem::replace(&mut self.current_files, list_id)?;
         self.release_if_unheld(old)
     }
 
-    /// Forget file list `list_id` when it is neither current nor held by a server lock,
-    /// returning it.
     fn release_if_unheld(&mut self, list_id: u32) -> Option<u32> {
         let held = self.current_files == Some(list_id)
             || self.server_locks.iter().any(|&(_, list)| list == list_id);
@@ -660,8 +635,6 @@ impl Clipboard {
         Some(list_id)
     }
 
-    /// A server Lock Clipboard Data: `clip_data_id` holds the host's current file list, if
-    /// there is one (3.1.5.3.2).
     fn server_lock(&mut self, clip_data_id: u32) -> Vec<ClipboardOutput> {
         let Some(current) = self.current_files else {
             tracing::debug!(target: "rdp_cliprdr", clip_data_id, "server lock with no host files");
@@ -676,7 +649,6 @@ impl Clipboard {
         outputs
     }
 
-    /// A server Unlock Clipboard Data: `clip_data_id` holds nothing any more (3.1.5.3.4).
     fn server_unlock(&mut self, clip_data_id: u32) -> Vec<ClipboardOutput> {
         let Some(at) = self
             .server_locks
@@ -707,8 +679,6 @@ impl Clipboard {
         Ok(message)
     }
 
-    /// A server File Contents Request for a file the host announced, handed to the host, or
-    /// answered with a failure when it names no such file.
     fn serve_file_contents(&mut self, request: FileContentsRequest) -> Vec<ClipboardOutput> {
         if self.local_list_refused {
             return refuse_file_contents(request.stream_id, "Format List refused");
@@ -740,7 +710,6 @@ impl Clipboard {
         }]
     }
 
-    /// Take a lock on the server's current clipboard, when both sides can lock.
     fn lock(&mut self) -> Option<(u32, Vec<u8>)> {
         if self.general_flags & CB_CAN_LOCK_CLIPDATA == 0 {
             return None;
@@ -751,8 +720,6 @@ impl Clipboard {
         Some((id, pdu::encode_lock_clip_data(id)))
     }
 
-    /// The answer to a Format Data Response: a file list when the request was
-    /// [`Clipboard::request_file_list`], the data otherwise.
     fn format_data(&mut self, format_id: u32, data: Option<Vec<u8>>) -> Vec<ClipboardOutput> {
         let Some(clip_data_id) = self.requested_file_list.take() else {
             return vec![ClipboardOutput::FormatData { format_id, data }];
@@ -780,7 +747,6 @@ impl Clipboard {
         }
     }
 
-    /// A failed file list, with its lock released.
     fn file_list_failed(
         &mut self,
         clip_data_id: Option<u32>,
@@ -795,7 +761,6 @@ impl Clipboard {
         outputs
     }
 
-    /// Answer a server request with a failure, after every answer still owed before it.
     fn refuse_request(&mut self) -> Vec<ClipboardOutput> {
         match self.owed.back_mut() {
             None => vec![ClipboardOutput::Send(pdu::encode_format_data_failure())],
@@ -810,8 +775,6 @@ impl Clipboard {
         }
     }
 
-    /// Answer a server request with `answer`, after every answer still owed before it, or with
-    /// a failure when `MAX_PENDING_SERVER_REQUESTS` are owed.
     fn answer_request(&mut self, answer: Option<Arc<[u8]>>) -> Vec<ClipboardOutput> {
         let Some(answer) = answer else {
             return self.refuse_request();
@@ -826,7 +789,6 @@ impl Clipboard {
         }
     }
 
-    /// Whether `MAX_PENDING_SERVER_REQUESTS` answers are owed, so the request in hand is refused.
     fn owed_full(&self) -> bool {
         if self.owed.len() >= MAX_PENDING_SERVER_REQUESTS {
             tracing::warn!(target: "rdp_cliprdr", "Format Data Request refused: too many waiting");
@@ -835,7 +797,6 @@ impl Clipboard {
         false
     }
 
-    /// Handle a message that does not decode, by the type its header names.
     fn undecodable(
         &mut self,
         message: &[u8],
@@ -860,7 +821,6 @@ impl Clipboard {
                     None => Err(error),
                 }
             }
-            // A request whose streamId can be read is answered, as a well-formed one would be.
             Some(pdu::CB_FILECONTENTS_REQUEST) => match stream_id(message) {
                 Some(stream_id) => Ok(vec![ClipboardOutput::Send(
                     pdu::encode_file_contents_failure(stream_id),
@@ -909,8 +869,6 @@ impl Clipboard {
                 Ok(Vec::new())
             }
             ClipboardPdu::MonitorReady => {
-                // A new initialization sequence: nothing the old one asked for, locked or
-                // announced as files stands.
                 let mut outputs: Vec<_> = self
                     .announced
                     .iter()
@@ -1021,7 +979,6 @@ impl Clipboard {
     }
 }
 
-/// A failed File Contents Response for a server request the helper cannot serve.
 fn refuse_file_contents(stream_id: u32, why: &'static str) -> Vec<ClipboardOutput> {
     tracing::warn!(target: "rdp_cliprdr", stream_id, why, "File Contents Request refused");
     vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(
@@ -1034,14 +991,12 @@ fn file_list_response(list: &[u8]) -> Vec<u8> {
         .expect("encode_file_list refuses a list past what dataLen announces")
 }
 
-/// The `streamId` of a File Contents Request or Response, when the message holds one.
 fn stream_id(message: &[u8]) -> Option<u32> {
     message
         .get(8..12)
         .map(|id| u32::from_le_bytes([id[0], id[1], id[2], id[3]]))
 }
 
-/// The next nonzero id after `last` that `in_use` does not claim.
 fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
     loop {
         *last = last.wrapping_add(1);
@@ -1051,8 +1006,6 @@ fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
-/// A File Contents Response as the output its request asked for. A size that is not 8 bytes,
-/// or a range longer than was asked for, is a failure.
 fn file_contents(stream_id: u32, op: FileContentsOp, data: Option<Vec<u8>>) -> ClipboardOutput {
     let malformed = |bytes: usize| {
         tracing::warn!(target: "rdp_cliprdr", stream_id, bytes, "File Contents Response refused");
@@ -1086,7 +1039,6 @@ mod tests {
     use super::*;
     use justrdp_pdu::cliprdr::{CF_UNICODETEXT, encode_format_list};
 
-    /// The server Clipboard Capabilities the WS2019 test VM sends (#307, #321).
     const VM_SERVER_CAPS: [u8; 24] = [
         0x07, 0x00, 0x00, 0x00, 0x10, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00, 0x0c,
         0x00, 0x02, 0x00, 0x00, 0x00, 0x3e, 0x00, 0x00, 0x00,
@@ -1127,8 +1079,6 @@ mod tests {
         );
     }
 
-    /// Against the VM's own messages, the answer is FreeRDP's (#321): Capabilities carrying
-    /// the one flag both sides have, then the initial Format List with long names.
     #[test]
     fn monitor_ready_is_answered_with_capabilities_and_a_format_list() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1144,7 +1094,6 @@ mod tests {
         assert_eq!(clipboard.general_flags(), 0x3e);
     }
 
-    /// A server without long format names is not offered the flag.
     #[test]
     fn a_server_without_long_names_is_not_offered_them() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1160,8 +1109,6 @@ mod tests {
         assert_eq!(clipboard.general_flags(), 0);
     }
 
-    /// With no server Capabilities before Monitor Ready, the server's flags are zero
-    /// (MS-RDPECLIP 2.2.2.1.1.1; FreeRDP `cliprdr_process_monitor_ready`).
     #[test]
     fn monitor_ready_without_server_capabilities_negotiates_nothing() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1170,7 +1117,6 @@ mod tests {
         assert_eq!(clipboard.general_flags(), 0);
     }
 
-    /// The server offers more than this helper implements; only the implemented flag is sent.
     #[test]
     fn only_implemented_flags_are_advertised() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1201,7 +1147,6 @@ mod tests {
         );
     }
 
-    /// A server Format List is read in the layout the two sides negotiated.
     #[test]
     fn a_server_format_list_is_read_with_the_negotiated_names() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1263,7 +1208,6 @@ mod tests {
         pdu::encode_format_data_response(data).unwrap()
     }
 
-    /// Formats announced before Monitor Ready become the initial Format List.
     #[test]
     fn formats_announced_early_are_the_initial_list() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1288,7 +1232,6 @@ mod tests {
         );
     }
 
-    /// Server to host: request a format the server listed, and the response carries it.
     #[test]
     fn a_requested_format_arrives_as_its_data() {
         let mut clipboard = ready();
@@ -1327,7 +1270,6 @@ mod tests {
         );
     }
 
-    /// 2.2.5.1: the requested format MUST be one the server listed.
     #[test]
     fn a_format_the_server_did_not_list_is_not_requested() {
         let mut clipboard = ready();
@@ -1344,7 +1286,6 @@ mod tests {
         );
     }
 
-    /// A response names no format, so one request waits at a time.
     #[test]
     fn one_request_waits_at_a_time() {
         let mut clipboard = ready();
@@ -1371,7 +1312,6 @@ mod tests {
         assert!(outputs.is_empty());
     }
 
-    /// Host to server: the server asks for an announced format and the host answers it.
     #[test]
     fn a_server_request_is_surfaced_and_answered() {
         let mut clipboard = ready();
@@ -1407,8 +1347,6 @@ mod tests {
         assert!(ready().respond(Some(b"x")).unwrap().is_empty());
     }
 
-    /// A request for a format this side never announced is answered with a failure and does
-    /// not reach the host (ADR-0009: observable, the server's inconsistency).
     #[test]
     fn a_request_for_an_unannounced_format_is_refused() {
         let mut clipboard = ready();
@@ -1421,7 +1359,6 @@ mod tests {
         assert!(clipboard.respond(Some(b"x")).unwrap().is_empty());
     }
 
-    /// Responses name no format, so they go out in the order the requests came.
     #[test]
     fn two_server_requests_are_answered_in_order() {
         let mut clipboard = ready();
@@ -1445,7 +1382,6 @@ mod tests {
         assert!(clipboard.respond(Some(b"3")).unwrap().is_empty());
     }
 
-    /// A refusal owed behind an unanswered request waits for it, so the two stay in order.
     #[test]
     fn a_refusal_waits_behind_an_owed_answer() {
         let mut clipboard = ready();
@@ -1461,8 +1397,6 @@ mod tests {
         );
     }
 
-    /// A server asking faster than the host answers is refused past the bound, and the owed
-    /// queue stays bounded however long it keeps asking; the refusals go out in order.
     #[test]
     fn server_requests_past_the_bound_are_refused_in_order() {
         let mut clipboard = ready();
@@ -1502,7 +1436,6 @@ mod tests {
         assert!(clipboard.owed.is_empty());
     }
 
-    /// A request whose body does not decode is still answered, with a failure.
     #[test]
     fn an_undecodable_server_request_is_answered_with_a_failure() {
         let mut clipboard = ready();
@@ -1513,7 +1446,6 @@ mod tests {
         );
     }
 
-    /// A response that does not decode ends the wait, so the host can ask again.
     #[test]
     fn an_undecodable_response_ends_the_wait() {
         let mut clipboard = ready();
@@ -1540,8 +1472,6 @@ mod tests {
         assert!(clipboard.request(CF_UNICODETEXT).is_ok());
     }
 
-    /// A Format Data Response names no request (2.2.5.2): the late answer to a cancelled
-    /// request is skipped, not paired with the next request (#756).
     #[test]
     fn a_cancelled_requests_late_answer_is_not_the_next_ones() {
         let mut clipboard = ready();
@@ -1565,7 +1495,6 @@ mod tests {
         );
     }
 
-    /// A cancelled request's late failure does not fail the next request (#756).
     #[test]
     fn a_cancelled_requests_late_failure_is_not_the_next_ones() {
         let mut clipboard = ready();
@@ -1584,8 +1513,6 @@ mod tests {
         );
     }
 
-    /// A cancelled request's late answer that does not decode is still that request's: the next
-    /// request keeps waiting for its own (#756).
     #[test]
     fn a_cancelled_requests_undecodable_answer_does_not_end_the_next_wait() {
         let mut clipboard = ready();
@@ -1611,8 +1538,6 @@ mod tests {
         );
     }
 
-    /// An answer the session dropped ends the wait without being skipped later, so the next
-    /// answer is the next request's (#756).
     #[test]
     fn after_a_dropped_answer_the_next_one_pairs() {
         let mut clipboard = ready();
@@ -1631,8 +1556,6 @@ mod tests {
         );
     }
 
-    /// A dropped answer is the oldest one owed: a cancelled request's, when one is still owed,
-    /// so the next request's answer still pairs with it (#756).
     #[test]
     fn a_dropped_answer_owed_to_a_cancelled_request_is_its_own() {
         let mut clipboard = ready();
@@ -1651,7 +1574,6 @@ mod tests {
         );
     }
 
-    /// A dropped answer owed to a cancelled request does not end the next request's wait (#756).
     #[test]
     fn a_dropped_cancelled_answer_does_not_end_the_next_wait() {
         let mut clipboard = ready();
@@ -1676,7 +1598,6 @@ mod tests {
         );
     }
 
-    /// Each cancelled request's answer is skipped, however many are owed (#756).
     #[test]
     fn two_cancelled_requests_have_both_answers_skipped() {
         let mut clipboard = ready();
@@ -1703,7 +1624,6 @@ mod tests {
         );
     }
 
-    /// Cancelling with nothing waiting leaves no answer to skip.
     #[test]
     fn cancelling_nothing_skips_nothing() {
         let mut clipboard = ready();
@@ -1719,8 +1639,6 @@ mod tests {
         );
     }
 
-    /// A new Monitor Ready starts a new initialization sequence, so no answer of the old one is
-    /// skipped.
     #[test]
     fn monitor_ready_forgets_cancelled_requests() {
         let mut clipboard = ready();
@@ -1739,7 +1657,6 @@ mod tests {
         );
     }
 
-    /// A server Format List that does not decode replaced what the server had.
     #[test]
     fn an_undecodable_server_list_clears_the_old_one() {
         let mut clipboard = ready();
@@ -1756,7 +1673,6 @@ mod tests {
         );
     }
 
-    /// 3.1.5.4.3: after the server refused this side's Format List, requests fail.
     #[test]
     fn after_a_refused_format_list_requests_fail() {
         let mut clipboard = ready();
@@ -1773,7 +1689,6 @@ mod tests {
         assert!(matches!(outputs[0], ClipboardOutput::DataRequested { .. }));
     }
 
-    /// A new server Format List replaces the old one.
     #[test]
     fn the_latest_server_list_decides_what_can_be_requested() {
         let mut clipboard = ready();
@@ -1787,14 +1702,11 @@ mod tests {
         );
     }
 
-    /// MS-RDPECLIP 3.1.5.2.2: a Format List that cannot be processed is answered with a
-    /// failure, and the host is told why.
     #[test]
     fn an_undecodable_server_format_list_is_answered_with_a_failure() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
         clipboard.process(&VM_SERVER_CAPS).unwrap();
         clipboard.process(&VM_MONITOR_READY).unwrap();
-        // A long name with no terminator.
         let unterminated = [
             0x02, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00, 0x0d, 0x00, 0x00, 0x00, 0x41, 0x00,
         ];
@@ -1807,7 +1719,6 @@ mod tests {
         assert!(matches!(outputs[1], ClipboardOutput::FormatListRejected(_)));
     }
 
-    /// A Format List whose header disagrees with the message is refused the same way.
     #[test]
     fn a_format_list_with_a_bad_length_is_answered_with_a_failure() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -1820,7 +1731,6 @@ mod tests {
         );
     }
 
-    /// Any other undecodable message, or one too short to name its type, is an error.
     #[test]
     fn a_malformed_message_is_an_error() {
         assert!(Clipboard::new(DeviceNames::Pass).process(&[0x02]).is_err());
@@ -1857,8 +1767,6 @@ mod tests {
         FileContentsOp::Range { position, len }
     }
 
-    /// A server Format List naming files locks nothing: a host that never asks for them holds
-    /// no lock.
     #[test]
     fn a_server_list_with_files_takes_no_lock() {
         let mut clipboard = ready();
@@ -1872,7 +1780,6 @@ mod tests {
         assert!(clipboard.held_locks.is_empty());
     }
 
-    /// Asking for the file list locks the server's clipboard first, and says which lock.
     #[test]
     fn a_file_list_request_locks_then_asks() {
         let mut clipboard = ready();
@@ -1929,7 +1836,6 @@ mod tests {
         );
     }
 
-    /// The same format ID asked for with `request` is plain data, whatever the list says.
     #[test]
     fn a_plain_request_of_the_file_list_format_is_plain_data() {
         let mut clipboard = ready();
@@ -1947,8 +1853,6 @@ mod tests {
         );
     }
 
-    /// A list that names an escape, a failed one, and one that does not decode all release
-    /// their lock.
     #[test]
     fn a_failed_file_list_releases_its_lock() {
         let answers = [
@@ -2019,7 +1923,6 @@ mod tests {
         }
     }
 
-    /// Requests carry the list's lock and are answered by their stream id, in any order.
     #[test]
     fn file_contents_are_fetched_by_stream_id() {
         let mut clipboard = ready();
@@ -2099,7 +2002,6 @@ mod tests {
         );
     }
 
-    /// A response that does not decode ends its request's wait.
     #[test]
     fn an_undecodable_file_contents_response_ends_its_wait() {
         let mut clipboard = ready();
@@ -2112,7 +2014,6 @@ mod tests {
         assert!(!clipboard.cancel_file_request(stream_id));
     }
 
-    /// `[MS-RDPECLIP]` 2.2.5.3 bounds the offset, not the end, without huge-file support.
     #[test]
     fn file_contents_need_the_negotiated_features() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -2165,7 +2066,6 @@ mod tests {
         );
     }
 
-    /// A later server copy releases nothing, so a transfer under the earlier lock goes on.
     #[test]
     fn a_later_copy_keeps_the_earlier_lock() {
         let mut clipboard = ready();
@@ -2179,8 +2079,6 @@ mod tests {
         );
     }
 
-    /// With no files announced, a server File Contents Request gets a failure, even one that does
-    /// not decode as long as its streamId can be read.
     #[test]
     fn a_server_file_contents_request_is_refused() {
         let mut clipboard = ready();
@@ -2202,8 +2100,6 @@ mod tests {
         vec![a_file("small.txt", 12), a_file("big.bin", 300_000)]
     }
 
-    /// The host's files are announced as `FileGroupDescriptorW`, and the server's request for
-    /// that format is answered with the list by the helper.
     #[test]
     fn announced_files_answer_the_file_list_request() {
         let mut clipboard = ready();
@@ -2229,8 +2125,6 @@ mod tests {
         );
     }
 
-    /// Responses name no format, so the helper's file list waits behind an answer the host
-    /// still owes.
     #[test]
     fn the_file_list_answer_waits_behind_an_owed_one() {
         let mut clipboard = ready();
@@ -2257,8 +2151,6 @@ mod tests {
         );
     }
 
-    /// The helper's own file list answer counts toward the bound too: past it, a request for
-    /// the list is refused instead of queued.
     #[test]
     fn the_file_list_answer_past_the_bound_is_refused() {
         let mut clipboard = ready();
@@ -2295,8 +2187,6 @@ mod tests {
         })
     }
 
-    /// A server File Contents Request for an announced file reaches the host, which answers
-    /// it by `streamId`, in any order.
     #[test]
     fn the_host_serves_the_files_it_announced() {
         let mut clipboard = ready();
@@ -2341,7 +2231,6 @@ mod tests {
         );
     }
 
-    /// The host answers each request with what it asked for, and at most the length asked.
     #[test]
     fn a_host_answer_must_fit_its_request() {
         let mut clipboard = ready();
@@ -2374,8 +2263,6 @@ mod tests {
         );
     }
 
-    /// A request this side cannot serve gets a failed response, never reaches the host, and
-    /// the session goes on (#325).
     #[test]
     fn a_request_for_no_such_file_is_refused() {
         let refused = |stream_id| {
@@ -2403,8 +2290,6 @@ mod tests {
         );
     }
 
-    /// 2.2.5.3 asks the server not to send an offset at 2 GiB or later without huge-file support,
-    /// as a SHOULD, so one that arrives is still served.
     #[test]
     fn a_far_offset_is_served_without_huge_file_support() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -2425,7 +2310,6 @@ mod tests {
         ));
     }
 
-    /// 2.2.2.1.1.1: without huge-file support only files up to 4,294,967,295 bytes are exchanged.
     #[test]
     fn a_file_over_4_gib_needs_huge_file_support() {
         let mut clipboard = Clipboard::new(DeviceNames::Pass);
@@ -2452,8 +2336,6 @@ mod tests {
         );
     }
 
-    /// 3.1.5.4.7: after the server refused this side's Format List, every File Contents Request
-    /// fails, until the host announces again.
     #[test]
     fn after_a_refused_format_list_files_are_not_served() {
         let mut clipboard = ready();
@@ -2478,8 +2360,6 @@ mod tests {
         assert!(asked_list(&asked).is_some());
     }
 
-    /// A second request under a `streamId` the host still owes would make the answers
-    /// ambiguous, so it is refused.
     #[test]
     fn a_stream_id_already_waiting_is_refused() {
         let mut clipboard = ready();
@@ -2496,8 +2376,6 @@ mod tests {
         assert!(clipboard.respond_file_size(5, Some(12)).is_ok());
     }
 
-    /// File Contents Requests the host has not answered are bounded; one past the bound is
-    /// refused at once, and answering one makes room again.
     #[test]
     fn file_requests_past_the_bound_are_refused() {
         let mut clipboard = ready();
@@ -2614,8 +2492,6 @@ mod tests {
         }
     }
 
-    /// 3.1.5.3.2: a server lock keeps the files on the host's clipboard then servable under
-    /// its `clipDataId` after the host copies something else, until the Unlock.
     #[test]
     fn a_server_lock_keeps_the_host_files_it_found() {
         let mut clipboard = ready();
@@ -2635,7 +2511,6 @@ mod tests {
             .process(&server_asks(2, 0, FileContentsOp::Size, None))
             .unwrap();
         assert_eq!(asked_list(&current), Some(second));
-        // The second list holds one file, so index 1 exists only under the lock.
         let beyond = clipboard
             .process(&server_asks(3, 1, FileContentsOp::Size, None))
             .unwrap();
@@ -2653,7 +2528,6 @@ mod tests {
         );
     }
 
-    /// Unlocking the list still on the host's clipboard releases nothing.
     #[test]
     fn unlocking_the_current_list_keeps_it() {
         let mut clipboard = ready();
@@ -2666,7 +2540,6 @@ mod tests {
         assert!(asked_list(&asked).is_some());
     }
 
-    /// A list the host replaces while nothing locks it is released at once.
     #[test]
     fn an_unlocked_list_is_released_by_the_next_announcement() {
         let mut clipboard = ready();
@@ -2682,8 +2555,6 @@ mod tests {
         );
     }
 
-    /// 3.1.5.3.2 and 3.1.5.3.4: a lock with no files stores nothing, and an unlock for an id
-    /// that stores nothing is ignored.
     #[test]
     fn locks_without_files_are_ignored() {
         let mut clipboard = ready();
@@ -2698,8 +2569,6 @@ mod tests {
         assert!(clipboard.process(&unlock(2)).unwrap().is_empty());
     }
 
-    /// A lock id taken again moves to the files on the clipboard now, and a list it was the
-    /// last lock on is released.
     #[test]
     fn a_lock_id_taken_again_moves() {
         let mut clipboard = ready();
@@ -2720,7 +2589,6 @@ mod tests {
         assert_eq!(asked_list(&asked), second.list_id);
     }
 
-    /// The server's locks are bounded; one past the bound is not kept.
     #[test]
     fn server_locks_are_bounded() {
         let mut clipboard = ready();
@@ -2748,8 +2616,6 @@ mod tests {
         assert_eq!(asked_list(&over), None);
     }
 
-    /// A new Monitor Ready releases every list the host announced, and its initial Format List
-    /// names no files.
     #[test]
     fn a_new_monitor_ready_releases_the_host_files() {
         let mut clipboard = ready();
@@ -2793,7 +2659,6 @@ mod tests {
         }
     }
 
-    /// A new Monitor Ready starts over: waits and locks from before it are gone.
     #[test]
     fn a_new_monitor_ready_forgets_the_old_sequence() {
         let mut clipboard = ready();
@@ -2817,8 +2682,6 @@ mod tests {
         assert_eq!(next_id(&mut last, |id| id == 2), 3);
     }
 
-    /// The VM does not answer a request for files it no longer holds (#324), so the host can
-    /// stop waiting.
     #[test]
     fn a_file_request_can_be_cancelled() {
         let mut clipboard = ready();
@@ -2835,8 +2698,6 @@ mod tests {
         );
     }
 
-    /// A cancelled file list keeps its lock for the host to release, even when a response that
-    /// does not decode arrives late.
     #[test]
     fn a_cancelled_file_list_keeps_its_lock() {
         let mut clipboard = ready();
@@ -2848,8 +2709,6 @@ mod tests {
         assert_eq!(clipboard.held_locks, vec![1]);
     }
 
-    /// Issue #355: with file transfer off, the Capabilities carry none of the file flags, only
-    /// long names; with it on, the bytes are those `new` always sent.
     #[test]
     fn file_transfer_off_advertises_no_file_flags() {
         let mut off = Clipboard::without_file_transfer();
@@ -2871,8 +2730,6 @@ mod tests {
         );
     }
 
-    /// With file transfer off, every file operation behaves as against a server that did not
-    /// advertise streaming.
     #[test]
     fn file_transfer_off_behaves_as_a_server_without_streaming() {
         let mut off = Clipboard::without_file_transfer();
@@ -2903,7 +2760,6 @@ mod tests {
         assert_eq!(off.general_flags(), unoffered.general_flags());
     }
 
-    /// A new initialization sequence keeps the host's choice.
     #[test]
     fn file_transfer_off_survives_a_second_monitor_ready() {
         let mut clipboard = Clipboard::without_file_transfer();

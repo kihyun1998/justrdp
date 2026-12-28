@@ -32,16 +32,12 @@ use justrdp_pdu::rdpdr::{
 };
 pub use justrdp_pdu::rdpdr::{BasicInformation, FileInformation, VolumeInformation, serial};
 
-/// The `VersionMinor` values a client may send, highest first (2.2.2.3).
 const CLIENT_VERSIONS: [u16; 5] = [0x000D, 0x000C, 0x000A, 0x0005, 0x0002];
 
-/// The server version from which the client echoes the server's `ClientId` (3.2.5.1.3).
 const ECHO_CLIENT_ID_FROM: u16 = 0x000C;
 
-/// The client version from which a Write `Offset` of all ones appends (2.2.1.4.4).
 const APPEND_FROM: u16 = 0x000D;
 
-/// `MAXLONGLONG`, the furthest a file's data reaches (`[MS-FSA]` 2.1.5.3, 2.1.5.4).
 const MAX_FILE_END: u64 = i64::MAX as u64;
 
 /// The Client Network Data entry for the device redirection channel.
@@ -185,7 +181,6 @@ pub enum RemoveError {
     NotSupported,
 }
 
-/// A device the host redirects, and where its announcement stands.
 #[derive(Debug, Clone)]
 struct HeldDevice {
     announce: DeviceAnnounce,
@@ -203,13 +198,8 @@ enum DeviceKind {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DeviceState {
-    /// Not announced yet: waiting for User Logged On.
     Unannounced,
-    /// Announced, the server's answer not received. `removed`: the host removed it since, so
-    /// an acceptance is answered with a removal.
-    Waiting {
-        removed: bool,
-    },
+    Waiting { removed: bool },
     Accepted,
     Refused,
 }
@@ -393,7 +383,6 @@ impl Disposition {
         })
     }
 
-    /// A successful Create's `Information`, which 2.2.1.5.1 derives from the disposition.
     fn information(self) -> u8 {
         match self {
             Self::OpenIf => pdu::FILE_OPENED,
@@ -677,7 +666,6 @@ pub enum RespondError {
     Encode(EncodeError),
 }
 
-/// A request waiting for the host, and what its answer needs.
 #[derive(Debug, Clone)]
 struct Pending {
     completion_id: u32,
@@ -698,7 +686,6 @@ enum PendingKind {
     Write {
         length: u32,
     },
-    /// A Set Information request: its `Length`, and the delete mark an accepted answer sets.
     Set {
         length: u32,
         delete: Option<bool>,
@@ -731,8 +718,6 @@ impl PendingKind {
         }
     }
 
-    /// The body of a failed response to the request this stands for: its response layout's
-    /// fields zeroed, a Set Information's `Length` repeated (2.2.3.4.9).
     fn failed_body(&self) -> Vec<u8> {
         let major = match self {
             Self::Open { .. } | Self::OpenHandle(HandleKind::Port) => pdu::IRP_MJ_CREATE,
@@ -750,11 +735,8 @@ impl PendingKind {
     }
 }
 
-/// The body of a failed Printer Create Response, which has no `Information` (`[MS-RDPEPC]`
-/// 2.2.2.10).
 const PRINT_CREATE_FAILED: [u8; 4] = [0; 4];
 
-/// A Port Create Response's `Information` (`[MS-RDPESP]` 3.2.5.1.7).
 const PORT_CREATE_INFORMATION: u8 = 0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -770,15 +752,12 @@ struct Handle {
     kind: HandleKind,
 }
 
-/// A file the host opened.
 #[derive(Debug, Clone)]
 struct OpenFile {
     device_id: u32,
     file_id: u32,
     directory: bool,
-    /// Whether the host deletes the file when it closes.
     delete: bool,
-    /// The entries of the directory's current search not yet handed out.
     listing: VecDeque<DirectoryEntry>,
 }
 
@@ -787,24 +766,16 @@ struct OpenFile {
 pub struct DeviceRedirection {
     client_name_message: Vec<u8>,
     devices: Vec<HeldDevice>,
-    /// The `ClientId` used when the server's version is below 12, from the host's randomness.
     random_client_id: u32,
-    /// The `VersionMinor` and `ClientId` sent in the Client Announce Reply.
     announced_as: Option<(u16, u32)>,
-    /// Whether User Logged On arrived, so devices are announced as they are added.
     logged_on: bool,
-    /// The `extendedPDU` of the server's General capability set, zero until it arrives.
     server_extended_pdu: u32,
-    /// The devices removed on the wire since the last Server Announce, whose requests are failed.
     removed: Vec<(u32, DeviceKind)>,
     terminated: bool,
-    /// Requests waiting for the host.
     pending: Vec<Pending>,
-    /// Files the host opened and the server has not closed.
     files: Vec<OpenFile>,
     handles: Vec<Handle>,
     last_file_id: u32,
-    /// Whether the host registered both Easy Print dynamic channels.
     easy_print_channels: bool,
 }
 
@@ -1355,7 +1326,6 @@ impl DeviceRedirection {
     fn handle(&mut self, pdu: RdpdrPdu) -> Vec<DeviceRedirectionOutput> {
         use DeviceRedirectionOutput::Send;
         match pdu {
-            // A later Server Announce starts the sequence over (3.2.5.1.2).
             RdpdrPdu::ServerAnnounce {
                 version_minor,
                 client_id,
@@ -1606,16 +1576,12 @@ impl DeviceRedirection {
             .map(|d| d.announce.device_id)
     }
 
-    /// The device `device_id` when the server may send requests for it: it was announced and not
-    /// removed.
     fn announced(&mut self, device_id: u32) -> Option<&mut HeldDevice> {
         self.devices
             .iter_mut()
             .find(|d| d.announce.device_id == device_id && d.state.is_announced())
     }
 
-    /// Handle a Device I/O Request. One for a device never announced is ignored (3.1.5.2); one
-    /// for a device removed since its announcement is `STATUS_UNSUCCESSFUL`.
     fn io_request(&mut self, request: IoRequest) -> Vec<DeviceRedirectionOutput> {
         let removed = self.removed.iter().find(|r| r.0 == request.device_id);
         let removed_unanswered = || {
@@ -1655,9 +1621,6 @@ impl DeviceRedirection {
         }
     }
 
-    /// A printer's request: a job's open, writes and close reach the host, and every other known
-    /// one is `STATUS_NOT_SUPPORTED`. A Create's fields are ignored, and so is a Write's `Offset`
-    /// (`[MS-RDPEPC]` 2.2.2.7, 2.2.2.9).
     fn printer_request(
         &mut self,
         kind: DeviceKind,
@@ -1700,8 +1663,6 @@ impl DeviceRedirection {
         }
     }
 
-    /// A job's or a port's Close answers what the host still owes on it `STATUS_CANCELLED`
-    /// (3.2.5.2.5, `[MS-RDPESP]` 3.2.5.1.3).
     fn close_handle(
         &mut self,
         request: &IoRequest,
@@ -1736,8 +1697,6 @@ impl DeviceRedirection {
         outputs
     }
 
-    /// A port's request: each one `[MS-RDPESP]` names reaches the host, and every other known one is
-    /// `STATUS_NOT_SUPPORTED`.
     fn port_request(&mut self, request: &IoRequest, body: IoBody) -> Vec<DeviceRedirectionOutput> {
         let reject = |status| refuse(request, status);
         let port = Handle {
@@ -1937,8 +1896,6 @@ impl DeviceRedirection {
         }
     }
 
-    /// A Create: the path checked against the drive's wire rules, then handed to the host under
-    /// a new `file_id`.
     fn create(
         &mut self,
         request: &IoRequest,
@@ -1987,8 +1944,6 @@ impl DeviceRedirection {
         )
     }
 
-    /// A Close: the file is forgotten, requests the host still owes about it are answered
-    /// `STATUS_CANCELLED` (3.2.5.2.5), and the host is told.
     fn close(&mut self, request: &IoRequest) -> Vec<DeviceRedirectionOutput> {
         let Some(at) = self
             .files
@@ -2014,8 +1969,6 @@ impl DeviceRedirection {
         outputs
     }
 
-    /// A Read: handed to the host, except what `[MS-FSA]` 2.1.5.3 answers before the file's data
-    /// is reached, and a read of a directory or of a file not open.
     fn read(
         &mut self,
         request: &IoRequest,
@@ -2055,9 +2008,6 @@ impl DeviceRedirection {
         )
     }
 
-    /// A Write: handed to the host, except a write to a directory or a file not open, and a
-    /// range past `MAXLONGLONG` (`[MS-FSA]` 2.1.5.4). A zero-length write still reaches the host,
-    /// which refuses it first on a read-only drive.
     fn write(
         &mut self,
         request: &IoRequest,
@@ -2097,9 +2047,6 @@ impl DeviceRedirection {
         )
     }
 
-    /// A Set Information: each class 2.2.3.3.9 names reaches the host as its own request, a
-    /// rename target checked against the wire first. Every response repeats the request's
-    /// `Length` (2.2.3.4.9).
     fn set_information(
         &mut self,
         request: &IoRequest,
@@ -2161,8 +2108,6 @@ impl DeviceRedirection {
         )
     }
 
-    /// A Query Directory: a first query asks the host for the directory's entries, and a later
-    /// one takes the next entry that matched (2.2.3.3.10).
     fn query_directory(
         &mut self,
         request: &IoRequest,
@@ -2218,8 +2163,6 @@ impl DeviceRedirection {
         )
     }
 
-    /// Hand `drive_request` to the host, or refuse it when [`MAX_PENDING_REQUESTS`] already
-    /// wait or its `CompletionId` is already waiting.
     fn ask(
         &mut self,
         request: &IoRequest,
@@ -2322,7 +2265,6 @@ impl DeviceRedirection {
         Ok(at)
     }
 
-    /// Answer every waiting request `which` selects with `STATUS_CANCELLED`.
     fn cancel_pending(&mut self, which: impl Fn(&Pending) -> bool) -> Vec<DeviceRedirectionOutput> {
         let (cancelled, kept) = core::mem::take(&mut self.pending)
             .into_iter()
@@ -2336,8 +2278,6 @@ impl DeviceRedirection {
             .collect()
     }
 
-    /// Forget every file, job, open port and waiting request, telling the host of each but the
-    /// requests.
     fn close_all(&mut self) -> Vec<DeviceRedirectionOutput> {
         self.pending.clear();
         let mut outputs: Vec<_> = self
@@ -2368,7 +2308,6 @@ impl DeviceRedirection {
     }
 }
 
-/// A Device I/O Response to the request `pending` stands for.
 fn complete(pending: &Pending, status: u32, body: &[u8]) -> Vec<u8> {
     pdu::encode_io_completion(pending.device_id, pending.completion_id, status, body)
 }
@@ -2406,8 +2345,6 @@ fn refuse_with(request: &IoRequest, status: u32, body: &[u8]) -> Vec<DeviceRedir
     ))]
 }
 
-/// The Query Directory response carrying `file`'s next matched entry, or `none_left` when
-/// there is none.
 fn next_entry(pending: &Pending, class: u32, file: &mut OpenFile, none_left: u32) -> Vec<u8> {
     match file.listing.pop_front() {
         Some(entry) => {
@@ -2425,7 +2362,6 @@ fn next_entry(pending: &Pending, class: u32, file: &mut OpenFile, none_left: u32
     }
 }
 
-/// The next nonzero id after `last` that `in_use` does not claim.
 fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
     loop {
         *last = last.wrapping_add(1);
@@ -2435,9 +2371,6 @@ fn next_id(last: &mut u32, in_use: impl Fn(u32) -> bool) -> u32 {
     }
 }
 
-/// A server path's components below the drive's root, or the NTSTATUS refusing it. A path
-/// that is not UTF-16, holds a NUL, or has a component that is `.` or `..` or holds `/` or `:`
-/// cannot stay inside the drive and is `STATUS_OBJECT_NAME_INVALID`.
 fn drive_path(units: &[u16]) -> Result<Vec<String>, u32> {
     let path = String::from_utf16(units).map_err(|_| STATUS_OBJECT_NAME_INVALID)?;
     let components: Vec<String> = path
@@ -2452,15 +2385,10 @@ fn drive_path(units: &[u16]) -> Result<Vec<String>, u32> {
     Ok(components)
 }
 
-/// Whether `name` matches `pattern` as a Windows file system does (`[MS-FSA]` 2.1.4.4),
-/// ignoring case: `*` any run of characters, `?` any one, and the DOS wildcards `<` (any run
-/// up to the name's last `.`), `>` (any one, or none at a `.` or the end) and `"` (a `.`, or
-/// none at the end).
 fn matches_pattern(pattern: &[char], name: &str) -> bool {
     let name: Vec<char> = name.chars().flat_map(char::to_lowercase).collect();
     let pattern: Vec<char> = pattern.iter().flat_map(|c| c.to_lowercase()).collect();
     let last_dot = name.iter().rposition(|&c| c == '.');
-    // reachable[j]: the pattern so far can end having consumed `name[..j]`.
     let mut reachable = vec![false; name.len() + 1];
     reachable[0] = true;
     for &p in &pattern {
@@ -2468,8 +2396,6 @@ fn matches_pattern(pattern: &[char], name: &str) -> bool {
             return false;
         };
         let mut next = vec![false; name.len() + 1];
-        // `*` and `<` reach every position from the first reachable one on, so each is one
-        // pass over the name rather than one per reachable position.
         if p == '*' {
             next[first..].fill(true);
             reachable = next;
@@ -2522,14 +2448,11 @@ fn matches_pattern(pattern: &[char], name: &str) -> bool {
     reachable[name.len()]
 }
 
-/// A message that arrived before the Server Announce it depends on, skipped (3.1.5.2 allows
-/// ending the channel instead).
 fn out_of_sequence(what: &'static str) -> Vec<DeviceRedirectionOutput> {
     tracing::warn!(target: "rdp_rdpdr", what, "rdpdr message before Server Announce skipped");
     Vec::new()
 }
 
-/// The highest client version not above the server's.
 fn client_version(server: u16) -> u16 {
     CLIENT_VERSIONS
         .into_iter()
@@ -2537,7 +2460,6 @@ fn client_version(server: u16) -> u16 {
         .unwrap_or(CLIENT_VERSIONS[CLIENT_VERSIONS.len() - 1])
 }
 
-/// The General, Printer, Port and Drive capability sets this client supports (2.2.2.8).
 fn client_capabilities(version: u16) -> [CapabilitySet; 4] {
     [
         CapabilitySet::General(GeneralCapability {
@@ -2567,7 +2489,6 @@ fn client_capabilities(version: u16) -> [CapabilitySet; 4] {
     ]
 }
 
-/// Whether `PreferredDosName` may hold `name`'s characters (2.2.1.3), whatever its length.
 fn is_dos_name(name: &str) -> bool {
     let last = name.len().saturating_sub(1);
     !name.is_empty()
@@ -2576,8 +2497,6 @@ fn is_dos_name(name: &str) -> bool {
         })
 }
 
-/// A drive's announcement: its name cut to fit `PreferredDosName`, and in full as
-/// NUL-terminated ASCII in `DeviceData`, which the server reads as 8-bit characters.
 fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
     if !is_dos_name(&drive.name) {
         return Err(DriveError::InvalidName(drive.name));
@@ -2595,8 +2514,6 @@ fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
     })
 }
 
-/// A port's announcement: its name whole in `PreferredDosName`, and no `DeviceData`
-/// (`[MS-RDPESP]` 2.2.2.1).
 fn port_announce(port: Port) -> Result<DeviceAnnounce, PortError> {
     if !is_dos_name(&port.name) || port.name.len() >= DOS_NAME_SIZE {
         return Err(PortError::InvalidName(port.name));
@@ -2614,7 +2531,6 @@ fn port_announce(port: Port) -> Result<DeviceAnnounce, PortError> {
     })
 }
 
-/// A printer's announcement on the port `PRN<port>` (`[MS-RDPEPC]` 2.2.2.1).
 fn printer_announce(printer: &Printer, port: u32) -> Result<DeviceAnnounce, PrinterError> {
     let valid = |name: &str| !name.is_empty() && !name.contains('\0');
     if !valid(&printer.name) {
@@ -2711,7 +2627,6 @@ mod tests {
         DeviceRedirection::new("host", vec![drive(1, "justrdp")], 0xABCD).unwrap()
     }
 
-    /// Through User Logged On, the sequence the VM runs.
     fn ready() -> DeviceRedirection {
         logged_on(helper())
     }
@@ -2731,8 +2646,6 @@ mod tests {
         assert_eq!(def.options, CHANNEL_OPTION_INITIALIZED);
     }
 
-    /// Each Server Announce is answered with the Client Announce Reply and the Client Name, the
-    /// reply echoing a version-12-or-later server's ClientId.
     #[test]
     fn server_announce_is_answered_with_reply_and_name() {
         let mut h = helper();
@@ -2748,8 +2661,6 @@ mod tests {
         }
     }
 
-    /// Below version 12 the ClientId is the host's random value, and the version never exceeds
-    /// the server's.
     #[test]
     fn an_older_server_gets_the_random_client_id_and_its_own_version() {
         let outputs = helper().process(&server_announce(0x0a, 7));
@@ -2762,8 +2673,6 @@ mod tests {
         assert_eq!(client_version(0x01), 0x02);
     }
 
-    /// The capability response carries General (always-set ioCode1, no security bits, no async
-    /// I/O, User Logged On), Printer version 1, Port version 1 and Drive version 2, and nothing else.
     #[test]
     fn capabilities_are_answered_with_general_printer_port_and_drive() {
         let mut h = helper();
@@ -2805,8 +2714,6 @@ mod tests {
         );
     }
 
-    /// Drives are announced once, on User Logged On, and the server's answer to each is
-    /// surfaced.
     #[test]
     fn drives_are_announced_after_logon_and_their_answers_surfaced() {
         let mut h = helper();
@@ -2837,8 +2744,6 @@ mod tests {
         assert!(h.process(&device_reply(9, STATUS_SUCCESS)).is_empty());
     }
 
-    /// A drive's name is cut to seven ASCII characters for `PreferredDosName` and sent in full
-    /// in `DeviceData`.
     #[test]
     fn a_drive_name_fills_both_fields() {
         let announce = drive_announce(drive(3, "projects")).unwrap();
@@ -2875,11 +2780,6 @@ mod tests {
         );
     }
 
-    /// Every I/O request is refused with its body's fields zeroed: not supported for a known
-    /// major function, unsuccessful for an unknown one; one for no announced device is ignored.
-    /// A known major function not implemented yet is `STATUS_NOT_SUPPORTED`, an unknown one
-    /// `STATUS_UNSUCCESSFUL`, each with its body's fields zeroed; a request for no announced
-    /// device is ignored.
     #[test]
     fn unimplemented_requests_are_refused() {
         let mut h = ready();
@@ -2894,8 +2794,6 @@ mod tests {
         assert!(h.process(&io_request(2, 8, IRP_MJ_CREATE)).is_empty());
     }
 
-    /// A request whose header reads but whose body does not is refused, and the channel goes
-    /// on.
     #[test]
     fn a_request_with_a_malformed_body_is_refused() {
         let mut h = ready();
@@ -2988,7 +2886,6 @@ mod tests {
         }
     }
 
-    /// Open `path` as a directory and answer that it is one, returning its `file_id`.
     fn open_directory(h: &mut DeviceRedirection, completion_id: u32, path: &str) -> u32 {
         let outputs = h.process(&create(completion_id, pdu::FILE_OPEN, 1, path));
         let DriveRequest::Open { file_id, .. } = *asked(&outputs) else {
@@ -3022,7 +2919,6 @@ mod tests {
         m
     }
 
-    /// Open `path` as a file and answer that it is one, returning its `file_id`.
     fn open_file(h: &mut DeviceRedirection, completion_id: u32, path: &str) -> u32 {
         let outputs = h.process(&create(completion_id, pdu::FILE_OPEN, 0x40, path));
         let DriveRequest::Open { file_id, .. } = *asked(&outputs) else {
@@ -3032,8 +2928,6 @@ mod tests {
         file_id
     }
 
-    /// A Read reaches the host with its offset and length; the answer goes back as `Length`
-    /// and the bytes, a short one included, and a failure with `Length` zero.
     #[test]
     fn a_read_is_answered_by_the_host() {
         let mut h = ready();
@@ -3074,7 +2968,6 @@ mod tests {
         );
     }
 
-    /// An answer longer than the read asked for is refused and the read keeps waiting.
     #[test]
     fn an_answer_longer_than_the_read_is_refused() {
         let mut h = ready();
@@ -3089,8 +2982,6 @@ mod tests {
         );
     }
 
-    /// Reads the host cannot answer differently are answered without it (`[MS-FSA]` 2.1.5.3):
-    /// nothing asked, a range past `MAXLONGLONG`, a directory, a file never opened.
     #[test]
     fn a_read_the_helper_can_answer_skips_the_host() {
         let mut h = ready();
@@ -3126,7 +3017,6 @@ mod tests {
         assert!(matches!(asked(&outputs), DriveRequest::Read { .. }));
     }
 
-    /// A Close cancels a read the host still owes.
     #[test]
     fn a_close_cancels_a_waiting_read() {
         let mut h = ready();
@@ -3168,8 +3058,6 @@ mod tests {
         b
     }
 
-    /// A Write reaches the host with its offset and data; the answer is the count written and a
-    /// padding byte, and a count above what was sent is refused.
     #[test]
     fn a_write_is_answered_by_the_host() {
         let mut h = ready();
@@ -3203,14 +3091,10 @@ mod tests {
                 &[0; 5]
             ))
         );
-        // A zero-length write still reaches the host: a read-only drive refuses it first
-        // (`[MS-FSA]` 2.1.5.4).
         let outputs = h.process(&write(4, file, 0, b""));
         assert!(matches!(asked(&outputs), DriveRequest::Write { data, .. } if data.is_empty()));
     }
 
-    /// An `Offset` of all ones appends when this client announced version 13 or later
-    /// (2.2.1.4.4), and is an offset past `MAXLONGLONG` below it.
     #[test]
     fn all_ones_appends_from_version_13() {
         let mut h = ready();
@@ -3236,8 +3120,6 @@ mod tests {
         );
     }
 
-    /// Writes answered without the host: a directory, a file not open, and a range past
-    /// `MAXLONGLONG` (`[MS-FSA]` 2.1.5.4).
     #[test]
     fn a_write_the_helper_can_answer_skips_the_host() {
         let mut h = ready();
@@ -3260,8 +3142,6 @@ mod tests {
         assert!(matches!(asked(&outputs), DriveRequest::Write { .. }));
     }
 
-    /// Each class 2.2.3.3.9 names reaches the host as its own request, answered with
-    /// `respond_set`; the response repeats the request's `Length`, a failed one included.
     #[test]
     fn set_information_reaches_the_host() {
         let mut h = ready();
@@ -3356,8 +3236,6 @@ mod tests {
         );
     }
 
-    /// A rename target that escapes the drive, names its root, or gives a `RootDirectory` is
-    /// refused without reaching the host, the response repeating `Length`.
     #[test]
     fn a_rename_escaping_the_drive_is_refused() {
         let mut h = ready();
@@ -3404,8 +3282,6 @@ mod tests {
         }
     }
 
-    /// Set Information the helper answers itself still repeats `Length`: an unknown class, a
-    /// file not open, a size past `MAXLONGLONG`, and a size on a directory.
     #[test]
     fn set_information_the_helper_refuses_repeats_the_length() {
         let mut h = ready();
@@ -3446,7 +3322,6 @@ mod tests {
         }
     }
 
-    /// A Set Information the host still owes is cancelled by a Close, repeating its `Length`.
     #[test]
     fn a_close_cancels_a_waiting_set_information_with_its_length() {
         let mut h = ready();
@@ -3463,8 +3338,6 @@ mod tests {
         );
     }
 
-    /// A delete the host accepted, or a Create asking for one, happens when the file closes:
-    /// `FileClosed` says so. One cancelled or refused does not.
     #[test]
     fn a_delete_happens_when_the_file_closes() {
         let closed = |outputs: Vec<DeviceRedirectionOutput>| {
@@ -3512,7 +3385,6 @@ mod tests {
         h.respond_set(9, Err(pdu::STATUS_CANNOT_DELETE)).unwrap();
         assert_eq!(closed(h.process(&close(10, file))), Some(false));
 
-        // FILE_DELETE_ON_CLOSE on the Create.
         let outputs = h.process(&create(11, pdu::FILE_OPEN, 0x1040, "\\a.txt"));
         let DriveRequest::Open {
             delete_on_close, ..
@@ -3525,8 +3397,6 @@ mod tests {
         assert_eq!(closed(h.process(&server_announce(0x0d, 9))), Some(true));
     }
 
-    /// A Server Core Capability Request whose General set carries `extended_pdu`: the client's
-    /// layout under the server's `PacketId`.
     fn server_capabilities(extended_pdu: u32) -> Vec<u8> {
         let mut m = pdu::encode_client_capabilities(&[CapabilitySet::General(GeneralCapability {
             version: GENERAL_CAPABILITY_VERSION_02,
@@ -3543,8 +3413,6 @@ mod tests {
         m
     }
 
-    /// Through the drive's acceptance, the server allowing removals (`extendedPDU` 7, as the
-    /// VM sends it).
     fn accepted_with_removal() -> DeviceRedirection {
         let mut h = helper();
         h.process(&server_announce(0x0d, 7));
@@ -3559,8 +3427,6 @@ mod tests {
         pdu::encode_device_list_announce(&[drive_announce(drive(id, name)).unwrap()]).unwrap()
     }
 
-    /// A drive added after User Logged On is announced alone, at once (3.2.5.1.9), and its
-    /// requests are then served.
     #[test]
     fn a_drive_added_after_logon_is_announced_alone() {
         let mut h = ready();
@@ -3579,7 +3445,6 @@ mod tests {
             "a request for the added drive is answered"
         );
 
-        // A helper that started with no drives still announces one added after logon.
         let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
         h.process(&server_announce(0x0d, 7));
         h.process(&SERVER_CAPABILITIES);
@@ -3591,7 +3456,6 @@ mod tests {
         );
     }
 
-    /// A drive added before User Logged On is announced with the others then.
     #[test]
     fn a_drive_added_before_logon_waits_for_it() {
         let mut h = helper();
@@ -3612,7 +3476,6 @@ mod tests {
         );
     }
 
-    /// An added drive is held to `new`'s rules, and its `device_id` must be free.
     #[test]
     fn an_invalid_added_drive_is_refused() {
         let mut h = ready();
@@ -3626,8 +3489,6 @@ mod tests {
         );
     }
 
-    /// Each device takes 20 bytes and its data of the 0xFFFF_FFF7 the list has after the
-    /// message's header and count. A drive's data is its name and a NUL.
     #[test]
     fn a_device_is_refused_when_one_announcement_cannot_carry_every_device_held() {
         const LIST: usize = 0xFFFF_FFF7;
@@ -3651,8 +3512,6 @@ mod tests {
         assert_eq!(two.room_for(LIST - others - 19, Some(0)), refused(LIST + 1));
     }
 
-    /// Removing an accepted drive cancels what the host owes on it, closes its files for the
-    /// host, then removes it; its requests are ignored after, and its ID can be reused.
     #[test]
     fn removing_an_accepted_drive_cancels_then_removes_it() {
         let mut h = accepted_with_removal();
@@ -3680,8 +3539,6 @@ mod tests {
                 DeviceRedirectionOutput::Send(pdu::encode_device_list_remove(&[1]).unwrap()),
             ])
         );
-        // A request crossing the removal is failed, not left unanswered, a Set Information
-        // repeating its `Length`.
         assert_eq!(
             sent(&h.process(&io_request(1, 3, IRP_MJ_CREATE))),
             vec![pdu::encode_io_completion(1, 3, STATUS_UNSUCCESSFUL, &[0; 5]).as_slice()]
@@ -3707,8 +3564,6 @@ mod tests {
         );
     }
 
-    /// Without the server's `RDPDR_DEVICE_REMOVE_PDUS` an announced drive cannot be removed, and
-    /// nothing changes; a drive the server refused, or one never announced, goes without it.
     #[test]
     fn without_the_server_bit_remove_reports_it_cannot() {
         let mut h = ready();
@@ -3730,9 +3585,6 @@ mod tests {
         assert_eq!(h.remove_drive(9), Err(RemoveError::UnknownDrive));
     }
 
-    /// A drive removed before the server answered its announcement is removed when the server
-    /// accepts it, and forgotten when it refuses; neither answer reaches the host. Its requests
-    /// are failed from the removal on.
     #[test]
     fn a_drive_removed_before_its_answer_is_removed_on_acceptance() {
         let mut h = accepted_with_removal();
@@ -3766,15 +3618,12 @@ mod tests {
         assert_eq!(h.add_drive(drive(3, "x")).map(|o| o.len()), Ok(1));
     }
 
-    /// A new Server Announce re-announces the drives the host holds now: an added one
-    /// included, a removed one not.
     #[test]
     fn starting_over_announces_the_current_drives() {
         let mut h = accepted_with_removal();
         h.add_drive(drive(2, "late")).unwrap();
         h.process(&device_reply(2, STATUS_SUCCESS));
         h.remove_drive(1).unwrap();
-        // Removed while its announcement waits for an answer that never comes.
         h.add_drive(drive(3, "gone")).unwrap();
         h.remove_drive(3).unwrap();
         h.process(&server_announce(0x0d, 9));
@@ -3787,13 +3636,10 @@ mod tests {
             h.process(&io_request(1, 8, IRP_MJ_CREATE)).is_empty(),
             "a drive removed before starting over is one this server never saw"
         );
-        // This server sent no capabilities: the last server's permission does not carry over.
         h.process(&device_reply(2, STATUS_SUCCESS));
         assert_eq!(h.remove_drive(2), Err(RemoveError::NotSupported));
     }
 
-    /// A Create reaches the host as an Open under a new file ID, with the path split below the
-    /// drive's root; the answer carries that ID and the `Information` its disposition implies.
     #[test]
     fn a_create_is_opened_by_the_host() {
         let mut h = ready();
@@ -3841,7 +3687,6 @@ mod tests {
         );
     }
 
-    /// A path that would leave the drive never reaches the host.
     #[test]
     fn a_path_escaping_the_drive_is_refused() {
         let mut h = ready();
@@ -3921,8 +3766,6 @@ mod tests {
         );
     }
 
-    /// Volume and file information reach the host; an unimplemented class is refused without
-    /// it, and so is a query for a file never opened.
     #[test]
     fn information_is_asked_of_the_host() {
         let mut h = ready();
@@ -3978,8 +3821,6 @@ mod tests {
         );
     }
 
-    /// A first Query Directory asks the host for the directory's entries; those the pattern
-    /// matches come out one per query, then `STATUS_NO_MORE_FILES`.
     #[test]
     fn a_directory_is_listed_one_entry_at_a_time() {
         let mut h = ready();
@@ -4130,8 +3971,6 @@ mod tests {
         ));
     }
 
-    /// A Query Directory on a file, with an unimplemented class, or a change notification is
-    /// refused without the host.
     #[test]
     fn a_directory_query_the_host_cannot_answer_is_refused() {
         let mut h = ready();
@@ -4165,8 +4004,6 @@ mod tests {
         );
     }
 
-    /// Answers pair by `CompletionId` in any order; one of the wrong kind is refused and the
-    /// request keeps waiting.
     #[test]
     fn answers_pair_by_completion_id_in_any_order() {
         let mut h = ready();
@@ -4181,8 +4018,6 @@ mod tests {
         assert_eq!(h.files.len(), 2);
     }
 
-    /// Requests past the bound are refused and the session goes on; so is a `CompletionId`
-    /// already waiting.
     #[test]
     fn waiting_requests_are_bounded() {
         let mut h = ready();
@@ -4211,7 +4046,6 @@ mod tests {
         ));
     }
 
-    /// Open files are bounded too: a Create past the bound is refused without the host.
     #[test]
     fn open_files_are_bounded() {
         let mut h = ready();
@@ -4228,7 +4062,6 @@ mod tests {
         );
     }
 
-    /// A Close forgets the file, cancels what the host still owes about it, and tells the host.
     #[test]
     fn a_close_cancels_what_is_owed_and_tells_the_host() {
         let mut h = ready();
@@ -4272,7 +4105,6 @@ mod tests {
         );
     }
 
-    /// A new Server Announce, like the channel ending, closes every file for the host.
     #[test]
     fn starting_over_closes_every_file() {
         let mut h = ready();
@@ -4313,7 +4145,6 @@ mod tests {
         assert!(!m("a?c", "ac"));
         assert!(m("exact", "EXACT"));
         assert!(!m("exact", "exactly"));
-        // DOS_STAR stops at the name's last dot; DOS_QM and DOS_DOT may match nothing there.
         assert!(m("<.txt", "a.b.txt"));
         assert!(!m("<.txt", "a.b.txt.bak"));
         assert!(m("<", "no-dot"));
@@ -4322,7 +4153,6 @@ mod tests {
         assert!(m("a\"", "a"));
     }
 
-    /// A server-sized pattern costs one pass per character, not one per reachable position.
     #[test]
     fn a_long_pattern_is_matched_in_linear_passes() {
         let pattern: Vec<char> = "*<".repeat(200_000).chars().collect();
@@ -4332,7 +4162,6 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(2));
     }
 
-    /// Before the drives are announced no device exists, so a request is ignored.
     #[test]
     fn io_requests_before_the_announce_are_ignored() {
         let mut h = helper();
@@ -4340,8 +4169,6 @@ mod tests {
         assert!(h.process(&io_request(1, 5, IRP_MJ_CREATE)).is_empty());
     }
 
-    /// A message that does not decode, or an unknown one, ends the channel; later messages,
-    /// even a new Server Announce, are ignored.
     #[test]
     fn an_unreadable_message_ends_the_channel() {
         let mut h = ready();
@@ -4360,7 +4187,6 @@ mod tests {
         ));
     }
 
-    /// A confirm for another ClientId ends the channel (3.2.5.1.6).
     #[test]
     fn a_confirm_for_another_client_id_ends_the_channel() {
         let mut h = helper();
@@ -4371,7 +4197,6 @@ mod tests {
         ));
     }
 
-    /// Messages that depend on Server Announce are skipped before it.
     #[test]
     fn messages_before_server_announce_are_skipped() {
         let mut h = helper();
@@ -4381,8 +4206,6 @@ mod tests {
         assert_eq!(sent(&h.process(&server_announce(0x0d, 7))).len(), 2);
     }
 
-    /// A second Server Announce starts over: the drives are announced again after the next
-    /// logon (3.2.5.1.2).
     #[test]
     fn a_second_server_announce_starts_over() {
         let mut h = ready();
@@ -4423,8 +4246,6 @@ mod tests {
         ]
     }
 
-    /// A Client Device List Announce of printers whose driver is `D`: each `DeviceId`, port,
-    /// `Flags` and name, with no settings.
     fn printers_announced(printers: &[(u8, &[u8; 8], u8, &str)]) -> Vec<u8> {
         let printers: Vec<_> = printers
             .iter()
@@ -4435,7 +4256,6 @@ mod tests {
 
     type AnnouncedPrinter<'a> = (u8, &'a [u8; 8], u8, &'a str, &'a [u8]);
 
-    /// The same, each with its settings, laid out by hand from `[MS-RDPEPC]` 2.2.2.1.
     fn printers_announced_with(printers: &[AnnouncedPrinter]) -> Vec<u8> {
         let mut m = vec![0x72, 0x44, 0x41, 0x44, printers.len() as u8, 0, 0, 0];
         for &(id, port, flags, name, settings) in printers {
@@ -4504,8 +4324,6 @@ mod tests {
         );
     }
 
-    /// `[MS-RDPEPC]` 2.2.2.1: `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT` is 0x10, beside the
-    /// default printer's 0x02.
     #[test]
     fn a_printer_that_takes_xps_is_announced_so() {
         let mut h = logged_on_without_devices();
@@ -4547,8 +4365,6 @@ mod tests {
         assert_eq!(h.add_printer(takes_xps(4)).map(|o| o.len()), Ok(1));
     }
 
-    /// `[MS-RDPEPC]` 3.2.5.1.2: the server sends Printer Set XPS Mode only for a printer announced
-    /// with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`.
     #[test]
     fn printer_set_xps_mode_reaches_the_host_for_a_printer_that_takes_xps() {
         let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
@@ -4606,7 +4422,6 @@ mod tests {
         assert_eq!(h.add_drive(drive(2, "d")), Err(DriveError::DuplicateId(2)));
     }
 
-    /// `[MS-RDPEPC]` 2.2.2.1: one printer at most is the default. A removed one no longer is.
     #[test]
     fn a_second_default_printer_is_refused() {
         let default = |device_id| Printer {
@@ -4631,8 +4446,6 @@ mod tests {
         );
     }
 
-    /// `PreferredDosName` is `PRN` and digits, NUL-terminated in 8 bytes, so 4 digits at most;
-    /// a removed printer's number is taken again.
     #[test]
     fn printers_take_free_port_numbers_up_to_four_digits() {
         let mut h = DeviceRedirection::new("host", Vec::new(), 0).unwrap();
@@ -4665,7 +4478,6 @@ mod tests {
         h
     }
 
-    /// `[MS-RDPEPC]` 4.1.7, its `CompletionId` set.
     fn print_create(completion_id: u8) -> Vec<u8> {
         let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0, 0, 0, 0, 0];
         m.extend_from_slice(&[completion_id, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -4674,17 +4486,14 @@ mod tests {
         m
     }
 
-    /// `[MS-RDPEPC]` 4.1.9's layout, with its `Offset` and data.
     fn print_write(completion_id: u8, job_id: u32, offset: u64, data: &[u8]) -> Vec<u8> {
         to_device(2, write(completion_id.into(), job_id, offset, data))
     }
 
-    /// `[MS-RDPEPC]` 4.1.8.
     fn print_close(completion_id: u8, job_id: u32) -> Vec<u8> {
         to_device(2, close(completion_id.into(), job_id))
     }
 
-    /// A response from printer 2, laid out as `[MS-RDPEPC]` 4.1.10-12.
     fn printed(completion_id: u8, status: u32, body: &[u8]) -> Vec<u8> {
         answer_from(2, completion_id, status, body)
     }
@@ -4751,8 +4560,6 @@ mod tests {
         is_written_as_xps(h, device_id, job_id)
     }
 
-    /// `[MS-RDPEPC]` 3.2.5.1.2: a printer's data is XPS from the server's Printer Set XPS Mode on,
-    /// and only then, whether or not the printer takes XPS.
     #[test]
     fn a_job_is_xps_once_the_server_uses_xps_for_its_printer() {
         let mut h = with_a_printer();
@@ -4780,8 +4587,6 @@ mod tests {
         assert!(prints_xps(&mut h, 3));
     }
 
-    /// `[MS-RDPEPC]` 3.3.5.1.2: the server sends Printer Set XPS Mode before the data, not before the
-    /// Create.
     #[test]
     fn an_open_job_becomes_xps_when_the_server_says_so_before_its_data() {
         let mut h = with_a_printer();
@@ -5197,8 +5002,6 @@ mod tests {
         vec![DeviceRedirectionOutput::PrinterSettings(change)]
     }
 
-    /// A Printer Cachedata message of `event`: `port`, the length of each of `fields`, then the fields
-    /// (`[MS-RDPEPC]` 2.2.2.3-6).
     fn cachedata(event: u8, port: &[u8], fields: &[&[u8]]) -> Vec<u8> {
         let mut m = vec![0x52, 0x50, 0x43, 0x50, event, 0, 0, 0];
         m.extend_from_slice(port);
@@ -5221,7 +5024,6 @@ mod tests {
         cachedata(4, &[], &[&utf16(old), &utf16(new)])
     }
 
-    /// A queue of the driver `d` with one byte of settings.
     fn add(port: &[u8; 8], name: &str) -> Vec<u8> {
         cachedata(1, port, &[&[], &utf16("d"), &utf16(name), &[9]])
     }
@@ -5251,7 +5053,6 @@ mod tests {
         );
     }
 
-    /// `[MS-RDPEPC]` 3.2.5.1.3: `PortDosName` is the redirected port the queue was installed on.
     #[test]
     fn a_queue_installed_on_a_printers_port_names_that_printer() {
         let mut h = logged_on_without_devices();
@@ -5300,9 +5101,6 @@ mod tests {
         h.process(&USER_LOGGED_ON)
     }
 
-    /// A later Server Announce starts the sequence over (`[MS-RDPEFS]` 3.2.5.1.2), so the printers
-    /// are redirected again, which `[MS-RDPEPC]` 3.2.5.1.4 to 3.2.5.1.6 want done with what the
-    /// server last changed.
     #[test]
     fn printers_announced_again_carry_what_the_server_changed() {
         let mut h = logged_on_without_devices();
@@ -5330,7 +5128,6 @@ mod tests {
         );
     }
 
-    /// `[MS-RDPEPC]` 2.2.2.1: the server cannot be told an empty name.
     #[test]
     fn a_printer_renamed_to_nothing_keeps_its_name() {
         let mut h = with_a_printer();
@@ -5354,7 +5151,6 @@ mod tests {
         assert_eq!(sent.last(), Some(&9), "{sent:?}");
     }
 
-    /// `[MS-RDPEPC]` 2.2.2.4: the settings are longer than the message.
     #[test]
     fn a_settings_change_the_helper_cannot_read_ends_the_channel() {
         let mut h = with_a_printer();
@@ -5379,8 +5175,6 @@ mod tests {
         ));
     }
 
-    /// `[MS-RDPEFS]` 3.2.5.1.8: the client lists what it can support, so the Printer and Port
-    /// capability sets (2.2.2.7.2, 2.2.2.7.3) go out before the host redirects a printer or a port.
     #[test]
     fn the_printer_and_port_capability_sets_are_sent_without_either() {
         let mut h = helper();
@@ -5401,7 +5195,6 @@ mod tests {
         }
     }
 
-    /// Port 1 is COM1 and port 2 is LPT1, both accepted, beside drive 9.
     fn with_ports() -> DeviceRedirection {
         let mut h = DeviceRedirection::new("host", vec![drive(9, "d")], 0).unwrap();
         h.add_port(port(1, PortKind::Serial, "COM1")).unwrap();
@@ -5413,7 +5206,6 @@ mod tests {
         h
     }
 
-    /// `[MS-RDPESP]` 4.2.
     fn port_create(device_id: u8, completion_id: u8) -> Vec<u8> {
         let mut m = header(0, completion_id.into(), IRP_MJ_CREATE, 0);
         m.extend_from_slice(&[0x80, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -5421,7 +5213,6 @@ mod tests {
         to_device(device_id, m)
     }
 
-    /// `[MS-RDPESP]` 4.4's close request.
     fn port_close(device_id: u8, file_id: u32, completion_id: u8) -> Vec<u8> {
         to_device(device_id, close(completion_id.into(), file_id))
     }
@@ -5490,7 +5281,6 @@ mod tests {
         assert_eq!(h.respond_port(2, Ok(())), Err(RespondError::NotRequested));
     }
 
-    /// `[MS-RDPESP]` 4.4's read request, with an `Offset` 3.2.5.1.4 says to ignore.
     fn port_read(device_id: u8, file_id: u32, completion_id: u8, length: u32) -> Vec<u8> {
         to_device(
             device_id,
@@ -5498,7 +5288,6 @@ mod tests {
         )
     }
 
-    /// `[MS-RDPESP]` 4.4's write request, with an `Offset` 3.2.5.1.5 says to ignore.
     fn port_write(device_id: u8, file_id: u32, completion_id: u8, data: &[u8]) -> Vec<u8> {
         to_device(
             device_id,
@@ -5678,7 +5467,6 @@ mod tests {
         assert_eq!(h.process(&port_read(1, file_id, 1, 8)).len(), 1);
     }
 
-    /// A drive or a printer does no device control, so what the request holds does not matter.
     #[test]
     fn a_device_control_a_drive_or_printer_gets_is_not_supported_however_short() {
         let mut h = with_a_printer();
@@ -5855,7 +5643,6 @@ mod tests {
         );
     }
 
-    /// `[MS-RDPESP]` 4.1: the COM2 of its first example and the LPT1 of its second.
     #[test]
     fn ports_are_announced_with_the_other_devices_and_their_answers_surfaced() {
         let mut h = helper();

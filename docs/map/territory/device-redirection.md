@@ -139,13 +139,13 @@ and its opens, reads, writes, controls and closes reach the host (#422).
 
 - **The sequence** (1.3.1). Server Announce is answered with Client Announce Reply and Client
   Name. Server Core Capability Request is answered at once (3.2.5.1.8) with General, Printer,
-  Port and Drive capability sets. Server Client ID Confirm must carry the reply's `ClientId` (3.2.5.1.6).
-  The devices held at User Logged On are announced then, as FreeRDP does; 3.2.5.1.9 would also allow
-  announcing earlier. IronRDP announces smart cards and serial ports before the logon, and a comment
+  Port and Drive capability sets (2.2.2.8). Server Client ID Confirm must carry the reply's `ClientId`
+  (3.2.5.1.6). The devices held at User Logged On are announced then, as FreeRDP does; 3.2.5.1.9 would also
+  allow announcing earlier. IronRDP announces smart cards and serial ports before the logon, and a comment
   there says mstsc does; here a serial port is announced with the other devices (#422).
-- **Version and `ClientId`.** The client sends the highest version it knows (0x0D) not above
-  the server's. From server version 12 it echoes the server's `ClientId`; below it, 3.2.5.1.3
-  requires a random one, and the sans-IO core has no randomness, so the host passes one to
+- **Version and `ClientId`.** The client sends the highest `VersionMinor` 2.2.2.3 allows, 0x0D at
+  most, that is not above the server's. From server version 12 it echoes the server's `ClientId`; below it,
+  3.2.5.1.3 requires a random one, and the sans-IO core has no randomness, so the host passes one to
   `DeviceRedirection::new`, as it passes `LicenseEntropy`.
 - **What is advertised.** `ioCode1` is 0x3FFF: bits 0x1-0x2000 are "Unused, always set"
   (2.2.2.7.1), so they gate nothing, and the two security bits stay clear. `extendedPDU` sets
@@ -193,7 +193,7 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
   number no held printer has, one being removed included; the field's eight bytes with their NUL
   leave four digits, so at most `MAX_PRINTERS` (9999) are held. The host names one default
-  printer at most, and a second is `PrinterError::SecondDefault` until the first is removed.
+  printer at most (2.2.2.1), and a second is `PrinterError::SecondDefault` until the first is removed.
   `RDPDR_PRINTER_ANNOUNCE_FLAG_NETWORKPRINTER` and `_TSPRINTER` are not sent.
 - **A name goes to the server as the host gave it.** One holding a `\` gets no queue on WS2019
   (measured below), and the core does not replace it, since the name is the host's; the rustdoc
@@ -203,7 +203,7 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   open's fields (2.2.2.7) and a write's `Offset` (2.2.2.9) are ignored, as the spec says, so a
   job is its writes in the order they arrive. Any other known request is
   `STATUS_NOT_SUPPORTED` without the host. **A failed Printer Create Response has no
-  `Information`**, four bytes where a drive's has five (4.1.10).
+  `Information`**, four bytes where a drive's has five (2.2.2.10, 4.1.10).
 - **A job's close reaches the host, unlike a file's**, because it is what tells the host that
   the data is complete. It is handed over past `MAX_PENDING_REQUESTS`: refused there, the job
   would never end. The writes the host still owes are answered `STATUS_CANCELLED` first
@@ -222,8 +222,8 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   and `Printer::settings` goes into the announcement. The messages carry no `DeviceId`, so the name
   is what pairs a change with a printer, and two printers announced under one name cannot be told
   apart. Any `RDPDR_CTYP_PRN` packet but these and Printer Set XPS Mode ends the channel.
-- **An Add names the printer whose port the queue was installed on**: its `PortDosName`, read to its
-  first NUL since 4.1.3's example has bytes after it, is compared with the ports of the printers
+- **An Add names the printer whose port the queue was installed on** (3.2.5.1.3): its `PortDosName`, read to
+  its first NUL since 4.1.3's example has bytes after it, is compared with the ports of the printers
   announced. The host gets the `device_id`, or `None` for any other port.
 - **An unknown `EventId`, or a length past the message's end, ends the channel**, as any message the
   helper cannot read does. FreeRDP and IronRDP return an error for both too. Bytes after the last
@@ -232,26 +232,29 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   name and removes them, and drops a message whose printer it did not redirect in the session. IronRDP
   records the server's new name beside the local printer's and deletes the entry. Neither renames the
   client's own printer, which 3.2.5.1.6 asks for; here that is the host's.
-- **A re-announcement carries what the server changed.** After a new Server Announce the helper
+- **A re-announcement carries what the server changed**, as 3.2.5.1.4 to 3.2.5.1.6 want of the next
+  redirection. After a new Server Announce the helper
   announces its printers again without asking the host, so it applies an Update, Delete or Rename to
   the printer it holds under that name; otherwise it would announce the settings from the connect,
   which the server would apply over the change. A rename to an empty name is handed over and not
-  applied, since an announcement cannot carry one. An Add is not applied: its queue prints to a printer
-  the helper already announces, and announcing one more printer is the host's to ask for. IronRDP builds
-  a re-announcement from its store too.
+  applied, since an announcement cannot carry one (2.2.2.1). An Add is not applied: its queue prints to a
+  printer the helper already announces, and announcing one more printer is the host's to ask for. IronRDP
+  builds a re-announcement from its store too.
 - **A printer the host marks `takes_xps` is announced with `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`**
   (#784), and Printer Set XPS Mode (2.2.2.2) for it reaches the host as `PrinterUsesXps`. One for a
   printer not marked, or not announced, is ignored with a warning: the message answers a flag that
-  was not sent. Its `Flags` is not read. What follows is
-  [Easy Print](easy-print.md)'s.
+  was not sent, and 3.2.5.1.2 allows it only for a printer announced with the flag. Its `Flags` is not read.
+  What follows is [Easy Print](easy-print.md)'s.
 - **A port is announced by its name alone** (`[MS-RDPESP]` 2.2.2.1): `PreferredDosName` holds it and
   `DeviceData` is empty, so a name is at most seven ASCII characters, held to the rules a drive's name
   is. `add_port` refuses one once the devices were announced (`PortError::AlreadyAnnounced`).
 - **A port's open and close are the host's to answer** (`respond_port`), a close as a print job's is and
-  for the same reason: it tells the host that the server is done with the port. What the host still owes
-  on the open is answered `STATUS_CANCELLED` first, a waiting `IOCTL_SERIAL_WAIT_ON_MASK` among it. A
-  port that is open when a new Server Announce or the channel's end comes is `PortAborted`. Open ports
-  count against `MAX_OPEN_FILES` with files and jobs, and draw their `file_id` from the same IDs.
+  for the same reason: it tells the host that the server is done with the port. The response to an open
+  carries `Information` 0 (`[MS-RDPESP]` 3.2.5.1.7). What the host still owes
+  on the open is answered `STATUS_CANCELLED` first (`[MS-RDPESP]` 3.2.5.1.3), a waiting
+  `IOCTL_SERIAL_WAIT_ON_MASK` among it. A port that is open when a new Server Announce or the channel's end
+  comes is `PortAborted`. Open ports count against `MAX_OPEN_FILES` with files and jobs, and draw their
+  `file_id` from the same IDs.
 - **A read and a write of a port carry no offset**: it MUST be zero, and any other value is ignored
   (`[MS-RDPESP]` 3.2.5.1.4, 3.2.5.1.5). A zero-length one reaches the host, unlike a file's Read:
   2.2.2.4 and 2.2.2.5 leave its meaning to the client's driver.
@@ -273,7 +276,7 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   has, `GET_COMMCONFIG`, `SET_COMMCONFIG` and `APPLY_DEFAULT_CONFIGURATION`, are not read.
 - **A Flush Buffers is refused as an unknown major**, since `[MS-RDPEFS]` 2.2.1.4 does not define one.
   .NET's `SerialPort.BaseStream.Flush` sends none (measured below). IronRDP hands it to its backend.
-- **A drive's name** goes in full into `DeviceData` and cut to seven ASCII characters into
+- **A drive's name** goes in full, with a NUL, into `DeviceData` and cut to seven ASCII characters into
   `PreferredDosName`. **`DeviceData` is ASCII, not the UTF-16 2.2.3.1 names**: WS2019 reads
   it as 8-bit characters, so a UTF-16 name registers as its first letter (measured below).
   FreeRDP sends ASCII; IronRDP sends UTF-16. The helper refuses a name that is empty, not
@@ -332,10 +335,11 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   or `STATUS_NO_SUCH_FILE` when none does. A later query takes the next, then
   `STATUS_NO_MORE_FILES` (2.2.3.3.10). One entry per response with `NextEntryOffset` zero, as
   FreeRDP sends. Matching ignores case and follows `[MS-FSA]` 2.1.4.4: `*`, `?`, and the DOS
-  wildcards `<`, `>` and `"`, in one pass over the name per pattern character: the pattern
-  is server-sized, and filling from every reachable position made a 400,000-character one
-  take 10.5 s against 0.33 s. On a `Refuse` drive, a directory with a component naming a
-  reserved device is `STATUS_ACCESS_DENIED`, the pattern left out (#762, #763). A Query
+  wildcards `<` (DOS_STAR, any run up to the name's last `.`), `>` (DOS_QM, any one character, or none
+  at a `.` or the name's end) and `"` (DOS_DOT, a `.`, or none at the name's end), in one pass over the name
+  per pattern character: the pattern is server-sized, and filling from every reachable position made a
+  400,000-character one take 10.5 s against 0.33 s. On a `Refuse` drive, a directory with a component naming
+  a reserved device is `STATUS_ACCESS_DENIED`, the pattern left out (#762, #763). A Query
   Directory on a file is `STATUS_NOT_A_DIRECTORY`; a change notification is
   `STATUS_NOT_SUPPORTED`, as FreeRDP answers it.
 - **A Read hands the host an offset and the most bytes to read**, and the host answers with
@@ -410,7 +414,9 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   Directory Control's `Length` and padding, a Close's or Lock's padding, every other known
   response's `Length`, except Set Information's, which is repeated. An IRP for a device
   never announced is ignored (3.1.5.2), and one whose
-  header reads but whose body does not is `STATUS_UNSUCCESSFUL` and the channel goes on.
+  header reads but whose body does not is `STATUS_UNSUCCESSFUL` and the channel goes on. A Device
+  Control Request for a drive or a printer is `STATUS_NOT_SUPPORTED` even then, since neither does
+  device control and what the request holds does not matter.
 - **A message the helper cannot read ends the channel** (3.1.5.2): one that does not decode,
   an unknown `Component` or `PacketId`, or a Client ID Confirm for another `ClientId`. The
   helper reports `Terminated` once and ignores everything after, a new Server Announce
@@ -465,6 +471,14 @@ and its opens, reads, writes, controls and closes reach the host (#422).
   3.2.5.1.3-5, 3.2.5.1.7
 
 ## Reference behaviour
+
+**What the unit tests' messages are taken from.** These printer and port messages in `rdpdr.rs`'s tests
+are written by hand from the specifications; a Device List Remove there is made by the core's own encoder,
+whose bytes `justrdp-pdu` checks against `[MS-RDPEFS]` 4.11's example. From `[MS-RDPEPC]`:
+the announcement is laid out by 2.2.2.1, the Cachedata messages by 2.2.2.3-6, the create is 4.1.7's, the
+close 4.1.8's, the write has 4.1.9's layout and the responses 4.1.10-12's. From `[MS-RDPESP]`: the
+announced ports are 4.1's COM2 and LPT1, the create is 4.2's, and the read, the write and the close are
+4.4's, with an `Offset` that is to be ignored in the first two.
 
 **Measured against the WS2019 test VM (#336, 2026-09-28):**
 
