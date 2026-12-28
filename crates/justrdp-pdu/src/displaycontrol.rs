@@ -133,18 +133,7 @@ impl DisplayControlClientPdu {
         let mut monitors =
             Vec::with_capacity(count.min(cur.remaining() / MONITOR_LAYOUT_SIZE as usize));
         for _ in 0..count {
-            monitors.push(Monitor {
-                flags: cur.read_u32_le()?,
-                left: cur.read_u32_le()? as i32,
-                top: cur.read_u32_le()? as i32,
-                width: cur.read_u32_le()?,
-                height: cur.read_u32_le()?,
-                physical_width: cur.read_u32_le()?,
-                physical_height: cur.read_u32_le()?,
-                orientation: cur.read_u32_le()?,
-                desktop_scale_factor: cur.read_u32_le()?,
-                device_scale_factor: cur.read_u32_le()?,
-            });
+            monitors.push(Monitor::read(&mut cur)?);
         }
         Ok(Self::MonitorLayout(monitors))
     }
@@ -265,6 +254,34 @@ impl Monitor {
             device_scale_factor: 100,
         }
     }
+
+    fn read(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
+        Ok(Self {
+            flags: cur.read_u32_le()?,
+            left: cur.read_u32_le()? as i32,
+            top: cur.read_u32_le()? as i32,
+            width: cur.read_u32_le()?,
+            height: cur.read_u32_le()?,
+            physical_width: cur.read_u32_le()?,
+            physical_height: cur.read_u32_le()?,
+            orientation: cur.read_u32_le()?,
+            desktop_scale_factor: cur.read_u32_le()?,
+            device_scale_factor: cur.read_u32_le()?,
+        })
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.left.to_le_bytes());
+        out.extend_from_slice(&self.top.to_le_bytes());
+        out.extend_from_slice(&self.width.to_le_bytes());
+        out.extend_from_slice(&self.height.to_le_bytes());
+        out.extend_from_slice(&self.physical_width.to_le_bytes());
+        out.extend_from_slice(&self.physical_height.to_le_bytes());
+        out.extend_from_slice(&self.orientation.to_le_bytes());
+        out.extend_from_slice(&self.desktop_scale_factor.to_le_bytes());
+        out.extend_from_slice(&self.device_scale_factor.to_le_bytes());
+    }
 }
 
 /// Encode a client→server Monitor Layout PDU (2.2.2.2) for `monitors`.
@@ -278,17 +295,8 @@ pub fn encode_monitor_layout(monitors: &[Monitor]) -> Result<Vec<u8>, EncodeErro
     out.extend_from_slice(&length.to_le_bytes());
     out.extend_from_slice(&MONITOR_LAYOUT_SIZE.to_le_bytes());
     out.extend_from_slice(&count.to_le_bytes());
-    for m in monitors {
-        out.extend_from_slice(&m.flags.to_le_bytes());
-        out.extend_from_slice(&m.left.to_le_bytes());
-        out.extend_from_slice(&m.top.to_le_bytes());
-        out.extend_from_slice(&m.width.to_le_bytes());
-        out.extend_from_slice(&m.height.to_le_bytes());
-        out.extend_from_slice(&m.physical_width.to_le_bytes());
-        out.extend_from_slice(&m.physical_height.to_le_bytes());
-        out.extend_from_slice(&m.orientation.to_le_bytes());
-        out.extend_from_slice(&m.desktop_scale_factor.to_le_bytes());
-        out.extend_from_slice(&m.device_scale_factor.to_le_bytes());
+    for monitor in monitors {
+        monitor.write(&mut out);
     }
     Ok(out)
 }

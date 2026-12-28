@@ -465,6 +465,13 @@ impl Drdynvc {
     }
 }
 
+pub(crate) fn encode_own_message(channel_id: u32, message: &[u8]) -> Vec<Vec<u8>> {
+    dvc::encode_data(channel_id, message).expect(
+        "the core's own messages are a Frame Acknowledge, a Caps Advertise its capset count bounds \
+         and a Monitor Layout of at most 16 monitors, far inside Data First's 32-bit length",
+    )
+}
+
 impl Drdynvc {
     /// The Display Control channel ID and server caps, once both are known — the
     /// preconditions for a resize request (MS-RDPEDISP 1.3: the client must consume the Caps
@@ -524,10 +531,7 @@ impl Drdynvc {
         self.processors
             .iter_mut()
             .find_map(|processor| processor.acknowledge_frame(frame_id))
-            .map(|(channel_id, message)| {
-                dvc::encode_data(channel_id, &message)
-                    .expect("a Frame Acknowledge is 20 bytes, which one Data PDU carries")
-            })
+            .map(|(channel_id, message)| encode_own_message(channel_id, &message))
             .ok_or(FrameAcknowledgeError::NotPending { frame_id })
     }
 
@@ -876,12 +880,8 @@ impl Drdynvc {
         for output in outputs {
             match output {
                 ProcessorOutput::Send(message) => {
-                    for pdu in dvc::encode_data(channel_id, &message).expect(
-                        "a processor sends a Frame Acknowledge or a Caps Advertise, whose capset \
-                         count holds it far inside Data First's 32-bit length",
-                    ) {
-                        events.push(DvcEvent::Send(pdu));
-                    }
+                    let pdus = encode_own_message(channel_id, &message);
+                    events.extend(pdus.into_iter().map(DvcEvent::Send));
                 }
                 ProcessorOutput::DisplayControlCaps(caps) => {
                     self.display_control = Some((channel_id, caps));

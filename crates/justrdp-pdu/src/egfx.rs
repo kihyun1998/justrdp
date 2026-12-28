@@ -908,19 +908,20 @@ impl<'a> Avc420BitmapStream<'a> {
     pub fn decode(data: &'a [u8]) -> Result<Self, DecodeError> {
         let mut cur = ReadCursor::new(data, "RFX_AVC420_BITMAP_STREAM");
         let count = cur.read_u32_le()? as usize;
-        let mut rects = Vec::with_capacity(count.min(cur.remaining() / 10));
+        let mut regions = Vec::with_capacity(count.min(cur.remaining() / 10));
         for _ in 0..count {
-            rects.push(Rect16::decode(&mut cur)?);
-        }
-        let mut regions = Vec::with_capacity(rects.len());
-        for rect in rects {
-            let qp_val = cur.read_u8()?;
             regions.push(Avc420Region {
-                rect,
-                quantization_parameter: qp_val & AVC420_MAX_QUANTIZATION_PARAMETER,
-                progressive: qp_val & 0x80 != 0,
-                quality: cur.read_u8()?,
+                rect: Rect16::decode(&mut cur)?,
+                quantization_parameter: 0,
+                progressive: false,
+                quality: 0,
             });
+        }
+        for region in &mut regions {
+            let qp_val = cur.read_u8()?;
+            region.quantization_parameter = qp_val & AVC420_MAX_QUANTIZATION_PARAMETER;
+            region.progressive = qp_val & 0x80 != 0;
+            region.quality = cur.read_u8()?;
         }
         Ok(Self {
             regions,
@@ -1852,23 +1853,6 @@ mod tests {
         assert_eq!(decoded.regions[0].quantization_parameter, 5);
         assert!(!decoded.regions[0].progressive);
         assert!(Avc420BitmapStream::decode(&[2, 0, 0, 0, 0, 0, 0, 0, 1, 0, 1, 0, 5, 7]).is_err());
-    }
-
-    #[test]
-    fn u32_counts_past_u32_are_refused() {
-        assert_eq!(
-            crate::error::u32_length("f", u32::MAX as usize),
-            Ok(u32::MAX)
-        );
-        #[cfg(target_pointer_width = "64")]
-        assert_eq!(
-            crate::error::u32_length("f", u32::MAX as usize + 1),
-            Err(EncodeError::TooLong {
-                field: "f",
-                len: u32::MAX as usize + 1,
-                max: u32::MAX as usize,
-            })
-        );
     }
 
     fn advertise(capsets: &[(u32, &[u8])]) -> Vec<u8> {

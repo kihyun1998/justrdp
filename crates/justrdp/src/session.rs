@@ -11,7 +11,9 @@
 
 use crate::cursor::{CursorEvent, CursorImage};
 use crate::disconnect::{DisconnectReason, ServerDisconnectCause};
-use crate::dvc::{Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle};
+use crate::dvc::{
+    Drdynvc, DvcError, DvcEvent, DynamicChannelError, DynamicChannelHandle, encode_own_message,
+};
 use crate::framebuffer::{FrameUpdate, Framebuffer};
 use crate::message_channel::{self, BandwidthMeter, MessageChannelError, Received};
 use crate::monitor::{MonitorLayout, ResizeError, ResizeLayout};
@@ -25,7 +27,7 @@ use justrdp_pdu::input::InputEvent;
 use justrdp_pdu::pointer::PointerUpdate;
 use justrdp_pdu::surface_commands::{self, SurfaceBits, SurfaceCommand};
 use justrdp_pdu::{
-    EncodeError, displaycontrol, dvc, fastpath, finalization, input, mcs, output_control, pointer,
+    EncodeError, displaycontrol, fastpath, finalization, input, mcs, output_control, pointer,
     session_info, share, sound, svc, tpkt, update, x224,
 };
 use zeroize::{Zeroize, Zeroizing};
@@ -1412,7 +1414,7 @@ impl SessionStateMachine {
     ) -> Result<(), SessionError> {
         if channel_id != self.config.io_channel_id {
             if Some(channel_id) == self.config.drdynvc_channel_id {
-                return self.on_drdynvc(channel_id, user_data, outputs);
+                return self.on_drdynvc(user_data, outputs);
             }
             return self.on_static_channel(channel_id, user_data, outputs);
         }
@@ -2192,7 +2194,6 @@ impl SessionStateMachine {
     /// responses and the [`SessionOutput::DisplayControlReady`] milestone.
     fn on_drdynvc(
         &mut self,
-        mcs_channel_id: u16,
         payload: &[u8],
         outputs: &mut Vec<SessionOutput>,
     ) -> Result<(), SessionError> {
@@ -2202,37 +2203,28 @@ impl SessionStateMachine {
         self.call_spent += self.drdynvc.call_spent();
         let events = events?;
         self.note_channel_flow(payload, outputs);
-        self.on_dvc_events(mcs_channel_id, events, outputs)
+        self.on_dvc_events(events, outputs)
     }
 
     /// Continue a dynamic-channel message stopped at the last call's budget.
     fn resume_drdynvc(&mut self, outputs: &mut Vec<SessionOutput>) -> Result<(), SessionError> {
-        let Some(mcs_channel_id) = self.config.drdynvc_channel_id else {
-            return Ok(());
-        };
         self.drdynvc.begin_call(self.paint_budget());
         let events = self.drdynvc.resume();
         self.call_spent += self.drdynvc.call_spent();
-        self.on_dvc_events(mcs_channel_id, events?, outputs)
+        self.on_dvc_events(events?, outputs)
     }
 
     /// Act on what the dynamic-channel manager produced, then blit what EGFX painted.
     fn on_dvc_events(
         &mut self,
-        mcs_channel_id: u16,
         events: Vec<DvcEvent>,
         outputs: &mut Vec<SessionOutput>,
     ) -> Result<(), SessionError> {
         for event in events {
             match event {
                 DvcEvent::Send(pdu) => {
-                    let chunks = svc::encode_chunks(&pdu)
-                        .expect("a drdynvc PDU fits one 1,600-byte chunk, far inside u32");
-                    outputs.extend(
-                        self.unless_suspended(mcs_channel_id, chunks)
-                            .into_iter()
-                            .map(SessionOutput::WriteBytes),
-                    );
+                    let frames = self.drdynvc_frames(&[pdu]);
+                    outputs.extend(frames.into_iter().map(SessionOutput::WriteBytes));
                 }
                 DvcEvent::DisplayControlReady => {
                     outputs.push(SessionOutput::DisplayControlReady);
@@ -2543,10 +2535,6 @@ impl SessionStateMachine {
     /// gap, and the layout is refused ([`ResizeError::RoundedApart`]). A refused layout sends
     /// nothing.
     pub fn request_resize(&mut self, layout: &MonitorLayout) -> Result<Vec<Vec<u8>>, ResizeError> {
-        let drdynvc_id = self
-            .config
-            .drdynvc_channel_id
-            .ok_or(ResizeError::NotReady)?;
         let (channel_id, caps) = self
             .drdynvc
             .display_control()
@@ -2565,14 +2553,8 @@ impl SessionStateMachine {
         );
         let layout = displaycontrol::encode_monitor_layout(&monitors)
             .expect("a Monitor Layout of at most 16 monitors is 656 bytes, inside its u32 Length");
-        let chunks = dvc::encode_data(channel_id, &layout)
-            .expect("a Monitor Layout of at most 656 bytes is one Data PDU")
-            .iter()
-            .flat_map(|pdu| {
-                svc::encode_chunks(pdu).expect("a Data PDU of a 656-byte layout is far inside u32")
-            })
-            .collect::<Vec<_>>();
-        Ok(self.unless_suspended(drdynvc_id, chunks))
+        let pdus = encode_own_message(channel_id, &layout);
+        Ok(self.drdynvc_frames(&pdus))
     }
 
     /// Encode `message` for the host static channel `channel`: split into chunks
@@ -2652,7 +2634,7 @@ impl SessionStateMachine {
     }
 
     /// The frames carrying drdynvc `pdus` on the drdynvc channel, or none while suspended.
-    /// A host channel is open only when drdynvc was granted, so the channel ID is known.
+    /// A dynamic channel is open only when drdynvc was granted, so the channel ID is known.
     fn drdynvc_frames<P>(&mut self, pdus: &[P]) -> Vec<Vec<u8>>
     where
         P: AsRef<[u8]> + From<Vec<u8>> + Into<SecretBytes>,
@@ -2712,6 +2694,7 @@ mod tests {
     use crate::monitor::tests::{at, wire_monitor};
     use crate::{Monitor, MonitorLayoutError};
     use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
+    use justrdp_pdu::dvc;
     use justrdp_pdu::gcc::{MonitorDef, MonitorFlags};
 
     const IO: u16 = 1003;

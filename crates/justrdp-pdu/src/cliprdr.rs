@@ -575,8 +575,14 @@ pub fn encode_format_data_request(format_id: u32) -> Vec<u8> {
 pub fn encode_format_data_response(data: Option<&[u8]>) -> Result<Vec<u8>, EncodeError> {
     match data {
         Some(data) => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_OK, &[data]),
-        None => with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, &[]),
+        None => Ok(encode_format_data_failure()),
     }
+}
+
+/// Encode a failed Format Data Response PDU: `CB_RESPONSE_FAIL` with no data, the bytes
+/// [`encode_format_data_response`] writes for `None`.
+pub fn encode_format_data_failure() -> Vec<u8> {
+    with_header(CB_FORMAT_DATA_RESPONSE, CB_RESPONSE_FAIL, &[]).expect("an empty body fits dataLen")
 }
 
 /// `CF_UNICODETEXT` data for `text`: UTF-16LE with a NUL terminator.
@@ -725,15 +731,25 @@ pub fn encode_file_contents_response(
     stream_id: u32,
     data: Option<&[u8]>,
 ) -> Result<Vec<u8>, EncodeError> {
-    let stream_id = stream_id.to_le_bytes();
     match data {
         Some(data) => with_header(
             CB_FILECONTENTS_RESPONSE,
             CB_RESPONSE_OK,
-            &[&stream_id, data],
+            &[&stream_id.to_le_bytes(), data],
         ),
-        None => with_header(CB_FILECONTENTS_RESPONSE, CB_RESPONSE_FAIL, &[&stream_id]),
+        None => Ok(encode_file_contents_failure(stream_id)),
     }
+}
+
+/// Encode a failed File Contents Response PDU: `CB_RESPONSE_FAIL` with the request's
+/// `streamId` and no data, the bytes [`encode_file_contents_response`] writes for `None`.
+pub fn encode_file_contents_failure(stream_id: u32) -> Vec<u8> {
+    with_header(
+        CB_FILECONTENTS_RESPONSE,
+        CB_RESPONSE_FAIL,
+        &[&stream_id.to_le_bytes()],
+    )
+    .expect("a 4-byte body fits dataLen")
 }
 
 /// Encode a Lock Clipboard Data PDU.
@@ -1186,8 +1202,9 @@ mod tests {
                 data: Some(b"hi".to_vec())
             }
         );
-        let fail = encode_format_data_response(None).unwrap();
+        let fail = encode_format_data_failure();
         assert_eq!(fail, [0x05, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        assert_eq!(encode_format_data_response(None).as_ref(), Ok(&fail));
         assert_eq!(
             ClipboardPdu::decode(&fail, true).unwrap(),
             ClipboardPdu::FormatDataResponse { data: None }
@@ -1458,7 +1475,9 @@ mod tests {
                 data: Some(b"abc".to_vec())
             }
         );
-        let fail = encode_file_contents_response(9, None).unwrap();
+        let fail = encode_file_contents_failure(9);
+        assert_eq!(fail, [0x09, 0, 0x02, 0, 4, 0, 0, 0, 9, 0, 0, 0]);
+        assert_eq!(encode_file_contents_response(9, None).as_ref(), Ok(&fail));
         assert_eq!(
             ClipboardPdu::decode(&fail, true).unwrap(),
             ClipboardPdu::FileContentsResponse {

@@ -668,11 +668,11 @@ glossary, which is vocabulary rather than a decision.
 - `justrdp/src/session.rs` — `SessionOutput::ChannelData`, `send_channel`, `ChannelSendError`
 - `justrdp-pdu/src/cliprdr.rs` — `ClipboardPdu`, `GeneralCapability`, `Format`,
   `encode_capabilities`, `encode_format_list`, `encode_format_list_response`,
-  `encode_format_data_request`, `encode_format_data_response`, `encode_unicode_text`,
-  `decode_unicode_text`, `padding`, `FileDescriptor`, `decode_file_list`, `encode_file_list`,
-  `FileContentsRequest`, `FileContentsOp`, `encode_file_contents_request`,
-  `encode_file_contents_response`, `encode_lock_clip_data`, `encode_unlock_clip_data`,
-  `is_contained_file_name`, `FILE_NAME_MAX_UNITS`
+  `encode_format_data_request`, `encode_format_data_response`, `encode_format_data_failure`,
+  `encode_unicode_text`, `decode_unicode_text`, `padding`, `FileDescriptor`, `decode_file_list`,
+  `encode_file_list`, `FileContentsRequest`, `FileContentsOp`, `encode_file_contents_request`,
+  `encode_file_contents_response`, `encode_file_contents_failure`, `encode_lock_clip_data`,
+  `encode_unlock_clip_data`, `is_contained_file_name`, `FILE_NAME_MAX_UNITS`
 - `justrdp/src/cliprdr.rs` — `Clipboard`, `ClipboardOutput`, `RequestError`,
   `FileRequestError`, `Announcement`, `AnnounceError`, `FileAnnounceError`, `FileRespondError`,
   `channel_def`,

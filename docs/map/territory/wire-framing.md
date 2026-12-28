@@ -121,10 +121,11 @@ hand-rolled here, but it decides the dependency, not the encoders.
   `EncodeError::TooLong` (#713). The core reaches it only through `send_dynamic_channel`, whose
   host message nothing else bounds, and passes it on as `DynamicChannelError::Encode`; what the
   core itself sends on a dynamic channel, a 20-byte Frame Acknowledge, a Caps Advertise held by
-  its capset count and a Monitor Layout of at most 656 bytes (16 monitors), is far inside it. Its test checks
-  the length, not a 4 GiB message; a call site that writes `message.len() as u32` instead of the
-  checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713), and
-  a message past 4 GiB through `encode_data` itself is not run.
+  its capset count and a Monitor Layout of at most 656 bytes (16 monitors), is far inside it and goes
+  through `justrdp`'s `dvc::encode_own_message`, which expects success. The boundary is tested on
+  `error::u32_length` alone (#716): the refusal naming `DYNVC_DATA_FIRST.Length` takes a message past
+  4 GiB, and no test makes one. A call site that writes `message.len() as u32` instead of the
+  checked length fails `clippy -D warnings` on the unused `total_length` (measured, #713).
   `displaycontrol::encode_monitor_layout` refuses more than 107,374,181 monitors with
   `EncodeError::TooLong` naming `NumMonitors` (#715): its 32-bit `Length` counts 16 + 40 bytes
   a monitor, so it runs out long before `NumMonitors` does, and one more monitor would be written
@@ -146,7 +147,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   Format Data Response still fits. A bound at `dataLen`'s own `u32::MAX` let 8 bytes through
   that `send_channel` then refused after the clipboard helper had acted (#717's lens review,
   probed). The other clipboard encoders write a fixed body of at most 28 bytes and expect
-  success. How the core passes these refusals to the host is in `virtual-channels.md`. What the
+  success, a failed response's `encode_format_data_failure` and `encode_file_contents_failure` (#716)
+  among them. How the core passes these refusals to the host is in `virtual-channels.md`. What the
   core chunks itself, a drdynvc PDU that fits one 1,600-byte chunk, is far inside the limit. As
   with #713 the tests check the lengths, not a 4 GiB message; writing `message.len() as u32` or
   `len as u32` in place of the checked length fails `clippy -D warnings` on the unused

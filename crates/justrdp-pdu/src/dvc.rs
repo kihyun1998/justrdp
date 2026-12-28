@@ -186,61 +186,33 @@ fn push_var(out: &mut Vec<u8>, value: u32) -> u8 {
     }
 }
 
-fn split_header(pdu: &[u8]) -> Result<(u8, u8, u8, ReadCursor<'_>), DecodeError> {
-    let mut cur = ReadCursor::new(pdu, "drdynvc pdu");
-    let header = cur.read_u8()?;
-    Ok((header >> 4, (header >> 2) & 0x03, header & 0x03, cur))
-}
-
-enum Shared<'a> {
-    DataFirst {
-        channel_id: u32,
-        total_length: u32,
-        data: &'a [u8],
-    },
-    Data {
-        channel_id: u32,
-        data: &'a [u8],
-    },
-    Close {
-        channel_id: u32,
-    },
-    Other(u8),
-}
-
-fn decode_shared<'a>(
+struct Header<'a> {
     cmd: u8,
     sp: u8,
     cb_id: u8,
-    cur: &mut ReadCursor<'a>,
-) -> Result<Shared<'a>, DecodeError> {
-    Ok(match cmd {
-        CMD_DATA_FIRST => {
-            let channel_id = read_var(cur, cb_id, "DYNVC_DATA_FIRST.ChannelId")?;
-            let total_length = read_var(cur, sp, "DYNVC_DATA_FIRST.Length")?;
-            let data = cur.read_slice(cur.remaining())?;
-            Shared::DataFirst {
-                channel_id,
-                total_length,
-                data,
-            }
-        }
-        CMD_DATA => {
-            let channel_id = read_var(cur, cb_id, "DYNVC_DATA.ChannelId")?;
-            let data = cur.read_slice(cur.remaining())?;
-            Shared::Data { channel_id, data }
-        }
-        CMD_CLOSE => Shared::Close {
-            channel_id: read_var(cur, cb_id, "DYNVC_CLOSE.ChannelId")?,
-        },
-        cmd => Shared::Other(cmd),
+    cur: ReadCursor<'a>,
+}
+
+fn split_header(pdu: &[u8]) -> Result<Header<'_>, DecodeError> {
+    let mut cur = ReadCursor::new(pdu, "drdynvc pdu");
+    let header = cur.read_u8()?;
+    Ok(Header {
+        cmd: header >> 4,
+        sp: (header >> 2) & 0x03,
+        cb_id: header & 0x03,
+        cur,
     })
 }
 
 impl<'a> DvcMessage<'a> {
     /// Decode one complete (SVC-reassembled) drdynvc PDU.
     pub fn decode(pdu: &'a [u8]) -> Result<Self, DecodeError> {
-        let (cmd, sp, cb_id, mut cur) = split_header(pdu)?;
+        let Header {
+            cmd,
+            sp,
+            cb_id,
+            mut cur,
+        } = split_header(pdu)?;
         match cmd {
             CMD_CAPABILITIES => {
                 cur.read_u8()?; // Pad
@@ -259,20 +231,19 @@ impl<'a> DvcMessage<'a> {
                     })?;
                 Ok(DvcMessage::CreateRequest { channel_id, name })
             }
-            cmd => Ok(match decode_shared(cmd, sp, cb_id, &mut cur)? {
-                Shared::DataFirst {
-                    channel_id,
-                    total_length,
-                    data,
-                } => DvcMessage::DataFirst {
-                    channel_id,
-                    total_length,
-                    data,
-                },
-                Shared::Data { channel_id, data } => DvcMessage::Data { channel_id, data },
-                Shared::Close { channel_id } => DvcMessage::Close { channel_id },
-                Shared::Other(cmd) => DvcMessage::Unsupported { cmd },
+            CMD_DATA_FIRST => Ok(DvcMessage::DataFirst {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_DATA_FIRST.ChannelId")?,
+                total_length: read_var(&mut cur, sp, "DYNVC_DATA_FIRST.Length")?,
+                data: cur.read_slice(cur.remaining())?,
             }),
+            CMD_DATA => Ok(DvcMessage::Data {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_DATA.ChannelId")?,
+                data: cur.read_slice(cur.remaining())?,
+            }),
+            CMD_CLOSE => Ok(DvcMessage::Close {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_CLOSE.ChannelId")?,
+            }),
+            cmd => Ok(DvcMessage::Unsupported { cmd }),
         }
     }
 }
@@ -280,7 +251,12 @@ impl<'a> DvcMessage<'a> {
 impl<'a> DvcClientMessage<'a> {
     /// Decode one complete (SVC-reassembled) drdynvc PDU a client sent.
     pub fn decode(pdu: &'a [u8]) -> Result<Self, DecodeError> {
-        let (cmd, sp, cb_id, mut cur) = split_header(pdu)?;
+        let Header {
+            cmd,
+            sp,
+            cb_id,
+            mut cur,
+        } = split_header(pdu)?;
         match cmd {
             CMD_CAPABILITIES => {
                 let _pad = cur.read_u8()?;
@@ -292,20 +268,19 @@ impl<'a> DvcClientMessage<'a> {
                 channel_id: read_var(&mut cur, cb_id, "DYNVC_CREATE_RSP.ChannelId")?,
                 creation_status: cur.read_u32_le()?,
             }),
-            cmd => Ok(match decode_shared(cmd, sp, cb_id, &mut cur)? {
-                Shared::DataFirst {
-                    channel_id,
-                    total_length,
-                    data,
-                } => DvcClientMessage::DataFirst {
-                    channel_id,
-                    total_length,
-                    data,
-                },
-                Shared::Data { channel_id, data } => DvcClientMessage::Data { channel_id, data },
-                Shared::Close { channel_id } => DvcClientMessage::Close { channel_id },
-                Shared::Other(cmd) => DvcClientMessage::Unsupported { cmd },
+            CMD_DATA_FIRST => Ok(DvcClientMessage::DataFirst {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_DATA_FIRST.ChannelId")?,
+                total_length: read_var(&mut cur, sp, "DYNVC_DATA_FIRST.Length")?,
+                data: cur.read_slice(cur.remaining())?,
             }),
+            CMD_DATA => Ok(DvcClientMessage::Data {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_DATA.ChannelId")?,
+                data: cur.read_slice(cur.remaining())?,
+            }),
+            CMD_CLOSE => Ok(DvcClientMessage::Close {
+                channel_id: read_var(&mut cur, cb_id, "DYNVC_CLOSE.ChannelId")?,
+            }),
+            cmd => Ok(DvcClientMessage::Unsupported { cmd }),
         }
     }
 }
@@ -382,7 +357,7 @@ pub fn encode_data(channel_id: u32, message: &[u8]) -> Result<Vec<Vec<u8>>, Enco
         out.extend_from_slice(message);
         return Ok(vec![out]);
     }
-    let total_length = data_first_length(message.len())?;
+    let total_length = u32_length("DYNVC_DATA_FIRST.Length", message.len())?;
     let mut pdus = Vec::new();
     let mut chunks = message.chunks(MAX_DATA_CHUNK);
     let first = chunks.next().expect("message is longer than one chunk");
@@ -404,10 +379,6 @@ pub fn encode_data(channel_id: u32, message: &[u8]) -> Result<Vec<Vec<u8>>, Enco
         pdus.push(out);
     }
     Ok(pdus)
-}
-
-fn data_first_length(len: usize) -> Result<u32, EncodeError> {
-    u32_length("DYNVC_DATA_FIRST.Length", len)
 }
 
 #[cfg(test)]
@@ -661,20 +632,6 @@ mod tests {
         for pdu in &pdus {
             assert_eq!(crate::svc::encode_chunks(pdu).unwrap().len(), 1);
         }
-    }
-
-    #[test]
-    fn a_message_data_first_cannot_announce_is_refused() {
-        assert_eq!(data_first_length(u32::MAX as usize), Ok(u32::MAX));
-        #[cfg(target_pointer_width = "64")]
-        assert_eq!(
-            data_first_length(u32::MAX as usize + 1),
-            Err(EncodeError::TooLong {
-                field: "DYNVC_DATA_FIRST.Length",
-                len: u32::MAX as usize + 1,
-                max: u32::MAX as usize,
-            })
-        );
     }
 
     #[test]

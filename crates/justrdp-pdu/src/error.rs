@@ -127,3 +127,22 @@ pub(crate) fn length_up_to<T: TryFrom<usize>>(
         .filter(|_| len <= max)
         .ok_or(EncodeError::TooLong { field, len, max })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn u32_length_refuses_one_past_u32() {
+        assert_eq!(u32_length("f", u32::MAX as usize), Ok(u32::MAX));
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(
+            u32_length("f", u32::MAX as usize + 1),
+            Err(EncodeError::TooLong {
+                field: "f",
+                len: u32::MAX as usize + 1,
+                max: u32::MAX as usize,
+            })
+        );
+    }
+}

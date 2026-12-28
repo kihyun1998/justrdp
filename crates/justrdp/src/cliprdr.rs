@@ -551,7 +551,7 @@ impl Clipboard {
             match self.owed.pop_front() {
                 Some(Owed::Ready(answer)) => out.push(file_list_response(&answer)),
                 Some(Owed::Refused(count)) => {
-                    out.extend(core::iter::repeat_with(data_failure).take(count))
+                    out.extend(core::iter::repeat_with(pdu::encode_format_data_failure).take(count))
                 }
                 _ => {}
             }
@@ -798,7 +798,7 @@ impl Clipboard {
     /// Answer a server request with a failure, after every answer still owed before it.
     fn refuse_request(&mut self) -> Vec<ClipboardOutput> {
         match self.owed.back_mut() {
-            None => vec![ClipboardOutput::Send(data_failure())],
+            None => vec![ClipboardOutput::Send(pdu::encode_format_data_failure())],
             Some(Owed::Refused(count)) => {
                 *count = count.saturating_add(1);
                 Vec::new()
@@ -862,9 +862,9 @@ impl Clipboard {
             }
             // A request whose streamId can be read is answered, as a well-formed one would be.
             Some(pdu::CB_FILECONTENTS_REQUEST) => match stream_id(message) {
-                Some(stream_id) => Ok(vec![ClipboardOutput::Send(file_contents_failure(
-                    stream_id,
-                ))]),
+                Some(stream_id) => Ok(vec![ClipboardOutput::Send(
+                    pdu::encode_file_contents_failure(stream_id),
+                )]),
                 None => Err(error),
             },
             Some(pdu::CB_FILECONTENTS_RESPONSE) => {
@@ -1024,15 +1024,9 @@ impl Clipboard {
 /// A failed File Contents Response for a server request the helper cannot serve.
 fn refuse_file_contents(stream_id: u32, why: &'static str) -> Vec<ClipboardOutput> {
     tracing::warn!(target: "rdp_cliprdr", stream_id, why, "File Contents Request refused");
-    vec![ClipboardOutput::Send(file_contents_failure(stream_id))]
-}
-
-fn file_contents_failure(stream_id: u32) -> Vec<u8> {
-    pdu::encode_file_contents_response(stream_id, None).expect("a failure is its 4-byte streamId")
-}
-
-fn data_failure() -> Vec<u8> {
-    pdu::encode_format_data_response(None).expect("a failure carries no data")
+    vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(
+        stream_id,
+    ))]
 }
 
 fn file_list_response(list: &[u8]) -> Vec<u8> {
@@ -1322,7 +1316,7 @@ mod tests {
         server_copied(&mut clipboard, &[unicode_text()]);
         clipboard.request(CF_UNICODETEXT).unwrap();
         let outputs = clipboard
-            .process(&pdu::encode_format_data_response(None).unwrap())
+            .process(&pdu::encode_format_data_failure())
             .unwrap();
         assert_eq!(
             outputs,
@@ -1363,7 +1357,7 @@ mod tests {
             })
         );
         clipboard
-            .process(&pdu::encode_format_data_response(None).unwrap())
+            .process(&pdu::encode_format_data_failure())
             .unwrap();
         assert!(clipboard.request(CF_UNICODETEXT).is_ok());
     }
@@ -1404,7 +1398,7 @@ mod tests {
         clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert_eq!(
             clipboard.respond(None).unwrap(),
-            vec![pdu::encode_format_data_response(None).unwrap()]
+            vec![pdu::encode_format_data_failure()]
         );
     }
 
@@ -1422,9 +1416,7 @@ mod tests {
         let outputs = clipboard.process(&data_request(1)).unwrap();
         assert_eq!(
             outputs,
-            vec![ClipboardOutput::Send(
-                pdu::encode_format_data_response(None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_format_data_failure())]
         );
         assert!(clipboard.respond(Some(b"x")).unwrap().is_empty());
     }
@@ -1464,7 +1456,7 @@ mod tests {
             clipboard.respond(Some(b"text")).unwrap(),
             vec![
                 pdu::encode_format_data_response(Some(b"text")).unwrap(),
-                pdu::encode_format_data_response(None).unwrap()
+                pdu::encode_format_data_failure()
             ]
         );
     }
@@ -1505,7 +1497,7 @@ mod tests {
         assert!(
             last[1..]
                 .iter()
-                .all(|r| *r == pdu::encode_format_data_response(None).unwrap())
+                .all(|r| *r == pdu::encode_format_data_failure())
         );
         assert!(clipboard.owed.is_empty());
     }
@@ -1517,9 +1509,7 @@ mod tests {
         let short = [0x04, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x0d, 0x00];
         assert_eq!(
             clipboard.process(&short).unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_format_data_response(None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_format_data_failure())]
         );
     }
 
@@ -1776,9 +1766,7 @@ mod tests {
         let outputs = clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
         assert_eq!(
             outputs,
-            vec![ClipboardOutput::Send(
-                pdu::encode_format_data_response(None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_format_data_failure())]
         );
         clipboard.announce(vec![unicode_text()]).unwrap();
         let outputs = clipboard.process(&data_request(CF_UNICODETEXT)).unwrap();
@@ -1968,7 +1956,7 @@ mod tests {
                 &pdu::encode_file_list(&[a_file("..\\x", 1)]).unwrap(),
             ))
             .unwrap(),
-            pdu::encode_format_data_response(None).unwrap(),
+            pdu::encode_format_data_failure(),
             vec![0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
         ];
         for (n, answer) in answers.iter().enumerate() {
@@ -2202,9 +2190,7 @@ mod tests {
             op: FileContentsOp::Size,
             clip_data_id: None,
         });
-        let refusal = vec![ClipboardOutput::Send(
-            pdu::encode_file_contents_response(4, None).unwrap(),
-        )];
+        let refusal = vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(4))];
         assert_eq!(clipboard.process(&request).unwrap(), refusal);
         let mut both = request.clone();
         both[16] = 3;
@@ -2294,8 +2280,8 @@ mod tests {
             clipboard.respond(Some(b"t")).unwrap(),
             vec![
                 pdu::encode_format_data_response(Some(b"t")).unwrap(),
-                pdu::encode_format_data_response(None).unwrap(),
-                pdu::encode_format_data_response(None).unwrap(),
+                pdu::encode_format_data_failure(),
+                pdu::encode_format_data_failure(),
             ]
         );
     }
@@ -2380,11 +2366,11 @@ mod tests {
         );
         assert_eq!(
             clipboard.respond_file_range(1, None),
-            Ok(pdu::encode_file_contents_response(1, None).unwrap())
+            Ok(pdu::encode_file_contents_failure(1))
         );
         assert_eq!(
             clipboard.respond_file_size(2, None),
-            Ok(pdu::encode_file_contents_response(2, None).unwrap())
+            Ok(pdu::encode_file_contents_failure(2))
         );
     }
 
@@ -2393,9 +2379,9 @@ mod tests {
     #[test]
     fn a_request_for_no_such_file_is_refused() {
         let refused = |stream_id| {
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(stream_id, None).unwrap(),
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(
+                stream_id,
+            ))]
         };
         let mut clipboard = ready();
         clipboard.announce_files(host_files(), Vec::new()).unwrap();
@@ -2480,9 +2466,9 @@ mod tests {
                 clipboard
                     .process(&server_asks(stream_id, 0, FileContentsOp::Size, lock))
                     .unwrap(),
-                vec![ClipboardOutput::Send(
-                    pdu::encode_file_contents_response(stream_id, None).unwrap()
-                )]
+                vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(
+                    stream_id
+                ))]
             );
         }
         clipboard.announce_files(host_files(), Vec::new()).unwrap();
@@ -2505,9 +2491,7 @@ mod tests {
             clipboard
                 .process(&server_asks(5, 1, range(0, 8), None))
                 .unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(5, None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(5))]
         );
         assert!(clipboard.respond_file_size(5, Some(12)).is_ok());
     }
@@ -2529,9 +2513,9 @@ mod tests {
             clipboard
                 .process(&server_asks(bound + 1, 0, FileContentsOp::Size, None))
                 .unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(bound + 1, None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(
+                bound + 1
+            ))]
         );
         assert!(clipboard.respond_file_size(1, Some(12)).is_ok());
         let outputs = clipboard
@@ -2665,9 +2649,7 @@ mod tests {
             clipboard
                 .process(&server_asks(4, 1, FileContentsOp::Size, Some(9)))
                 .unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(4, None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(4))]
         );
     }
 
@@ -2696,9 +2678,7 @@ mod tests {
             clipboard
                 .process(&server_asks(1, 0, FileContentsOp::Size, None))
                 .unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(1, None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(1))]
         );
     }
 
@@ -2713,9 +2693,7 @@ mod tests {
             clipboard
                 .process(&server_asks(1, 0, FileContentsOp::Size, Some(1)))
                 .unwrap(),
-            vec![ClipboardOutput::Send(
-                pdu::encode_file_contents_response(1, None).unwrap()
-            )]
+            vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(1))]
         );
         assert!(clipboard.process(&unlock(2)).unwrap().is_empty());
     }
@@ -2919,9 +2897,7 @@ mod tests {
                 clipboard
                     .process(&server_asks(7, 0, FileContentsOp::Size, None))
                     .unwrap(),
-                vec![ClipboardOutput::Send(
-                    pdu::encode_file_contents_response(7, None).unwrap()
-                )]
+                vec![ClipboardOutput::Send(pdu::encode_file_contents_failure(7))]
             );
         }
         assert_eq!(off.general_flags(), unoffered.general_flags());
