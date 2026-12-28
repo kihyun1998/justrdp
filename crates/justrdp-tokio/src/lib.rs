@@ -16854,7 +16854,7 @@ mod tests {
             let (mut stream, server) = tokio::io::duplex(64 * 1024);
             let mut machine = terminal_value_machine();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(1050)).await;
                 drop(server);
             });
             let cancel = CancellationToken::new();
