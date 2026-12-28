@@ -15,7 +15,7 @@
 //! `encode_*` functions named for server PDUs write what a host's in-process test server sends
 //! (ADR-0021 Amendment); it wraps them with [`wrap_uncompressed`].
 
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, counted_body};
 use crate::error::{DecodeError, EncodeError, u16_length, u32_length};
 use crate::gcc::{self, MonitorDef};
 
@@ -355,13 +355,8 @@ fn split_first(blob: &[u8]) -> Result<(u16, &[u8], usize), DecodeError> {
     let cmd_id = cur.read_u16_le()?;
     let _flags = cur.read_u16_le()?;
     let pdu_length = cur.read_u32_le()? as usize;
-    if pdu_length < 8 || pdu_length > blob.len() {
-        return Err(DecodeError::InvalidField {
-            field: "RDPGFX_HEADER.pduLength",
-            reason: "length does not cover the header or exceeds the blob",
-        });
-    }
-    Ok((cmd_id, &blob[8..pdu_length], pdu_length))
+    let body = counted_body(blob, 8, pdu_length, "RDPGFX_HEADER.pduLength")?;
+    Ok((cmd_id, body, pdu_length))
 }
 
 fn walk<'a, T>(

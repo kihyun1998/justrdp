@@ -52,6 +52,8 @@ pub mod share;
 pub mod sound;
 pub mod surface_commands;
 pub mod svc;
+#[cfg(test)]
+mod test_hex;
 pub mod tpkt;
 pub mod tsgu;
 pub mod update;

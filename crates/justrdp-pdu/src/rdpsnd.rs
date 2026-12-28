@@ -364,14 +364,8 @@ pub fn encode_wave_confirm(timestamp: u16, block_no: u8) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_hex::hex;
     use proptest::prelude::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
 
     /// `[MS-RDPEA]` 4.1.1, byte for byte.
     const SERVER_FORMATS: &str = "072b900008fb8b00e0f1090070271f7700000500ff050000010002002256000088580100040010000000060002002256000044ac0000020008000000070002002256000044ac0000020008000000020002002256000027570000000404002000f403070000010000000200ff00000000c0004000f0000000cc0130ff880118ff1100020022560000b9560000000404000200f903";

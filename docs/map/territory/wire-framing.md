@@ -214,7 +214,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
 - `justrdp-pdu/src/fastpath.rs` — `is_fastpath`, `frame_len`, `decode_updates`,
   `encode_pdu`
 - `justrdp-pdu/src/cursor.rs` — `ReadCursor`, `utf16_string`, `read_utf16_fixed`, `put_utf16_fixed` (#705),
-  `put_utf16_nul`, `refuse_nul` (#707), `put_ansi_nul`, `put_ansi_fixed`, `HOLDS_NUL` (#708)
+  `put_utf16_nul`, `refuse_nul` (#707), `put_ansi_nul`, `put_ansi_fixed`, `HOLDS_NUL` (#708),
+  `counted_body` (#793), the bound of a body whose header gives the message's length
 - `justrdp-pdu/src/ber.rs` — `read_length`, `read_integer`, `read_octet_string`, `write_octet_string`,
   `read_sequence_tag`, `read_application_tag`, `read_bool`, `read_enumerated`
 - `justrdp-pdu/src/per.rs` — `read_length`, `write_length`, `MAX_LENGTH`, `read_choice`, `read_enum`,

@@ -5,7 +5,7 @@
 //! The server speaks first with its Server Ready PDU; the client answers Client Ready, and from
 //! then on sends the position ([`encode_base_location3d`]).
 
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, counted_body};
 use crate::error::{DecodeError, EncodeError};
 
 /// The dynamic channel name (2.1).
@@ -55,12 +55,7 @@ impl ServerPdu {
         if pdu_type != PDUTYPE_SERVER_READY {
             return Ok(ServerPdu::Unknown { pdu_type });
         }
-        let body = message
-            .get(HEADER_SIZE..length)
-            .ok_or(DecodeError::InvalidField {
-                field: "RDPLOCATION_HEADER.pduLength",
-                reason: "it does not cover the header or exceeds the message",
-            })?;
+        let body = counted_body(message, HEADER_SIZE, length, "RDPLOCATION_HEADER.pduLength")?;
         let mut body = ReadCursor::new(body, "RDPLOCATION_SERVER_READY_PDU");
         Ok(ServerPdu::Ready {
             protocol_version: body.read_u32_le()?,
@@ -238,13 +233,8 @@ pub fn encode_base_location3d(position: &Position) -> Result<Vec<u8>, EncodeErro
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_hex::hex;
     use proptest::prelude::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        s.split_ascii_whitespace()
-            .map(|byte| u8::from_str_radix(byte, 16).unwrap())
-            .collect()
-    }
 
     #[test]
     fn a_server_ready_pdu_gives_its_version_with_or_without_flags() {

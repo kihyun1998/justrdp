@@ -8,7 +8,7 @@
 //! sends; [`encode_caps`] writes the server's Caps PDU for a host's in-process test server
 //! (ADR-0021 Amendment).
 
-use crate::cursor::ReadCursor;
+use crate::cursor::{ReadCursor, counted_body};
 use crate::error::{DecodeError, EncodeError};
 
 /// The dynamic channel name the server uses in its drdynvc Create Request.
@@ -79,16 +79,8 @@ fn read_header(message: &[u8]) -> Result<(u32, ReadCursor<'_>), DecodeError> {
     let mut cur = ReadCursor::new(message, "DISPLAYCONTROL_HEADER");
     let pdu_type = cur.read_u32_le()?;
     let length = cur.read_u32_le()? as usize;
-    if length < 8 || length > message.len() {
-        return Err(DecodeError::InvalidField {
-            field: "DISPLAYCONTROL_HEADER.Length",
-            reason: "length does not cover the header or exceeds the message",
-        });
-    }
-    Ok((
-        pdu_type,
-        ReadCursor::new(&message[8..length], "DISPLAYCONTROL_HEADER"),
-    ))
+    let body = counted_body(message, 8, length, "DISPLAYCONTROL_HEADER.Length")?;
+    Ok((pdu_type, ReadCursor::new(body, "DISPLAYCONTROL_HEADER")))
 }
 
 impl DisplayControlPdu {

@@ -4908,7 +4908,7 @@ mod tests {
                     .collect::<Vec<_>>()
                     .join(", "),
             );
-            let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
+            let hex = trust::bytes_to_hex(&bytes);
             forms.push(hex.to_uppercase());
             forms.push(hex);
         }
@@ -16798,10 +16798,6 @@ mod tests {
             }
         }
 
-        pub(super) fn hex(bytes: &[u8]) -> String {
-            bytes.iter().map(|byte| format!("{byte:02x}")).collect()
-        }
-
         pub(super) struct AuthenticatorHost {
             redirection: justrdp::webauthn::WebAuthnRedirection,
             key: aws_lc_rs::signature::EcdsaKeyPair,
@@ -23879,7 +23875,7 @@ mod tests {
                 ]
             );
             let reading: Vec<&str> = probed.readings[0].split(';').collect();
-            let hex = vm::hex;
+            let hex = trust::bytes_to_hex;
             assert_eq!(
                 reading,
                 [

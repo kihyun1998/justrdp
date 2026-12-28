@@ -115,6 +115,20 @@ impl<'a> ReadCursor<'a> {
     }
 }
 
+pub(crate) fn counted_body<'a>(
+    message: &'a [u8],
+    header_size: usize,
+    length: usize,
+    field: &'static str,
+) -> Result<&'a [u8], DecodeError> {
+    message
+        .get(header_size..length)
+        .ok_or(DecodeError::InvalidField {
+            field,
+            reason: "length does not cover the header or exceeds the message",
+        })
+}
+
 /// Decode UTF-16LE bytes up to the first null unit. A trailing odd byte is dropped, and an
 /// unpaired surrogate becomes U+FFFD — neither is a decode failure, because every caller is
 /// reading a name a server chose and no PDU's framing depends on the result.
@@ -221,6 +235,23 @@ pub(crate) fn refuse_nul(field: &'static str, s: &str) -> Result<(), EncodeError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_counted_body_lies_between_the_header_and_the_length_it_declares() {
+        let message = [1, 2, 3, 4, 5];
+        for (length, body) in [(2, &message[2..2]), (4, &[3, 4]), (5, &[3, 4, 5])] {
+            assert_eq!(counted_body(&message, 2, length, "f"), Ok(body), "{length}");
+        }
+        for length in [0, 1, 6, u32::MAX as usize] {
+            assert!(
+                matches!(
+                    counted_body(&message, 2, length, "f"),
+                    Err(DecodeError::InvalidField { field: "f", .. })
+                ),
+                "{length}"
+            );
+        }
+    }
 
     #[test]
     fn read_u32_le_reads_four_bytes() {

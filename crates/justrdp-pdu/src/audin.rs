@@ -152,14 +152,8 @@ pub fn encode_format_change(new_format: u32) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::rdpsnd::{WAVE_FORMAT_ADPCM, WAVE_FORMAT_DVI_ADPCM, WAVE_FORMAT_PCM};
+    use crate::test_hex::hex;
     use proptest::prelude::*;
-
-    fn hex(s: &str) -> Vec<u8> {
-        (0..s.len())
-            .step_by(2)
-            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
-            .collect()
-    }
 
     /// `[MS-RDPEAI]` 4.1.1 and 4.1.2: the server's and the client's Version PDUs are the same
     /// bytes.
