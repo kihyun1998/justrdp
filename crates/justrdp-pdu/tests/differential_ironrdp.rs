@@ -1658,12 +1658,7 @@ mod server_connect {
                     server_certificate: vec![0xC3; 40],
                 }
             } else {
-                gcc::ServerSecurityData {
-                    encryption_method: 0,
-                    encryption_level: 0,
-                    server_random: Vec::new(),
-                    server_certificate: Vec::new(),
-                }
+                gcc::ServerSecurityData::default()
             },
             message_channel_id: Some(1007),
             multi_transport_flags: Some(0x0000_0101),

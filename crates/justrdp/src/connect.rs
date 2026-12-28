@@ -2808,7 +2808,7 @@ pub(crate) mod tests {
         let flags = if skip_join {
             ServerEarlyCapabilityFlags::SKIP_CHANNELJOIN_SUPPORTED
         } else {
-            ServerEarlyCapabilityFlags::from_bits(0)
+            ServerEarlyCapabilityFlags::empty()
         };
         gcc::ServerGccBlocks {
             core: gcc::ServerCoreData {
@@ -2820,12 +2820,7 @@ pub(crate) mod tests {
                 io_channel: 1003,
                 channel_ids,
             },
-            security: gcc::ServerSecurityData {
-                encryption_method: 0,
-                encryption_level: 0,
-                server_random: Vec::new(),
-                server_certificate: Vec::new(),
-            },
+            security: gcc::ServerSecurityData::default(),
             message_channel_id: None,
             multi_transport_flags: None,
         }
@@ -3143,12 +3138,8 @@ pub(crate) mod tests {
     #[test]
     fn mcs_connect_failure_result_is_typed() {
         let mut sm = awaiting_connect_response(config());
-        let accepted = mcs::decode_connect_response(
-            x224::decode_data(&connect_response(false, vec![1004, 1005])[tpkt::HEADER_LEN..])
-                .unwrap(),
-        )
-        .unwrap();
-        let frame = connect_response_with(RT_UNSPECIFIED_FAILURE, accepted.conference.blocks);
+        let blocks = server_blocks(Some(requested()), false, vec![1004, 1005]);
+        let frame = connect_response_with(RT_UNSPECIFIED_FAILURE, blocks);
         let actions = sm.process(Event::Received(&frame));
         assert_eq!(
             actions,
@@ -4785,11 +4776,11 @@ pub(crate) mod tests {
 
     /// A License Error (ERROR_ALERT) message with the given code and state transition.
     fn license_alert_with(error_code: u32, state_transition: u32) -> Vec<u8> {
-        let mut body = Vec::new();
-        body.extend_from_slice(&error_code.to_le_bytes());
-        body.extend_from_slice(&state_transition.to_le_bytes());
-        body.extend_from_slice(&[0x04, 0x00, 0x00, 0x00]); // empty error-info blob
-        license_message(license::MSG_ERROR_ALERT, &body)
+        license::LicenseError {
+            error_code,
+            state_transition,
+        }
+        .encode()
     }
 
     /// A License Error (ERROR_ALERT) message ending the exchange (`ST_NO_TRANSITION`).

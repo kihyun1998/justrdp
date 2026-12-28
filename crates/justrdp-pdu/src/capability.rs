@@ -1175,16 +1175,15 @@ fn write_capabilities(
         combined_field,
         NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps_len,
     )?;
-    let mut sets = Vec::with_capacity(caps_len);
-    for set in capability_sets {
-        set.encode(&mut sets)?;
-    }
+    out.reserve(4 + source_descriptor.len() + NUMBER_CAPABILITIES_AND_PAD2OCTETS_LEN + caps_len);
     out.extend_from_slice(&length_source_descriptor.to_le_bytes());
     out.extend_from_slice(&length_combined_capabilities.to_le_bytes());
     out.extend_from_slice(source_descriptor);
     out.extend_from_slice(&number_capabilities.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes()); // pad2octets
-    out.extend_from_slice(&sets);
+    for set in capability_sets {
+        set.encode(out)?;
+    }
     Ok(())
 }
 

@@ -1,8 +1,8 @@
 #![no_main]
 //! Fuzz the MCS (T.125) PDU parsers (issue #203). Sibling of mcs's
 //! `*_never_panics_on_arbitrary_input` proptests. `ConnectInitial` and `SendDataRequest` read a
-//! client's bytes in a relay host (ADR-0021); the arms are appended so a seed's selector keeps
-//! naming the arm it was written for.
+//! client's bytes in a relay host (ADR-0021). The seeder writes each seed's selector from the
+//! arm count, since adding several arms at once moves a stored selector to another arm.
 //!
 //! `decode_connect_response` and `decode_connect_initial` are the odd ones: BER rather than PER,
 //! and each recurses into another module (one of the two `gcc` trees hangs off each). The

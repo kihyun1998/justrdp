@@ -104,6 +104,11 @@ impl ServerEarlyCapabilityFlags {
     /// channel join sequence.
     pub const SKIP_CHANNELJOIN_SUPPORTED: Self = Self(0x0000_0008);
 
+    /// No flag set.
+    pub const fn empty() -> Self {
+        Self(0)
+    }
+
     /// The raw bitmask.
     pub const fn bits(self) -> u32 {
         self.0
@@ -1221,8 +1226,8 @@ impl ServerNetworkData {
 }
 
 /// Server Security Data (TS_UD_SC_SEC1, 0x0C02). With TLS both fields are zero and no server
-/// random / certificate follows.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// random / certificate follows, which is what [`Default`] gives: no encryption.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServerSecurityData {
     /// `encryptionMethod` the server selected (0 with TLS).
     pub encryption_method: u32,
@@ -1264,25 +1269,22 @@ impl ServerSecurityData {
     /// when either is past the `u32::MAX` bytes of its length field; nothing is written then.
     pub fn encode_into(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
         let encrypted = self.encryption_method != 0 || self.encryption_level != 0;
-        if !encrypted {
-            if !self.server_random.is_empty() || !self.server_certificate.is_empty() {
-                return Err(EncodeError::InvalidField {
-                    field: "TS_UD_SC_SEC1",
-                    reason: "a server random or certificate with no encryption method or level",
-                });
-            }
-            out.extend_from_slice(&0u32.to_le_bytes());
-            out.extend_from_slice(&0u32.to_le_bytes());
-            return Ok(());
+        if !encrypted && !(self.server_random.is_empty() && self.server_certificate.is_empty()) {
+            return Err(EncodeError::InvalidField {
+                field: "TS_UD_SC_SEC1",
+                reason: "a server random or certificate with no encryption method or level",
+            });
         }
         let random_len = u32_length("TS_UD_SC_SEC1.serverRandomLen", self.server_random.len())?;
         let cert_len = u32_length("TS_UD_SC_SEC1.serverCertLen", self.server_certificate.len())?;
         out.extend_from_slice(&self.encryption_method.to_le_bytes());
         out.extend_from_slice(&self.encryption_level.to_le_bytes());
-        out.extend_from_slice(&random_len.to_le_bytes());
-        out.extend_from_slice(&cert_len.to_le_bytes());
-        out.extend_from_slice(&self.server_random);
-        out.extend_from_slice(&self.server_certificate);
+        if encrypted {
+            out.extend_from_slice(&random_len.to_le_bytes());
+            out.extend_from_slice(&cert_len.to_le_bytes());
+            out.extend_from_slice(&self.server_random);
+            out.extend_from_slice(&self.server_certificate);
+        }
         Ok(())
     }
 }
@@ -1400,7 +1402,28 @@ const CONFERENCE_RESPONSE_SUCCESS: u8 = 0;
 /// blocks encode past what the 15-bit PER length of the `connectPDU` carries: [`per::MAX_LENGTH`]
 /// less the 12 bytes of its fixed prefix.
 pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<u8>, EncodeError> {
-    let gcc = blocks.encode()?;
+    write_connect_data(
+        &blocks.encode()?,
+        REQUEST_CONNECT_PDU_SIZE,
+        b"Duca",
+        |out| {
+            // ConnectGCCPDU CHOICE: conferenceCreateRequest, with the optional userData selected.
+            per::write_choice(out, CONFERENCE_CREATE_REQUEST_CHOICE);
+            per::write_choice(out, USER_DATA_SELECTION);
+            // ConferenceName: the NumericString "1" + one alignment pad byte.
+            per::write_numeric_string(out, b"1", 1).expect("\"1\" satisfies SIZE >= 1");
+            per::write_padding(out, 1);
+            Ok(())
+        },
+    )
+}
+
+fn write_connect_data(
+    gcc: &[u8],
+    connect_pdu_size: usize,
+    h221_key: &[u8; 4],
+    write_conference: impl FnOnce(&mut Vec<u8>) -> Result<(), EncodeError>,
+) -> Result<Vec<u8>, EncodeError> {
     let mut out = Vec::with_capacity(gcc.len() + 24);
     // ConnectData::Key — CHOICE object (0), then the T.124 OBJECT IDENTIFIER.
     per::write_choice(&mut out, 0);
@@ -1410,20 +1433,15 @@ pub fn encode_conference_create_request(blocks: &ClientGccBlocks) -> Result<Vec<
     per::write_length(
         &mut out,
         "ConnectData.connectPDU",
-        gcc.len() + REQUEST_CONNECT_PDU_SIZE,
+        gcc.len() + connect_pdu_size,
     )?;
-    // ConnectGCCPDU CHOICE: conferenceCreateRequest, with the optional userData selected.
-    per::write_choice(&mut out, CONFERENCE_CREATE_REQUEST_CHOICE);
-    per::write_choice(&mut out, USER_DATA_SELECTION);
-    // ConferenceName: the NumericString "1" + one alignment pad byte.
-    per::write_numeric_string(&mut out, b"1", 1).expect("\"1\" satisfies SIZE >= 1");
-    per::write_padding(&mut out, 1);
-    // UserData: one set, h221NonStandard key "Duca" (client-to-server), then the blocks.
+    write_conference(&mut out)?;
+    // UserData: one set under its h221NonStandard key, then the blocks.
     out.push(USER_DATA_NUMBER_OF_SETS);
     per::write_choice(&mut out, H221_NON_STANDARD_CHOICE);
-    per::write_octet_string(&mut out, b"Duca", 4).expect("\"Duca\" satisfies SIZE >= 4");
+    per::write_octet_string(&mut out, h221_key, 4).expect("four bytes satisfy SIZE >= 4");
     per::write_length(&mut out, "UserData.value", gcc.len())?;
-    out.extend_from_slice(&gcc);
+    out.extend_from_slice(gcc);
     Ok(out)
 }
 
@@ -1565,30 +1583,23 @@ impl ConferenceCreateResponse {
     /// `node_id` is below 1001; and with [`EncodeError::TooLong`] when the blocks are past what
     /// the 15-bit PER length of the `connectPDU` carries, [`per::MAX_LENGTH`] less 14.
     pub fn encode(&self) -> Result<Vec<u8>, EncodeError> {
-        let gcc = self.blocks.encode()?;
-        let mut out = Vec::with_capacity(gcc.len() + 24);
-        per::write_choice(&mut out, 0);
-        per::write_object_id(&mut out, T124_OBJECT_ID);
-        per::write_length(
-            &mut out,
-            "ConnectData.connectPDU",
-            gcc.len() + RESPONSE_CONNECT_PDU_SIZE,
-        )?;
-        per::write_choice(&mut out, CONFERENCE_CREATE_RESPONSE_CHOICE);
-        per::write_u16(
-            &mut out,
-            self.node_id,
-            NODE_ID_BASE,
-            "ConferenceCreateResponse.nodeID",
-        )?;
-        per::write_u32(&mut out, CONFERENCE_RESPONSE_TAG);
-        per::write_enum(&mut out, CONFERENCE_RESPONSE_SUCCESS);
-        out.push(USER_DATA_NUMBER_OF_SETS);
-        per::write_choice(&mut out, H221_NON_STANDARD_CHOICE);
-        per::write_octet_string(&mut out, b"McDn", 4).expect("\"McDn\" satisfies SIZE >= 4");
-        per::write_length(&mut out, "UserData.value", gcc.len())?;
-        out.extend_from_slice(&gcc);
-        Ok(out)
+        write_connect_data(
+            &self.blocks.encode()?,
+            RESPONSE_CONNECT_PDU_SIZE,
+            b"McDn",
+            |out| {
+                per::write_choice(out, CONFERENCE_CREATE_RESPONSE_CHOICE);
+                per::write_u16(
+                    out,
+                    self.node_id,
+                    NODE_ID_BASE,
+                    "ConferenceCreateResponse.nodeID",
+                )?;
+                per::write_u32(out, CONFERENCE_RESPONSE_TAG);
+                per::write_enum(out, CONFERENCE_RESPONSE_SUCCESS);
+                Ok(())
+            },
+        )
     }
 }
 
@@ -1836,12 +1847,7 @@ pub(crate) fn arb_server_gcc_blocks() -> impl proptest::strategy::Strategy<Value
         });
     let bytes = || proptest::collection::vec(any::<u8>(), 0..=64);
     let security = prop_oneof![
-        Just(ServerSecurityData {
-            encryption_method: 0,
-            encryption_level: 0,
-            server_random: Vec::new(),
-            server_certificate: Vec::new(),
-        }),
+        Just(ServerSecurityData::default()),
         (any::<u32>(), 1..=u32::MAX, bytes(), bytes()).prop_map(
             |(encryption_method, encryption_level, server_random, server_certificate)| {
                 ServerSecurityData {
@@ -1885,12 +1891,7 @@ pub(crate) fn server_blocks_with_channel_ids(count: usize) -> ServerGccBlocks {
             io_channel: 1003,
             channel_ids: vec![1004; count],
         },
-        security: ServerSecurityData {
-            encryption_method: 0,
-            encryption_level: 0,
-            server_random: Vec::new(),
-            server_certificate: Vec::new(),
-        },
+        security: ServerSecurityData::default(),
         message_channel_id: None,
         multi_transport_flags: None,
     }
@@ -3213,14 +3214,28 @@ mod tests {
     }
 
     #[test]
+    fn a_conference_create_request_counts_twelve_bytes_before_its_blocks() {
+        let blocks = blocks_with_channels(0);
+        let len = blocks.encode().unwrap().len() as u16 + 12;
+        let request = encode_conference_create_request(&blocks).unwrap();
+        assert_eq!(request[7..9], (0x8000 | len).to_be_bytes());
+    }
+
+    #[test]
+    fn server_security_data_with_no_encryption_is_two_zero_fields() {
+        let mut out = Vec::new();
+        ServerSecurityData::default().encode_into(&mut out).unwrap();
+        assert_eq!(out, [0; 8]);
+    }
+
+    #[test]
     fn server_security_data_refuses_a_random_or_certificate_with_no_encryption() {
         for (random, certificate) in [(vec![1], vec![]), (vec![], vec![2])] {
             let mut out = vec![0xAA];
             let data = ServerSecurityData {
-                encryption_method: 0,
-                encryption_level: 0,
                 server_random: random,
                 server_certificate: certificate,
+                ..ServerSecurityData::default()
             };
             assert_eq!(
                 data.encode_into(&mut out),
@@ -3259,7 +3274,7 @@ mod tests {
                 .len()
         };
         let fits = (0..)
-            .take_while(|&n| gcc_len(n) + 14 <= usize::from(per::MAX_LENGTH))
+            .take_while(|&n| gcc_len(n) + RESPONSE_CONNECT_PDU_SIZE <= usize::from(per::MAX_LENGTH))
             .last()
             .unwrap();
         let response = |count| ConferenceCreateResponse {
@@ -3272,7 +3287,7 @@ mod tests {
             response(fits + 1).encode(),
             Err(EncodeError::TooLong {
                 field: "ConnectData.connectPDU",
-                len: gcc_len(fits + 1) + 14,
+                len: gcc_len(fits + 1) + RESPONSE_CONNECT_PDU_SIZE,
                 max: 0x7FFF,
             })
         );

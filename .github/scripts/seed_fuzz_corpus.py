@@ -76,7 +76,7 @@ def seed_progressive(out_dir):
     pos = 4
     written = 0
     for i in range(count):
-        _ctx, _w, _h, length = struct.unpack_from("<IHHI", buf, pos)
+        (length,) = struct.unpack_from("<8xI", buf, pos)
         pos += 12
         (out_dir / f"replay-{i:03d}.bin").write_bytes(buf[pos : pos + length])
         pos += length
@@ -113,16 +113,14 @@ def seed_progressive_assembly(out_dir):
     (count,) = struct.unpack_from("<I", buf, 0)
     pos = 4
     payloads = []
-    dims = None
+    width, height = struct.unpack_from("<4xHH", buf, pos)
     for _ in range(count):
-        _ctx, w, h, length = struct.unpack_from("<IHHI", buf, pos)
+        (length,) = struct.unpack_from("<8xI", buf, pos)
         pos += 12
         payloads.append(buf[pos : pos + length])
         pos += length
-        if dims is None:
-            dims = (w, h)
 
-    header = struct.pack("<HHB", dims[0], dims[1], 0)
+    header = struct.pack("<HHB", width, height, 0)
 
     def record(chunks):
         out = bytearray(header)
