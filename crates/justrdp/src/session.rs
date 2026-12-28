@@ -839,7 +839,8 @@ impl SessionStateMachine {
     /// MCS ultimatum, then an X.224 Disconnect Request — the higher layer's word outranks the
     /// lower's; with none of them, the close is [`DisconnectReason::UnexpectedDisconnect`]. An
     /// adapter that learns why the transport ended below RDP, as from an RD Gateway's close
-    /// status, reports it in place of that last answer ([`DisconnectReason::GatewayClosed`]).
+    /// status or its idle timeout, reports it in place of that last answer
+    /// ([`DisconnectReason::GatewayClosed`], [`DisconnectReason::GatewayIdleTimeout`]).
     pub fn disconnect_reason(&self) -> DisconnectReason {
         if let Some(info) = self.error_info {
             DisconnectReason::ServerDisconnected(ServerDisconnectCause::ErrorInfo(info))

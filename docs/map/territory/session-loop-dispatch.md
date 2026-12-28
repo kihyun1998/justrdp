@@ -324,9 +324,10 @@ one of its outputs. Neither says what the loop dispatches or in what order.
   Request's `REASON` as they arrive, and `disconnect_reason` returns them in that order:
   `ServerDisconnectCause::ErrorInfo`, then `ProviderUltimatum`, then `DisconnectRequest`. The
   order is a derivation: each layer's word is more specific than the one under it, so the lowest
-  layer's reason says least about why. Below all three, the adapter puts an RD Gateway's
-  non-zero close status, `DisconnectReason::GatewayClosed` (#622,
-  [RD Gateway](rd-gateway.md)), and only then `UnexpectedDisconnect`. A Disconnect Request is
+  layer's reason says least about why. Below all three, the adapter puts what an RD
+  Gateway says, its non-zero close status (`DisconnectReason::GatewayClosed`, #622) or its idle timeout
+  (`DisconnectReason::GatewayIdleTimeout`, #818; both [RD Gateway](rd-gateway.md)), and only then
+  `UnexpectedDisconnect`. A Disconnect Request is
   tested on the TPDU before the Data TPDU is decoded, logged at `rdp_x224` info, and classifies as `DisconnectClass::Unknown` whatever its
   reason: no X.224 13.5.3 reason names a reaction the host could take. A truncated one is a
   `SessionError::Decode`.

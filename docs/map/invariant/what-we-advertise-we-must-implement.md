@@ -76,12 +76,12 @@ about what we owe; both start at the same bytes.
   the Fast-Path Large Pointer Update (#767).
 - [Drawing orders](../territory/drawing-orders.md) — a Revision 2 bitmap cache obliges MemBlt
   and Mem3Blt both (#460).
-- [RD Gateway](../territory/rd-gateway.md) — the tunnel create's `capsFlags` is consent
-  signing and service messages, where `mstsc.exe` sends all six capabilities: a consent message is
-  handed to the host, and the sequence waits for its answer; a service message is handed to the host
-  and nothing waits (#817). The idle timeout was advertised while #613
-  was written and taken out by its review: the timer it promises is the client's, and none
-  runs.
+- [RD Gateway](../territory/rd-gateway.md) — the tunnel create's `capsFlags` is the idle
+  timeout, consent signing and service messages, where `mstsc.exe` sends all six capabilities: a
+  consent message is handed to the host, and the sequence waits for its answer; a service message is
+  handed to the host and nothing waits (#817). The idle timeout was advertised while #613 was written
+  and taken out by its review, since the timer it promises is the client's and none ran; #818
+  advertises it with the timer.
 
 ## What a violation looks like
 

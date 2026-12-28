@@ -23,10 +23,12 @@ pub use justrdp_pdu::tsgu::PaaCookie;
 /// (`verMajor`, `verMinor`).
 const VERSION: (u8, u8) = (1, 0);
 
-/// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): consent messaging and
-/// service messages.
-pub const ADVERTISED_CAPS: u32 =
-    tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN | tsgu::HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
+/// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): the idle timeout, consent
+/// messaging and service messages. The idle timeout is the adapter's to carry out
+/// ([`GatewayChannel::idle_timeout_minutes`]).
+pub const ADVERTISED_CAPS: u32 = tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT
+    | tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
+    | tsgu::HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
 
 /// The longest packet the gateway may send: an `HTTP_TUNNEL_RESPONSE` whose `serverCert` and
 /// `consentMsg` are both 65,535 bytes.
@@ -100,8 +102,10 @@ pub struct GatewayChannel {
     /// policy allows, as `HTTP_TUNNEL_REDIR_*` flags (MS-TSGU 2.2.5.3.7).
     pub redir_flags: Option<u32>,
     /// `idleTimeout` of the tunnel authorization response, in minutes. `None` unless the gateway
-    /// negotiated `HTTP_CAPABILITY_IDLE_TIMEOUT`. The timer is the client's (MS-TSGU 3.5.2.1) and
-    /// nothing here runs it.
+    /// negotiated `HTTP_CAPABILITY_IDLE_TIMEOUT`; 0 when it has none configured. Ending a
+    /// connection left idle for that long is the client's (MS-TSGU 3.5.2.1). This machine has no
+    /// clock, so what drives it runs the timer and ends the channel with
+    /// [`GatewayStateMachine::close`].
     pub idle_timeout_minutes: Option<u32>,
 }
 
@@ -821,7 +825,8 @@ mod tests {
         0x04, 0x00, // packetType PKT_TYPE_TUNNEL_CREATE
         0x00, 0x00, // reserved
         0x1A, 0x00, 0x00, 0x00, // packetLength 26
-        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
+        0x0E, 0x00, 0x00,
+        0x00, // capsFlags IDLE_TIMEOUT | MESSAGING_CONSENT_SIGN | _SERVICE_MSG
         0x01, 0x00, // fieldsPresent HTTP_TUNNEL_PACKET_FIELD_PAA_COOKIE
         0x00, 0x00, // reserved
         0x08, 0x00, // cbLen
@@ -1032,7 +1037,8 @@ mod tests {
         0x04, 0x00, // packetType PKT_TYPE_TUNNEL_CREATE
         0x00, 0x00, // reserved
         0x10, 0x00, 0x00, 0x00, // packetLength 16
-        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
+        0x0E, 0x00, 0x00,
+        0x00, // capsFlags IDLE_TIMEOUT | MESSAGING_CONSENT_SIGN | _SERVICE_MSG
         0x00, 0x00, // fieldsPresent
         0x00, 0x00, // reserved
     ];
@@ -1164,8 +1170,8 @@ mod tests {
 
     /// ADR-0016: the tunnel create advertises what this client handles, not mstsc's 0x3f.
     #[test]
-    fn consent_signing_and_service_messages_are_the_capabilities_advertised() {
-        assert_eq!(ADVERTISED_CAPS, 0x4 | 0x8);
+    fn the_idle_timeout_and_both_messages_are_the_capabilities_advertised() {
+        assert_eq!(ADVERTISED_CAPS, 0x2 | 0x4 | 0x8);
     }
 
     /// A negotiated `capsFlags` bit outside `ADVERTISED_CAPS` is logged with the bits seen, and
@@ -1200,7 +1206,7 @@ mod tests {
         }
         assert!(!logs_contain("rdg_tunnel"));
 
-        let unadvertised = tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT | tsgu::HTTP_CAPABILITY_UDP_TRANSPORT;
+        let unadvertised = tsgu::HTTP_CAPABILITY_REAUTH | tsgu::HTTP_CAPABILITY_UDP_TRANSPORT;
         after_tunnel(Some(ADVERTISED_CAPS | unadvertised));
         let expected = format!("unadvertised={unadvertised}");
         logs_assert(|lines: &[&str]| {

@@ -285,7 +285,8 @@ point to compare it with.
   lock through `with_self_ending_vm_session`, which skips the teardown, since a tidying
   connection would log on and start the workload again. A probe that never passes CredSSP
   (#682) uses it too: it opens no session to tidy; so does the real-gateway test (#774), which
-  signs its own session out. The CPU windows are cut
+  signs its own session out, except with `JUSTRDP_TEST_GATEWAY_IDLE` (#818): the gateway's idle
+  timeout ends that session, and the teardown signs it out. The CPU windows are cut
   where the median per-second series shows the animation start (`parse.py`'s `HEAVY_FROM_S`).
 - **Both clients from the same WSL install**, alternating justrdp and FreeRDP, 10 s apart.
   `campaign.sh` runs the 20 timing sessions, then the 20 CPU sessions; timing and CPU are

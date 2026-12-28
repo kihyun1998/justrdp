@@ -83,16 +83,12 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 - **Binary frame payload is never held whole.** `FrameDecoder` hands payload on as it arrives, so
   a frame's 63-bit length needs no cap. What is capped: a control frame at 125 bytes (RFC 6455
   5.5), the upgrade response header at 16 KiB, and replies not yet written at 256 KiB.
-- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and it is 0xC:
-  `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` (0x4) and `HTTP_CAPABILITY_MESSAGING_SERVICE_MSG`
-  (0x8, #817).** Those two are handled: a consent message and a service message go to
-  the host (below). Each of the other four asks the client for something it does not do: a
-  statement of health, reauthentication, UDP, and for
-  `HTTP_CAPABILITY_IDLE_TIMEOUT` a timer. That timer is the client's: `[MS-TSGU]` 3.5.2.1 has
-  the client end the protocol when it expires, and a product note says idle timeout "is
-  configured on the RDG server and is enforced on the RDG client". Nothing here runs one. A
-  gateway that negotiates it anyway has its `idleTimeout` handed to the host in
-  `GatewayChannel`, whose timer it then is.
+- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and it is 0xE:
+  `HTTP_CAPABILITY_IDLE_TIMEOUT` (0x2, #818), `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` (0x4) and
+  `HTTP_CAPABILITY_MESSAGING_SERVICE_MSG` (0x8, #817).** Those three are handled: the adapter runs
+  the idle timer, and a consent message and a service message go to the host (all below). Each of
+  the other three asks the client for something it does not do: a statement of health,
+  reauthentication and UDP.
   `mstsc.exe` sends 0x3f, FreeRDP 0x0D (`rdg.c`, `rdg_send_tunnel_request`) and IronRDP 0x14,
   consent and reauth, under the comment "No observed server works without this capability"
   (`ironrdp-mstsgu`, `src/lib.rs`). **It was 0 until a Windows gateway refused it** (see
@@ -242,6 +238,48 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     message carries nothing the session needs, and before #817 its body was not read at all, so
     ending the tunnel would end a session that used to go on. This rests on #817's confirmed rule
     that reading a message never ends the session; FreeRDP ends the connection there.
+- **The gateway's idle timeout ends a session on which the host sends nothing** (#818). The timer is
+  the client's: `[MS-TSGU]` 3.5.2.1 has the client end the protocol when it expires, and a product
+  note says idle timeout "is configured on the RDG server and is enforced on the RDG client". The
+  machine has no clock (ADR-0001), so it reports `idleTimeout` in `GatewayChannel` and
+  `GatewayStream` runs the timer, from the channel's opening. An `idleTimeout` of 0, or none, runs
+  no timer.
+  - **What the host sends restarts it, and nothing else does**: input, a message on a channel (the
+    clipboard, a file copy), a resize or another request. What the session sends by itself (a frame
+    acknowledgement, an answer to the server), what the target sends and keep-alives do not. So a
+    session that is only watched ends, and one with a copy in progress does not.
+  - **A message on a channel counts whatever it holds**, so a session that plays sound does not end:
+    the host sends each block's Wave Confirm with `SessionCommand::ChannelData` or
+    `DynamicChannelData` ([Audio output](audio-output.md)), and the runner cannot tell it from a copy.
+    The answers to device requests go the same way. The option the maintainer chose said this of
+    sound. Seen with the stand-in gateway in #818's review, not with a real server's sound.
+  - This is **the maintainer's judgement** (#818), made with it known that a watched session ends and
+    that what `mstsc.exe` counts as activity is not known: nobody measured it. The options not taken
+    were every byte sent to the target, and input alone.
+  - The ground against every byte is a measurement (`## Reference behaviour`): on an untouched Windows
+    desktop the taskbar clock repaints once a minute and the client acknowledges that frame, so a
+    timeout of 2 minutes or more would never pass. Every byte is what `[MS-TSGU]` 3.6.2.1.1 says for
+    the RPC transport, where the timer SHOULD restart whenever payload is sent; for HTTP the
+    specification gives no rule. The ground against input alone is a long copy, which it would cut.
+    Windows' own idle limit counts "without user input" (Microsoft's `ADMX_TerminalServer` policy
+    page).
+  - **The stream has to be told, since it sees only the target's TLS records.**
+    `SessionTransport::host_sends` says that the next write is the host's; the session runners call it
+    through `write_host_frame` for input and every command but `AcknowledgeFrame`. It is a method of
+    the trait the runners take, with no default body, so a host's own wrapper around the stream does
+    not compile without it. A host that drives the session without the runners calls it itself, and is
+    ended in use if it does not. The write half `tokio::io::split` gives cannot make the call, so
+    such a host keeps the stream itself within reach.
+  - On expiry the stream sends the close packet, and a read fails with `ConnectionAborted` and a write
+    with `BrokenPipe`, each carrying a `GatewayIdleTimeout`. The runners turn it into
+    `DisconnectReason::GatewayIdleTimeout`, of class `Timeout` as the server's own idle limit is.
+    What the stream had taken from the socket before is read first, and a server attribution in it
+    outranks the timeout. The shutdown that follows waits for the close response as any other does.
+  - The expiry is seen while the stream is read or written. A write that comes after it is refused,
+    and `host_sends` after it does not undo it. A write that sees it before the reader does sends the
+    close packet itself and wakes the reader, whose timer goes with it. A shutdown that starts first
+    ends the timer, so the target's `close_notify` still goes out.
+  - The host gets no warning before the end (left out of #818).
 - **A non-zero `errorCode` or `statusCode` ends the sequence**, as `[MS-TSGU]` 3.7.5.2 says.
   FreeRDP ends the handshake, the tunnel create and the channel create on `FAILED(hr)` only, so
   it carries on past a positive non-zero code there; its tunnel authorization admits `S_OK` and
@@ -468,6 +506,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `take_events`,
   `GatewayEvent`, `MAX_HELD_EVENTS`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
   `GatewayFailureKind`, `MAX_PENDING_OUT`, `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`,
+  `GatewayIdleTimeout`, `IdleTimer`, `idle_out`, `send_close`,
   `poll_close_response`, `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`,
   `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
@@ -477,7 +516,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
   `MAX_UPGRADE_RESPONSE_LEN`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
-  `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
+  `SessionTransport`, `write_host_frame`, `gateway_end`, `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
   `relay_gateway_closing_with_next_data`, `open_tunnel`, `gated_session_server`,
   `a_real_rd_gateway_reaches_the_target_server`
 - `fuzz/fuzz_targets/tsgu.rs`, `fuzz/fuzz_targets/gateway.rs`, `fuzz/fuzz_targets/websocket.rs`
@@ -486,7 +525,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `gateway-channel-open`
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
 - Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.3.3.1,
-  3.3.5.1, 3.3.5.3.2, 3.3.6.4, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
+  3.3.5.1, 3.3.5.3.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
   RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4
 
 ## Reference behaviour
@@ -536,8 +575,9 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_TARGET` | the target as the gateway resolves it, `host` or `host:port` (3389 when omitted) |
 | `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie; unset, the test signs in to the gateway with the target's logon |
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
-| `JUSTRDP_TEST_SERVER` | optional: the VM whose harness lock the test holds, as for the real-VM tests |
-| `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, for a system message set during it |
+| `JUSTRDP_TEST_SERVER` | the VM whose harness lock the test holds, as for the real-VM tests; optional, but with `JUSTRDP_TEST_GATEWAY_IDLE` it has to name the target's VM, since the test then signs out the account's session there, on .136 when unset |
+| `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, its pointer moved every 20 s: for a system message set during it, or to pass the gateway's idle timeout in use |
+| `JUSTRDP_TEST_GATEWAY_IDLE` | optional: when set, the session is left alone, and the test passes only when the gateway's idle timeout ends it |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
@@ -636,6 +676,27 @@ The policies are made after the switch: the `RDS:\GatewayServer\CAP` and `RAP` p
 `SetAuthorizationPlugin("RdgTestAuthorizationPlugin")` name the sample plugins again. All three runs used
 `Negotiate`; `NTLM` alone was tried to the 101.
 
+**The idle timeout on the same gateway** (#818, 2026-12-28).
+
+First, what an untouched session sends, in plugin authentication with no idle timeout set. The
+gateway negotiated `capsFlags` 0xE and sent `idleTimeout` 0. For 240 s the host sent nothing. The
+logon had finished painting 18 s in; after that only the taskbar clock repainted, at 42, 102, 161 and
+221 s, and each time the client sent one 73-byte acknowledgement and nothing else.
+
+Then the timeout itself, in native authentication, with one connection authorization policy
+(`Win32_TSGatewayConnectionAuthorizationPolicy`, `IdleTimeout` 2, for
+`BUILTIN\Remote Desktop Users`) and one resource authorization policy (any computer, port 3389), both
+made over WMI for these runs and deleted after them. The gateway sent `idleTimeout` 2:
+
+| The session was | Result |
+|---|---|
+| left alone, the clock in view | ended 120.0 s after the channel opened, as `GatewayIdleTimeout { minutes: 2 }`; its last frame had come 81.3 s into the session |
+| given a pointer move every 20 s | still up after 200 s, then signed out by the test |
+
+One run of each. What the gateway does when a client does not end an idle session is not measured, and
+neither is what `mstsc.exe` counts as activity. After the switch to native
+authentication the policies #744 had made were not there, so a run like this makes its own.
+
 **Keep-alives, the close and the user's name on the same gateway** (#623, 2026-12-22, native
 authentication). A probe that is not this client signed in over HTTP NTLM on the WebSocket
 transport with `capsFlags` 0x4 and never logged on to the target:
@@ -682,7 +743,7 @@ A value unlike it passes too (#669, 2026-11-30, two runs): with every header of 
 two values were not captured on the wire; that they differ rests on the relay's request code. A
 second run paired the unlike id with the last row's request (no `User-Agent`,
 `Rdg-Client-Appbuild` or `Rdg-Client-Generation`, `capsFlags` 0x4), the shape justrdp sent until
-#817: desktop too. 0xC, which it sends now, was not tried there. So the gateway needs the header
+#817: desktop too. 0xE, which it sends now, was not tried there. So the gateway needs the header
 present, not equal to `RDG-Connection-Id`. Why the gateway wants the header is unknown: its code
 and logs were not available. One gateway; justrdp has not been run against it, since it is not
 reachable from here.
@@ -720,9 +781,10 @@ presents neither.
   which overwrites and truncates valid packets. The properties here are built the same way, from
   well-formed packets and frames with fields overwritten.
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) —
-  `ADVERTISED_CAPS`, which is why it is consent signing and service messages alone. It was 0x2
-  while #613 was written, on the reading that the gateway enforces the idle timer; the timer in
-  3.3.6.1 is the server's session timeout, and the idle one is the client's.
+  `ADVERTISED_CAPS`, which is why it is the idle timeout, consent signing and service messages alone.
+  The idle timeout was advertised while #613 was written, on the reading that the gateway enforces
+  it, and taken out by its review: the timer in 3.3.6.1 is the server's session timeout, and the idle
+  one is the client's. #818 put it back with the timer.
 - [A decoded field with no reader is an unstated decision](../invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md)
   — the tunnel response's `nonce` and `serverCert`, the tunnel authorization's
   `SoHResponse`, and the channel response's `udpPort` and `authnCookie` are decoded and not
@@ -750,7 +812,9 @@ presents neither.
   bump or a change to either moves both (#744). `waking_all` also serves the OS CredSSP stream
   (`OsCredSspStream::poll_channel`, #733).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
-  `SessionStream`, and what goes out only while the stream is read stops with them.
+  `SessionStream`, and what goes out only while the stream is read stops with them. A new
+  `SessionCommand` has to be written with `write_host_frame` when it is something the host sends, or
+  the gateway's idle timeout does not count it (#818).
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
 - [Verification harness](verification-harness.md) — the stand-in gateway (`StandIn`,
   `relay_gateway`) and the `JUSTRDP_TEST_GATEWAY*` variables.
@@ -763,6 +827,11 @@ presents neither.
   extended authentication, the legacy dual-channel HTTP transport and the RPC transport, reauthentication,
   UDP, and HTTP proxies. A reauth message that arrives is skipped; a gateway that then closes for a
   failed reauthentication says so only in its close status.
+- **What still waits in the socket when the idle timeout passes is not read** (#818). A host that had
+  stopped reading by then gets `GatewayIdleTimeout`, also where data, a server attribution or the
+  gateway's own close had arrived before it. A session runner reads all the time, so it meets this
+  only when the host holds it up. Reading the socket first would need a limit, or a target that goes
+  on sending would put the end off.
 - **A write that fails on the gateway's close ends the session before the rest of the data
   that came with it is read.** A runner reads at most 16 KiB at a time. When that data is
   longer and the answer to its first part fails, a server attribution further on is never fed,

@@ -46,7 +46,8 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`(선택) | VM 계정 |
 | `JUSTRDP_TEST_SERVER` | 주 테스트 묶음을 다른 VM으로 돌림 (`ws2019`, `ws2019-131`, `ws2008r2`, `win11`) |
 | `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE`(선택) | RD Gateway 테스트. 쿠키가 없으면 VM 계정의 비밀번호로 게이트웨이에 로그인합니다. 끝날 때 대상 서버에서 그 계정의 세션을 로그오프합니다 |
-| `JUSTRDP_TEST_GATEWAY_HOLD`(선택) | RD Gateway 테스트가 로그오프하기 전에 세션을 유지할 시간(초). 세션 도중에 설정한 시스템 메시지가 오는지 볼 때 씁니다 |
+| `JUSTRDP_TEST_GATEWAY_HOLD`(선택) | RD Gateway 테스트가 로그오프하기 전에 세션을 유지할 시간(초). 그동안 20초마다 포인터를 움직입니다. 세션 도중에 설정한 시스템 메시지가 오는지, 사용 중인 세션이 게이트웨이의 유휴 시간을 넘겨도 끊기지 않는지 볼 때 씁니다 |
+| `JUSTRDP_TEST_GATEWAY_IDLE`(선택) | 설정하면 RD Gateway 테스트가 세션에 아무것도 보내지 않고 기다립니다. 게이트웨이가 정한 유휴 시간으로 세션이 끝나야 통과합니다. 게이트웨이의 연결 권한 부여 정책에 유휴 시간이 있어야 합니다. 이때는 `JUSTRDP_TEST_SERVER`를 대상 서버의 VM으로 맞춰야 합니다. 테스트가 끝난 뒤 그 변수가 가리키는 VM(비어 있으면 .136)에서 세션을 로그오프하기 때문입니다 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
 | `JUSTRDP_WRITE_CONNECT_FIXTURES` | 연결 fixture를 의도적으로 다시 쓸 때만 |

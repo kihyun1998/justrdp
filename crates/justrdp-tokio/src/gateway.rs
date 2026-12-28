@@ -33,7 +33,7 @@ use crate::websocket::{
     self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, UpgradeAuth,
     UpgradeError,
 };
-use crate::{ConnectTimeouts, Credentials, ServerAddr, TrustPolicy};
+use crate::{ConnectTimeouts, Credentials, ServerAddr, SessionTransport, TrustPolicy};
 
 /// The stage label of the TCP dial to the gateway.
 pub const STAGE_TCP_CONNECT: &str = "gateway-tcp-connect";
@@ -260,6 +260,16 @@ enum Ended {
 /// keep-alives sent, while the stream is read, so an idle session must keep reading.
 /// [`GatewayOptions::keep_alive_interval`] says which keep-alives those are.
 ///
+/// A gateway may set an idle timeout ([`GatewayChannel::idle_timeout_minutes`]), which this client
+/// carries out (`[MS-TSGU]` 3.5.2.1): once the host has sent the target nothing for that long, the
+/// Gateway Channel is closed, and reads and writes fail with an error carrying a
+/// [`GatewayIdleTimeout`]. The time runs from the channel's opening, the connect included, and
+/// starts again with each [`SessionTransport::host_sends`], which the session runners call for
+/// what the host sends. A host that drives the session without them has to call it, or the
+/// timeout ends a session in use. A write alone does not count, since the session also answers the
+/// server by itself: an untouched desktop still has frames to acknowledge. The timeout is looked at
+/// while the stream is read or written.
+///
 /// What the gateway tells the host itself, such as an administrator's message, arrives beside the
 /// stream: [`GatewayStream::take_events`].
 pub struct GatewayStream {
@@ -291,6 +301,8 @@ pub struct GatewayStream {
     read_waker: Option<Waker>,
     tls_key_exchange_group: Option<rustls::NamedGroup>,
     keep_alive: Option<Interval>,
+    idle: Option<IdleTimer>,
+    idled_out: Option<GatewayIdleTimeout>,
     close_timeout: Duration,
     close_deadline: Option<Pin<Box<Sleep>>>,
     awaits_close_response: bool,
@@ -337,6 +349,62 @@ impl std::fmt::Display for GatewayClosed {
 
 impl std::error::Error for GatewayClosed {}
 
+/// The error inside a read or write error of a [`GatewayStream`] that ended because the host sent
+/// the target nothing for the gateway's idle timeout ([`SessionTransport::host_sends`]).
+/// [`GatewayIdleTimeout::from_io_error`] recovers it, through any stream that hands the error on
+/// unchanged, as the target's TLS stream does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GatewayIdleTimeout {
+    /// The timeout the gateway set, in minutes.
+    pub minutes: u32,
+}
+
+impl GatewayIdleTimeout {
+    /// The idle timeout that `error` carries, if it carries one.
+    pub fn from_io_error(error: &io::Error) -> Option<Self> {
+        error.get_ref()?.downcast_ref::<Self>().copied()
+    }
+
+    fn duration(self) -> Duration {
+        Duration::from_secs(60 * u64::from(self.minutes))
+    }
+}
+
+impl std::fmt::Display for GatewayIdleTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "the host sent the target nothing for the RD Gateway's idle timeout of {} min",
+            self.minutes
+        )
+    }
+}
+
+impl std::error::Error for GatewayIdleTimeout {}
+
+struct IdleTimer {
+    timeout: GatewayIdleTimeout,
+    expiry: Pin<Box<Sleep>>,
+}
+
+impl IdleTimer {
+    fn start(minutes: Option<u32>) -> Option<Self> {
+        let minutes = minutes.filter(|minutes| *minutes != 0)?;
+        let timeout = GatewayIdleTimeout { minutes };
+        let expiry = Box::pin(tokio::time::sleep(timeout.duration()));
+        Some(Self { timeout, expiry })
+    }
+
+    fn restart(&mut self) {
+        let expiry = Instant::now() + self.timeout.duration();
+        self.expiry.as_mut().reset(expiry);
+    }
+
+    fn has_expired(&self) -> bool {
+        Instant::now() >= self.expiry.deadline()
+    }
+}
+
 impl GatewayStream {
     fn new(
         io: impl GatewayIo + 'static,
@@ -365,6 +433,8 @@ impl GatewayStream {
             read_waker: None,
             tls_key_exchange_group: None,
             keep_alive: None,
+            idle: None,
+            idled_out: None,
             close_timeout,
             close_deadline: None,
             awaits_close_response: false,
@@ -483,7 +553,10 @@ impl GatewayStream {
                     let held = self.events.try_send(event).is_ok();
                     tracing::debug!(len, held, "the RD Gateway sent a service message");
                 }
-                GatewayAction::ChannelOpen(channel) => self.channel = channel,
+                GatewayAction::ChannelOpen(channel) => {
+                    self.idle = IdleTimer::start(channel.idle_timeout_minutes);
+                    self.channel = channel;
+                }
                 GatewayAction::Closed { status_code } => self.closed = Some(status_code),
                 GatewayAction::FailWith(error) => {
                     return Err(GatewayFailureKind::Protocol(error.kind));
@@ -560,6 +633,36 @@ impl GatewayStream {
         }
         self.note_end();
         Poll::Ready(())
+    }
+
+    fn send_close(&mut self) -> Result<(), GatewayFailureKind> {
+        self.idle = None;
+        let close = self.machine.close();
+        self.awaits_close_response |= !close.is_empty();
+        self.act(close)
+    }
+
+    fn idle_out(&mut self) {
+        let Some(IdleTimer { timeout, .. }) = self.idle.take() else {
+            return;
+        };
+        tracing::debug!(
+            minutes = timeout.minutes,
+            "the RD Gateway's idle timeout ended the connection"
+        );
+        self.idled_out = Some(timeout);
+        if let Err(kind) = self.send_close() {
+            self.fail(kind);
+        }
+    }
+
+    fn wake_readers(&mut self) {
+        for reader in [self.fill_waker.take(), self.read_waker.take()]
+            .into_iter()
+            .flatten()
+        {
+            reader.wake();
+        }
     }
 
     fn poll_close_deadline(&mut self, cx: &mut Context<'_>) -> Poll<()> {
@@ -644,6 +747,16 @@ impl GatewayStream {
     }
 }
 
+impl SessionTransport for GatewayStream {
+    fn host_sends(&mut self) {
+        if let Some(idle) = &mut self.idle
+            && !idle.has_expired()
+        {
+            idle.restart();
+        }
+    }
+}
+
 impl AsyncRead for GatewayStream {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -678,6 +791,12 @@ impl AsyncRead for GatewayStream {
                 }
                 return Poll::Ready(Ok(()));
             }
+            if let Some(timeout) = this.idled_out {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionAborted,
+                    timeout,
+                )));
+            }
             match &this.ended {
                 Some(Ended::Eof) => return Poll::Ready(Ok(())),
                 Some(Ended::Error(kind, message)) => {
@@ -690,6 +809,12 @@ impl AsyncRead for GatewayStream {
                     )));
                 }
                 None => {}
+            }
+            if let Some(idle) = &mut this.idle
+                && idle.expiry.as_mut().poll(cx).is_ready()
+            {
+                this.idle_out();
+                continue;
             }
             // Past the limit, reading waits for the replies to drain.
             if replies_over_limit {
@@ -719,6 +844,17 @@ impl AsyncWrite for GatewayStream {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if let Some(idle) = &this.idle
+            && this.ended.is_none()
+            && idle.has_expired()
+        {
+            this.idle_out();
+            this.wake_readers();
+            let _ = this.poll_drain(cx);
+        }
+        if let Some(timeout) = this.idled_out {
+            return Poll::Ready(Err(io::Error::new(io::ErrorKind::BrokenPipe, timeout)));
+        }
         if let Some(Ended::Closed(status)) = this.ended {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::BrokenPipe,
@@ -757,9 +893,7 @@ impl AsyncWrite for GatewayStream {
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let this = self.get_mut();
         if !this.close_sent {
-            let close = this.machine.close();
-            this.awaits_close_response |= !close.is_empty();
-            this.act(close).map_err(queue_error)?;
+            this.send_close().map_err(queue_error)?;
         }
         let expired = this.poll_close_deadline(cx).is_ready();
         if expired {
@@ -767,12 +901,7 @@ impl AsyncWrite for GatewayStream {
                 tracing::debug!("the RD Gateway did not answer the close");
             }
             this.ended.get_or_insert(Ended::Eof);
-            for reader in [this.fill_waker.take(), this.read_waker.take()]
-                .into_iter()
-                .flatten()
-            {
-                reader.wake();
-            }
+            this.wake_readers();
         } else if this.awaits_close_response {
             ready!(this.poll_close_response(cx))?;
         }
@@ -792,7 +921,11 @@ pub(crate) fn poll_shutdown_through_tls(
     cx: &mut Context<'_>,
 ) -> Poll<io::Result<()>> {
     let gateway = tls.get_mut().0;
-    if gateway.ended.is_some() || gateway.poll_close_deadline(cx).is_ready() {
+    gateway.idle = None;
+    if gateway.ended.is_some()
+        || gateway.idled_out.is_some()
+        || gateway.poll_close_deadline(cx).is_ready()
+    {
         return Pin::new(gateway).poll_shutdown(cx);
     }
     Pin::new(tls).poll_shutdown(cx)
@@ -1390,11 +1523,15 @@ pub(crate) mod tests {
     }
 
     fn tunnel_response() -> Vec<u8> {
+        tunnel_response_with_caps(tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT)
+    }
+
+    fn tunnel_response_with_caps(caps: u32) -> Vec<u8> {
         Packet::TunnelResponse(TunnelResponse {
             server_version: 0,
             status_code: 0,
             tunnel_id: Some(7),
-            caps_flags: Some(tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT),
+            caps_flags: Some(caps),
             soh_request: None,
             consent_msg: None,
         })
@@ -1422,10 +1559,14 @@ pub(crate) mod tests {
     }
 
     fn tunnel_auth_response() -> Vec<u8> {
+        tunnel_auth_response_with_idle_timeout(Some(IDLE_MINUTES))
+    }
+
+    fn tunnel_auth_response_with_idle_timeout(idle_timeout: Option<u32>) -> Vec<u8> {
         Packet::TunnelAuthResponse(TunnelAuthResponse {
             error_code: 0,
             redir_flags: Some(tsgu::HTTP_TUNNEL_REDIR_DISABLE_DRIVE),
-            idle_timeout: Some(30),
+            idle_timeout,
             soh_response: None,
         })
         .encode()
@@ -1694,7 +1835,8 @@ pub(crate) mod tests {
     /// the cookie as UTF-16LE with a NUL.
     const TUNNEL_CREATE: [u8; 26] = [
         0x04, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, // header, packetLength 26
-        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
+        0x0E, 0x00, 0x00,
+        0x00, // capsFlags IDLE_TIMEOUT | MESSAGING_CONSENT_SIGN | _SERVICE_MSG
         0x01, 0x00, 0x00, 0x00, // fieldsPresent PAA_COOKIE, reserved
         0x08, 0x00, b't', 0x00, b'o', 0x00, b'k', 0x00, 0x00, 0x00, // "tok\0"
     ];
@@ -2289,13 +2431,328 @@ pub(crate) mod tests {
     }
 
     async fn opened_with(options: GatewayOptions) -> (GatewayStream, GatewayEnd) {
+        opened_answering(options, tunnel_response(), Some(0)).await
+    }
+
+    async fn opened_answering(
+        options: GatewayOptions,
+        tunnel_response: Vec<u8>,
+        idle_timeout: Option<u32>,
+    ) -> (GatewayStream, GatewayEnd) {
+        let answers = [
+            handshake_response(0),
+            tunnel_response,
+            tunnel_auth_response_with_idle_timeout(idle_timeout),
+            channel_response(),
+        ];
         let (opened, gateway) = open_with(P256, gives("tok"), options, async |mut gateway, _| {
             gateway.upgrade().await;
-            gateway.open_channel().await;
+            gateway.open_channel_answering(answers).await;
             gateway
         })
         .await;
         (opened.unwrap(), gateway)
+    }
+
+    pub(crate) const IDLE_MINUTES: u32 = 30;
+    pub(crate) const IDLE: Duration = Duration::from_secs(60 * IDLE_MINUTES as u64);
+    const IDLE_TIMEOUT: GatewayIdleTimeout = GatewayIdleTimeout {
+        minutes: IDLE_MINUTES,
+    };
+
+    async fn opened_to_idle(keep_alive_interval: Option<Duration>) -> (GatewayStream, GatewayEnd) {
+        let options = GatewayOptions {
+            keep_alive_interval,
+            ..GatewayOptions::default()
+        };
+        opened_answering(options, tunnel_response(), Some(IDLE_MINUTES)).await
+    }
+
+    async fn idle_end(stream: &mut (impl AsyncRead + Unpin)) -> io::Error {
+        tokio::time::timeout(2 * IDLE, stream.read_u8())
+            .await
+            .expect("the idle timeout ends the read")
+            .unwrap_err()
+    }
+
+    #[track_caller]
+    fn assert_idle_timeout(error: &io::Error, kind: io::ErrorKind) {
+        assert_eq!(error.kind(), kind, "{error}");
+        assert_eq!(
+            GatewayIdleTimeout::from_io_error(error),
+            Some(IDLE_TIMEOUT),
+            "{error}"
+        );
+        assert!(error.to_string().contains("idle timeout of 30 min"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_tunnel_ends_after_the_gateways_idle_timeout_and_says_so() {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        let opened = Instant::now();
+        let error = idle_end(&mut stream).await;
+        let took = opened.elapsed();
+        assert!(took >= IDLE && took < IDLE + TOLERANCE, "{took:?}");
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+        assert_eq!(gateway.read_packets().await, close_packet());
+
+        let again = stream.read_u8().await.unwrap_err();
+        assert_idle_timeout(&again, io::ErrorKind::ConnectionAborted);
+        let write = stream.write_all(b"late").await.unwrap_err();
+        assert_idle_timeout(&write, io::ErrorKind::BrokenPipe);
+        gateway.silent_for(SECOND).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_host_sends_restarts_the_idle_timeout_and_nothing_else_does() {
+        let keep_alive = Packet::KeepAlive.encode().unwrap();
+        let (mut stream, mut gateway) = opened_to_idle(Some(IDLE / 2)).await;
+        let mut byte = [0u8; 1];
+        for _ in 0..3 {
+            let unused = tokio::time::timeout(IDLE - SECOND, stream.read(&mut byte)).await;
+            assert!(unused.is_err(), "a session in use goes on: {unused:?}");
+            stream.host_sends();
+        }
+        let last = Instant::now();
+        let mut read = Vec::new();
+        for _ in 0..3 {
+            tokio::time::sleep(IDLE / 4).await;
+            gateway.send(&data_packet(b"!")).await;
+            gateway.send(&keep_alive).await;
+            gateway.io.flush().await.unwrap();
+            read.push(stream.read_u8().await.unwrap());
+            stream.write_all(b"an automatic reply").await.unwrap();
+            stream.flush().await.unwrap();
+        }
+        let error = idle_end(&mut stream).await;
+        let took = last.elapsed();
+        assert!(took >= IDLE && took < IDLE + TOLERANCE, "{took:?}");
+        assert_eq!(read, b"!!!");
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_host_sends_restarts_the_idle_timeout_under_a_reader_on_another_task() {
+        let (stream, _gateway) = opened_to_idle(None).await;
+        let stream = Arc::new(std::sync::Mutex::new(stream));
+        let reads = stream.clone();
+        let reader = tokio::spawn(async move {
+            let mut byte = [0u8; 1];
+            let error = poll_fn(|cx| {
+                let mut stream = reads.lock().unwrap();
+                Pin::new(&mut *stream).poll_read(cx, &mut ReadBuf::new(&mut byte))
+            });
+            (error.await.unwrap_err(), Instant::now())
+        });
+        tokio::time::sleep(IDLE - SECOND).await;
+        stream.lock().unwrap().host_sends();
+        let last = Instant::now();
+        let (error, at) = tokio::time::timeout(2 * IDLE, reader)
+            .await
+            .expect("the idle timeout ends the read")
+            .unwrap();
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+        assert!(at - last >= IDLE && at - last < IDLE + TOLERANCE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_host_sends_after_the_idle_timeout_does_not_undo_it() {
+        let (mut stream, _gateway) = opened_to_idle(None).await;
+        tokio::time::sleep(IDLE).await;
+        stream.host_sends();
+        let error = stream.write_all(b"late").await.unwrap_err();
+        assert_idle_timeout(&error, io::ErrorKind::BrokenPipe);
+    }
+
+    async fn assert_host_sends_reaches_the_gateway(mut stream: SessionStream) {
+        let mut byte = [0u8; 1];
+        let unused = tokio::time::timeout(IDLE - SECOND, stream.read(&mut byte)).await;
+        assert!(unused.is_err(), "{unused:?}");
+        stream.host_sends();
+        let last = Instant::now();
+        let error = idle_end(&mut stream).await;
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+        assert!(last.elapsed() >= IDLE, "{:?}", last.elapsed());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_host_sends_on_the_session_stream_restarts_the_gateways_idle_timeout() {
+        let (tls, _gateway, _target) = targets_tls_on_a_narrow_pipe().await;
+        assert_host_sends_reaches_the_gateway(tls).await;
+        let (tunnel, _gateway) = opened_to_idle(None).await;
+        assert_host_sends_reaches_the_gateway(SessionStream::Gateway(Box::new(tunnel))).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_gateway_that_sets_no_idle_timeout_ends_no_idle_tunnel() {
+        for (tunnel_response, idle_timeout) in [
+            (tunnel_response(), Some(0)),
+            (tunnel_response(), None),
+            (tunnel_response(), Some(u32::MAX)),
+            (tunnel_response_with_caps(0), Some(IDLE_MINUTES)),
+        ] {
+            let options = GatewayOptions {
+                keep_alive_interval: None,
+                ..GatewayOptions::default()
+            };
+            let (mut stream, mut gateway) =
+                opened_answering(options, tunnel_response, idle_timeout).await;
+            let idle = tokio::time::timeout(86_400 * SECOND, stream.read_u8()).await;
+            assert!(idle.is_err(), "{idle:?}");
+            stream.write_all(b"x").await.unwrap();
+            stream.flush().await.unwrap();
+            assert_eq!(gateway.read_packets().await, data_packet(b"x"));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_after_the_idle_timeout_is_refused_when_nothing_was_reading() {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        tokio::time::sleep(IDLE).await;
+        let error = stream.write_all(b"late").await.unwrap_err();
+        assert_idle_timeout(&error, io::ErrorKind::BrokenPipe);
+        let read = idle_end(&mut stream).await;
+        assert_idle_timeout(&read, io::ErrorKind::ConnectionAborted);
+        assert_eq!(gateway.read_packets().await, close_packet());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_write_that_meets_the_idle_timeout_before_the_reader_closes_the_tunnel_and_wakes_it()
+    {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        let reader = Arc::new(Woken::default());
+        let was_woken = || reader.0.load(Ordering::SeqCst);
+        let reader_waker = Waker::from(reader.clone());
+        let mut byte = [0u8; 1];
+        let read = Pin::new(&mut stream).poll_read(
+            &mut Context::from_waker(&reader_waker),
+            &mut ReadBuf::new(&mut byte),
+        );
+        assert!(read.is_pending());
+
+        let mut advance = Box::pin(tokio::time::advance(IDLE));
+        let mut writer = Context::from_waker(Waker::noop());
+        assert!(advance.as_mut().poll(&mut writer).is_pending());
+        assert!(!was_woken(), "the timer has not reached the reader yet");
+        let Poll::Ready(Err(error)) = Pin::new(&mut stream).poll_write(&mut writer, b"late") else {
+            panic!("the idle timeout refuses the write");
+        };
+
+        assert_idle_timeout(&error, io::ErrorKind::BrokenPipe);
+        assert!(was_woken());
+        let sent = tokio::time::timeout(SECOND, gateway.read_packets()).await;
+        assert_eq!(sent.expect("the tunnel is closed"), close_packet());
+        let read = idle_end(&mut stream).await;
+        assert_idle_timeout(&read, io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_unread_session_shut_down_after_the_idle_timeout_ends_the_targets_tls_first() {
+        let (mut stream, mut gateway, _target) = targets_tls_on_a_narrow_pipe().await;
+        tokio::time::sleep(IDLE + SECOND).await;
+        let answers = async {
+            let mut sent = Vec::new();
+            while !sent.ends_with(&close_packet()) {
+                sent.extend(gateway.read_packets().await);
+            }
+            gateway.send(&close_response()).await;
+            assert_websocket_closed(&mut gateway).await;
+            sent
+        };
+        let shut = async { stream.shutdown().await.expect("the shutdown succeeds") };
+        let both = async { tokio::join!(shut, answers) };
+        let ((), sent) = tokio::time::timeout(IDLE, both)
+            .await
+            .expect("the tunnel is closed");
+        assert!(
+            sent.len() > close_packet().len(),
+            "close_notify: {sent:02X?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn what_the_target_sent_before_the_idle_timeout_is_read_first() {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        gateway.send(&data_packet(b"ab")).await;
+        gateway.io.flush().await.unwrap();
+        assert_eq!(stream.read_u8().await.unwrap(), b'a');
+        tokio::time::sleep(IDLE).await;
+        assert_eq!(stream.read_u8().await.unwrap(), b'b');
+        let error = idle_end(&mut stream).await;
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutting_down_after_the_idle_timeout_waits_for_the_close_response() {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        let error = idle_end(&mut stream).await;
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+
+        let answers = async {
+            assert_eq!(gateway.read_packets().await, close_packet());
+            gateway.silent_for(TIMEOUT / 2).await;
+            let refused = Packet::CloseChannelResponse {
+                status_code: 0x8007_59D8,
+            };
+            gateway.send(&refused.encode().unwrap()).await;
+            gateway.io.flush().await.unwrap();
+            assert_eq!(gateway.read_frame().await, (OPCODE_CLOSE, vec![0x03, 0xE8]));
+        };
+        let (shut, ()) = tokio::join!(stream.shutdown(), answers);
+        shut.unwrap();
+        let after = stream.read_u8().await.unwrap_err();
+        assert_idle_timeout(&after, io::ErrorKind::ConnectionAborted);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_shutdown_the_idle_timeout_falls_in_is_not_an_idle_end() {
+        let (stream, mut gateway) = opened_to_idle(None).await;
+        let (mut from_target, mut to_target) = tokio::io::split(stream);
+        let reader = tokio::spawn(async move { from_target.read_u8().await });
+        let bound = ConnectTimeouts::default().stage;
+        tokio::time::sleep(IDLE - bound / 2).await;
+        let started = Instant::now();
+        to_target.shutdown().await.unwrap();
+        assert!(started.elapsed() >= bound, "{:?}", started.elapsed());
+        assert_eq!(gateway.read_packets().await, close_packet());
+        let ended = reader.await.unwrap().unwrap_err();
+        assert_eq!(ended.kind(), io::ErrorKind::UnexpectedEof, "{ended}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_gateways_close_stays_the_end_after_the_idle_timeout_passes() {
+        let (mut stream, mut gateway) = opened_to_idle(None).await;
+        let close = Packet::CloseChannel {
+            status_code: 0x8007_59F8,
+        };
+        gateway.send(&close.encode().unwrap()).await;
+        gateway.io.flush().await.unwrap();
+        for _ in 0..2 {
+            let closed = Some(GatewayClosed {
+                status: 0x8007_59F8,
+            });
+            let read = stream.read_u8().await.unwrap_err();
+            assert_eq!(GatewayClosed::from_io_error(&read), closed, "{read}");
+            let write = stream.write_all(b"x").await.unwrap_err();
+            assert_eq!(GatewayClosed::from_io_error(&write), closed, "{write}");
+            tokio::time::sleep(IDLE).await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_idle_session_shut_down_through_the_targets_tls_closes_the_tunnel() {
+        let (mut stream, mut gateway, _target) = targets_tls_on_a_narrow_pipe().await;
+        let error = idle_end(&mut stream).await;
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
+        let started = Instant::now();
+        let answers = async {
+            assert_eq!(gateway.read_packets().await, close_packet());
+            gateway.send(&close_response()).await;
+            assert_websocket_closed(&mut gateway).await;
+        };
+        let (shut, ()) = tokio::join!(stream.shutdown(), answers);
+        shut.unwrap();
+        assert!(started.elapsed() < TOLERANCE, "{:?}", started.elapsed());
     }
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -2700,6 +3157,13 @@ pub(crate) mod tests {
         let (done, _stream) = reader.await.unwrap();
         assert_eq!(&done, b"done");
         flood.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_idle_timeout_ends_a_read_held_back_by_replies() {
+        let (mut stream, _gateway, _flood) = flooded().await;
+        let error = idle_end(&mut stream).await;
+        assert_idle_timeout(&error, io::ErrorKind::ConnectionAborted);
     }
 
     #[tokio::test(start_paused = true)]

@@ -34,7 +34,7 @@ growing a third of its size.
 ## Design model
 
 - **A session may run over the plain socket** (#599): under Standard RDP Security `connect` returns
-  `SessionStream::Tcp`, and the session runners take any `AsyncRead + AsyncWrite`. `TrustPolicy`
+  `SessionStream::Tcp`, and the session runners take any `SessionTransport`. `TrustPolicy`
   applies to the certificate the server sent: `Chain` refuses it, `Tofu` pins its bytes under a key of
   its own, `Decider` asks the host's `TrustDecider` (#682), `DangerAcceptAny` passes. `Chain` refuses
   because no CA chain stands behind a proprietary certificate and Standard RDP Security
@@ -96,6 +96,11 @@ growing a third of its size.
   retrying duplicates the bytes already sent, which desynchronises the stream (the same trap
   IronRDP's `Framed::write_all` documents). A new arm that awaits a write *as the raced
   future* reintroduces it.
+- **The runners tell the stream which writes are the host's** (#818). They take a `SessionTransport`,
+  which is `AsyncRead + AsyncWrite` and `host_sends`, and `write_host_frame` calls it before each
+  frame of input or of a command. A frame acknowledgement, the machine's own output and the answers
+  to a bandwidth measurement go out through `write_frame`, without it. Only a stream through an RD
+  Gateway acts on it, for the gateway's idle timeout ([RD Gateway](rd-gateway.md)).
 - **A frame left open is released after 1 s** (#470). `run_session_with_input` and
   `run_session_with_commands` (which `run_session` reaches through the first) look at the
   machine once per batch of outputs, which is once per socket read. `OpenFrameRelease` arms a
@@ -189,12 +194,12 @@ growing a third of its size.
 - `justrdp-tokio/src/lib.rs` — `connect`, `connect_with_timeouts`,
   `connect_with_options`, `connect_over_gateway`, `connect_inner`, `ConnectWire`, `dial_tcp`,
   `with_stage_timeout`, `announce_stage`,
-  `configure_session_socket`, `Transport`, `SessionStream`, `ConnectOutcome`, `ConnectOptions`,
+  `configure_session_socket`, `Transport`, `SessionStream`, `SessionTransport`, `ConnectOutcome`, `ConnectOptions`,
   `NlaPath`, `OsCredential`,
   `ConnectTimeouts`, `ConnectFailure`, `Credentials`, `ServerAddr`, `run_session`,
   `run_session_with_input`, `run_session_with_commands`, `drive_session_with_input`,
   `drive_session_with_commands`, `SessionCommand`,
-  `SessionEvent`, `SessionFailure`, `generate_license_entropy`, `write_frame`,
+  `SessionEvent`, `SessionFailure`, `generate_license_entropy`, `write_frame`, `write_host_frame`,
   `OPEN_FRAME_RELEASE`, `OpenFrameRelease`, `BandwidthTimer` (#771)
 - `justrdp-tokio/src/trust.rs` — the injected policy (see
   [TLS transport security](tls-transport-security.md))

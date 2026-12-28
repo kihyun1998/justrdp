@@ -36,8 +36,14 @@ pub enum DisconnectReason {
         /// The close packet's `statusCode`, an HRESULT, as the gateway sent it.
         status: u32,
     },
-    /// The transport ended (EOF or a broken connection) with no server-supplied reason and no
-    /// RD Gateway close status.
+    /// The host sent the server nothing for the RD Gateway's idle timeout, and the client ended the
+    /// connection, as `[MS-TSGU]` 3.5.2.1 has it do. The server attributed nothing before it.
+    GatewayIdleTimeout {
+        /// The timeout the gateway set, in minutes.
+        minutes: u32,
+    },
+    /// The transport ended (EOF or a broken connection) with no server-supplied reason, no
+    /// RD Gateway close status and no RD Gateway idle timeout.
     UnexpectedDisconnect,
     /// The host ended the session locally (cancellation) — not a disconnect at all.
     LocalClosed,
@@ -79,6 +85,7 @@ impl DisconnectReason {
             | DisconnectReason::GatewayClosed { .. }
             | DisconnectReason::UnexpectedDisconnect
             | DisconnectReason::LocalClosed => DisconnectClass::Unknown,
+            DisconnectReason::GatewayIdleTimeout { .. } => DisconnectClass::Timeout,
         }
     }
 }
@@ -217,6 +224,14 @@ mod tests {
                 "status {status:#010x}"
             );
         }
+    }
+
+    #[test]
+    fn a_gateway_idle_timeout_is_a_timeout_like_the_servers_own() {
+        assert_eq!(
+            DisconnectReason::GatewayIdleTimeout { minutes: 30 }.class(),
+            DisconnectClass::Timeout
+        );
     }
 
     #[test]
