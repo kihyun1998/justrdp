@@ -67,13 +67,11 @@ Start menu, then runs four rounds: three long lines typed twice, Win+D sent twic
 Notepad opened from the Start menu and closed with Alt+F4, and a Display Control resize, to
 1024x768, 1600x900, 1152x864 and back to 1280x800. Win+D reached Notepad as a typed "d", so no
 window was minimized: the harness's `test_config` leaves out `ENABLE_WINDOWS_KEY`, and the
-Windows key does nothing in its sessions (#461, `docs/map/territory/verification-harness.md`). `replay-reset.bin` is the whole session in the format above: 3189 payloads,
-954,440 bytes, with 83,701 full V-bar cache hits, 1,831 short V-bar cache hits and 2,201 glyph
-hits; no V-bar hit lands on a slot no earlier stream stored. The server keeps its V-bar state
-across each resize and draws from it: of the hits after a resize, 69,225 of 76,385 full and
-1,089 of 1,191 short land on a slot stored before that resize. No stream sets FLAG_CACHE_RESET, and one decoder
-served the session (no EGFX channel reset). The V-bar cursors never wrapped: 6,685 full and 4,854
-short V-bars were stored.
+Windows key does nothing in its sessions (#461, `docs/map/territory/verification-harness.md`).
+`replay-reset.bin` is the whole session in the format above. No V-bar hit lands on a slot no earlier stream stored, no stream sets FLAG_CACHE_RESET, and one
+decoder served the session (no EGFX channel reset). The server keeps its V-bar state across each
+resize and draws from it. What was counted in it is in `docs/map/territory/bitmap-codecs.md`
+(#719).
 
 `replay-reset-events.tsv` places the session's EGFX events in it, one per line:
 
@@ -93,7 +91,6 @@ It is a whole session, larger than the 512 KB prefix the biggest corpora keep
 1,503 payloads and two of them. The prefix rule was set against whole sessions of about 5 MB.
 
 The tests replay it through one decoder against the oracle, and assert the four resizes, a full
-and a short V-bar hit after each on a slot stored before it (69,225 and 1,089 in all, counted
-also by an independent Python walk during #719's review), no FLAG_CACHE_RESET, and no hit on an
-unstored slot. With no
-cache reset in it, a hit after one stays unmeasured.
+and a short V-bar hit after each on a slot stored before it, how many there are in all, no
+FLAG_CACHE_RESET, and no hit on an unstored slot. With no cache reset in it, a hit after one stays
+unmeasured.

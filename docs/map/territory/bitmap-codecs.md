@@ -152,8 +152,9 @@ fast-path Bitmap Update a host's test server sends (#690).
   after a cache reset". A refusal costs one region, not the session: `justrdp::egfx` logs
   `ClearCodec WTS1 decode failed` and skips it. A Notepad session with long text typed into it,
   a second Notepad opened and closed, and four Display Control resizes, each a `ResetGraphics`,
-  sent 3189 payloads with 83,701 full and 1,831 short V-bar hits, every one on a slot an earlier
-  stream stored, through one decoder. Both decoders accept every payload, byte-identical.
+  sent 3189 payloads (954,440 bytes) with 83,701 full and 1,831 short V-bar hits, every one on a
+  slot an earlier stream stored, and 2,201 glyph hits, through one decoder. Both decoders accept
+  every payload, byte-identical.
   `fixtures/clearcodec/replay-reset.bin` keeps the session and `replay-reset-events.tsv` where
   each resize falls in it; `clearcodec_corpus.rs` asserts the resizes, hits after each, and no
   unstored hit in any of the three captures. The server sent no FLAG_CACHE_RESET, and the V-bar
@@ -166,7 +167,8 @@ fast-path Bitmap Update a host's test server sends (#690).
   client that cleared its ClearCodec caches on `ResetGraphics` would miss tens of thousands of
   hits; `justrdp::egfx` keeps them, since `ResetGraphics` frees nothing
   ([EGFX graphics pipeline](egfx-graphics-pipeline.md)). `clearcodec_corpus.rs` asserts the
-  totals and a full and a short such hit after each resize.
+  totals and a full and a short such hit after each resize; an independent Python walk during
+  #719's review counted the same totals.
 - **A ClearCodec stream without GLYPH_HIT and with no composite payload is refused** (#651, the
   maintainer's call, 2026-11-19, ADR-0009's #643 amendment call 16), with GLYPH_INDEX or without,
   CACHE_RESET alone included: `NotEnoughBytes` naming `CompositePayload`. It used to draw an
@@ -688,8 +690,8 @@ reference behaviour as data rather than as citations.
   send one. Four Display Control resizes, window open and close and long typed text on WS2019
   did not draw a cache reset (2026-12-16), and none of the three committed captures holds one;
   what makes a Windows server send it is not known. A capture that does is what would test that
-  claim: `no_capture_hits_a_vbar_slot_it_never_stored` asserts the resize capture holds none, so
-  it reddens when one is added there.
+  claim: `reset_capture_holds_four_resizes_and_no_cache_reset` asserts the resize capture holds
+  none, so it reddens when one is added there.
 - **NSCodec arrives two ways since #150**: as the ClearCodec subcodec and as Set Surface Bits
   (`justrdp::session`'s `apply_surface_bits`). The two disagree on orientation: Surface Bits
   planes are bottom-up, which no `[MS-*]` section states (see `## Reference behaviour`).

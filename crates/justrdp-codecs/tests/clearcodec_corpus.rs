@@ -153,7 +153,10 @@ fn self_owned_replays_full_capture_without_error() {
 /// byte-identical (ADR-0003 phase-2 acceptance).
 #[test]
 fn self_owned_matches_oracle_on_every_entry() {
-    let entries = load_replay();
+    assert_matches_oracle(&load_replay());
+}
+
+fn assert_matches_oracle(entries: &[Entry]) {
     assert!(!entries.is_empty(), "the replay corpus is empty");
 
     let mut mine = ClearDecoder::new();
@@ -175,7 +178,7 @@ fn self_owned_matches_oracle_on_every_entry() {
 
 /// What a walk of the corpus's wire structure found: the shapes #56 fixed, counted by this file's
 /// own parser rather than inferred from an oracle's rejections (ADR-0007).
-#[derive(Default, Debug)]
+#[derive(Clone, Default, Debug)]
 struct Census {
     /// SHORT_VBAR_CACHE_MISS headers whose bits `[15:6]` exceed 63: `shortVBarYOff` >= 16. Read
     /// with the swapped layout (`yOn = h >> 6`, `yOff = h & 0x3F`), such a `yOn` exceeds every
@@ -478,21 +481,25 @@ fn walk_stream(i: usize, entry: &Entry, caches: &mut Caches, census: &mut Census
     }
 }
 
-/// [`census`], with `resizes` the payload indexes each `ResetGraphics` arrived before.
-fn census_across(entries: &[Entry], resizes: &[usize]) -> Census {
+/// The census as it stands at each of `resizes`, the payload indexes a `ResetGraphics` arrived
+/// before, and after the last entry: one more census than there are resizes.
+fn census_at_each_resize(entries: &[Entry], resizes: &[usize]) -> Vec<Census> {
     let mut census = Census::default();
     let mut caches = Caches::new();
+    let mut taken = Vec::new();
     for (i, e) in entries.iter().enumerate() {
-        if let Some(&at) = resizes.iter().filter(|&&at| at <= i).max() {
-            caches.latest_resize = at;
+        if resizes.contains(&i) {
+            caches.latest_resize = i;
+            taken.push(census.clone());
         }
         walk_stream(i, e, &mut caches, &mut census);
     }
-    census
+    taken.push(census);
+    taken
 }
 
 fn census(entries: &[Entry]) -> Census {
-    census_across(entries, &[])
+    census_at_each_resize(entries, &[]).remove(0)
 }
 
 /// ADR-0007's coverage rule for this corpus: it still holds the shapes #56 fixed. A short V-bar
@@ -531,17 +538,7 @@ fn corpus_holds_every_shape_the_decoder_was_fixed_for() {
 /// oracle.
 #[test]
 fn text_capture_replays_and_matches_the_oracle() {
-    let entries = load_text_replay();
-    let mut mine = ClearDecoder::new();
-    let mut oracle = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
-    for (i, e) in entries.iter().enumerate() {
-        let ours = decode(&mut mine, e)
-            .unwrap_or_else(|err| panic!("entry {i}: self-owned decoder rejected it: {err}"));
-        let theirs = oracle
-            .decode(&e.data, e.width, e.height)
-            .unwrap_or_else(|err| panic!("entry {i}: oracle rejected it: {err}"));
-        assert_eq!(ours, theirs, "entry {i} ({}x{}) differs", e.width, e.height);
-    }
+    assert_matches_oracle(&load_text_replay());
 }
 
 /// The typed-text capture holds glyph hits, each drawn into the rectangle its slot was stored
@@ -592,70 +589,73 @@ fn text_capture_draws_each_glyph_hit_from_its_store() {
 /// The resize capture replays through one decoder without error, byte-identical to the oracle.
 #[test]
 fn reset_capture_replays_and_matches_the_oracle() {
-    let entries = load_reset_replay();
-    let mut mine = ClearDecoder::new();
-    let mut oracle = ironrdp_graphics::clearcodec::ClearCodecDecoder::new();
-    for (i, e) in entries.iter().enumerate() {
-        let ours = decode(&mut mine, e)
-            .unwrap_or_else(|err| panic!("entry {i}: self-owned decoder rejected it: {err}"));
-        let theirs = oracle
-            .decode(&e.data, e.width, e.height)
-            .unwrap_or_else(|err| panic!("entry {i}: oracle rejected it: {err}"));
-        assert_eq!(ours, theirs, "entry {i} ({}x{}) differs", e.width, e.height);
-    }
+    assert_matches_oracle(&load_reset_replay());
 }
 
-/// #719: a full or short V-bar cache hit on a slot no earlier stream stored is refused
-/// (`vbarIndex`, `shortVbarIndex`, #127). No capture holds one, the resize capture included: its
-/// four `ResetGraphics` each have V-bar hits after them, and one decoder served the whole session.
-/// The capture holds no FLAG_CACHE_RESET, so hits after a cache reset stay unmeasured.
-#[test]
-fn no_capture_hits_a_vbar_slot_it_never_stored() {
-    let entries = load_reset_replay();
-    let events = load_reset_events();
-    let resizes: Vec<usize> = events
+fn resizes_after_the_connect(events: &[(usize, String, String)]) -> Vec<usize> {
+    events
         .iter()
         .filter(|(at, kind, _)| kind == "reset-graphics" && *at > 0)
         .map(|(at, ..)| *at)
-        .collect();
+        .collect()
+}
+
+#[test]
+fn reset_capture_holds_four_resizes_and_no_cache_reset() {
+    let entries = load_reset_replay();
+    let events = load_reset_events();
+    let resizes = resizes_after_the_connect(&events);
     assert_eq!(resizes.len(), 4, "{events:?}");
+    assert!(
+        resizes.iter().all(|&at| at < entries.len()),
+        "a resize after the last payload: {resizes:?}"
+    );
     assert!(
         !events
             .iter()
             .any(|(_, kind, _)| kind == "channel-reset" || kind == "clear-refused"),
         "{events:?}"
     );
-    for (k, &at) in resizes.iter().enumerate() {
-        assert!(at < entries.len(), "a resize after the last payload: {at}");
-        let end = resizes.get(k + 1).copied().unwrap_or(entries.len());
-        let before = census_across(&entries[..at], &resizes[..k]);
-        let through = census_across(&entries[..end], &resizes[..=k]);
+    assert_eq!(
+        census(&entries).cache_resets,
+        0,
+        "the capture now holds a FLAG_CACHE_RESET: count the hits after it (#719)"
+    );
+}
+
+#[test]
+fn reset_capture_draws_from_slots_stored_before_each_resize() {
+    let resizes = resizes_after_the_connect(&load_reset_events());
+    let taken = census_at_each_resize(&load_reset_replay(), &resizes);
+    assert_eq!(taken.len(), resizes.len() + 1, "{resizes:?}");
+    for (k, pair) in taken.windows(2).enumerate() {
+        let (before, through) = (&pair[0], &pair[1]);
         assert!(
             through.vbar_hits_on_pre_resize_store > before.vbar_hits_on_pre_resize_store
                 && through.short_vbar_hits_on_pre_resize_store
                     > before.short_vbar_hits_on_pre_resize_store,
-            "no full and short V-bar hit after the resize at payload {at} on a slot stored \
-             before it"
+            "no full and short V-bar hit after resize {k} on a slot stored before it"
         );
     }
-    let across = census_across(&entries, &resizes);
+    let whole = &taken[taken.len() - 1];
     assert_eq!(
         (
-            across.vbar_hits_on_pre_resize_store,
-            across.short_vbar_hits_on_pre_resize_store
+            whole.vbar_hits_on_pre_resize_store,
+            whole.short_vbar_hits_on_pre_resize_store
         ),
         (69_225, 1_089),
-        "{across:?}"
+        "{whole:?}"
     );
-    let reset = census(&entries);
-    assert_eq!(
-        reset.cache_resets, 0,
-        "the capture now holds a FLAG_CACHE_RESET: count the hits after it (#719)"
-    );
+}
+
+/// #719: a full or short V-bar cache hit on a slot no earlier stream stored is refused
+/// (`vbarIndex`, `shortVbarIndex`, #127). No capture holds one, the resize capture included.
+#[test]
+fn no_capture_hits_a_vbar_slot_it_never_stored() {
     for (name, entries) in [
         ("replay.bin", load_replay()),
         ("replay-text.bin", load_text_replay()),
-        ("replay-reset.bin", entries),
+        ("replay-reset.bin", load_reset_replay()),
     ] {
         let census = census(&entries);
         assert_eq!(
