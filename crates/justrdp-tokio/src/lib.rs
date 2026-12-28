@@ -25697,17 +25697,18 @@ mod tests {
         let frames_in_sink = Arc::new(vm::Frames::default());
         let frames_in_driver = frames_in_sink.clone();
         let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(8);
+        let (typed_tx, typed) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _ = tx
                 .send(vec![InputEvent::Sync {
                     toggle_flags: keyboard_toggle_flags(),
                 }])
                 .await;
-            if let Err(why) =
-                vm::launch(&tx, &frames_in_driver, requested_size, launcher, command).await
-            {
-                panic!("could not type {command}: {why}");
+            let typed = vm::launch(&tx, &frames_in_driver, requested_size, launcher, command).await;
+            if let Err(why) = &typed {
+                eprintln!("could not type {command}: {why}");
             }
+            let _ = typed_tx.send(typed);
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
 
@@ -25745,6 +25746,12 @@ mod tests {
         assert!(
             matches!(reason, justrdp::DisconnectReason::ServerDisconnected(_)),
             "{command} should be a server-attributed disconnect, got {reason:?}"
+        );
+        drop(rx);
+        let typed = typed.await.expect("the driver reports what it typed");
+        assert!(
+            typed.is_ok(),
+            "the session ended before {command} was typed: {typed:?}"
         );
         reason
     }
