@@ -87,6 +87,14 @@ impl<'a> ReadCursor<'a> {
         Ok(v)
     }
 
+    pub(crate) fn read_u64_le(&mut self) -> Result<u64, DecodeError> {
+        self.ensure(8)?;
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&self.buf[self.pos..self.pos + 8]);
+        self.pos += 8;
+        Ok(u64::from_le_bytes(bytes))
+    }
+
     /// Read a big-endian `u32`, advancing the cursor 4 bytes.
     pub fn read_u32_be(&mut self) -> Result<u32, DecodeError> {
         self.ensure(4)?;
@@ -251,6 +259,14 @@ mod tests {
                 "{length}"
             );
         }
+    }
+
+    #[test]
+    fn read_u64_le_reads_eight_bytes_or_none() {
+        let mut c = ReadCursor::new(&[8, 7, 6, 5, 4, 3, 2, 1, 9], "t");
+        assert_eq!(c.read_u64_le(), Ok(0x0102_0304_0506_0708));
+        assert!(c.read_u64_le().is_err());
+        assert_eq!(c.position(), 8);
     }
 
     #[test]

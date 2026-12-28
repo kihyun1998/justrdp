@@ -675,7 +675,7 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
             let fields = cur.read_u16_le()?;
             let _reserved = cur.read_u16_le()?;
             let reauth_tunnel_context = if fields & TUNNEL_FIELD_REAUTH != 0 {
-                Some(read_u64_le(&mut cur)?)
+                Some(cur.read_u64_le()?)
             } else {
                 None
             };
@@ -862,12 +862,6 @@ fn read_blob<'a>(cur: &mut ReadCursor<'a>) -> Result<&'a [u8], DecodeError> {
 
 fn read_unicode_string(cur: &mut ReadCursor<'_>) -> Result<UnicodeString, DecodeError> {
     Ok(UnicodeString(read_blob(cur)?.to_vec()))
-}
-
-fn read_u64_le(cur: &mut ReadCursor<'_>) -> Result<u64, DecodeError> {
-    let low = cur.read_u32_le()?;
-    let high = cur.read_u32_le()?;
-    Ok(u64::from(high) << 32 | u64::from(low))
 }
 
 fn put_u16(out: &mut Vec<u8>, v: u16) {

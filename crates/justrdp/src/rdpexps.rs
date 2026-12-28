@@ -537,17 +537,10 @@ impl EasyPrint {
             let busy = failure(header, PendingKind::Dialog, ERROR_BUSY);
             return Ok(vec![self.send(at, busy), release]);
         }
-        let request_id = self.next_request_id;
-        let output = self.ask(at, header, PendingKind::Dialog, NO_LIMIT, |request_id| {
-            EasyPrintOutput::Request {
-                request_id,
-                device_id,
-                request,
-            }
-        });
-        if self.next_request_id == request_id {
-            return Ok(vec![output, release]);
+        if let Some(refusal) = self.refuse_past_limit(at, header, PendingKind::Dialog) {
+            return Ok(vec![refusal, release]);
         }
+        let request_id = self.wait(at, header, PendingKind::Dialog, NO_LIMIT);
         self.dialogs.push(Dialog {
             request_id,
             device_id,
@@ -557,7 +550,11 @@ impl EasyPrint {
             provided,
             reported: false,
         });
-        Ok(vec![output])
+        Ok(vec![EasyPrintOutput::Request {
+            request_id,
+            device_id,
+            request,
+        }])
     }
 
     fn printer(&self, at: usize) -> Result<NamedPrinter, DecodeError> {
@@ -762,27 +759,43 @@ impl EasyPrint {
         provided: u32,
         output: impl FnOnce(u64) -> EasyPrintOutput,
     ) -> EasyPrintOutput {
+        if let Some(refusal) = self.refuse_past_limit(at, header, kind) {
+            return refusal;
+        }
+        output(self.wait(at, header, kind, provided))
+    }
+
+    fn refuse_past_limit(
+        &mut self,
+        at: usize,
+        header: &RequestHeader,
+        kind: PendingKind,
+    ) -> Option<EasyPrintOutput> {
         let channel = self.channels[at].handle;
         let owed = self.pending.iter().filter(|p| p.channel == channel);
         let unacknowledged = self
             .dialogs
             .iter()
             .filter(|d| d.channel == channel && d.reported);
-        if owed.count() + unacknowledged.count() >= MAX_PENDING_REQUESTS {
-            tracing::warn!(target: "rdp_rdpexps", %channel, "too many requests wait");
-            self.forget_printer_named_by(self.next_request_id);
-            return self.send(at, failure(header, kind, ERROR_NO_SYSTEM_RESOURCES));
+        if owed.count() + unacknowledged.count() < MAX_PENDING_REQUESTS {
+            return None;
         }
+        tracing::warn!(target: "rdp_rdpexps", %channel, "too many requests wait");
+        self.forget_printer_named_by(self.next_request_id);
+        Some(self.send(at, failure(header, kind, ERROR_NO_SYSTEM_RESOURCES)))
+    }
+
+    fn wait(&mut self, at: usize, header: &RequestHeader, kind: PendingKind, provided: u32) -> u64 {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
         self.pending.push(Pending {
             request_id,
-            channel,
+            channel: self.channels[at].handle,
             header: *header,
             kind,
             provided,
         });
-        output(request_id)
+        request_id
     }
 
     fn forget_printer_named_by(&mut self, request_id: u64) {

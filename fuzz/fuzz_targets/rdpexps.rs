@@ -77,20 +77,14 @@ fuzz_target!(|data: &[u8]| {
                     request,
                     ..
                 } => {
+                    answer(&mut easy_print, request_id, &request, message)
+                        .expect("a request waits for its own kind of answer");
                     let document =
                         matches!(request, PrinterDriverRequest::ShowDocumentProperties(_));
-                    if document || matches!(request, PrinterDriverRequest::ShowPrinterProperties(_))
-                    {
-                        let failed = failed(message);
-                        easy_print
-                            .respond_dialog(request_id, failed.map_or(Ok(()), Err))
-                            .expect("a dialog waits for its own answer");
-                        if failed.is_none() {
-                            dialogs.push((request_id, document));
-                        }
-                    } else {
-                        answer(&mut easy_print, request_id, &request, message)
-                            .expect("a request waits for its own kind of answer");
+                    let dialog = document
+                        || matches!(request, PrinterDriverRequest::ShowPrinterProperties(_));
+                    if dialog && failed(message).is_none() {
+                        dialogs.push((request_id, document));
                     }
                 }
                 EasyPrintOutput::TicketRequest {
@@ -129,10 +123,10 @@ fn answer(
     request_id: u64,
     request: &PrinterDriverRequest,
     message: &[u8],
-) -> Result<EasyPrintOutput, EasyPrintRespondError> {
+) -> Result<(), EasyPrintRespondError> {
     let bytes = message.to_vec();
     let failed = failed(message);
-    match request {
+    let answered = match request {
         PrinterDriverRequest::Initialize => {
             easy_print.respond_initialize(request_id, failed.map_or(Ok(()), Err))
         }
@@ -175,9 +169,12 @@ fn answer(
         }
         PrinterDriverRequest::ShowDocumentProperties(_)
         | PrinterDriverRequest::ShowPrinterProperties(_) => {
-            unreachable!("a dialog has an answer and a result")
+            return easy_print
+                .respond_dialog(request_id, failed.map_or(Ok(()), Err))
+                .map(drop);
         }
-    }
+    };
+    answered.map(drop)
 }
 
 fn answer_ticket(

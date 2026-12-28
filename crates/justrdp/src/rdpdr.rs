@@ -1467,6 +1467,7 @@ impl DeviceRedirection {
             }
             (pdu::IRP_MJ_WRITE, IoBody::Write { data, .. }) => self.ask_printer(
                 request,
+                job.job_id,
                 PendingKind::Write {
                     #[expect(
                         clippy::cast_possible_truncation,
@@ -1540,10 +1541,9 @@ impl DeviceRedirection {
 
     fn open_job(&mut self, request: &IoRequest) -> Vec<DeviceRedirectionOutput> {
         let job_id = self.new_file_id();
-        let mut request = request.clone();
-        request.file_id = job_id;
         self.ask_printer(
-            &request,
+            request,
+            job_id,
             PendingKind::OpenJob,
             PrinterRequest::Open { job_id },
         )
@@ -1587,6 +1587,7 @@ impl DeviceRedirection {
                 }
                 self.ask(
                     request,
+                    request.file_id,
                     PendingKind::Volume { class },
                     DriveRequest::QueryVolume,
                 )
@@ -1601,6 +1602,7 @@ impl DeviceRedirection {
                 let file_id = request.file_id;
                 self.ask(
                     request,
+                    file_id,
                     PendingKind::Information { class },
                     DriveRequest::QueryInformation { file_id },
                 )
@@ -1657,10 +1659,9 @@ impl DeviceRedirection {
             desired_access: create.desired_access,
             delete_on_close,
         };
-        let mut request = request.clone();
-        request.file_id = file_id;
         self.ask(
-            &request,
+            request,
+            file_id,
             PendingKind::Open {
                 disposition,
                 delete_on_close,
@@ -1727,6 +1728,7 @@ impl DeviceRedirection {
         let file_id = request.file_id;
         self.ask(
             request,
+            file_id,
             PendingKind::Read { length },
             DriveRequest::Read {
                 file_id,
@@ -1768,6 +1770,7 @@ impl DeviceRedirection {
         let file_id = request.file_id;
         self.ask(
             request,
+            file_id,
             PendingKind::Write {
                 #[expect(
                     clippy::cast_possible_truncation,
@@ -1793,14 +1796,7 @@ impl DeviceRedirection {
         info: SetInformation,
         device_names: DeviceNames,
     ) -> Vec<DeviceRedirectionOutput> {
-        let reject = |status: u32| {
-            vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
-                request.device_id,
-                request.completion_id,
-                status,
-                &length.to_le_bytes(),
-            ))]
-        };
+        let reject = |status| refuse(request, status);
         let Some(file) = self.file_mut(request.device_id, request.file_id) else {
             return reject(STATUS_UNSUCCESSFUL);
         };
@@ -1846,7 +1842,12 @@ impl DeviceRedirection {
             }
             SetInformation::Other { .. } => return reject(STATUS_NOT_SUPPORTED),
         };
-        self.ask(request, PendingKind::Set { length, delete }, drive_request)
+        self.ask(
+            request,
+            file_id,
+            PendingKind::Set { length, delete },
+            drive_request,
+        )
     }
 
     /// A Query Directory: a first query asks the host for the directory's entries, and a later
@@ -1897,6 +1898,7 @@ impl DeviceRedirection {
         let file_id = request.file_id;
         self.ask(
             request,
+            file_id,
             PendingKind::Listing {
                 class,
                 pattern: pattern.chars().collect(),
@@ -1910,10 +1912,11 @@ impl DeviceRedirection {
     fn ask(
         &mut self,
         request: &IoRequest,
+        file_id: u32,
         kind: PendingKind,
         drive_request: DriveRequest,
     ) -> Vec<DeviceRedirectionOutput> {
-        if let Err(refusal) = self.wait(request, kind) {
+        if let Err(refusal) = self.wait(request, file_id, kind) {
             return vec![refusal];
         }
         vec![DeviceRedirectionOutput::DriveRequest {
@@ -1926,10 +1929,11 @@ impl DeviceRedirection {
     fn ask_printer(
         &mut self,
         request: &IoRequest,
+        file_id: u32,
         kind: PendingKind,
         printer_request: PrinterRequest,
     ) -> Vec<DeviceRedirectionOutput> {
-        if let Err(refusal) = self.wait(request, kind) {
+        if let Err(refusal) = self.wait(request, file_id, kind) {
             return vec![refusal];
         }
         vec![DeviceRedirectionOutput::PrinterRequest {
@@ -1942,6 +1946,7 @@ impl DeviceRedirection {
     fn wait(
         &mut self,
         request: &IoRequest,
+        file_id: u32,
         kind: PendingKind,
     ) -> Result<(), DeviceRedirectionOutput> {
         let status = if self.pending.len() >= MAX_PENDING_REQUESTS {
@@ -1963,7 +1968,7 @@ impl DeviceRedirection {
         self.pending.push(Pending {
             completion_id: request.completion_id,
             device_id: request.device_id,
-            file_id: request.file_id,
+            file_id,
             kind,
         });
         Ok(())
@@ -2044,22 +2049,20 @@ fn complete(pending: &Pending, status: u32, body: &[u8]) -> Vec<u8> {
     pdu::encode_io_completion(pending.device_id, pending.completion_id, status, body)
 }
 
-/// A failed response to `request`, its fields zeroed.
 fn refuse(request: &IoRequest, status: u32) -> Vec<DeviceRedirectionOutput> {
-    refuse_with(request, status, pdu::failure_body(request.major))
+    refuse_with(request, status, &refused_body(request, false))
 }
 
-/// A failed response to `request` for a device of `kind`: its fields zeroed, a Set
-/// Information's `Length` repeated (2.2.3.4.9).
 fn refuse_on(kind: DeviceKind, request: &IoRequest, status: u32) -> Vec<DeviceRedirectionOutput> {
-    match (&request.body, request.major, kind) {
-        (Ok(IoBody::SetInformation { length, .. }), ..) => {
-            refuse_with(request, status, &length.to_le_bytes())
-        }
-        (_, pdu::IRP_MJ_CREATE, DeviceKind::Printer { .. }) => {
-            refuse_with(request, status, &PRINT_CREATE_FAILED)
-        }
-        _ => refuse(request, status),
+    let printer = matches!(kind, DeviceKind::Printer { .. });
+    refuse_with(request, status, &refused_body(request, printer))
+}
+
+fn refused_body(request: &IoRequest, printer: bool) -> Vec<u8> {
+    match (&request.body, request.major) {
+        (Ok(IoBody::SetInformation { length, .. }), _) => length.to_le_bytes().to_vec(),
+        (_, pdu::IRP_MJ_CREATE) if printer => PRINT_CREATE_FAILED.to_vec(),
+        (_, major) => pdu::failure_body(major).to_vec(),
     }
 }
 

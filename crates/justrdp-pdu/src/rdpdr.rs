@@ -638,13 +638,13 @@ fn decode_io_body(major: u32, minor: u32, body: &[u8]) -> Result<IoBody, DecodeE
         (IRP_MJ_READ, _) => {
             let mut cur = ReadCursor::new(body, "DR_READ_REQ");
             let length = cur.read_u32_le()?;
-            let offset = read_u64_le(&mut cur)?;
+            let offset = cur.read_u64_le()?;
             Ok(IoBody::Read { length, offset })
         }
         (IRP_MJ_WRITE, _) => {
             let mut cur = ReadCursor::new(body, "DR_WRITE_REQ");
             let length = cur.read_u32_le()? as usize;
-            let offset = read_u64_le(&mut cur)?;
+            let offset = cur.read_u64_le()?;
             let _padding = cur.read_slice(20)?;
             let data = cur.read_slice(length)?.to_vec();
             Ok(IoBody::Write { offset, data })
@@ -690,10 +690,6 @@ fn decode_io_body(major: u32, minor: u32, body: &[u8]) -> Result<IoBody, DecodeE
     }
 }
 
-fn read_u64_le(cur: &mut ReadCursor<'_>) -> Result<u64, DecodeError> {
-    Ok(u64::from(cur.read_u32_le()?) | u64::from(cur.read_u32_le()?) << 32)
-}
-
 /// A Set Information Request's `SetBuffer`, read by its class.
 fn decode_set_information(class: u32, buffer: &[u8]) -> Result<SetInformation, DecodeError> {
     let mut cur = ReadCursor::new(buffer, "DR_DRIVE_SET_INFORMATION_REQ.SetBuffer");
@@ -701,7 +697,7 @@ fn decode_set_information(class: u32, buffer: &[u8]) -> Result<SetInformation, D
         FILE_BASIC_INFORMATION => {
             let mut times = [0i64; 4];
             for time in &mut times {
-                *time = read_u64_le(&mut cur)? as i64;
+                *time = cur.read_u64_le()? as i64;
             }
             SetInformation::Basic(BasicInformation {
                 creation_time: times[0],
@@ -711,8 +707,8 @@ fn decode_set_information(class: u32, buffer: &[u8]) -> Result<SetInformation, D
                 attributes: cur.read_u32_le()?,
             })
         }
-        FILE_END_OF_FILE_INFORMATION => SetInformation::EndOfFile(read_u64_le(&mut cur)?),
-        FILE_ALLOCATION_INFORMATION => SetInformation::Allocation(read_u64_le(&mut cur)?),
+        FILE_END_OF_FILE_INFORMATION => SetInformation::EndOfFile(cur.read_u64_le()?),
+        FILE_ALLOCATION_INFORMATION => SetInformation::Allocation(cur.read_u64_le()?),
         FILE_DISPOSITION_INFORMATION => SetInformation::Disposition {
             delete_pending: buffer.first().is_none_or(|&b| b != 0),
         },

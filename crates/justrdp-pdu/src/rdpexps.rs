@@ -297,7 +297,7 @@ impl DriverRequest {
             ASYNC_PRINTER_PROPS_REQ => DriverRequest::AsyncPrinterProperties {
                 properties: PrinterProperties {
                     flags: cur.read_u32_le()?,
-                    server_window: read_window(&mut cur)?,
+                    server_window: cur.read_u64_le()?,
                 },
                 callback: read_callback(&mut cur)?,
             },
@@ -414,15 +414,11 @@ impl DocumentProperties {
     fn decode(cur: &mut ReadCursor<'_>) -> Result<Self, DecodeError> {
         Ok(Self {
             mode: cur.read_u32_le()?,
-            server_window: read_window(cur)?,
+            server_window: cur.read_u64_le()?,
             devmode: read_counted(cur)?.to_vec(),
             provided: cur.read_u32_le()?,
         })
     }
-}
-
-fn read_window(cur: &mut ReadCursor<'_>) -> Result<u64, DecodeError> {
-    Ok(u64::from(cur.read_u32_le()?) | u64::from(cur.read_u32_le()?) << 32)
 }
 
 /// `Reserved` and `Callback`, which end both requests for a dialog.
