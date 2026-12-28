@@ -2448,7 +2448,7 @@ mod tests {
             security: gcc::ClientSecurityData::default(),
             cluster: None,
             channels: vec![
-                gcc::ChannelDef::new("cliprdr", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+                justrdp::cliprdr::channel_def(),
                 gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
             ],
             client_info: ClientInfoConfig {
@@ -7991,11 +7991,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn the_clipboard_handshake_is_answered_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -8083,7 +8082,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn text_crosses_the_clipboard_both_ways_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{
             CF_UNICODETEXT, Format, decode_unicode_text, encode_unicode_text,
         };
@@ -8094,8 +8093,7 @@ mod tests {
         const OFFERED_BY_HOST: &str = "host → server: Grüße 日本語 🎉";
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -8506,7 +8504,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn images_cross_the_clipboard_both_ways_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{CF_DIB, Format};
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::sync::{Arc, Mutex};
@@ -8515,7 +8513,6 @@ mod tests {
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
             // NSCodec is lossy, so the framebuffer it paints cannot match a screenshot pixel for
             // pixel; without these two sets the server paints in lossless bitmap updates.
             config.capabilities.retain(|set| {
@@ -8855,7 +8852,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_clipboard_without_file_transfer_is_offered_no_files_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{
             CB_USE_LONG_FORMAT_NAMES, CF_UNICODETEXT, FILE_GROUP_DESCRIPTOR_W, Format,
             decode_unicode_text, encode_unicode_text,
@@ -8877,8 +8874,7 @@ mod tests {
         }
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -9115,7 +9111,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn files_copied_on_the_server_reach_the_host_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{FILE_GROUP_DESCRIPTOR_W, FileContentsOp, FileDescriptor};
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
@@ -9140,8 +9136,7 @@ mod tests {
         }
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -9439,7 +9434,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn files_copied_on_the_host_paste_on_the_server_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{
             CF_UNICODETEXT, ClipboardPdu, FD_ATTRIBUTES, FD_FILESIZE, FileContentsOp,
             FileDescriptor, decode_unicode_text,
@@ -9480,8 +9475,7 @@ mod tests {
         }
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -9777,7 +9771,7 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn announcing_while_holding_a_server_lock_keeps_the_server_working_on_the_real_vm() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp_pdu::cliprdr::{
             CF_UNICODETEXT, ClipboardPdu, FD_ATTRIBUTES, FD_FILESIZE, FILE_GROUP_DESCRIPTOR_W,
             FileContentsOp, FileDescriptor, Format, decode_unicode_text,
@@ -9825,8 +9819,7 @@ mod tests {
         }
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
+            let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let channel = outcome
@@ -14519,8 +14512,7 @@ mod tests {
         let mut config = test_config();
         config.core.early_capability_flags = gcc::ClientEarlyCapabilityFlags::SUPPORT_ERR_INFO_PDU
             | gcc::ClientEarlyCapabilityFlags::SUPPORT_SKIP_CHANNELJOIN;
-        config.channels =
-            vec![gcc::ChannelDef::new("cliprdr", gcc::CHANNEL_OPTION_INITIALIZED).unwrap()];
+        config.channels = vec![justrdp::cliprdr::channel_def()];
         config
     }
 
@@ -21214,7 +21206,7 @@ mod tests {
     #[ignore = "requires a server accepting only Standard RDP Security, named by \
                 JUSTRDP_STANDARD_SECURITY_SERVER, and JUSTRDP_TEST_* env vars"]
     async fn a_standard_security_session_logs_on_uses_a_channel_and_outlives_key_updates() {
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
 
         struct Session {
             machine: SessionStateMachine,
@@ -21340,7 +21332,6 @@ mod tests {
         config.requested = SecurityProtocol::from_bits(0);
         config.security.encryption_methods = 0x01 | 0x02 | 0x08;
         config.standard_security = Some(generate_client_random().unwrap());
-        config.channels = vec![cliprdr::channel_def()];
         let capabilities = config.capabilities.clone();
         let mut outcome = connect_danger(addr, config, test_credentials(), |_| {})
             .await
@@ -24003,15 +23994,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_at_150_percent_changes_the_server_dpi_on_the_real_vm() {
-        use justrdp::cliprdr;
         use justrdp::{DeviceScaleFactor, Monitor};
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![
-                cliprdr::channel_def(),
-                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            ];
+            config
+                .channels
+                .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let layout = MonitorLayout::new(vec![
@@ -24038,12 +24027,10 @@ mod tests {
     #[ignore = "requires the audio input VM at 192.168.136.163:3389 (Windows 11 evaluation, \
                 expires around 2027-01) and JUSTRDP_TEST_* env vars"]
     async fn large_pointers_reach_the_host_on_the_real_vm() {
-        use justrdp::cliprdr;
         use justrdp_pdu::capability::{self, CapabilitySet, LargePointerCapabilitySet};
 
         vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
             config
                 .capabilities
                 .push(CapabilitySet::LargePointer(LargePointerCapabilitySet {
@@ -24082,7 +24069,6 @@ mod tests {
         vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
             let mut config = legacy_graphics_config();
             config.restricted_admin = true;
-            config.channels = vec![justrdp::cliprdr::channel_def()];
             let capabilities = config.capabilities.clone();
             let options = ConnectOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -24133,10 +24119,9 @@ mod tests {
 
         vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![
-                justrdp::cliprdr::channel_def(),
-                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            ];
+            config
+                .channels
+                .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let mut host = vm::LocationHost::at(POINT_NEMO);
@@ -24181,10 +24166,9 @@ mod tests {
     async fn an_application_on_the_server_uses_the_hosts_authenticator_on_the_real_vm() {
         vm::with_vm_session_on(vm::Target::AudioInput, |vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![
-                justrdp::cliprdr::channel_def(),
-                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            ];
+            config
+                .channels
+                .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let mut host = vm::AuthenticatorHost::new();
@@ -24242,11 +24226,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_connect_at_150_percent_starts_the_server_at_150_percent_on_the_real_vm() {
-        use justrdp::cliprdr;
-
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
             config.monitor_layout = justrdp::MonitorLayout::new(vec![
                 justrdp::Monitor::new(0, 0, 1280, 800)
                     .as_primary()
@@ -24274,11 +24255,8 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_connect_with_two_monitors_opens_a_session_with_both_on_the_real_vm() {
-        use justrdp::cliprdr;
-
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![cliprdr::channel_def()];
             config.monitor_layout = justrdp::MonitorLayout::new(vec![
                 justrdp::Monitor::new(100, 50, 1280, 800).as_primary(),
                 justrdp::Monitor::new(1380, 150, 1024, 600),
@@ -24302,14 +24280,13 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_resize_to_two_monitors_shows_the_server_both_on_the_real_vm() {
-        use justrdp::{Monitor, cliprdr};
+        use justrdp::Monitor;
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
-            config.channels = vec![
-                cliprdr::channel_def(),
-                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            ];
+            config
+                .channels
+                .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             let (width, height) = single_monitor_size(&config);
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
@@ -24354,17 +24331,16 @@ mod tests {
     }
 
     async fn the_host_learns_the_servers_monitor_layout(flags: gcc::ClientEarlyCapabilityFlags) {
-        use justrdp::{Monitor, ServerMonitor, cliprdr};
+        use justrdp::{Monitor, ServerMonitor};
 
         with_vm_session(|vm| async move {
             let mut config = legacy_graphics_config();
             config.core.early_capability_flags = config.core.early_capability_flags
                 | gcc::ClientEarlyCapabilityFlags::SUPPORT_MONITOR_LAYOUT_PDU
                 | flags;
-            config.channels = vec![
-                cliprdr::channel_def(),
-                gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            ];
+            config
+                .channels
+                .push(gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap());
             config.monitor_layout = MonitorLayout::new(vec![
                 Monitor::new(0, 0, 1280, 800).as_primary(),
                 Monitor::new(1280, 100, 1024, 600),
