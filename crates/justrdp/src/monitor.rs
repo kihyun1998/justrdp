@@ -114,6 +114,10 @@ impl Monitor {
             physical_width: self.physical_width,
             physical_height: self.physical_height,
             orientation: Some(gcc::DesktopOrientation {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "an orientation is at most 270 degrees"
+                )]
                 degrees: self.orientation.degrees() as u16,
                 scale: Some(gcc::DesktopScale {
                     desktop_scale_factor: self.desktop_scale_factor,
@@ -251,7 +255,8 @@ impl ServerMonitorLayout {
 fn span(first: i32, last: i32, origin: i32, size: u16) -> Option<(u16, u16)> {
     let start = i64::from(first) - i64::from(origin);
     let end = i64::from(last) - i64::from(origin) + 1;
-    (start < end && end <= i64::from(size)).then_some((start as u16, (end - start) as u16))
+    let place = (u16::try_from(start).ok()?, u16::try_from(end - start).ok()?);
+    (start < end && end <= i64::from(size)).then_some(place)
 }
 
 /// The smallest Virtual Desktop width and height a layout of more than one monitor may span
@@ -469,6 +474,10 @@ impl MonitorLayout {
     pub(crate) fn for_connect(&self) -> Result<ConnectLayout, MonitorLayoutError> {
         let placed = self.place(self.connect_maximum())?;
         Ok(ConnectLayout {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "place refuses a side past connect_maximum, at most 65535"
+            )]
             desktop_size: (placed.width as u16, placed.height as u16),
             dpi: placed.primary.dpi(),
             blocks: (self.monitors.len() > 1).then(|| placed.blocks()),

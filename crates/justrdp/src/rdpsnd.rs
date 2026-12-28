@@ -237,10 +237,12 @@ impl AudioOutput {
     /// The Wave Confirm PDU (2.2.3.8) for a sample the host played or dropped `elapsed_ms`
     /// milliseconds after it arrived: its `wTimeStamp` plus `elapsed_ms`, wrapping at 16 bits.
     pub fn confirm(&self, confirm: WaveConfirm, elapsed_ms: u32) -> Vec<u8> {
-        pdu::encode_wave_confirm(
-            confirm.timestamp.wrapping_add(elapsed_ms as u16),
-            confirm.block_no,
-        )
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "wTimeStamp wraps at 16 bits, so only the low 16 count"
+        )]
+        let timestamp = confirm.timestamp.wrapping_add(elapsed_ms as u16);
+        pdu::encode_wave_confirm(timestamp, confirm.block_no)
     }
 
     /// Consume one whole message from the audio output channel. A malformed PDU is an error;

@@ -734,6 +734,10 @@ impl Orders {
             for i in 0..major {
                 let exact = i64::from(i) * i64::from(minor);
                 let (q, r) = (exact / i64::from(major), exact % i64::from(major));
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "at most minor, an i32: i is below major"
+                )]
                 let offset = match (2 * r).cmp(&i64::from(major)) {
                     Ordering::Less => q,
                     Ordering::Greater => q + 1,
@@ -746,6 +750,10 @@ impl Orders {
                     let at = (y as usize * usize::from(target.width()) + x as usize) * 4;
                     let d = word(&target.pixels()[at..at + 4]);
                     let out = rop::rop3(rop, 0, pen, d).to_le_bytes();
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "the edges lie on the target, whose sides are u16"
+                    )]
                     target.blit(x as u16, y as u16, 1, 1, &out, 1);
                     let box_ = drawn.get_or_insert([x, y, x, y]);
                     *box_ = [
@@ -757,6 +765,10 @@ impl Orders {
                 }
             }
             if let Some([left, top, right, bottom]) = drawn {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "every drawn pixel is on the target, whose sides are u16"
+                )]
                 frames.push(FrameUpdate {
                     x: left as u16,
                     y: top as u16,
@@ -943,6 +955,11 @@ impl Orders {
         if !charge(budget, area.width * area.height * 4) {
             return Err(NotApplied::Skipped(Skip::OverBudget));
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "an Area lies on the framebuffer, whose sides are u16"
+        )]
+        let (right, bottom) = (area.left + area.width as i32, area.top + area.height as i32);
         let stride = usize::from(framebuffer.width()) * 4;
         let mut block = Vec::with_capacity(area.width * area.height * 4);
         for row in 0..area.height {
@@ -989,10 +1006,8 @@ impl Orders {
             };
             let (left, top) = (x + i32::from(glyph.x), y + i32::from(glyph.y));
             let row_bytes = usize::from(glyph.cx).div_ceil(8);
-            let rows = (area.top - top).max(0)
-                ..(area.top + area.height as i32 - top).min(i32::from(glyph.cy));
-            let columns = (area.left - left).max(0)
-                ..(area.left + area.width as i32 - left).min(i32::from(glyph.cx));
+            let rows = (area.top - top).max(0)..(bottom - top).min(i32::from(glyph.cy));
+            let columns = (area.left - left).max(0)..(right - left).min(i32::from(glyph.cx));
             for row in rows {
                 let py = top + row - area.top;
                 for column in columns.clone() {
@@ -1236,27 +1251,31 @@ struct Area {
 }
 
 impl Area {
+    fn rect(&self) -> FrameUpdate {
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "clip_blt keeps it on the framebuffer, whose sides are u16"
+        )]
+        let rect = FrameUpdate {
+            x: self.left as u16,
+            y: self.top as u16,
+            width: self.width as u16,
+            height: self.height as u16,
+        };
+        rect
+    }
+
     fn region_mut<'a>(
         &self,
         framebuffer: &'a mut Framebuffer,
     ) -> Option<(FrameUpdate, impl Iterator<Item = &'a mut [u8]>)> {
-        framebuffer.region_mut(
-            self.left as u16,
-            self.top as u16,
-            self.width as u16,
-            self.height as u16,
-        )
+        let rect = self.rect();
+        framebuffer.region_mut(rect.x, rect.y, rect.width, rect.height)
     }
 
     fn blit(&self, framebuffer: &mut Framebuffer, block: &[u8]) -> Option<FrameUpdate> {
-        framebuffer.blit(
-            self.left as u16,
-            self.top as u16,
-            self.width as u16,
-            self.height as u16,
-            block,
-            self.width,
-        )
+        let rect = self.rect();
+        framebuffer.blit(rect.x, rect.y, rect.width, rect.height, block, self.width)
     }
 }
 
@@ -1341,9 +1360,8 @@ const GLYPH_FRAGMENT_USE: u8 = 0xFE;
 /// An inclusive `[left, top, right, bottom]` as `[left, top, width, height]`, empty unless right
 /// and bottom pass left and top, the width and height capped to the coordinate range.
 fn inclusive([left, top, right, bottom]: [i16; 4]) -> Option<[i16; 4]> {
-    let side = |low: i16, high: i16| {
-        (high > low).then(|| (i32::from(high) - i32::from(low) + 1).min(i32::from(i16::MAX)) as i16)
-    };
+    let side =
+        |low: i16, high: i16| (high > low).then(|| high.saturating_sub(low).saturating_add(1));
     Some([left, top, side(left, right)?, side(top, bottom)?])
 }
 
@@ -1394,6 +1412,7 @@ fn fill(
         // Each row is its pattern row's eight painted pixels, repeated, written in place.
         let periods: [[u8; 32]; 8] = core::array::from_fn(|row| {
             let mut period = [0u8; 32];
+            #[expect(clippy::cast_possible_truncation, reason = "the row is one of eight")]
             let pattern = brush.period(area.left, area.top + row as i32);
             for (out, p) in period.as_chunks_mut::<4>().0.iter_mut().zip(pattern) {
                 *out = rop::rop3(rop, p, 0, 0).to_le_bytes();
@@ -1421,6 +1440,10 @@ fn fill(
         let out = &mut block[row * area.width * 4..(row + 1) * area.width * 4];
         for column in 0..area.width {
             let at = column * 4;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the pixel is on the framebuffer, whose sides are u16"
+            )]
             let p = brush.pixel(area.left + column as i32, y as i32);
             let d = word(&target[at..at + 4]);
             out[at..at + 4].copy_from_slice(&rop::rop3(rop, p, 0, d).to_le_bytes());
@@ -1446,6 +1469,10 @@ fn compose(
     let mut block = vec![0u8; width * height * 4];
     for row in 0..height {
         let y = area.top as usize + row;
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "y is a row of the framebuffer, whose sides are u16"
+        )]
         let source_start = (y as i32 + area.shift_y) as usize * source_stride
             + (area.left + area.shift_x) as usize * 4;
         let source = &source[source_start..source_start + width * 4];
@@ -1458,6 +1485,10 @@ fn compose(
         let target = &framebuffer.pixels()[target_start..target_start + width * 4];
         for column in 0..width {
             let at = column * 4;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the pixel is on the framebuffer, whose sides are u16"
+            )]
             let p = pattern.map_or(0, |p| p.pixel(area.left + column as i32, y as i32));
             let s = word(&source[at..at + 4]);
             let d = word(&target[at..at + 4]);

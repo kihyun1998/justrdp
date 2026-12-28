@@ -389,9 +389,14 @@ pub fn encode_frame(opcode: u8, payload: &[u8], mask: [u8; 4], out: &mut Vec<u8>
     out.reserve(payload.len() + 14);
     out.push(0x80 | opcode);
     match payload.len() {
+        #[expect(clippy::cast_possible_truncation, reason = "the arm takes at most 125")]
         len @ 0..=125 => out.push(0x80 | len as u8),
         len @ 126..=0xFFFF => {
             out.push(0x80 | 126);
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the arm takes at most 0xFFFF"
+            )]
             out.extend_from_slice(&(len as u16).to_be_bytes());
         }
         len => {

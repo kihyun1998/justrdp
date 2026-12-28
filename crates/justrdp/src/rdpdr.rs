@@ -1468,6 +1468,10 @@ impl DeviceRedirection {
             (pdu::IRP_MJ_WRITE, IoBody::Write { data, .. }) => self.ask_printer(
                 request,
                 PendingKind::Write {
+                    #[expect(
+                        clippy::cast_possible_truncation,
+                        reason = "the request's Length, read from 32 bits"
+                    )]
                     length: data.len() as u32,
                 },
                 PrinterRequest::Write {
@@ -1765,6 +1769,10 @@ impl DeviceRedirection {
         self.ask(
             request,
             PendingKind::Write {
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "the request's Length, read from 32 bits"
+                )]
                 length: data.len() as u32,
             },
             DriveRequest::Write {

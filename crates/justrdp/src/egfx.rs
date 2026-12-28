@@ -315,6 +315,10 @@ impl Surface {
             let dst_off = (dst_y + row) * stride + dst_x * 4;
             self.rgba[dst_off..dst_off + w * 4].copy_from_slice(src_row);
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "a non-empty copy clipped to the surface, whose sides are u16"
+        )]
         self.mark_dirty((dst_x as u16, dst_y as u16, w as u16, h as u16));
         w * h * 4
     }

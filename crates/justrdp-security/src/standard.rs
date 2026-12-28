@@ -367,6 +367,10 @@ impl StandardSecurity {
     /// The MAC of `plain` (5.3.6.1), salted with `count` when given (5.3.6.1.1).
     fn signature(&self, plain: &[u8], count: Option<u32>) -> [u8; MAC_SIGNATURE_SIZE] {
         let key = &self.keys.mac[..self.method.key_len()];
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "one PDU's data, whose TPKT or fast-path length is at most 16 bits"
+        )]
         let len = (plain.len() as u32).to_le_bytes();
         let salt = count.map(u32::to_le_bytes);
         let sha = sha1_of(&[key, &PAD1, &len, plain, salt.as_ref().map_or(&[], |s| s)]);

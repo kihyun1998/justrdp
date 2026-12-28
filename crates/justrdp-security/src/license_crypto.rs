@@ -196,8 +196,11 @@ impl zeroize::ZeroizeOnDrop for Rc4 {}
 impl Rc4 {
     /// Run the key schedule.
     pub fn new(key: &[u8]) -> Self {
-        let mut boxed = Box::new(Zeroizing::new(core::array::from_fn(|i| i as u8)));
+        let mut boxed = Box::new(Zeroizing::new([0u8; 256]));
         let s: &mut [u8; 256] = &mut boxed;
+        for (slot, value) in s.iter_mut().zip(0..=u8::MAX) {
+            *slot = value;
+        }
         let mut j = 0usize;
         for i in 0..256 {
             j = (j + s[i] as usize + key[i % key.len()] as usize) % 256;
@@ -304,6 +307,10 @@ pub fn derive_license_keys(
 pub fn mac_data(mac_salt: &[u8; 16], data: &[u8]) -> [u8; 16] {
     let pad1 = [0x36u8; 40];
     let pad2 = [0x5Cu8; 48];
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "the data of one or two license blobs, whose lengths are 16 bits"
+    )]
     let len = (data.len() as u32).to_le_bytes();
     let sha = sha1_of(&[&mac_salt[..], &pad1, &len, data]);
     md5_of(&[&mac_salt[..], &pad2, &sha])
@@ -443,7 +450,12 @@ impl BigUint {
                 v += 1 << 32;
                 borrow = 1;
             }
-            self.limbs[i] = v as u32;
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the borrow leaves v in 0..2^32"
+            )]
+            let limb = v as u32;
+            self.limbs[i] = limb;
         }
         while self.limbs.last() == Some(&0) {
             self.limbs.pop();
@@ -495,7 +507,12 @@ impl BigUint {
                 k += 1;
             }
         }
-        Zeroizing::new(Self::trim(acc.iter().map(|&v| v as u32).collect()))
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "the carries leave every slot below 2^32"
+        )]
+        let limbs = acc.iter().map(|&v| v as u32).collect();
+        Zeroizing::new(Self::trim(limbs))
     }
 
     /// `self` reduced modulo `m`, by binary shift-subtract.

@@ -157,6 +157,10 @@ pub(crate) fn channel_binding<IO>(tls: &TlsStream<IO>) -> Option<Vec<u8>> {
 fn sec_channel_bindings(application_data: &[u8]) -> Vec<u8> {
     const HEADER_LEN: u32 = 32;
     let mut out = vec![0; 24];
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "channel_binding's prefix and a digest, at most 85 bytes"
+    )]
     out.extend((application_data.len() as u32).to_le_bytes());
     out.extend(HEADER_LEN.to_le_bytes());
     out.extend_from_slice(application_data);

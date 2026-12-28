@@ -1864,6 +1864,10 @@ impl ConnectStateMachine {
                 response.extend_from_slice(&0x0100u16.to_le_bytes());
                 response.extend_from_slice(&0xFF00u16.to_le_bytes());
                 response.extend_from_slice(&0x0003u16.to_le_bytes());
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "as long as the challenge, whose wBlobLen is 16 bits"
+                )]
                 response.extend_from_slice(&(plain.len() as u16).to_le_bytes());
                 response.extend_from_slice(&plain);
                 // CLIENT_HARDWARE_ID (2.2.2.3.1): PlatformId + the caller's four words.

@@ -188,11 +188,16 @@ impl Framebuffer {
             let dst_off = (usize::from(y) + row) * fb_stride + usize::from(x) * 4;
             self.pixels[dst_off..dst_off + width * 4].copy_from_slice(src_row);
         }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "at most copy_width and copy_height, which are u16"
+        )]
+        let (width, height) = (width as u16, height as u16);
         Some(FrameUpdate {
             x,
             y,
-            width: width as u16,
-            height: height as u16,
+            width,
+            height,
         })
     }
 

@@ -878,8 +878,13 @@ impl SessionStateMachine {
         let total = 3 + protected.body.len();
         let mut out = Vec::with_capacity(total);
         out.push(frame[0] | protected.header_flags << 6);
-        out.push(0x80 | (total >> 8) as u8);
-        out.push(total as u8);
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "at most 1797 bytes: 255 events of at most 7, after 12 of headers and signature"
+        )]
+        let [high, low] = (total as u16).to_be_bytes();
+        out.push(0x80 | high);
+        out.push(low);
         out.extend_from_slice(&protected.body);
         out
     }
@@ -2495,8 +2500,8 @@ impl SessionStateMachine {
         Some(output_control::InclusiveRect {
             left: area.x,
             top: area.y,
-            right: (right - 1) as u16,
-            bottom: (bottom - 1) as u16,
+            right: area.x + (area.width - 1),
+            bottom: area.y + (area.height - 1),
         })
     }
 

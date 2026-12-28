@@ -147,6 +147,7 @@ pub fn scancode_from_windows_vk(vk: u16) -> Option<Scancode> {
         0x6E => Scancode::plain(0x53), // VK_DECIMAL
         0x6F => Scancode::ext(0x35),   // VK_DIVIDE
         // F1–F12 (F13+ have no universal set-1 position).
+        #[expect(clippy::cast_possible_truncation, reason = "the arm leaves at most 9")]
         0x70..=0x79 => Scancode::plain(0x3B + (vk - 0x70) as u8),
         0x7A => Scancode::plain(0x57), // VK_F11
         0x7B => Scancode::plain(0x58), // VK_F12
@@ -284,6 +285,7 @@ pub fn scancode_from_macos_keycode(keycode: u16) -> Option<Scancode> {
 /// for keys with no PC position (media keys, `KEY_PAUSE` — see [`pause_sequence`]).
 pub fn scancode_from_linux_evdev(key: u16) -> Option<Scancode> {
     Some(match key {
+        #[expect(clippy::cast_possible_truncation, reason = "the arm takes at most 88")]
         1..=88 => Scancode::plain(key as u8),
         96 => Scancode::ext(0x1C),  // KEY_KPENTER
         97 => Scancode::ext(0x1D),  // KEY_RIGHTCTRL

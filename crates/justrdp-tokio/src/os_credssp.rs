@@ -994,6 +994,7 @@ impl Handles {
         let context = self.context.ok_or_else(Channel::not_ready)?;
         let mut control = SCHANNEL_SHUTDOWN;
         let mut buffers = [SecBuffer {
+            #[expect(clippy::cast_possible_truncation, reason = "the four bytes of a u32")]
             cbBuffer: size_of_val(&control) as u32,
             BufferType: SECBUFFER_TOKEN,
             pvBuffer: (&raw mut control).cast(),
@@ -1238,6 +1239,10 @@ pub(crate) fn wide(s: &str) -> Vec<u16> {
 fn descriptor(buffers: &mut [SecBuffer]) -> SecBufferDesc {
     SecBufferDesc {
         ulVersion: SECBUFFER_VERSION,
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "every caller passes an array of at most four"
+        )]
         cBuffers: buffers.len() as u32,
         pBuffers: buffers.as_mut_ptr(),
     }
