@@ -14,7 +14,7 @@
 //!    ([`super::quant::BANDS_EXTRAPOLATE`]).
 //! 2. **The lifting steps change.** With unequal counts the synthesis cannot mirror at both
 //!    ends, so the tail of each line takes one of two shapes depending on whether the line
-//!    length was odd or even — see `idwt_x`.
+//!    length was odd or even.
 //! 3. **The taps saturate where the classic ones wrap.** FreeRDP's `clampi16`
 //!    (`progressive.c:591-598`) against [`super::dwt`]'s deliberate 16-bit truncation. On a
 //!    tap that overflows the two differ by ~65536, so this is not a detail that washes out.
@@ -43,6 +43,8 @@
 //! added using FreeRDP's band-count formulas rather than these.
 
 use super::quant::{BANDS_EXTRAPOLATE, COMPONENT_LEN};
+
+const LINE: usize = 64;
 
 /// Low-pass sample count for an `n`-sample line under reduce-extrapolate — the extra
 /// (extrapolated) sample is what the mode is named for.
@@ -95,154 +97,177 @@ pub fn decode(buffer: &mut [i16], temp: &mut [i16]) {
     decode_block(buffer, temp, l1, h1);
 }
 
-/// One level: `HL LH HH LL` (in that buffer order) become a `(band_l + band_h)` square.
 fn decode_block(buffer: &mut [i16], temp: &mut [i16], band_l: usize, band_h: usize) {
-    let dst_step = band_l + band_h;
-    let (l_temp, h_temp) = temp.split_at_mut(band_l * dst_step);
+    let line = band_l + band_h;
+    let (l_temp, h_temp) = temp[..line * line].split_at_mut(band_l * line);
 
     {
         let (hl, rest) = buffer.split_at(band_h * band_l);
         let (lh, rest) = rest.split_at(band_l * band_h);
         let (hh, ll) = rest.split_at(band_h * band_h);
-        // horizontal: LL + HL -> L (band_l rows), LH + HH -> H (band_h rows)
-        idwt_x(
-            ll, band_l, hl, band_h, l_temp, dst_step, band_l, band_h, band_l,
-        );
-        idwt_x(
-            lh, band_l, hh, band_h, h_temp, dst_step, band_l, band_h, band_h,
-        );
+        idwt_x(ll, hl, l_temp, band_l, band_h);
+        idwt_x(lh, hh, h_temp, band_l, band_h);
     }
-    // vertical: L + H -> the reconstructed square, written back over the whole block
-    idwt_y(
-        l_temp, dst_step, h_temp, dst_step, buffer, dst_step, band_l, band_h, dst_step,
-    );
+    idwt_y(l_temp, h_temp, buffer, band_l, band_h);
 }
 
-/// Horizontal synthesis: one line per `dst_count`, each interleaving `low_count` lowpass and
-/// `high_count` highpass samples into `low_count + high_count` outputs.
-///
-/// The body is the 5/3 inverse lifting FreeRDP writes at `progressive.c:600-664`: an even
-/// output subtracts the mean of its two neighbouring highpass taps, an odd output adds twice
-/// its highpass tap to the mean of its two even neighbours. What is specific to
-/// reduce-extrapolate is the **tail**, which produces one extra sample when the line length
-/// was even.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the band geometry is eight independent values; bundling them into a struct \
-              would hide which of low/high/dst each stride belongs to"
-)]
-fn idwt_x(
-    low: &[i16],
-    low_step: usize,
-    high: &[i16],
-    high_step: usize,
-    dst: &mut [i16],
-    dst_step: usize,
-    low_count: usize,
-    high_count: usize,
-    dst_count: usize,
-) {
-    debug_assert!(
-        high_count >= 1,
-        "a line with no highpass sample has no first tap"
-    );
-    for line in 0..dst_count {
-        let low = &low[line * low_step..];
-        let high = &high[line * high_step..];
-        let dst = &mut dst[line * dst_step..];
-
-        let mut h0 = i32::from(high[0]);
-        let mut x0 = clamp16(i32::from(low[0]) - h0);
-        let mut x2 = x0;
-        let mut xi = 0usize;
-
-        for j in 1..high_count {
-            let h1 = i32::from(high[j]);
-            x2 = clamp16(i32::from(low[j]) - (h0 + h1) / 2);
-            let x1 = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi] = x0;
-            dst[xi + 1] = x1;
-            xi += 2;
-            x0 = x2;
-            h0 = h1;
-        }
-
-        if low_count == high_count + 1 {
-            // Odd line length: one trailing lowpass sample, mirrored against the last tap.
-            x0 = clamp16(i32::from(low[high_count]) - h0);
-            dst[xi] = x2;
-            dst[xi + 1] = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi + 2] = x0;
+fn idwt_x(low: &[i16], high: &[i16], dst: &mut [i16], band_l: usize, band_h: usize) {
+    let mut taps = [0i16; LINE];
+    let mut evens = [0i16; LINE];
+    let mut odds = [0i16; LINE];
+    for ((low, high), dst) in low
+        .chunks_exact(band_l)
+        .zip(high.chunks_exact(band_h))
+        .zip(dst.chunks_exact_mut(band_l + band_h))
+    {
+        taps[0] = high[0];
+        taps[1..=band_h].copy_from_slice(high);
+        taps[band_h + 1] = if band_l == band_h + 1 {
+            high[band_h - 1]
         } else {
-            // Even line length: two trailing lowpass samples. The second is the extrapolated
-            // one the mode is named for, and the final output is their mean, not a tap.
-            x0 = clamp16(i32::from(low[high_count]) - h0 / 2);
-            dst[xi] = x2;
-            dst[xi + 1] = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi + 2] = x0;
-            dst[xi + 3] = clamp16((i32::from(x0) + i32::from(low[high_count + 1])) / 2);
+            0
+        };
+        evens[..band_l].copy_from_slice(low);
+        lift_evens(
+            &mut evens[..=band_h],
+            &low[..=band_h],
+            &taps[..=band_h],
+            &taps[1..band_h + 2],
+        );
+        lift_odds(
+            &mut odds[..band_l - 1],
+            &evens[..band_l - 1],
+            &evens[1..band_l],
+            &taps[1..band_l],
+        );
+        let (pairs, last) = dst.as_chunks_mut::<2>();
+        for ((pair, &even), &odd) in pairs.iter_mut().zip(&evens).zip(&odds) {
+            *pair = [even, odd];
+        }
+        if let [last] = last {
+            *last = evens[band_h];
         }
     }
 }
 
-/// Vertical synthesis — [`idwt_x`] column-wise (`progressive.c:669-742`). Identical lifting;
-/// the steps walk down a column instead of along a row, and the destination is the block
-/// itself rather than scratch.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "mirrors idwt_x's signature; see the note there"
-)]
-fn idwt_y(
-    low: &[i16],
-    low_step: usize,
-    high: &[i16],
-    high_step: usize,
-    dst: &mut [i16],
-    dst_step: usize,
-    low_count: usize,
-    high_count: usize,
-    dst_count: usize,
-) {
-    debug_assert!(
-        high_count >= 1,
-        "a column with no highpass sample has no first tap"
-    );
-    for column in 0..dst_count {
-        let mut h0 = i32::from(high[column]);
-        let mut x0 = clamp16(i32::from(low[column]) - h0);
-        let mut x2 = x0;
-        let mut xi = column;
+fn idwt_y(low: &[i16], high: &[i16], dst: &mut [i16], band_l: usize, band_h: usize) {
+    let line = band_l + band_h;
+    let low_row = |row: usize| &low[row * line..][..line];
+    let high_row = |row: usize| &high[row * line..][..line];
+    let zero_row = &[0i16; LINE][..line];
+    let tail = if band_l == band_h + 1 {
+        high_row(band_h - 1)
+    } else {
+        zero_row
+    };
 
-        for j in 1..high_count {
-            let h1 = i32::from(high[column + j * high_step]);
-            x2 = clamp16(i32::from(low[column + j * low_step]) - (h0 + h1) / 2);
-            let x1 = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi] = x0;
-            dst[xi + dst_step] = x1;
-            xi += 2 * dst_step;
-            x0 = x2;
-            h0 = h1;
-        }
-
-        if low_count == high_count + 1 {
-            x0 = clamp16(i32::from(low[column + high_count * low_step]) - h0);
-            dst[xi] = x2;
-            dst[xi + dst_step] = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi + 2 * dst_step] = x0;
+    for row in 0..=band_h {
+        let above = high_row(row.saturating_sub(1));
+        let below = if row < band_h { high_row(row) } else { tail };
+        lift_evens(
+            &mut dst[2 * row * line..][..line],
+            low_row(row),
+            above,
+            below,
+        );
+    }
+    for row in 0..band_l - 1 {
+        let (above, rest) = dst[2 * row * line..].split_at_mut(line);
+        let (odd, rest) = rest.split_at_mut(line);
+        let (below, high) = if row < band_h {
+            (&rest[..line], high_row(row))
         } else {
-            x0 = clamp16(i32::from(low[column + high_count * low_step]) - h0 / 2);
-            dst[xi] = x2;
-            dst[xi + dst_step] = clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0);
-            dst[xi + 2 * dst_step] = x0;
-            let tail = i32::from(low[column + (high_count + 1) * low_step]);
-            dst[xi + 3 * dst_step] = clamp16((i32::from(x0) + tail) / 2);
-        }
+            (low_row(row + 1), zero_row)
+        };
+        lift_odds(odd, above, below, high);
+    }
+}
+
+fn lift_evens(dst: &mut [i16], low: &[i16], before: &[i16], after: &[i16]) {
+    for (((dst, &low), &before), &after) in dst.iter_mut().zip(low).zip(before).zip(after) {
+        *dst = clamp16(i32::from(low) - (i32::from(before) + i32::from(after)) / 2);
+    }
+}
+
+fn lift_odds(dst: &mut [i16], before: &[i16], after: &[i16], high: &[i16]) {
+    for (((dst, &before), &after), &high) in dst.iter_mut().zip(before).zip(after).zip(high) {
+        *dst = clamp16((i32::from(before) + i32::from(after)) / 2 + 2 * i32::from(high));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+
+    fn reference_line(low: &[i16], high: &[i16]) -> Vec<i16> {
+        let mut line = Vec::with_capacity(low.len() + high.len());
+        let mut h0 = i32::from(high[0]);
+        let mut x0 = clamp16(i32::from(low[0]) - h0);
+        for (&l, &h) in low[1..].iter().zip(&high[1..]) {
+            let h1 = i32::from(h);
+            let x2 = clamp16(i32::from(l) - (h0 + h1) / 2);
+            line.push(x0);
+            line.push(clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0));
+            (x0, h0) = (x2, h1);
+        }
+        let odd_length = low.len() == high.len() + 1;
+        let last_tap = if odd_length { h0 } else { h0 / 2 };
+        let x2 = clamp16(i32::from(low[high.len()]) - last_tap);
+        line.push(x0);
+        line.push(clamp16((i32::from(x0) + i32::from(x2)) / 2 + 2 * h0));
+        line.push(x2);
+        if !odd_length {
+            let extrapolated = i32::from(low[high.len() + 1]);
+            line.push(clamp16((i32::from(x2) + extrapolated) / 2));
+        }
+        line
+    }
+
+    fn reference_decode(buffer: &mut [i16]) {
+        for (offset, l, h) in [(3807, 9, 8), (3007, 17, 16), (0, 33, 31)] {
+            let block = &mut buffer[offset..];
+            let n = l + h;
+            let (hl, rest) = block.split_at(h * l);
+            let (lh, rest) = rest.split_at(l * h);
+            let (hh, ll) = rest.split_at(h * h);
+            let rows: Vec<Vec<i16>> = ll
+                .chunks(l)
+                .zip(hl.chunks(h))
+                .chain(lh.chunks(l).zip(hh.chunks(h)))
+                .map(|(low, high)| reference_line(low, high))
+                .collect();
+            for x in 0..n {
+                let column: Vec<i16> = rows.iter().map(|row| row[x]).collect();
+                let (low, high) = column.split_at(l);
+                for (y, v) in reference_line(low, high).into_iter().enumerate() {
+                    block[y * n + x] = v;
+                }
+            }
+        }
+    }
+
+    fn coefficient() -> impl Strategy<Value = i16> {
+        prop_oneof![
+            4 => -512i16..=512,
+            2 => any::<i16>(),
+            1 => Just(i16::MIN),
+            1 => Just(i16::MAX),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn a_tile_matches_the_sample_by_sample_transform(
+            spectrum in proptest::collection::vec(coefficient(), COMPONENT_LEN),
+        ) {
+            let mut expected = spectrum.clone();
+            reference_decode(&mut expected);
+            let mut ours = spectrum;
+            decode(&mut ours, &mut vec![0x5555; COMPONENT_LEN]);
+            prop_assert!(ours == expected);
+        }
+    }
 
     /// The derivation the module doc rests on: **this module's** split never produces
     /// `low <= high`, so the omitted tail arm cannot be reached at any level driven through

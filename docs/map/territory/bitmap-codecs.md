@@ -403,6 +403,17 @@ fast-path Bitmap Update a host's test server sends (#690).
   wraps, and the two differ by a full `u16` on an overflowing tap. Every region in
   the real capture asks for it, so it is the live path and the classic transform is
   the exotic one here.
+- **The reduce-extrapolate lifting is two steps over whole lines, and the line's ends are
+  only the neighbours they are given** (#816). An even sample is `low - (before + after) / 2`
+  over its two highpass neighbours, an odd one `(before + after) / 2 + 2 * high` over its two
+  even neighbours, each saturated to 16 bits, as in FreeRDP (`progressive.c:600-742`), with the
+  division truncating toward zero. No even sample depends on another output, so all of them
+  are computed first and then all the odd ones; `idwt_y` does this a row at a time. FreeRDP's
+  separate first and last steps fall out of the neighbours: the first even sample has the first
+  highpass twice; an odd-length line's last even sample has the last highpass twice; an
+  even-length line has a zero highpass after its last, and its extrapolated lowpass sample stands
+  as the even neighbour after that. The unit tests keep the sample-by-sample form as the
+  reference.
 - **A tile's store has a history, and the history is state.** Progressive's
   cross-pass store holds coefficients, signs and bit positions — and, less
   obviously, *the band layout it was written at* and *whether it is completely
@@ -490,6 +501,23 @@ fast-path Bitmap Update a host's test server sends (#690).
 
   How a change is compared against this floor is `docs/agents/thegraph.md`
   § *Proof of a performance claim*.
+
+- **Progressive decodes about 1.6 times as fast with the wavelet on whole rows and the colour
+  conversion in 32 bits** (#816, measured 2026-12-28). Before and after in turn, five pairs, pinned
+  to one performance core of the i7-14700K at high priority, x86-64 baseline, the host shared with
+  other sessions. Criterion's estimate, in ms:
+
+  | Group | | 1 | 2 | 3 | 4 | 5 | Lowest |
+  |---|---|---|---|---|---|---|---|
+  | `progressive` | before | 313 | 319 | 322 | 314 | 378 | 313 |
+  | | after | 197 | 216 | 193 | 197 | 322 | 193 |
+  | `remotefx` | before | 314 | 287 | 221 | 160 | 167 | 160 |
+  | | after | 286 | 276 | 183 | 139 | 157 | 139 |
+
+  Pair 5 of `progressive` ran under load on both sides. In the other four the old build stays
+  within 3 % of itself and the gain is 1.5 to 1.7 times. `remotefx`, which shares only the colour
+  conversion, was faster in every pair, but the host's load moved it more than the change did, so
+  its size is not claimed.
 
 - **A ClearCodec V-bar column is allocated once, at the band's height, and filled in place**
   (#649, measured 2026-11-19). `reconstruct_full_vbar` runs on every SHORT_VBAR_CACHE_MISS and
@@ -602,6 +630,20 @@ channel by one, the margin its own `TestPrimitivesYCbCr.c` allows, so "FreeRDP's
 decoder's. Progressive shares the function: over its 52 real payloads (#566) its surface matches
 FreeRDP's C decoder in R, G and B after every payload, where the truncation differs in 4248 of
 13,520 tiles. FreeRDP writes alpha 0 there and this decoder 255.
+
+**The colour conversion truncates its last shift, and stays that way** (#816, decided 2026-12-28).
+FreeRDP truncates too. The author of `IronRDP#2705` reports that mstsc 10.0.26100 rounds half up,
+from one test tile whose 4096 pixels all matched; that was not reproduced here. Over the final
+state of the corpus's 260 tiles, against the real-valued inverse, truncation differs in 41.2 % of
+the channels, by at most one level and −0.41 on average, and rounding half up in 0.4 % (measured
+in #816). A difference of one level is hardly visible, while rounding would end the exact
+comparison with FreeRDP's pixels, the strongest check these two codecs have.
+
+**The conversion fits 32 bits because each coefficient is split at the nearest whole number**
+(#816). `91_916 * i16::MIN` is past `i32`; `cr + ((26_380 * cr) >> 16)` is the same value, since a
+multiple of 2^16 leaves the shift unchanged. The green sum is shifted once, after both products:
+two shifts would each round down. Every remainder also fits `i16`, so SSE2 can multiply
+with its 16-bit instructions; its packed 32-bit one, `pmulld`, arrives only with SSE4.1.
 
 Beyond that, no verified external-fact store — despite this being the territory with the *most*
 reference-derived behaviour in the repo (FreeRDP's OOB fixes, IronRDP's decoders). What exists

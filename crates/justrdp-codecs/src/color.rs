@@ -232,26 +232,25 @@ pub fn to_rgba(
 /// (`+4096 = 128 · 32`) and the final shift drops both the ×32 and the coefficient scale.
 ///
 /// The coefficients are the spec's constants times 2^16, rounded to the nearest integer: FreeRDP's
-/// `ycbcr_constants[16]` (`prim_colors.c`). Accumulation is `i64` so hostile out-of-range samples
-/// saturate at the clamp instead of overflowing.
+/// `ycbcr_constants[16]` (`prim_colors.c`). Out-of-range samples saturate at the clamp.
 pub fn rfx_ycbcr_to_rgba(y: &[i16], cb: &[i16], cr: &[i16], out: &mut [u8]) {
-    const PRECISION: i64 = 1 << 16;
-    /// 1.402525 · 2^16
-    const CR_R: i64 = 91_916;
+    const ONE: i32 = 1 << 16;
+    /// 1.402525 · 2^16, less 1
+    const CR_R: i32 = 91_916 - ONE;
     /// 0.343730 · 2^16
-    const CB_G: i64 = 22_527;
-    /// 0.714401 · 2^16
-    const CR_G: i64 = 46_819;
-    /// 1.769905 · 2^16
-    const CB_B: i64 = 115_992;
+    const CB_G: i32 = 22_527;
+    /// 0.714401 · 2^16, taken from 1
+    const CR_G: i32 = ONE - 46_819;
+    /// 1.769905 · 2^16, taken from 2
+    const CB_B: i32 = 2 * ONE - 115_992;
 
     debug_assert_eq!(y.len(), cb.len());
     debug_assert_eq!(y.len(), cr.len());
     debug_assert_eq!(out.len(), y.len() * 4);
 
     // The clamp to 0..=255 makes the cast lossless, and clippy knows it.
-    fn clamp8(v: i64) -> u8 {
-        (v >> 21).clamp(0, 255) as u8
+    fn clamp8(v: i32) -> u8 {
+        (v >> 5).clamp(0, 255) as u8
     }
 
     for (((&y, &cb), &cr), px) in y
@@ -260,10 +259,10 @@ pub fn rfx_ycbcr_to_rgba(y: &[i16], cb: &[i16], cr: &[i16], out: &mut [u8]) {
         .zip(cr.iter())
         .zip(out.as_chunks_mut::<4>().0)
     {
-        let yy = (i64::from(y) + 4096) * PRECISION;
-        px[0] = clamp8(yy + CR_R * i64::from(cr));
-        px[1] = clamp8(yy - CR_G * i64::from(cr) - CB_G * i64::from(cb));
-        px[2] = clamp8(yy + CB_B * i64::from(cb));
+        let (luma, cb, cr) = (i32::from(y) + 4096, i32::from(cb), i32::from(cr));
+        px[0] = clamp8(luma + cr + ((CR_R * cr) >> 16));
+        px[1] = clamp8(luma - cr + ((CR_G * cr - CB_G * cb) >> 16));
+        px[2] = clamp8(luma + 2 * cb + ((-CB_B * cb) >> 16));
         px[3] = 255;
     }
 }
@@ -567,5 +566,61 @@ mod tests {
                 bits_per_pixel: 999
             })
         ));
+    }
+
+    fn reference_ycbcr_to_rgba(y: i16, cb: i16, cr: i16) -> [u8; 4] {
+        let luma = (i64::from(y) + 4096) << 16;
+        let (cb, cr) = (i64::from(cb), i64::from(cr));
+        [
+            luma + 91_916 * cr,
+            luma - 46_819 * cr - 22_527 * cb,
+            luma + 115_992 * cb,
+            255 << 21,
+        ]
+        .map(|v| (v >> 21).clamp(0, 255) as u8)
+    }
+
+    fn assert_matches_the_reference(y: &[i16], cb: &[i16], cr: &[i16]) {
+        let mut rgba = vec![0u8; y.len() * 4];
+        rfx_ycbcr_to_rgba(y, cb, cr, &mut rgba);
+        for (i, px) in rgba.as_chunks::<4>().0.iter().enumerate() {
+            assert_eq!(
+                *px,
+                reference_ycbcr_to_rgba(y[i], cb[i], cr[i]),
+                "Y {} Cb {} Cr {}",
+                y[i],
+                cb[i],
+                cr[i]
+            );
+        }
+    }
+
+    #[test]
+    fn every_chroma_sample_converts_as_in_64_bits() {
+        let chroma: Vec<i16> = (i16::MIN..=i16::MAX).collect();
+        let reversed: Vec<i16> = chroma.iter().rev().copied().collect();
+        for y in [i16::MIN, -4096, -1, 0, 1, 4095, i16::MAX] {
+            let luma = vec![y; chroma.len()];
+            for other in [i16::MIN, -1, 0, i16::MAX] {
+                let constant = vec![other; chroma.len()];
+                assert_matches_the_reference(&luma, &chroma, &constant);
+                assert_matches_the_reference(&luma, &constant, &chroma);
+            }
+            assert_matches_the_reference(&luma, &chroma, &chroma);
+            assert_matches_the_reference(&luma, &chroma, &reversed);
+        }
+    }
+
+    proptest! {
+        #[test]
+        fn in_range_pixels_convert_as_in_64_bits(
+            samples in proptest::collection::vec(
+                (-4096i16..4096, -4096i16..4096, -4096i16..4096),
+                1..200,
+            ),
+        ) {
+            let plane = |pick: fn(&(i16, i16, i16)) -> i16| samples.iter().map(pick).collect::<Vec<_>>();
+            assert_matches_the_reference(&plane(|s| s.0), &plane(|s| s.1), &plane(|s| s.2));
+        }
     }
 }
