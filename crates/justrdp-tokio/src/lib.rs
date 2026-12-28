@@ -6362,7 +6362,7 @@ mod tests {
 
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
-            let (_tx, mut commands) = tokio::sync::mpsc::channel(4);
+            let (_tx, commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once both channels opened and an echo arrived *and* the desktop
             // has painted and settled, as every other VM test does before it lets go.
@@ -6374,41 +6374,43 @@ mod tests {
             let mut opened: Vec<(String, justrdp::DynamicChannelHandle, Duration)> = Vec::new();
             let mut messages: Vec<(justrdp::DynamicChannelHandle, Vec<u8>, Duration)> = Vec::new();
             let mut rdpsnd_messages = 0usize;
-            let ended = tokio::time::timeout(
-                Duration::from_secs(90),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    |event| {
-                        match event {
-                            SessionEvent::DynamicChannelOpened { name, channel } => {
-                                opened.push((name, channel, started.elapsed()));
+            let limit = Duration::from_secs(90);
+            let (ended, settled) =
+                vm::run_with_driver(limit, commands, watcher, async |commands| {
+                    run_session_with_commands(
+                        &mut stream,
+                        &mut machine,
+                        |frame, _| {
+                            frames_in_sink.count(frame);
+                        },
+                        |_| {},
+                        |event| {
+                            match event {
+                                SessionEvent::DynamicChannelOpened { name, channel } => {
+                                    opened.push((name, channel, started.elapsed()));
+                                }
+                                SessionEvent::DynamicChannelData { channel, data } => {
+                                    messages.push((channel, data, started.elapsed()));
+                                }
+                                SessionEvent::ChannelData { channel, .. } if channel == rdpsnd => {
+                                    rdpsnd_messages += 1;
+                                }
+                                _ => {}
                             }
-                            SessionEvent::DynamicChannelData { channel, data } => {
-                                messages.push((channel, data, started.elapsed()));
+                            let echo = opened.iter().find(|(name, ..)| name == ECHO);
+                            let echoed = echo
+                                .is_some_and(|(_, id, _)| messages.iter().any(|(on, ..)| on == id));
+                            let audio = opened.iter().any(|(name, ..)| name == AUDIO_PLAYBACK_DVC);
+                            if echoed && audio {
+                                seen.store(true, Ordering::SeqCst);
                             }
-                            SessionEvent::ChannelData { channel, .. } if channel == rdpsnd => {
-                                rdpsnd_messages += 1;
-                            }
-                            _ => {}
-                        }
-                        let echo = opened.iter().find(|(name, ..)| name == ECHO);
-                        let echoed =
-                            echo.is_some_and(|(_, id, _)| messages.iter().any(|(on, ..)| on == id));
-                        let audio = opened.iter().any(|(name, ..)| name == AUDIO_PLAYBACK_DVC);
-                        if echoed && audio {
-                            seen.store(true, Ordering::SeqCst);
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
+                        },
+                        commands,
+                        &cancel,
+                    )
+                    .await
+                })
+                .await;
             eprintln!("opened: {opened:?}");
             for (channel_id, data, at) in messages.iter().take(4) {
                 eprintln!(
@@ -6424,10 +6426,7 @@ mod tests {
             ended
                 .expect("both channels opened, an echo arrived and the desktop settled within 90 s")
                 .expect("the session ran without a protocol failure");
-            watcher
-                .await
-                .expect("the watcher task")
-                .expect("the desktop painted and settled");
+            settled.expect("the desktop painted and settled");
 
             let id_of = |wanted: &str| {
                 opened
@@ -6540,7 +6539,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(256);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(256);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let heard = Arc::new(Mutex::new(Heard::default()));
@@ -6552,21 +6551,7 @@ mod tests {
             })
             .expect("the formats are decodable");
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, blocks, played) =
@@ -6622,8 +6607,8 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let heard_in_sink = heard.clone();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(240),
+            let limit = Duration::from_secs(240);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -6713,12 +6698,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
 
             let heard = heard.lock().unwrap();
             // With JUSTRDP_AUDIO_CAPTURE_DIR set, the first three Wave2 samples that are not
@@ -7159,7 +7144,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let drive_ready = Arc::new(AtomicUsize::new(0));
@@ -7187,21 +7172,7 @@ mod tests {
                 },
             );
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             // The host's capture device: once recording, the pushed signal, ten milliseconds of
             // it every ten milliseconds, on a thread of its own that sleeps to each tick's
@@ -7313,8 +7284,8 @@ mod tests {
                 file_system_attributes: 0x0000_0007,
                 max_component_length: 255,
             };
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -7421,12 +7392,13 @@ mod tests {
                         }
                         _ => {}
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
+            cancel.cancel();
             let (timing, data_lengths) = pusher.join().expect("the pusher thread");
             eprintln!("{}", pusher_report(&timing));
             ended
@@ -7928,7 +7900,7 @@ mod tests {
 
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
-            let (tx, mut commands) = tokio::sync::mpsc::channel(4);
+            let (tx, commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once the exchange is done *and* the desktop has painted and
             // settled, as every other VM test does before it lets go of the session.
@@ -7937,47 +7909,49 @@ mod tests {
             let watcher = vm::cancel_once_settled(&frames, &exchanged, Duration::ZERO, &cancel);
             let frames_in_sink = frames.clone();
             let mut received: Vec<(u16, Vec<u8>)> = Vec::new();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(90),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    |event| {
-                        let SessionEvent::ChannelData { channel, data } = event else {
-                            return;
-                        };
-                        if channel == rdpdr && data.starts_with(b"rDnI") {
-                            // Client Announce Reply: version 1.12 and the server's ClientId.
-                            let mut reply = b"rDCC".to_vec();
-                            reply.extend_from_slice(&[0x01, 0x00, 0x0C, 0x00]);
-                            reply.extend_from_slice(&data[8..12]);
-                            tx.try_send(SessionCommand::ChannelData {
-                                channel: rdpdr,
-                                data: reply,
-                            })
-                            .expect("the command queue has room");
-                        }
-                        received.push((channel, data));
-                        // The exchange is done once both have happened: the ID confirmed on rdpdr,
-                        // and cliprdr's Monitor Ready, which may come before or after it.
-                        let seen = |ch: u16, prefix: &[u8]| {
-                            received
-                                .iter()
-                                .any(|(c, d)| *c == ch && d.starts_with(prefix))
-                        };
-                        if seen(rdpdr, b"rDCC") && seen(cliprdr, &[0x01, 0x00]) {
-                            exchanged.store(true, Ordering::SeqCst);
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
+            let limit = Duration::from_secs(90);
+            let (ended, settled) =
+                vm::run_with_driver(limit, commands, watcher, async |commands| {
+                    run_session_with_commands(
+                        &mut stream,
+                        &mut machine,
+                        |frame, _| {
+                            frames_in_sink.count(frame);
+                        },
+                        |_| {},
+                        |event| {
+                            let SessionEvent::ChannelData { channel, data } = event else {
+                                return;
+                            };
+                            if channel == rdpdr && data.starts_with(b"rDnI") {
+                                // Client Announce Reply: version 1.12 and the server's ClientId.
+                                let mut reply = b"rDCC".to_vec();
+                                reply.extend_from_slice(&[0x01, 0x00, 0x0C, 0x00]);
+                                reply.extend_from_slice(&data[8..12]);
+                                tx.try_send(SessionCommand::ChannelData {
+                                    channel: rdpdr,
+                                    data: reply,
+                                })
+                                .expect("the command queue has room");
+                            }
+                            received.push((channel, data));
+                            // The exchange is done once both have happened: the ID confirmed on rdpdr,
+                            // and cliprdr's Monitor Ready, which may come before or after it.
+                            let seen = |ch: u16, prefix: &[u8]| {
+                                received
+                                    .iter()
+                                    .any(|(c, d)| *c == ch && d.starts_with(prefix))
+                            };
+                            if seen(rdpdr, b"rDCC") && seen(cliprdr, &[0x01, 0x00]) {
+                                exchanged.store(true, Ordering::SeqCst);
+                            }
+                        },
+                        commands,
+                        &cancel,
+                    )
+                    .await
+                })
+                .await;
             for (channel, data) in &received {
                 eprintln!(
                     "channel {channel}: {} bytes {:02x?}",
@@ -7988,10 +7962,7 @@ mod tests {
             ended
                 .expect("the exchange completed and the desktop settled within 90 s")
                 .expect("the session ran without a protocol failure");
-            watcher
-                .await
-                .expect("the watcher task")
-                .expect("the desktop painted and settled");
+            settled.expect("the desktop painted and settled");
 
             let on = |channel: u16| received.iter().filter(move |(c, _)| *c == channel);
             // cliprdr: the server's Clipboard Capabilities, whose dataLen matches what arrived.
@@ -8041,7 +8012,7 @@ mod tests {
 
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
-            let (tx, mut commands) = tokio::sync::mpsc::channel(4);
+            let (tx, commands) = tokio::sync::mpsc::channel(4);
             let cancel = CancellationToken::new();
             // The session ends once the server has answered *and* the desktop has painted and
             // settled, as every other VM test does before it lets go of the session.
@@ -8051,52 +8022,53 @@ mod tests {
             let frames_in_sink = frames.clone();
             let mut clipboard = Clipboard::new(DeviceNames::Pass);
             let mut responses = Vec::new();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(90),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    |event| {
-                        let SessionEvent::ChannelData { channel: on, data } = event else {
-                            return;
-                        };
-                        assert_eq!(on, channel, "only cliprdr was requested");
-                        for output in clipboard
-                            .process(&data)
-                            .expect("the VM's clipboard message decodes")
-                        {
-                            match output {
-                                ClipboardOutput::Send(data) => tx
-                                    .try_send(SessionCommand::ChannelData { channel, data })
-                                    .expect("the command queue has room"),
-                                ClipboardOutput::FormatListResponse { ok } => {
-                                    responses.push(ok);
-                                    answered.store(true, Ordering::SeqCst);
+            let limit = Duration::from_secs(90);
+            let (ended, settled) =
+                vm::run_with_driver(limit, commands, watcher, async |commands| {
+                    run_session_with_commands(
+                        &mut stream,
+                        &mut machine,
+                        |frame, _| {
+                            frames_in_sink.count(frame);
+                        },
+                        |_| {},
+                        |event| {
+                            let SessionEvent::ChannelData { channel: on, data } = event else {
+                                return;
+                            };
+                            assert_eq!(on, channel, "only cliprdr was requested");
+                            for output in clipboard
+                                .process(&data)
+                                .expect("the VM's clipboard message decodes")
+                            {
+                                match output {
+                                    ClipboardOutput::Send(data) => tx
+                                        .try_send(SessionCommand::ChannelData { channel, data })
+                                        .expect("the command queue has room"),
+                                    ClipboardOutput::FormatListResponse { ok } => {
+                                        responses.push(ok);
+                                        answered.store(true, Ordering::SeqCst);
+                                    }
+                                    ClipboardOutput::RemoteFormatList(_) => {}
+                                    ClipboardOutput::FormatListRejected(error) => {
+                                        panic!("the VM's Format List decodes: {error}")
+                                    }
+                                    other => {
+                                        panic!("nothing was requested or announced: {other:?}")
+                                    }
                                 }
-                                ClipboardOutput::RemoteFormatList(_) => {}
-                                ClipboardOutput::FormatListRejected(error) => {
-                                    panic!("the VM's Format List decodes: {error}")
-                                }
-                                other => panic!("nothing was requested or announced: {other:?}"),
                             }
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
+                        },
+                        commands,
+                        &cancel,
+                    )
+                    .await
+                })
+                .await;
             ended
                 .expect("the server answered the Format List and the desktop settled within 90 s")
                 .expect("the session ran without a protocol failure");
-            watcher
-                .await
-                .expect("the watcher task")
-                .expect("the desktop painted and settled");
+            settled.expect("the desktop painted and settled");
             assert_eq!(responses, vec![true], "one Format List, accepted");
             // The VM advertises 0x3E, and this side implements every one of those flags.
             assert_eq!(clipboard.general_flags(), 0x3e);
@@ -8145,7 +8117,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
@@ -8155,22 +8127,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<bool>();
             let host_text_requested = Arc::new(AtomicUsize::new(0));
 
-            // Input from the desktop helpers reaches the session as `SessionCommand::Input`.
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -8283,8 +8240,8 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(240),
+            let limit = Duration::from_secs(240);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -8344,12 +8301,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 240 s")
                 .expect("the session ran without a protocol failure");
@@ -8594,7 +8551,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let latest_frame = Arc::new(Mutex::new(Vec::<u8>::new()));
@@ -8612,21 +8569,7 @@ mod tests {
             // R2 pads every message by four bytes (#522), WS2019 does not.
             let delivered_padding = Arc::new(AtomicUsize::new(0));
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, dib_requested) = (
@@ -8756,8 +8699,8 @@ mod tests {
 
             let (frames_in_sink, latest_in_sink) = (frames.clone(), latest_frame.clone());
             let mut reader = vm::ClipboardReader::new(CF_DIB);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -8840,12 +8783,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 300 s")
                 .expect("the session ran without a protocol failure");
@@ -8951,7 +8894,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::without_file_transfer()));
@@ -8959,21 +8902,7 @@ mod tests {
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -9088,8 +9017,8 @@ mod tests {
 
             let frames_in_sink = frames.clone();
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(240),
+            let limit = Duration::from_secs(240);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -9147,12 +9076,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 240 s")
                 .expect("the session ran without a protocol failure");
@@ -9228,28 +9157,14 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -9431,8 +9346,8 @@ mod tests {
             };
 
             let frames_in_sink = frames.clone();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -9483,12 +9398,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 300 s")
                 .expect("the session ran without a protocol failure");
@@ -9582,7 +9497,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
@@ -9595,21 +9510,7 @@ mod tests {
                 tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let (released_tx, mut released_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, first_list_id) = (
@@ -9700,8 +9601,8 @@ mod tests {
             let (asked_in, released_in, switched_in) =
                 (asked.clone(), released.clone(), switched.clone());
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -9818,12 +9719,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 300 s")
                 .expect("the session ran without a protocol failure");
@@ -9941,7 +9842,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
@@ -9951,21 +9852,7 @@ mod tests {
             let server_locks = Arc::new(Mutex::new(Vec::<String>::new()));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, host_list_id) = (
@@ -10164,8 +10051,8 @@ mod tests {
             let frames_in_sink = frames.clone();
             let (served_in, server_locks_in) = (served.clone(), server_locks.clone());
             let mut reader = vm::ClipboardReader::new(CF_UNICODETEXT);
-            let ended = tokio::time::timeout(
-                Duration::from_secs(360),
+            let limit = Duration::from_secs(360);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -10285,12 +10172,12 @@ mod tests {
                             served_in.lock().unwrap().push((r.clip_data_id, None));
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 360 s")
                 .expect("the session ran without a protocol failure");
@@ -10376,7 +10263,7 @@ mod tests {
 
             use std::sync::Arc;
             use std::sync::atomic::{AtomicBool, Ordering};
-            let (tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let answered = Arc::new(AtomicBool::new(false));
@@ -10398,72 +10285,71 @@ mod tests {
             let mut answers = Vec::new();
             let mut requests = Vec::new();
             let mut rdpsnd_messages = 0;
-            let ended = tokio::time::timeout(
-                Duration::from_secs(120),
-                run_session_with_commands(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    |event| {
-                        let SessionEvent::ChannelData { channel: on, data } = event else {
-                            return;
-                        };
-                        if on == rdpsnd {
-                            rdpsnd_messages += 1;
-                            return;
-                        }
-                        assert_eq!(on, channel, "only rdpdr and rdpsnd were requested");
-                        match RdpdrPdu::decode(&data) {
-                            Ok(RdpdrPdu::IoRequest(request)) => requests.push(request),
-                            other => eprintln!("server: {other:?}"),
-                        }
-                        for output in redirection.process(&data) {
-                            match output {
-                                DeviceRedirectionOutput::Send(data) => tx
-                                    .try_send(SessionCommand::ChannelData { channel, data })
-                                    .expect("the command queue has room"),
-                                DeviceRedirectionOutput::Terminated(error) => {
-                                    panic!("the VM's rdpdr messages decode: {error}")
-                                }
-                                DeviceRedirectionOutput::DriveRequest {
-                                    completion_id,
-                                    request: DriveRequest::Open { .. },
-                                    ..
-                                } => {
-                                    let refused = redirection
-                                        .respond_open(completion_id, Err(0xC000_0022))
-                                        .expect("the Open waits for this answer");
-                                    tx.try_send(SessionCommand::ChannelData {
-                                        channel,
-                                        data: refused,
-                                    })
-                                    .expect("the command queue has room");
-                                }
-                                other @ DeviceRedirectionOutput::DriveRequest { .. } => {
-                                    panic!("only files are opened, and none exist: {other:?}")
-                                }
-                                answer => {
-                                    answers.push(answer);
-                                    answered.store(true, Ordering::SeqCst);
+            let limit = Duration::from_secs(120);
+            let (ended, settled) =
+                vm::run_with_driver(limit, commands, watcher, async |commands| {
+                    run_session_with_commands(
+                        &mut stream,
+                        &mut machine,
+                        |frame, _| {
+                            frames_in_sink.count(frame);
+                        },
+                        |_| {},
+                        |event| {
+                            let SessionEvent::ChannelData { channel: on, data } = event else {
+                                return;
+                            };
+                            if on == rdpsnd {
+                                rdpsnd_messages += 1;
+                                return;
+                            }
+                            assert_eq!(on, channel, "only rdpdr and rdpsnd were requested");
+                            match RdpdrPdu::decode(&data) {
+                                Ok(RdpdrPdu::IoRequest(request)) => requests.push(request),
+                                other => eprintln!("server: {other:?}"),
+                            }
+                            for output in redirection.process(&data) {
+                                match output {
+                                    DeviceRedirectionOutput::Send(data) => tx
+                                        .try_send(SessionCommand::ChannelData { channel, data })
+                                        .expect("the command queue has room"),
+                                    DeviceRedirectionOutput::Terminated(error) => {
+                                        panic!("the VM's rdpdr messages decode: {error}")
+                                    }
+                                    DeviceRedirectionOutput::DriveRequest {
+                                        completion_id,
+                                        request: DriveRequest::Open { .. },
+                                        ..
+                                    } => {
+                                        let refused = redirection
+                                            .respond_open(completion_id, Err(0xC000_0022))
+                                            .expect("the Open waits for this answer");
+                                        tx.try_send(SessionCommand::ChannelData {
+                                            channel,
+                                            data: refused,
+                                        })
+                                        .expect("the command queue has room");
+                                    }
+                                    other @ DeviceRedirectionOutput::DriveRequest { .. } => {
+                                        panic!("only files are opened, and none exist: {other:?}")
+                                    }
+                                    answer => {
+                                        answers.push(answer);
+                                        answered.store(true, Ordering::SeqCst);
+                                    }
                                 }
                             }
-                        }
-                    },
-                    &mut commands,
-                    &cancel,
-                ),
-            )
-            .await;
+                        },
+                        commands,
+                        &cancel,
+                    )
+                    .await
+                })
+                .await;
             ended
                 .expect("the drive was answered and the desktop settled within 120 s")
                 .expect("the session ran without a protocol failure");
-            watcher
-                .await
-                .expect("the watcher task")
-                .expect("the desktop painted and settled");
+            settled.expect("the desktop painted and settled");
             eprintln!("rdpsnd messages, unanswered: {rdpsnd_messages}");
             for request in &requests {
                 eprintln!("refused: {request:?}");
@@ -10485,10 +10371,9 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn the_server_lists_reads_and_writes_a_host_drive_on_the_real_vm() {
         use drive_host::{Host, HostDrive, at};
-        use justrdp::cliprdr::{self, Clipboard, ClipboardOutput};
+        use justrdp::cliprdr::{Clipboard, ClipboardOutput};
         use justrdp::rdpdr::{
-            self, DeviceRedirection, DeviceRedirectionOutput, Drive, FileInformation,
-            VolumeInformation,
+            DeviceRedirection, DeviceRedirectionOutput, Drive, FileInformation, VolumeInformation,
         };
         use justrdp_pdu::cliprdr::{CF_UNICODETEXT, decode_unicode_text};
         use justrdp_pdu::rdpdr::{IoBody, RdpdrPdu};
@@ -10542,54 +10427,23 @@ mod tests {
         }
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![
-                rdpdr::channel_def(),
-                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-                cliprdr::channel_def(),
-            ];
-            let session_capabilities = config.capabilities.clone();
-            let outcome = vm.connect(config).await;
-            let granted = |name: &str| {
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .find(|c| c.name == name)
-                    .unwrap_or_else(|| panic!("the VM grants {name}"))
-                    .id
-            };
-            let (drive_channel, clip_channel) = (granted("rdpdr"), granted("cliprdr"));
-            let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::DeviceSession {
+                device_channel: drive_channel,
+                clip_channel,
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::connect_with_devices(&vm, Vec::new()).await;
             let ready = Arc::new(AtomicUsize::new(0));
             let (verdict_tx, mut verdict) =
                 tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let requests = Arc::new(Mutex::new(Vec::<String>::new()));
             let terminated = Arc::new(AtomicBool::new(false));
-
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
 
             let driver = {
                 let (frames, cancel, ready) = (frames.clone(), cancel.clone(), ready.clone());
@@ -10682,8 +10536,8 @@ mod tests {
                 file_system_attributes: 0x0000_0007,
                 max_component_length: 255,
             };
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -10796,12 +10650,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 300 s")
                 .expect("the session ran without a protocol failure");
@@ -10871,9 +10725,8 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm() {
         use drive_host::{Host, HostDrive, at};
-        use justrdp::cliprdr;
         use justrdp::rdpdr::{
-            self, DeviceRedirection, DeviceRedirectionOutput, Drive, VolumeInformation,
+            DeviceRedirection, DeviceRedirectionOutput, Drive, VolumeInformation,
         };
         use std::collections::HashMap;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10892,27 +10745,18 @@ mod tests {
         const LATE: u32 = 7;
 
         with_vm_session(|vm| async move {
-            let mut config = legacy_graphics_config();
-            config.channels = vec![
-                rdpdr::channel_def(),
-                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-                cliprdr::channel_def(),
-            ];
-            let session_capabilities = config.capabilities.clone();
-            let outcome = vm.connect(config).await;
-            let (drive_channel, clip_channel) = (
-                vm::channel_id(&outcome, "rdpdr"),
-                vm::channel_id(&outcome, "cliprdr"),
-            );
-            let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::DeviceSession {
+                device_channel: drive_channel,
+                clip_channel,
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::connect_with_devices(&vm, Vec::new()).await;
             let clipboard_ready = Arc::new(AtomicBool::new(false));
             let accepted = Arc::new(AtomicBool::new(false));
             let removed = Arc::new(Mutex::new(None::<Vec<DeviceRedirectionOutput>>));
@@ -10938,8 +10782,6 @@ mod tests {
                     contents: HashMap::from([(vec!["a.txt".to_string()], b"abc".to_vec())]),
                 },
             );
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard_ready, accepted) = (
@@ -11002,8 +10844,8 @@ mod tests {
                 label: "late".to_string(),
                 ..VolumeInformation::default()
             };
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -11103,12 +10945,12 @@ mod tests {
                             }
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 300 s")
                 .expect("the session ran without a protocol failure");
@@ -11151,10 +10993,65 @@ mod tests {
         .await
     }
 
+    struct PrintJob {
+        device_id: u32,
+        xps: bool,
+        data: Vec<u8>,
+    }
+
+    #[derive(Default)]
+    struct PrintJobs {
+        open: std::collections::HashMap<u32, PrintJob>,
+        done: Vec<PrintJob>,
+    }
+
+    impl PrintJobs {
+        fn answer(
+            &mut self,
+            redirection: &mut justrdp::rdpdr::DeviceRedirection,
+            completion_id: u32,
+            device_id: u32,
+            request: justrdp::rdpdr::PrinterRequest,
+        ) -> Vec<u8> {
+            use justrdp::rdpdr::PrinterRequest;
+            let answer = match request {
+                PrinterRequest::Open { job_id } => {
+                    let job = PrintJob {
+                        device_id,
+                        xps: false,
+                        data: Vec::new(),
+                    };
+                    self.open.insert(job_id, job);
+                    redirection.respond_job(completion_id, Ok(()))
+                }
+                PrinterRequest::Write { job_id, data, xps } => {
+                    let written = data.len() as u32;
+                    let job = self
+                        .open
+                        .get_mut(&job_id)
+                        .expect("a write names an open job");
+                    job.xps = xps;
+                    job.data.extend(data);
+                    redirection.respond_write(completion_id, Ok(written))
+                }
+                PrinterRequest::Close { job_id } => {
+                    let job = self
+                        .open
+                        .remove(&job_id)
+                        .expect("a close names an open job");
+                    eprintln!("printer {device_id}: {} bytes", job.data.len());
+                    self.done.push(job);
+                    redirection.respond_job(completion_id, Ok(()))
+                }
+            };
+            answer.expect("the request waits for this answer")
+        }
+    }
+
     struct PrinterRun {
         readings: Vec<String>,
         accepted: Vec<u32>,
-        jobs: Vec<(u32, Vec<u8>)>,
+        jobs: Vec<PrintJob>,
         settings: Vec<justrdp::rdpdr::PrinterSettingsChange>,
     }
 
@@ -11164,9 +11061,9 @@ mod tests {
             let printed: Vec<_> = self
                 .jobs
                 .iter()
-                .filter(|(device, _)| *device == device_id)
+                .filter(|job| job.device_id == device_id)
                 .collect();
-            let [(_, job)] = printed[..] else {
+            let [PrintJob { data: job, .. }] = printed[..] else {
                 panic!("printer {device_id} took {} jobs, not one", printed.len());
             };
             assert!(
@@ -11193,34 +11090,23 @@ mod tests {
         last: &'static str,
         settings_within: Option<Duration>,
     ) -> PrinterRun {
-        use justrdp::cliprdr;
-        use justrdp::rdpdr::{self, DeviceRedirection, DeviceRedirectionOutput, PrinterRequest};
-        use std::collections::HashMap;
+        use justrdp::rdpdr::{DeviceRedirection, DeviceRedirectionOutput, PrinterRequest};
         use std::sync::atomic::AtomicBool;
         use std::sync::{Arc, Mutex};
 
         let late_id = late.as_ref().map(|printer| printer.device_id);
-        let mut config = legacy_graphics_config();
-        config.channels = vec![
-            rdpdr::channel_def(),
-            gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            cliprdr::channel_def(),
-        ];
-        let session_capabilities = config.capabilities.clone();
-        let outcome = vm.connect(config).await;
-        let (device_channel, clip_channel) = (
-            vm::channel_id(&outcome, "rdpdr"),
-            vm::channel_id(&outcome, "cliprdr"),
-        );
-        let session_config = session_config_from(&outcome, session_capabilities);
-        let desktop = session_config.desktop_size;
-        let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut stream = outcome.stream;
-
-        let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
-        let cancel = CancellationToken::new();
-        let frames = Arc::new(vm::Frames::default());
+        let vm::DeviceSession {
+            device_channel,
+            clip_channel,
+            desktop,
+            mut machine,
+            mut stream,
+            commands_tx,
+            commands,
+            input_tx,
+            cancel,
+            frames,
+        } = vm::connect_with_devices(vm, Vec::new()).await;
         let clipboard_ready = Arc::new(AtomicBool::new(false));
         let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
         let (settings_tx, mut settings_seen) = tokio::sync::watch::channel(0);
@@ -11233,7 +11119,6 @@ mod tests {
         }
         let redirection = Arc::new(Mutex::new(redirection));
 
-        let input_tx = vm::forward_input(&commands_tx);
         let started = std::time::Instant::now();
 
         let driver = {
@@ -11290,12 +11175,11 @@ mod tests {
         let redirection_in = redirection.clone();
         let mut clipboard = vm::ClipboardText::new(clipboard_ready.clone(), verdict_tx);
         let mut accepted = Vec::new();
-        let mut open_jobs = HashMap::new();
-        let mut jobs: Vec<(u32, Vec<u8>)> = Vec::new();
+        let mut jobs = PrintJobs::default();
         let mut settings = Vec::new();
         let mut channel_failures = Vec::new();
-        let ended = tokio::time::timeout(
-            Duration::from_secs(300),
+        let limit = Duration::from_secs(300);
+        let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
             run_session_with_commands(
                 &mut stream,
                 &mut machine,
@@ -11331,35 +11215,15 @@ mod tests {
                                 device_id,
                                 request,
                             } => {
-                                let mut finished = false;
-                                let answer = match request {
-                                    PrinterRequest::Open { job_id } => {
-                                        open_jobs.insert(job_id, Vec::new());
-                                        redirection.respond_job(completion_id, Ok(()))
-                                    }
-                                    PrinterRequest::Write { job_id, data, .. } => {
-                                        let written = data.len() as u32;
-                                        open_jobs
-                                            .get_mut(&job_id)
-                                            .expect("a write names an open job")
-                                            .extend(data);
-                                        redirection.respond_write(completion_id, Ok(written))
-                                    }
-                                    PrinterRequest::Close { job_id } => {
-                                        let job = open_jobs
-                                            .remove(&job_id)
-                                            .expect("a close names an open job");
-                                        eprintln!("printer {device_id}: {} bytes", job.len());
-                                        jobs.push((device_id, job));
-                                        finished = true;
-                                        redirection.respond_job(completion_id, Ok(()))
-                                    }
-                                };
-                                send(
-                                    device_channel,
-                                    answer.expect("the request waits for this answer"),
+                                let closing = matches!(request, PrinterRequest::Close { .. });
+                                let answer = jobs.answer(
+                                    &mut redirection,
+                                    completion_id,
+                                    device_id,
+                                    request,
                                 );
-                                if finished && Some(device_id) == late_id {
+                                send(device_channel, answer);
+                                if closing && Some(device_id) == late_id {
                                     outputs.extend(
                                         redirection
                                             .remove_printer(device_id)
@@ -11381,13 +11245,17 @@ mod tests {
                         }
                     }
                 },
-                &mut commands,
+                commands,
                 &cancel,
-            ),
-        )
+            )
+            .await
+        })
         .await;
-        let driven = driver.await.expect("the driver task");
-        let sizes: Vec<_> = jobs.iter().map(|(id, job)| (*id, job.len())).collect();
+        let sizes: Vec<_> = jobs
+            .done
+            .iter()
+            .map(|job| (job.device_id, job.data.len()))
+            .collect();
         eprintln!("accepted {accepted:?}, jobs {sizes:?}, verdicts {driven:?}");
         ended
             .expect("the session ended within 300 s")
@@ -11397,7 +11265,7 @@ mod tests {
         PrinterRun {
             readings,
             accepted,
-            jobs,
+            jobs: jobs.done,
             settings,
         }
     }
@@ -11671,7 +11539,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let input_tx = vm::forward_input(&commands_tx);
@@ -11721,8 +11589,8 @@ mod tests {
             let mut printed = Vec::new();
             let mut readings: Vec<String> = Vec::new();
             let mut both_waited = false;
-            let ended = tokio::time::timeout(
-                Duration::from_secs(300),
+            let limit = Duration::from_secs(300);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -11827,12 +11695,12 @@ mod tests {
                             send(answer.expect("the request waits for this answer"));
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            let driven = driver.await.expect("the driver task");
             eprintln!("driven {driven:?}, readings {readings:?}");
             ended
                 .expect("the session ended within 300 s")
@@ -12101,16 +11969,13 @@ mod tests {
         readings: Vec<String>,
         asked: Vec<(u32, String)>,
         ticket_requests: Vec<String>,
-        jobs: Vec<(u32, bool, Vec<u8>)>,
+        jobs: Vec<PrintJob>,
         dialogs: Vec<String>,
         moves: Vec<(i32, i32)>,
     }
 
     async fn easy_print_run(vm: vm::Vm, script: &'static str, last: &'static str) -> EasyPrintRun {
-        use justrdp::cliprdr;
-        use justrdp::rdpdr::{
-            self, DeviceRedirection, DeviceRedirectionOutput, Printer, PrinterRequest,
-        };
+        use justrdp::rdpdr::{DeviceRedirection, DeviceRedirectionOutput, Printer};
         use justrdp::rdpexps::{
             self, DocumentPropertiesAnswer, EasyPrint, EasyPrintOutput, PrinterDriverRequest,
         };
@@ -12129,42 +11994,31 @@ mod tests {
         };
         let printers = [printer(1, "easy_one"), printer(2, "easy_two")];
 
-        let mut config = legacy_graphics_config();
-        config.channels = vec![
-            rdpdr::channel_def(),
-            gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-            cliprdr::channel_def(),
-            gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
-        ];
-        let session_capabilities = config.capabilities.clone();
-        let outcome = vm.connect(config).await;
-        let (device_channel, clip_channel) = (
-            vm::channel_id(&outcome, "rdpdr"),
-            vm::channel_id(&outcome, "cliprdr"),
-        );
-        let mut session_config = session_config_from(&outcome, session_capabilities);
-        session_config.dynamic_channels = [rdpexps::CHANNEL_NAME, rdpexps::TICKET_CHANNEL_NAME]
+        let dynamic_channels = [rdpexps::CHANNEL_NAME, rdpexps::TICKET_CHANNEL_NAME]
             .map(String::from)
             .to_vec();
         let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
             .expect("no drive is valid");
-        redirection.note_registered_channels(&session_config.dynamic_channels);
+        redirection.note_registered_channels(&dynamic_channels);
         for held in printers {
             redirection
                 .add_printer(held)
                 .expect("both Easy Print channels are registered");
         }
-        let desktop = session_config.desktop_size;
-        let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut stream = outcome.stream;
-
-        let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
-        let cancel = CancellationToken::new();
-        let frames = Arc::new(vm::Frames::default());
+        let vm::DeviceSession {
+            device_channel,
+            clip_channel,
+            desktop,
+            mut machine,
+            mut stream,
+            commands_tx,
+            commands,
+            input_tx,
+            cancel,
+            frames,
+        } = vm::connect_with_devices(&vm, dynamic_channels).await;
         let clipboard_ready = Arc::new(AtomicBool::new(false));
         let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
-        let input_tx = vm::forward_input(&commands_tx);
 
         let driver = {
             let (frames, cancel, clipboard_ready) =
@@ -12194,12 +12048,11 @@ mod tests {
         let mut dialogs: Vec<String> = Vec::new();
         let mut moves = Vec::new();
         let (mut documents, mut printers_shown) = (0, 0);
-        let mut open_jobs = std::collections::HashMap::new();
-        let mut jobs = Vec::new();
+        let mut jobs = PrintJobs::default();
         let mut failures = Vec::new();
         let started = std::time::Instant::now();
-        let ended = tokio::time::timeout(
-            Duration::from_secs(300),
+        let limit = Duration::from_secs(300);
+        let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
             run_session_with_commands(
                 &mut stream,
                 &mut machine,
@@ -12234,29 +12087,12 @@ mod tests {
                                     device_id,
                                     request,
                                 } => {
-                                    let answer = match request {
-                                        PrinterRequest::Open { job_id } => {
-                                            open_jobs.insert(job_id, (false, Vec::new()));
-                                            redirection.respond_job(completion_id, Ok(()))
-                                        }
-                                        PrinterRequest::Write { job_id, data, xps } => {
-                                            let written = data.len() as u32;
-                                            let job = open_jobs
-                                                .get_mut(&job_id)
-                                                .expect("a write names an open job");
-                                            job.0 = xps;
-                                            job.1.extend(data);
-                                            redirection.respond_write(completion_id, Ok(written))
-                                        }
-                                        PrinterRequest::Close { job_id } => {
-                                            let (xps, job) = open_jobs
-                                                .remove(&job_id)
-                                                .expect("a close names an open job");
-                                            jobs.push((device_id, xps, job));
-                                            redirection.respond_job(completion_id, Ok(()))
-                                        }
-                                    };
-                                    let answer = answer.expect("the request waits");
+                                    let answer = jobs.answer(
+                                        &mut redirection,
+                                        completion_id,
+                                        device_id,
+                                        request,
+                                    );
                                     send(device_channel, answer);
                                 }
                                 DeviceRedirectionOutput::PrinterSettings(change) => {
@@ -12391,20 +12227,18 @@ mod tests {
                     }
                     _ => {}
                 },
-                &mut commands,
+                commands,
                 &cancel,
-            ),
-        )
+            )
+            .await
+        })
         .await;
-        let readings = {
-            let driven = driver.await.expect("the driver task");
-            eprintln!("accepted {accepted:?}, use XPS {use_xps:?}, verdicts {driven:?}");
-            eprintln!("dialogs {dialogs:?}");
-            ended
-                .expect("the session ended within 300 s")
-                .expect("the session ran without a protocol failure");
-            driven.expect("the desktop was driven")
-        };
+        eprintln!("accepted {accepted:?}, use XPS {use_xps:?}, verdicts {driven:?}");
+        eprintln!("dialogs {dialogs:?}");
+        ended
+            .expect("the session ended within 300 s")
+            .expect("the session ran without a protocol failure");
+        let readings = driven.expect("the desktop was driven");
         assert_eq!(failures, Vec::<String>::new());
         assert_eq!(accepted, [1, 2]);
         use_xps.sort_unstable();
@@ -12413,7 +12247,7 @@ mod tests {
             readings,
             asked,
             ticket_requests,
-            jobs,
+            jobs: jobs.done,
             dialogs,
             moves,
         }
@@ -12514,7 +12348,7 @@ mod tests {
             let printed: Vec<_> = run
                 .jobs
                 .iter()
-                .map(|(device_id, xps, job)| (*device_id, *xps, xps_text(job)))
+                .map(|job| (job.device_id, job.xps, xps_text(&job.data)))
                 .collect();
             assert_eq!(
                 printed,
@@ -12874,7 +12708,7 @@ mod tests {
             let seen_in_event = seen.clone();
             let stage: Arc<Mutex<&'static str>> = Arc::new(Mutex::new("logon"));
             let stage_in_event = stage.clone();
-            let (tx, mut commands) = tokio::sync::mpsc::channel(8);
+            let (tx, commands) = tokio::sync::mpsc::channel(8);
             let cancel = CancellationToken::new();
             let canceller = cancel.clone();
 
@@ -12934,8 +12768,8 @@ mod tests {
                 result
             });
 
-            let ended = tokio::time::timeout(
-                Duration::from_secs(120),
+            let limit = Duration::from_secs(120);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -12949,17 +12783,15 @@ mod tests {
                             seen_in_event.lock().unwrap().push((after, k));
                         }
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
-            .await
-            .expect("the probe finishes within its window");
-
-            driver
+                )
                 .await
-                .expect("the driver task ran")
-                .expect("the desktop should paint and settle");
+            })
+            .await;
+            let ended = ended.expect("the probe finishes within its window");
+
+            driven.expect("the desktop should paint and settle");
             assert_eq!(
                 ended.expect("the session survives every lock stimulus"),
                 DisconnectReason::LocalClosed
@@ -12994,23 +12826,12 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let beeps: Arc<Mutex<Vec<PlaySound>>> = Arc::new(Mutex::new(Vec::new()));
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            tokio::spawn(async move {
-                while let Some(events) = input_rx.recv().await {
-                    if commands_tx
-                        .send(SessionCommand::Input(events))
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    }
-                }
-            });
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel) = (frames.clone(), cancel.clone());
@@ -13036,34 +12857,30 @@ mod tests {
                 })
             };
 
-            let ended = {
-                let (frames, beeps) = (frames.clone(), beeps.clone());
-                tokio::time::timeout(
-                    Duration::from_secs(180),
-                    run_session_with_commands(
-                        &mut stream,
-                        &mut machine,
-                        move |frame, _| {
-                            frames.count(frame);
-                        },
-                        |_| {},
-                        move |event| {
-                            if let SessionEvent::PlaySound(beep) = event {
-                                beeps.lock().unwrap().push(beep);
-                            }
-                        },
-                        &mut commands,
-                        &cancel,
-                    ),
+            let beeps_in_event = beeps.clone();
+            let limit = Duration::from_secs(180);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames.count(frame);
+                    },
+                    |_| {},
+                    move |event| {
+                        if let SessionEvent::PlaySound(beep) = event {
+                            beeps_in_event.lock().unwrap().push(beep);
+                        }
+                    },
+                    commands,
+                    &cancel,
                 )
                 .await
-                .expect("the session finishes within its window")
-            };
+            })
+            .await;
+            let ended = ended.expect("the session finishes within its window");
 
-            driver
-                .await
-                .expect("the driver task ran")
-                .expect("the desktop should paint and run the script");
+            driven.expect("the desktop should paint and run the script");
             assert_eq!(
                 ended.expect("the session survives every beep"),
                 DisconnectReason::LocalClosed
@@ -13222,38 +13039,30 @@ mod tests {
                 });
             eprintln!("#150: the server's Demand Active colour depth is {server_bpp:?}");
 
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, session_capabilities),
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
+            let mut session = HandDriven::new(machine, outcome.stream);
             let mut inbox = outcome.activation.leftover;
-            let mut readbuf = [0u8; 16 * 1024];
             let mut updates = std::collections::BTreeMap::<u8, usize>::new();
             let (width, height) = outcome.activation.desktop_size;
             let (width, height) = (usize::from(width), usize::from(height));
             let mut painted = vec![false; width * height];
             let mut frames = 0usize;
-            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
             let mut fed = 0usize;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                for output in pending.drain(..) {
-                    match output {
-                        justrdp::SessionOutput::Frame(frame) => {
-                            frames += 1;
-                            for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                                let row = y * width + usize::from(frame.x);
-                                painted[row..row + usize::from(frame.width)].fill(true);
-                            }
+                let on_output = |output| {
+                    if let SessionOutput::Frame(frame) = output {
+                        frames += 1;
+                        for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
+                            let row = y * width + usize::from(frame.x);
+                            painted[row..row + usize::from(frame.width)].fill(true);
                         }
-                        justrdp::SessionOutput::WriteBytes(bytes) => {
-                            stream.write_all(&bytes).await.expect("write to the VM");
-                        }
-                        _ => {}
                     }
-                }
+                };
                 // Classify a copy of the stream by fast-path update code.
                 while let Some(&first) = inbox.first() {
                     let len = if fastpath::is_fastpath(first) {
@@ -13272,20 +13081,17 @@ mod tests {
                         }
                     }
                 }
-                match tokio::time::timeout_at(deadline, stream.read(&mut readbuf)).await {
-                    Ok(Ok(0)) => panic!("the server closed the session: {updates:?}"),
-                    Ok(Ok(n)) => {
-                        inbox.extend_from_slice(&readbuf[..n]);
-                        fed += n;
-                        pending = feed_drained(&mut machine, &readbuf[..n])
-                            .expect("every surface command decodes");
+                match session.step(tokio::time::sleep_until(deadline), on_output).await {
+                    Ok(Some(read)) => {
+                        inbox.extend_from_slice(read);
+                        fed += read.len();
                     }
-                    Ok(Err(e)) => panic!("read failed: {e}"),
-                    Err(_) => break,
+                    Ok(None) => break,
+                    Err(why) => panic!("the session stopped: {why:?}, {updates:?}"),
                 }
             }
 
-            let fb = machine.framebuffer();
+            let fb = session.machine.framebuffer();
             let covered = painted.iter().filter(|&&p| p).count();
             eprintln!(
                 "#150: updates by code {updates:?}, frames={frames}, painted {covered} of {} pixels, {fed} session bytes fed",
@@ -13599,39 +13405,32 @@ mod tests {
             }
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, session_capabilities),
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
+            let mut session = HandDriven::new(machine, outcome.stream);
             let mut census = OrderCensus::default();
             census.feed(&outcome.activation.leftover);
-            let mut readbuf = [0u8; 16 * 1024];
             let mut persisted = Vec::new();
             let mut frames = 0usize;
-            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                for output in pending.drain(..) {
-                    match output {
-                        justrdp::SessionOutput::Frame(_) => frames += 1,
-                        justrdp::SessionOutput::PersistentBitmap(bitmap) => persisted.push(bitmap),
-                        justrdp::SessionOutput::WriteBytes(bytes) => {
-                            stream.write_all(&bytes).await.expect("write to the VM");
-                        }
-                        _ => {}
+                let on_output = |output| match output {
+                    SessionOutput::Frame(_) => frames += 1,
+                    SessionOutput::PersistentBitmap(bitmap) => persisted.push(bitmap),
+                    _ => {}
+                };
+                match session
+                    .step(tokio::time::sleep_until(deadline), on_output)
+                    .await
+                {
+                    Ok(Some(read)) => {
+                        census.feed(read);
                     }
-                }
-                match tokio::time::timeout_at(deadline, stream.read(&mut readbuf)).await {
-                    Ok(Ok(0)) => panic!("the server closed the session: {:?}", census.orders),
-                    Ok(Ok(n)) => {
-                        census.feed(&readbuf[..n]);
-                        pending = feed_drained(&mut machine, &readbuf[..n])
-                            .expect("every drawing order decodes");
-                    }
-                    Ok(Err(e)) => panic!("read failed: {e}"),
-                    Err(_) => break,
+                    Ok(None) => break,
+                    Err(why) => panic!("the session stopped: {why:?}, {:?}", census.orders),
                 }
             }
             census.print("#570");
@@ -13705,39 +13504,33 @@ mod tests {
         let session_capabilities = config.capabilities.clone();
         let outcome = vm.connect(config).await;
         let announced = outcome.activation.persistent_bitmaps.len();
-        let mut machine = SessionStateMachine::new(
+        let machine = SessionStateMachine::new(
             session_config_from(&outcome, session_capabilities),
             outcome.activation.leftover.clone(),
         )
         .expect("the announced bitmaps fit the advertised caches");
-        let mut stream = outcome.stream;
+        let mut session = HandDriven::new(machine, outcome.stream);
         let mut census = OrderCensus::default();
         census.feed(&outcome.activation.leftover);
         let mut bytes = outcome.activation.leftover.len();
-        let mut readbuf = [0u8; 16 * 1024];
         let mut persisted = Vec::new();
-        let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            for output in pending.drain(..) {
-                match output {
-                    justrdp::SessionOutput::PersistentBitmap(bitmap) => persisted.push(bitmap),
-                    justrdp::SessionOutput::WriteBytes(bytes) => {
-                        stream.write_all(&bytes).await.expect("write to the VM");
-                    }
-                    _ => {}
+            let on_output = |output| {
+                if let SessionOutput::PersistentBitmap(bitmap) = output {
+                    persisted.push(bitmap);
                 }
-            }
-            match tokio::time::timeout_at(deadline, stream.read(&mut readbuf)).await {
-                Ok(Ok(0)) => panic!("the server closed the session: {:?}", census.orders),
-                Ok(Ok(n)) => {
-                    census.feed(&readbuf[..n]);
-                    bytes += n;
-                    pending = feed_drained(&mut machine, &readbuf[..n])
-                        .expect("every drawing order decodes");
+            };
+            match session
+                .step(tokio::time::sleep_until(deadline), on_output)
+                .await
+            {
+                Ok(Some(read)) => {
+                    census.feed(read);
+                    bytes += read.len();
                 }
-                Ok(Err(e)) => panic!("read failed: {e}"),
-                Err(_) => break,
+                Ok(None) => break,
+                Err(why) => panic!("the session stopped: {why:?}, {:?}", census.orders),
             }
         }
         KeyedSession {
@@ -13745,7 +13538,7 @@ mod tests {
             persisted,
             announced,
             bytes,
-            framebuffer: machine.framebuffer().clone(),
+            framebuffer: session.machine.framebuffer().clone(),
         }
     }
 
@@ -13844,48 +13637,37 @@ mod tests {
                 &outcome.activation.server_capabilities,
             )
             .bits_per_pixel;
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, session_capabilities),
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
+            let mut session = HandDriven::new(machine, outcome.stream);
             let mut census = OrderCensus::default();
             census.feed(&outcome.activation.leftover);
-            let mut readbuf = [0u8; 16 * 1024];
             let (width, height) = outcome.activation.desktop_size;
             let (width, height) = (usize::from(width), usize::from(height));
             let mut painted = vec![false; width * height];
             let mut frames = 0usize;
-            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
             let mut fed = 0usize;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                for output in pending.drain(..) {
-                    match output {
-                        justrdp::SessionOutput::Frame(frame) => {
-                            frames += 1;
-                            for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                                let row = y * width + usize::from(frame.x);
-                                painted[row..row + usize::from(frame.width)].fill(true);
-                            }
+                let on_output = |output| {
+                    if let SessionOutput::Frame(frame) = output {
+                        frames += 1;
+                        for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
+                            let row = y * width + usize::from(frame.x);
+                            painted[row..row + usize::from(frame.width)].fill(true);
                         }
-                        justrdp::SessionOutput::WriteBytes(bytes) => {
-                            stream.write_all(&bytes).await.expect("write to the VM");
-                        }
-                        _ => {}
                     }
-                }
-                match tokio::time::timeout_at(deadline, stream.read(&mut readbuf)).await {
-                    Ok(Ok(0)) => panic!("the server closed the session: {:?}", census.orders),
-                    Ok(Ok(n)) => {
-                        census.feed(&readbuf[..n]);
-                        fed += n;
-                        pending = feed_drained(&mut machine, &readbuf[..n])
-                            .expect("every drawing order decodes");
+                };
+                match session.step(tokio::time::sleep_until(deadline), on_output).await {
+                    Ok(Some(read)) => {
+                        census.feed(read);
+                        fed += read.len();
                     }
-                    Ok(Err(e)) => panic!("read failed: {e}"),
-                    Err(_) => break,
+                    Ok(None) => break,
+                    Err(why) => panic!("the session stopped: {why:?}, {:?}", census.orders),
                 }
             }
 
@@ -13938,7 +13720,7 @@ mod tests {
                 census.orders
             );
             assert_eq!(covered, width * height, "every pixel of the desktop is painted");
-            let fb = machine.framebuffer();
+            let fb = session.machine.framebuffer();
             let mut distinct = std::collections::HashSet::new();
             for px in fb.pixels().as_chunks::<4>().0 {
                 distinct.insert([px[0], px[1], px[2]]);
@@ -13959,17 +13741,44 @@ mod tests {
 
     /// A session with drawing orders, driven by keystrokes and read until it goes quiet.
     struct OrderDrive {
-        machine: SessionStateMachine,
-        stream: SessionStream,
+        session: HandDriven<SessionStream>,
         census: OrderCensus,
         frames: usize,
         /// Every rect handed to the host, in order.
         delivered: Vec<FrameUpdate>,
     }
 
+    fn keep_frames(
+        frames: &mut usize,
+        delivered: &mut Vec<FrameUpdate>,
+    ) -> impl FnMut(SessionOutput) {
+        |output| {
+            if let SessionOutput::Frame(frame) = output {
+                *frames += 1;
+                delivered.push(frame);
+            }
+        }
+    }
+
     impl OrderDrive {
         /// How long the frame stream must stay quiet before the logon counts as finished.
         const LOGON_QUIET: Duration = Duration::from_secs(15);
+
+        async fn new(machine: SessionStateMachine, stream: SessionStream, leftover: &[u8]) -> Self {
+            let mut drive = Self {
+                session: HandDriven::new(machine, stream),
+                census: OrderCensus::default(),
+                frames: 0,
+                delivered: Vec::new(),
+            };
+            drive.census.feed(leftover);
+            drive
+                .session
+                .deliver(keep_frames(&mut drive.frames, &mut drive.delivered))
+                .await
+                .expect("write to the VM");
+            drive
+        }
 
         /// Read until no byte has arrived for 2 s, or for 45 s at most; with `need_frame`,
         /// not before something has painted.
@@ -13990,24 +13799,23 @@ mod tests {
         async fn settle_quiet(&mut self, step: &str, need_frame: bool, quiet: Duration) {
             let start = tokio::time::Instant::now();
             let frames_before = self.frames;
-            let mut readbuf = [0u8; 16 * 1024];
             loop {
-                match tokio::time::timeout(quiet, self.stream.read(&mut readbuf)).await {
-                    Ok(Ok(0)) => panic!("the server closed the session: {:?}", self.census.orders),
-                    Ok(Ok(n)) => {
-                        self.census.feed(&readbuf[..n]);
-                        let outputs = feed_drained(&mut self.machine, &readbuf[..n])
-                            .expect("every drawing order decodes");
-                        self.handle(outputs).await;
-                    }
-                    Ok(Err(e)) => panic!("read failed: {e}"),
-                    Err(_) if !need_frame || self.frames > frames_before => return,
-                    Err(_) => {}
+                let on_output = keep_frames(&mut self.frames, &mut self.delivered);
+                match self
+                    .session
+                    .step(tokio::time::sleep(quiet), on_output)
+                    .await
+                {
+                    Ok(Some(read)) => self.census.feed(read),
+                    Ok(None) if !need_frame || self.frames > frames_before => return,
+                    Ok(None) => {}
+                    Err(why) => panic!("the session stopped: {why:?}, {:?}", self.census.orders),
                 }
                 let deadline = quiet + Duration::from_secs(45);
                 if start.elapsed() > deadline {
                     self.census.print("#461");
-                    let path = dump_ppm(self.machine.framebuffer(), "justrdp-461-stuck.ppm");
+                    let path =
+                        dump_ppm(self.session.machine.framebuffer(), "justrdp-461-stuck.ppm");
                     panic!(
                         "after {step}: no quiet {quiet:?}, or no frame, within {deadline:?} ({})",
                         path.display()
@@ -14016,27 +13824,10 @@ mod tests {
             }
         }
 
-        async fn handle(&mut self, outputs: Vec<justrdp::SessionOutput>) {
-            for output in outputs {
-                match output {
-                    justrdp::SessionOutput::Frame(frame) => {
-                        self.frames += 1;
-                        self.delivered.push(frame);
-                    }
-                    justrdp::SessionOutput::WriteBytes(bytes) => {
-                        self.stream
-                            .write_all(&bytes)
-                            .await
-                            .expect("write to the VM");
-                    }
-                    _ => {}
-                }
-            }
-        }
-
         async fn send(&mut self, events: &[InputEvent]) {
-            for frame in self.machine.encode_input(events) {
-                self.stream
+            for frame in self.session.machine.encode_input(events) {
+                self.session
+                    .stream
                     .write_all(&frame)
                     .await
                     .expect("write to the VM");
@@ -14066,7 +13857,11 @@ mod tests {
             use justrdp_pdu::input::{PTRFLAGS_BUTTON1, PTRFLAGS_DOWN, PTRFLAGS_MOVE};
             let (x, y) = (
                 24u16,
-                self.machine.framebuffer().height().saturating_sub(20),
+                self.session
+                    .machine
+                    .framebuffer()
+                    .height()
+                    .saturating_sub(20),
             );
             let mouse = |flags| InputEvent::Mouse {
                 flags,
@@ -14103,41 +13898,38 @@ mod tests {
         let server_bpp =
             justrdp::ServerAnnouncement::from_capabilities(&outcome.activation.server_capabilities)
                 .bits_per_pixel;
-        let mut machine = SessionStateMachine::new(
+        let machine = SessionStateMachine::new(
             session_config_from(&outcome, session_capabilities),
             outcome.activation.leftover.clone(),
         )
         .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut stream = outcome.stream;
+        let mut session = HandDriven::new(machine, outcome.stream);
         let mut census = OrderCensus::default();
         census.feed(&outcome.activation.leftover);
         let mut frames = 0usize;
         let mut closed = false;
-        let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
-        let mut readbuf = [0u8; 16 * 1024];
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
-            for output in pending.drain(..) {
-                match output {
-                    justrdp::SessionOutput::Frame(_) => frames += 1,
-                    justrdp::SessionOutput::WriteBytes(bytes) => {
-                        closed |= stream.write_all(&bytes).await.is_err();
-                    }
-                    _ => {}
+            let on_output = |output| {
+                if let SessionOutput::Frame(_) = output {
+                    frames += 1;
                 }
-            }
+            };
+            closed |= session.deliver(on_output).await.is_err();
             if closed || tokio::time::Instant::now() >= deadline {
                 break;
             }
-            match tokio::time::timeout(Duration::from_secs(2), stream.read(&mut readbuf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) => closed = true,
-                Ok(Ok(n)) => {
-                    census.feed(&readbuf[..n]);
-                    pending = feed_drained(&mut machine, &readbuf[..n])
-                        .expect("the session machine takes every byte the server sent");
+            match session
+                .step(tokio::time::sleep(Duration::from_secs(2)), |_| {})
+                .await
+            {
+                Ok(Some(read)) => census.feed(read),
+                Ok(None) if frames > 0 => break,
+                Ok(None) => {}
+                Err(Stopped::Refused(why)) => {
+                    panic!("the session machine takes every byte the server sent: {why:?}")
                 }
-                Err(_) if frames > 0 => break,
-                Err(_) => {}
+                Err(_) => closed = true,
             }
         }
         OrderProbe {
@@ -14280,25 +14072,18 @@ mod tests {
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive = OrderDrive {
-                machine,
-                stream: outcome.stream,
-                census: OrderCensus::default(),
-                frames: 0,
-                delivered: Vec::new(),
-            };
-            drive.census.feed(&outcome.activation.leftover);
-            let first = feed_drained(&mut drive.machine, &[]).expect("leftover bytes process");
-            drive.handle(first).await;
+            let mut drive =
+                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
             drive.settle_logon().await;
             drive.click_start().await;
             drive.settle("the Start click", true).await;
-            let painted = drive.machine.framebuffer().pixels().to_vec();
+            let painted = drive.session.machine.framebuffer().pixels().to_vec();
             let (width, height) = (
-                drive.machine.framebuffer().width(),
-                drive.machine.framebuffer().height(),
+                drive.session.machine.framebuffer().width(),
+                drive.session.machine.framebuffer().height(),
             );
             let refresh = drive
+                .session
                 .machine
                 .request_refresh_rect(&[FrameUpdate {
                     x: 0,
@@ -14309,18 +14094,19 @@ mod tests {
                 .expect("the VM announces Refresh Rect");
             for frame in refresh {
                 drive
+                    .session
                     .stream
                     .write_all(&frame)
                     .await
                     .expect("write to the VM");
             }
             drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.machine.framebuffer().pixels().to_vec();
+            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
             drive.census.print("#463");
-            let path = dump_ppm(drive.machine.framebuffer(), "justrdp-463-32bpp.ppm");
+            let path = dump_ppm(drive.session.machine.framebuffer(), "justrdp-463-32bpp.ppm");
             eprintln!("visual dump for confirmation: {}", path.display());
             assert_eq!(
                 drive.census.count("stopped"),
@@ -14387,26 +14173,18 @@ mod tests {
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive = OrderDrive {
-                machine,
-                stream: outcome.stream,
-                census: OrderCensus::default(),
-                frames: 0,
-                delivered: Vec::new(),
-            };
-            drive.census.feed(&outcome.activation.leftover);
-            let first = feed_drained(&mut drive.machine, &[]).expect("leftover bytes process");
-            drive.handle(first).await;
+            let mut drive =
+                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
             drive.settle_logon().await;
-            let before_click = drive.machine.framebuffer().pixels().to_vec();
+            let before_click = drive.session.machine.framebuffer().pixels().to_vec();
             let delivered_before = drive.delivered.len();
             drive.click_start().await;
             drive.settle("the Start click", true).await;
 
-            let painted = drive.machine.framebuffer().pixels().to_vec();
+            let painted = drive.session.machine.framebuffer().pixels().to_vec();
             let (width, height) = (
-                drive.machine.framebuffer().width(),
-                drive.machine.framebuffer().height(),
+                drive.session.machine.framebuffer().width(),
+                drive.session.machine.framebuffer().height(),
             );
             // Every pixel the click changed lies in a rect the host was handed: nothing painted
             // is still held when the session goes quiet.
@@ -14431,6 +14209,7 @@ mod tests {
                 + drive.census.count("ScrBlt");
             let frames = drive.frames;
             let refresh = drive
+                .session
                 .machine
                 .request_refresh_rect(&[FrameUpdate {
                     x: 0,
@@ -14441,13 +14220,14 @@ mod tests {
                 .expect("the VM announces Refresh Rect");
             for frame in refresh {
                 drive
+                    .session
                     .stream
                     .write_all(&frame)
                     .await
                     .expect("write to the VM");
             }
             drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.machine.framebuffer().pixels().to_vec();
+            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
@@ -14516,16 +14296,8 @@ mod tests {
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive = OrderDrive {
-                machine,
-                stream: outcome.stream,
-                census: OrderCensus::default(),
-                frames: 0,
-                delivered: Vec::new(),
-            };
-            drive.census.feed(&outcome.activation.leftover);
-            let first = feed_drained(&mut drive.machine, &[]).expect("leftover bytes process");
-            drive.handle(first).await;
+            let mut drive =
+                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
             drive.settle_logon().await;
 
             let before = drive.census.scrblts.len();
@@ -14538,10 +14310,10 @@ mod tests {
                 .filter(|([x, y, w, h], [sx, sy])| (x - sx).abs() < *w && (y - sy).abs() < *h)
                 .count();
 
-            let painted = drive.machine.framebuffer().pixels().to_vec();
+            let painted = drive.session.machine.framebuffer().pixels().to_vec();
             let (width, height) = (
-                drive.machine.framebuffer().width(),
-                drive.machine.framebuffer().height(),
+                drive.session.machine.framebuffer().width(),
+                drive.session.machine.framebuffer().height(),
             );
             let desktop = FrameUpdate {
                 x: 0,
@@ -14550,18 +14322,20 @@ mod tests {
                 height,
             };
             let refresh = drive
+                .session
                 .machine
                 .request_refresh_rect(&[desktop])
                 .expect("the VM announces Refresh Rect");
             for frame in refresh {
                 drive
+                    .session
                     .stream
                     .write_all(&frame)
                     .await
                     .expect("write to the VM");
             }
             drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.machine.framebuffer().pixels().to_vec();
+            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
@@ -14572,7 +14346,10 @@ mod tests {
                 fb.blit(0, 0, width, height, &painted, usize::from(width));
                 dump_ppm(&fb, "justrdp-461-slid.ppm")
             };
-            let redrawn_path = dump_ppm(drive.machine.framebuffer(), "justrdp-461-redrawn.ppm");
+            let redrawn_path = dump_ppm(
+                drive.session.machine.framebuffer(),
+                "justrdp-461-redrawn.ppm",
+            );
             eprintln!(
                 "visual dumps: {} and {}",
                 painted_path.display(),
@@ -14638,37 +14415,29 @@ mod tests {
             | ClientInfoFlags::from_bits(u32::from(ty) << 9);
         let session_capabilities = config.capabilities.clone();
         let outcome = vm.connect(config).await;
-        let mut machine = SessionStateMachine::new(
+        let machine = SessionStateMachine::new(
             session_config_from(&outcome, session_capabilities),
             outcome.activation.leftover.clone(),
         )
         .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut stream = outcome.stream;
+        let mut session = HandDriven::new(machine, outcome.stream);
         let mut inbox = outcome.activation.leftover;
-        let mut readbuf = [0u8; 16 * 1024];
         // compressionFlags of every fast-path update.
         let mut flags = std::collections::BTreeMap::<u8, usize>::new();
         let (width, height) = outcome.activation.desktop_size;
         let (width, height) = (usize::from(width), usize::from(height));
         let mut painted = vec![false; width * height];
-        let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
         let mut fed = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            for output in pending.drain(..) {
-                match output {
-                    justrdp::SessionOutput::Frame(frame) => {
-                        for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                            let row = y * width + usize::from(frame.x);
-                            painted[row..row + usize::from(frame.width)].fill(true);
-                        }
+            let on_output = |output| {
+                if let SessionOutput::Frame(frame) = output {
+                    for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
+                        let row = y * width + usize::from(frame.x);
+                        painted[row..row + usize::from(frame.width)].fill(true);
                     }
-                    justrdp::SessionOutput::WriteBytes(bytes) => {
-                        stream.write_all(&bytes).await.expect("write to the VM");
-                    }
-                    _ => {}
                 }
-            }
+            };
             while let Some(&first) = inbox.first() {
                 let len = if fastpath::is_fastpath(first) {
                     fastpath::frame_len(&inbox)
@@ -14686,16 +14455,16 @@ mod tests {
                     }
                 }
             }
-            match tokio::time::timeout_at(deadline, stream.read(&mut readbuf)).await {
-                Ok(Ok(0)) => panic!("the server closed the session: {flags:?}"),
-                Ok(Ok(n)) => {
-                    inbox.extend_from_slice(&readbuf[..n]);
-                    fed += n;
-                    pending = feed_drained(&mut machine, &readbuf[..n])
-                        .expect("every compressed update decompresses and decodes");
+            match session
+                .step(tokio::time::sleep_until(deadline), on_output)
+                .await
+            {
+                Ok(Some(read)) => {
+                    inbox.extend_from_slice(read);
+                    fed += read.len();
                 }
-                Ok(Err(e)) => panic!("read failed: {e}"),
-                Err(_) => break,
+                Ok(None) => break,
+                Err(why) => panic!("the session stopped: {why:?}, {flags:?}"),
             }
         }
 
@@ -14718,7 +14487,7 @@ mod tests {
             width * height,
             "every pixel of the desktop is painted"
         );
-        let fb = machine.framebuffer();
+        let fb = session.machine.framebuffer();
         let mut distinct = std::collections::HashSet::new();
         for px in fb.pixels().as_chunks::<4>().0 {
             distinct.insert([px[0], px[1], px[2]]);
@@ -14924,42 +14693,34 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("connect failed: {e:?}"));
             let active = start.elapsed().as_millis();
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
                 outcome.activation.leftover,
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-            let mut readbuf = [0u8; 16 * 1024];
+            let mut session = HandDriven::new(machine, outcome.stream);
             let mut latencies: Vec<u128> = Vec::new();
             let mut first_graphics = None;
-            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
-            let mut arrived = std::time::Instant::now();
             let ended = loop {
-                for output in pending.drain(..) {
-                    match output {
-                        justrdp::SessionOutput::Frame(_) => {
-                            first_graphics.get_or_insert((arrived - start).as_millis());
-                            latencies.push(arrived.elapsed().as_micros());
-                        }
-                        justrdp::SessionOutput::WriteBytes(bytes) => {
-                            stream.write_all(&bytes).await.expect("write to the VM");
-                        }
-                        _ => {}
+                let arrived = session.read_at;
+                let on_output = |output| {
+                    if let SessionOutput::Frame(_) = output {
+                        first_graphics.get_or_insert((arrived - start).as_millis());
+                        latencies.push(arrived.elapsed().as_micros());
                     }
-                }
-                let read = stream.read(&mut readbuf);
-                match tokio::time::timeout(Duration::from_secs(180), read).await {
-                    Ok(Ok(0)) => break "closed".to_string(),
-                    Ok(Ok(n)) => {
-                        arrived = std::time::Instant::now();
-                        match feed_drained(&mut machine, &readbuf[..n]) {
-                            Ok(outputs) => pending = outputs,
-                            Err(e) => break format!("{e:?}"),
-                        }
+                };
+                match session
+                    .step(tokio::time::sleep(Duration::from_secs(180)), on_output)
+                    .await
+                {
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        panic!("the session did not sign itself out within 180 s of a read")
                     }
-                    Ok(Err(e)) => break format!("read: {e}"),
-                    Err(_) => panic!("the session did not sign itself out within 180 s of a read"),
+                    Err(Stopped::Closed) => break "closed".to_string(),
+                    Err(Stopped::Refused(why)) => break format!("{why:?}"),
+                    Err(Stopped::Read(why)) => break format!("read: {why}"),
+                    Err(Stopped::Write(why)) => panic!("write to the VM: {why}"),
                 }
             };
             latencies.sort_unstable();
@@ -15102,15 +14863,13 @@ mod tests {
             });
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, session_capabilities),
                 outcome.activation.leftover.clone(),
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
-            let mut stream = outcome.stream;
+            let mut session = HandDriven::new(machine, outcome.stream);
             let mut inbox = outcome.activation.leftover;
-            let mut buf = [0u8; 16384];
 
             // Capture compressed rectangles straight off the wire, reassembling fragmented
             // fast-path bitmap updates (large compressed bitmaps are exactly the ones servers
@@ -15122,15 +14881,11 @@ mod tests {
             let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE);
             tokio::pin!(settled);
             loop {
-                for output in pending.drain(..) {
-                    match output {
-                        justrdp::SessionOutput::Frame(frame) => frames.count(&frame),
-                        justrdp::SessionOutput::WriteBytes(bytes) => {
-                            stream.write_all(&bytes).await.expect("write to the VM");
-                        }
-                        _ => {}
+                let on_output = |output| {
+                    if let SessionOutput::Frame(frame) = output {
+                        frames.count(&frame);
                     }
-                }
+                };
                 while let Some(&first) = inbox.first() {
                     let len = if justrdp_pdu::fastpath::is_fastpath(first) {
                         justrdp_pdu::fastpath::frame_len(&inbox)
@@ -15182,15 +14937,10 @@ mod tests {
                         }
                     }
                 }
-                tokio::select! {
-                    _ = &mut settled => break,
-                    read = stream.read(&mut buf) => {
-                        let n = read.expect("read from the VM");
-                        assert!(n > 0, "the server closed the session");
-                        inbox.extend_from_slice(&buf[..n]);
-                        pending = feed_drained(&mut machine, &buf[..n])
-                            .expect("every bitmap update decodes");
-                    }
+                match session.step(&mut settled, on_output).await {
+                    Ok(Some(read)) => inbox.extend_from_slice(read),
+                    Ok(None) => break,
+                    Err(why) => panic!("the session stopped: {why:?}"),
                 }
             }
             eprintln!(
@@ -17005,6 +16755,159 @@ mod tests {
             input_tx
         }
 
+        pub(super) struct DeviceSession {
+            pub(super) device_channel: u16,
+            pub(super) clip_channel: u16,
+            pub(super) desktop: (u16, u16),
+            pub(super) machine: SessionStateMachine,
+            pub(super) stream: SessionStream,
+            pub(super) commands_tx: tokio::sync::mpsc::Sender<SessionCommand>,
+            pub(super) commands: tokio::sync::mpsc::Receiver<SessionCommand>,
+            pub(super) input_tx: tokio::sync::mpsc::Sender<Vec<InputEvent>>,
+            pub(super) cancel: CancellationToken,
+            pub(super) frames: Arc<Frames>,
+        }
+
+        pub(super) async fn connect_with_devices(
+            vm: &Vm,
+            dynamic_channels: Vec<String>,
+        ) -> DeviceSession {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                justrdp::rdpdr::channel_def(),
+                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+                justrdp::cliprdr::channel_def(),
+            ];
+            if !dynamic_channels.is_empty() {
+                config.channels.push(
+                    gcc::ChannelDef::new("drdynvc", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+                );
+            }
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let (device_channel, clip_channel) = (
+                channel_id(&outcome, "rdpdr"),
+                channel_id(&outcome, "cliprdr"),
+            );
+            let mut session_config = session_config_from(&outcome, session_capabilities);
+            session_config.dynamic_channels = dynamic_channels;
+            let desktop = session_config.desktop_size;
+            let machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
+            DeviceSession {
+                device_channel,
+                clip_channel,
+                desktop,
+                machine,
+                stream: outcome.stream,
+                input_tx: forward_input(&commands_tx),
+                commands_tx,
+                commands,
+                cancel: CancellationToken::new(),
+                frames: Arc::default(),
+            }
+        }
+
+        const DRIVER_GRACE: Duration = Duration::from_secs(5);
+
+        pub(super) async fn run_with_driver<T>(
+            limit: Duration,
+            mut commands: tokio::sync::mpsc::Receiver<SessionCommand>,
+            driver: tokio::task::JoinHandle<Result<T, String>>,
+            session: impl AsyncFnOnce(
+                &mut tokio::sync::mpsc::Receiver<SessionCommand>,
+            ) -> Result<justrdp::DisconnectReason, SessionFailure>,
+        ) -> (
+            Result<Result<justrdp::DisconnectReason, SessionFailure>, tokio::time::error::Elapsed>,
+            Result<T, String>,
+        ) {
+            let ended = tokio::time::timeout(limit, session(&mut commands)).await;
+            drop(commands);
+            let stop = driver.abort_handle();
+            let driven = match tokio::time::timeout(DRIVER_GRACE, driver).await {
+                Ok(driven) => driven.unwrap_or_else(|error| Err(error.to_string())),
+                Err(_) => {
+                    stop.abort();
+                    Err(format!(
+                        "the driver was still waiting after {DRIVER_GRACE:?}"
+                    ))
+                }
+            }
+            .map_err(|why| format!("{why}; the session had ended as {ended:?}"));
+            (ended, driven)
+        }
+
+        async fn run_displaced<T>(
+            commands: tokio::sync::mpsc::Receiver<SessionCommand>,
+            driver: tokio::task::JoinHandle<Result<T, String>>,
+        ) -> Result<T, String> {
+            let (mut stream, server) = tokio::io::duplex(64 * 1024);
+            let mut machine = terminal_value_machine();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                drop(server);
+            });
+            let cancel = CancellationToken::new();
+            let limit = Duration::from_secs(600);
+            let run = run_with_driver(limit, commands, driver, async |commands| {
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |_, _| {},
+                    |_| {},
+                    |_| {},
+                    commands,
+                    &cancel,
+                )
+                .await
+            });
+            let (ended, driven) = tokio::time::timeout(Duration::from_secs(30), run)
+                .await
+                .expect("the driver ends once its session has");
+            assert!(ended.is_ok(), "the server's close ended the session");
+            driven
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_session_that_ends_early_ends_a_driver_still_sending() {
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(4);
+            let input = forward_input(&commands_tx);
+            let driver = tokio::spawn(async move {
+                while input.send(tap(0x41)).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                Err::<(), _>("the session closed".to_string())
+            });
+            let why = run_displaced(commands, driver).await.unwrap_err();
+            assert!(why.contains("the session closed"), "{why}");
+            assert!(why.contains("UnexpectedDisconnect"), "{why}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_session_that_ends_early_ends_a_driver_still_waiting() {
+            let (_commands_tx, commands) = tokio::sync::mpsc::channel(4);
+            let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<()>();
+            let driver = tokio::spawn(async move {
+                verdict.recv().await.ok_or("the session closed".to_string())
+            });
+            let why = run_displaced(commands, driver).await.unwrap_err();
+            assert!(why.contains("still waiting"), "{why}");
+            assert!(why.contains("UnexpectedDisconnect"), "{why}");
+            tokio::time::timeout(Duration::from_secs(1), verdict_tx.closed())
+                .await
+                .expect("the driver task is stopped");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_driver_that_panics_is_reported_with_how_its_session_ended() {
+            let (_commands_tx, commands) = tokio::sync::mpsc::channel(4);
+            let driver = tokio::spawn(async { panic!("the driver's own failure") });
+            let why = run_displaced::<()>(commands, driver).await.unwrap_err();
+            assert!(why.contains("the driver's own failure"), "{why}");
+            assert!(why.contains("UnexpectedDisconnect"), "{why}");
+        }
+
         pub(super) async fn type_in_powershell(
             input: &tokio::sync::mpsc::Sender<Vec<InputEvent>>,
             frames: &Frames,
@@ -17532,7 +17435,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
@@ -17541,21 +17444,7 @@ mod tests {
             let resized = Arc::new(AtomicBool::new(false));
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
 
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, handshake_done, display_ready, resized) = (
@@ -17655,8 +17544,8 @@ mod tests {
             let mut reader = ClipboardReader::new(CF_UNICODETEXT);
             let mut layouts = Vec::new();
             let mut shapes = Vec::new();
-            let ended = tokio::time::timeout(
-                Duration::from_secs(240),
+            let limit = Duration::from_secs(240);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -17730,13 +17619,12 @@ mod tests {
                         }
                         _ => {}
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
-            drop(commands);
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 240 s")
                 .expect("the session ran without a protocol failure");
@@ -20821,6 +20709,107 @@ mod tests {
         Ok(outputs)
     }
 
+    #[derive(Debug)]
+    enum Stopped {
+        Closed,
+        Read(io::Error),
+        Write(io::Error),
+        Refused(SessionFailure),
+    }
+
+    struct HandDriven<S> {
+        machine: SessionStateMachine,
+        stream: S,
+        pending: Vec<SessionOutput>,
+        readbuf: Vec<u8>,
+        read_at: std::time::Instant,
+    }
+
+    impl<S: AsyncRead + AsyncWrite + Unpin> HandDriven<S> {
+        fn new(mut machine: SessionStateMachine, stream: S) -> Self {
+            let pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
+            Self {
+                machine,
+                stream,
+                pending,
+                readbuf: vec![0; 16 * 1024],
+                read_at: std::time::Instant::now(),
+            }
+        }
+
+        async fn deliver(
+            &mut self,
+            mut on_output: impl FnMut(SessionOutput),
+        ) -> Result<(), Stopped> {
+            for output in self.pending.drain(..) {
+                match output {
+                    SessionOutput::WriteBytes(bytes) => {
+                        write_frame(&mut self.stream, &bytes)
+                            .await
+                            .map_err(Stopped::Write)?;
+                    }
+                    output => on_output(output),
+                }
+            }
+            Ok(())
+        }
+
+        async fn step(
+            &mut self,
+            until: impl Future,
+            on_output: impl FnMut(SessionOutput),
+        ) -> Result<Option<&[u8]>, Stopped> {
+            self.deliver(on_output).await?;
+            let read = tokio::select! {
+                biased;
+                read = self.stream.read(&mut self.readbuf) => read.map_err(Stopped::Read)?,
+                _ = until => return Ok(None),
+            };
+            self.read_at = std::time::Instant::now();
+            if read == 0 {
+                return Err(Stopped::Closed);
+            }
+            let read = &self.readbuf[..read];
+            self.pending = feed_drained(&mut self.machine, read).map_err(Stopped::Refused)?;
+            Ok(Some(read))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hand_driven_step_answers_the_server_and_hands_over_the_rest() {
+        const QUIET: Duration = Duration::from_secs(2);
+        let (stream, mut server) = tokio::io::duplex(64 * 1024);
+        let mut session = HandDriven::new(detecting_session(), stream);
+        let rtt_request = auto_detect_request(SESSION_MESSAGE_CHANNEL, &[6, 0, 0, 0, 0x01, 0x00]);
+        let sent = [rtt_request, orders_update(&[scrblt_order(12, 2)])].concat();
+        server.write_all(&sent).await.unwrap();
+
+        let mut handed = Vec::new();
+        let read = session
+            .step(tokio::time::sleep(QUIET), |output| handed.push(output))
+            .await
+            .unwrap();
+        assert_eq!(read, Some(&sent[..]));
+        assert!(handed.is_empty(), "{handed:?}");
+
+        let read = session
+            .step(tokio::time::sleep(QUIET), |output| handed.push(output))
+            .await
+            .unwrap();
+        assert_eq!(read, None, "the server sends nothing more");
+        assert!(
+            matches!(handed[..], [SessionOutput::Frame(_)]),
+            "{handed:?}"
+        );
+        let mut answer = [0u8; 256];
+        let answered = tokio::time::timeout(QUIET, server.read(&mut answer)).await;
+        assert!(answered.expect("the request is answered").unwrap() > 0);
+
+        drop(server);
+        let stopped = session.step(tokio::time::sleep(QUIET), |_| {}).await;
+        assert!(matches!(stopped, Err(Stopped::Closed)), "{stopped:?}");
+    }
+
     /// What a session received once it had painted and gone quiet.
     struct Settled {
         selected: SecurityProtocol,
@@ -20881,9 +20870,7 @@ mod tests {
     struct Driven {
         selected: SecurityProtocol,
         server_capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
-        machine: SessionStateMachine,
-        stream: SessionStream,
-        pending: Vec<SessionOutput>,
+        session: HandDriven<SessionStream>,
         frames: Vec<FrameUpdate>,
         stages: Vec<String>,
         census: OrderCensus,
@@ -20897,19 +20884,16 @@ mod tests {
         ) -> Self {
             let mut census = OrderCensus::default();
             census.feed(&outcome.activation.leftover);
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
                 outcome.activation.leftover.clone(),
             )
             .expect("the desktop size is within MAX_DESKTOP_DIM")
             .with_standard_security(outcome.standard_security);
-            let pending = feed_drained(&mut machine, &[]).expect("leftover bytes process");
             Driven {
                 selected: outcome.mcs.selected,
                 server_capabilities: outcome.activation.server_capabilities.clone(),
-                machine,
-                stream: outcome.stream,
-                pending,
+                session: HandDriven::new(machine, outcome.stream),
                 frames: Vec::new(),
                 stages,
                 census,
@@ -20919,41 +20903,29 @@ mod tests {
         /// Read until nothing has arrived for 2 s, or for `most` in all; with `need_frame`, a
         /// quiet spell ends the read only once something has painted.
         async fn read_until_quiet(&mut self, most: Duration, need_frame: bool) {
-            let mut readbuf = vec![0u8; 64 * 1024];
+            const QUIET: Duration = Duration::from_secs(2);
             let deadline = tokio::time::Instant::now() + most;
             loop {
-                for output in self.pending.drain(..) {
-                    match output {
-                        SessionOutput::Frame(frame) => self.frames.push(frame),
-                        SessionOutput::WriteBytes(bytes) => {
-                            write_frame(&mut self.stream, &bytes)
-                                .await
-                                .expect("write to the server");
-                        }
-                        _ => {}
+                let keep = |output| {
+                    if let SessionOutput::Frame(frame) = output {
+                        self.frames.push(frame);
                     }
-                }
+                };
+                self.session
+                    .deliver(keep)
+                    .await
+                    .expect("write to the server");
                 if tokio::time::Instant::now() >= deadline {
                     break;
                 }
-                match tokio::time::timeout(Duration::from_secs(2), self.stream.read(&mut readbuf))
-                    .await
-                {
-                    Ok(Ok(0)) => panic!(
-                        "the server closed the session after {} frames",
+                match self.session.step(tokio::time::sleep(QUIET), |_| {}).await {
+                    Ok(Some(read)) => self.census.feed(read),
+                    Ok(None) if !need_frame || !self.frames.is_empty() => break,
+                    Ok(None) => {}
+                    Err(why) => panic!(
+                        "the session stopped after {} frames: {why:?}",
                         self.frames.len()
                     ),
-                    Ok(Err(e)) => panic!(
-                        "reading from the server failed after {} frames: {e}",
-                        self.frames.len()
-                    ),
-                    Ok(Ok(n)) => {
-                        self.census.feed(&readbuf[..n]);
-                        self.pending = feed_drained(&mut self.machine, &readbuf[..n])
-                            .expect("the session machine takes every byte the server sent");
-                    }
-                    Err(_) if !need_frame || !self.frames.is_empty() => break,
-                    Err(_) => {}
                 }
             }
         }
@@ -20981,22 +20953,22 @@ mod tests {
 
         /// Send `events` to the server.
         async fn send(&mut self, events: &[InputEvent]) {
-            for bytes in self.machine.encode_input(events) {
-                write_frame(&mut self.stream, &bytes)
+            for bytes in self.session.machine.encode_input(events) {
+                write_frame(&mut self.session.stream, &bytes)
                     .await
                     .expect("write to the server");
             }
         }
 
         fn framebuffer(&self) -> &justrdp::Framebuffer {
-            self.machine.framebuffer()
+            self.session.machine.framebuffer()
         }
 
         fn settled(self) -> Settled {
             Settled {
                 selected: self.selected,
                 server_capabilities: self.server_capabilities,
-                framebuffer: self.machine.framebuffer().clone(),
+                framebuffer: self.session.machine.framebuffer().clone(),
                 frames: self.frames,
                 stages: self.stages,
                 census: self.census,
@@ -22925,7 +22897,7 @@ mod tests {
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
 
-            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(64);
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
             let cancel = CancellationToken::new();
             let frames = Arc::new(vm::Frames::default());
             let size = Arc::new(AtomicU32::new(
@@ -22933,21 +22905,7 @@ mod tests {
             ));
             let display_ready = Arc::new(AtomicBool::new(false));
             let logged_on = Arc::new(AtomicBool::new(false));
-            let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(64);
-            {
-                let commands_tx = commands_tx.clone();
-                tokio::spawn(async move {
-                    while let Some(events) = input_rx.recv().await {
-                        if commands_tx
-                            .send(SessionCommand::Input(events))
-                            .await
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
+            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, size, cancel) = (frames.clone(), size.clone(), cancel.clone());
@@ -23019,8 +22977,8 @@ mod tests {
             };
 
             let (frames_in_sink, size_in_sink) = (frames.clone(), size.clone());
-            let ended = tokio::time::timeout(
-                Duration::from_secs(330),
+            let limit = Duration::from_secs(330);
+            let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -23039,10 +22997,11 @@ mod tests {
                         SessionEvent::SaveSessionInfo(_) => logged_on.store(true, Ordering::SeqCst),
                         _ => {}
                     },
-                    &mut commands,
+                    commands,
                     &cancel,
-                ),
-            )
+                )
+                .await
+            })
             .await;
             // SAFETY: see the matching `set_var` above — same serialised, single-writer context.
             unsafe {
@@ -23050,7 +23009,6 @@ mod tests {
             }
             let shot = dump_ppm(machine.framebuffer(), "justrdp-clearcodec-reset.ppm");
             eprintln!("ClearCodec reset corpus: last frame -> {}", shot.display());
-            let driven = driver.await.expect("the driver task");
             ended
                 .expect("the session ended within 330 s")
                 .expect("the session ran without a protocol failure");
@@ -24908,7 +24866,7 @@ mod tests {
             let started = tokio::time::Instant::now();
             let session_over: Arc<Mutex<Option<Duration>>> = Arc::default();
             let updates = Arc::new(AtomicUsize::new(0));
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(4096);
+            let (tx, commands) = tokio::sync::mpsc::channel(4096);
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
             let driver = {
@@ -24952,9 +24910,9 @@ mod tests {
                         let (tx, click) = (tx.clone(), click.clone());
                         async move {
                             for _ in 0..seconds {
-                                tx.send(click.clone())
-                                    .await
-                                    .expect("the session loop is running");
+                                if tx.send(click.clone()).await.is_err() {
+                                    break;
+                                }
                                 tokio::time::sleep(Duration::from_secs(1)).await;
                             }
                         }
@@ -24964,6 +24922,7 @@ mod tests {
                     let (mut last, mut quiet) = (0, 0);
                     for _ in 0..90 {
                         clicking(1).await;
+                        alive("the stop")?;
                         let now = count();
                         if now == last && now > 0 {
                             quiet += 1;
@@ -24983,7 +24942,6 @@ mod tests {
                             count()
                         ));
                     };
-                    alive("the stop")?;
                     timeline.push(("stopped", started.elapsed()));
 
                     let (before, updates_before) = (count(), updates.load(Ordering::SeqCst));
@@ -25024,7 +24982,8 @@ mod tests {
 
             let ended_in_sink = ended.clone();
             let over_in_session = session_over.clone();
-            let session = tokio::time::timeout(Duration::from_secs(240), async {
+            let limit = Duration::from_secs(240);
+            let (session, run) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 let ended = run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -25041,19 +25000,16 @@ mod tests {
                             }
                         }
                     },
-                    &mut rx,
+                    commands,
                     &cancel,
                 )
                 .await;
                 *over_in_session.lock().unwrap() = Some(started.elapsed());
                 ended
             })
-            .await
-            .expect("the session loop should return on cancel, not hang");
-            let run = driver
-                .await
-                .expect("the driver task")
-                .unwrap_or_else(|why| panic!("#683: {why}"));
+            .await;
+            let session = session.expect("the session loop should return on cancel, not hang");
+            let run = run.unwrap_or_else(|why| panic!("#683: {why}"));
             eprintln!(
                 "#683: the server stopped at {} unacknowledged frames; timeline {:?}; {run:?}",
                 run.stalled_at, run.timeline
@@ -25115,7 +25071,7 @@ mod tests {
         let frames = Arc::new(vm::Frames::default());
         let rects: Arc<Mutex<Vec<FrameUpdate>>> = Arc::default();
         let (frames_in_sink, rects_in_sink) = (frames.clone(), rects.clone());
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(8);
+        let (tx, commands) = tokio::sync::mpsc::channel(8);
         let cancel = CancellationToken::new();
         let stop = cancel.clone();
 
@@ -25188,16 +25144,16 @@ mod tests {
             let after_refresh = rects.lock().unwrap()[before..].to_vec();
 
             stop.cancel();
-            OutputControlRun {
+            Ok(OutputControlRun {
                 while_suppressed,
                 after_resume,
                 after_refresh,
                 desktop,
-            }
+            })
         });
 
-        let ended = tokio::time::timeout(
-            Duration::from_secs(180),
+        let limit = Duration::from_secs(180);
+        let (ended, driven) = vm::run_with_driver(limit, commands, driver, async |commands| {
             run_session_with_commands(
                 &mut stream,
                 &mut machine,
@@ -25207,14 +25163,16 @@ mod tests {
                 },
                 |_| {},
                 |_| {},
-                &mut rx,
+                commands,
                 &cancel,
-            ),
-        )
-        .await
-        .expect("the session loop should return on cancel, not hang");
-        let run = driver.await.expect("the driver finished");
-        ended.expect("the cancelled session ends cleanly");
+            )
+            .await
+        })
+        .await;
+        ended
+            .expect("the session loop should return on cancel, not hang")
+            .expect("the cancelled session ends cleanly");
+        let run = driven.expect("the desktop was driven");
         eprintln!(
             "output control: {} frames while suppressed, {} after resume, {} rects after refresh: \
              {:?}",
@@ -25313,7 +25271,7 @@ mod tests {
             let mut stream = outcome.stream;
             let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
-            let (_tx, mut rx) = tokio::sync::mpsc::channel::<SessionCommand>(1);
+            let (_tx, commands) = tokio::sync::mpsc::channel::<SessionCommand>(1);
             let cancel = CancellationToken::new();
             let stop = cancel.clone();
             let driver = tokio::spawn(async move {
@@ -25321,8 +25279,8 @@ mod tests {
                 stop.cancel();
                 painted
             });
-            tokio::time::timeout(
-                Duration::from_secs(90),
+            let limit = Duration::from_secs(90);
+            let (ended, painted) = vm::run_with_driver(limit, commands, driver, async |commands| {
                 run_session_with_commands(
                     &mut stream,
                     &mut machine,
@@ -25331,15 +25289,17 @@ mod tests {
                     },
                     |_| {},
                     |_| {},
-                    &mut rx,
+                    commands,
                     &cancel,
-                ),
-            )
-            .await
-            .expect("the session loop should return on cancel, not hang")
-            .expect("the cancelled session ends cleanly");
-            let painted = driver.await.expect("the driver finished");
+                )
+                .await
+            })
+            .await;
+            let ended = ended
+                .expect("the session loop should return on cancel, not hang")
+                .expect("the cancelled session ends cleanly");
             assert!(painted.is_ok(), "{painted:?}");
+            assert_eq!(ended, DisconnectReason::LocalClosed);
         })
         .await
     }

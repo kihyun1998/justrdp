@@ -595,9 +595,15 @@ in-session query.
 - **A session that ended under a driver still typing hung the test** (#746, 2026-12-23). Another
   run's connect displaced the session; the driver task went on sending input into a full queue nobody
   read any more, and the test waited for the driver without a limit (stopped by hand after about
-  10 minutes). `probe_session` now drops the queue's receiver before it waits, so the next send
-  fails and the driver ends. The other VM tests that spawn a driver still hold the receiver while they
-  wait for it, and are unchanged.
+  10 minutes). `probe_session` was made to drop the queue's receiver before it waits, so the
+  next send fails and the driver ends. Since #779 (2026-12-28) that order is in one place,
+  `vm::run_with_driver`. A dropped receiver ends only a driver that sends: one waiting for a reading
+  went on to its own limit, 60 to 180 s, and one waiting for a flag never ended. The helper gives
+  a driver 5 s after the session, then stops it, and a driver's failure names how the session
+  ended. A session the server closes ends as `Ok(UnexpectedDisconnect)`, so an `expect` on it does
+  not notice. A VM test that waits for its driver runs through the helper; the exceptions are
+  `keyboard_and_mouse_input_drive_the_real_vm` and `slowpath_input_fallback_works_on_the_real_vm`,
+  which fail on an ended session before they wait.
 
 ## Cross-cutting invariants
 
