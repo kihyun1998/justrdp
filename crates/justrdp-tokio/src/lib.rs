@@ -5834,9 +5834,13 @@ mod tests {
                 );
                 return;
             }
-            let reason =
-                vm::sign_out_session(outcome, session_capabilities, vm::SignOut::FORCED, hold)
-                    .await;
+            let reason = vm::sign_out_session(
+                outcome,
+                session_capabilities,
+                vm::Target::Main.sign_out(),
+                hold,
+            )
+            .await;
             printer.await.expect("the printer ends with the stream");
             assert_eq!(
                 reason.class(),
@@ -14008,27 +14012,9 @@ mod tests {
 
         /// Click the Start button, as `vm::start_menu_run` does.
         async fn click_start(&mut self) {
-            use justrdp_pdu::input::{PTRFLAGS_BUTTON1, PTRFLAGS_DOWN, PTRFLAGS_MOVE};
-            let (x, y) = (
-                24u16,
-                self.session
-                    .machine
-                    .framebuffer()
-                    .height()
-                    .saturating_sub(20),
-            );
-            let mouse = |flags| InputEvent::Mouse {
-                flags,
-                wheel_units: 0,
-                x,
-                y,
-            };
-            self.send(&[
-                mouse(PTRFLAGS_MOVE),
-                mouse(PTRFLAGS_DOWN | PTRFLAGS_BUTTON1),
-                mouse(PTRFLAGS_BUTTON1),
-            ])
-            .await;
+            let fb = self.session.machine.framebuffer();
+            let click = vm::Launcher::StartSearch.open((fb.width(), fb.height()));
+            self.send(&click).await;
         }
     }
 
@@ -15746,16 +15732,16 @@ mod tests {
                 }
             }
 
-            fn command_launcher(self) -> Launcher {
+            fn session_end_launcher(self) -> Launcher {
                 match self {
                     Target::Main | Target::GdiOrders | Target::SecondMain => Launcher::StartSearch,
                     Target::AudioInput => Launcher::RunDialog,
                 }
             }
 
-            fn sign_out(self) -> SignOut {
+            pub(super) fn sign_out(self) -> SignOut {
                 SignOut {
-                    through: self.command_launcher(),
+                    through: self.session_end_launcher(),
                     command: match self {
                         Target::Main | Target::GdiOrders | Target::SecondMain => SIGN_OUT,
                         Target::AudioInput => "logoff",
@@ -15805,8 +15791,8 @@ mod tests {
         }
 
         impl Vm {
-            pub(super) fn command_launcher(&self) -> Launcher {
-                self.target.command_launcher()
+            pub(super) fn session_end_launcher(&self) -> Launcher {
+                self.target.session_end_launcher()
             }
 
             /// The VM's address — for a test that must interpose something (a proxy) in front
@@ -16489,7 +16475,7 @@ mod tests {
             Ok(())
         }
 
-        /// What [`start_menu_run`] observed on its way through: the frame count at each step,
+        /// What [`launch`] observed on its way through: the frame count at each step,
         /// and how many input events it sent.
         ///
         /// These are not diagnostics bolted on afterwards — they *are* the acknowledgements the
@@ -16501,11 +16487,11 @@ mod tests {
         /// and which the single "after typing" count slice-7 kept before #198 could not
         /// separate from the search box responding.
         #[derive(Debug)]
-        pub(super) struct StartMenuRun {
+        pub(super) struct LaunchRun {
             /// Frames at the moment the desktop settled, before any input was sent.
             pub(super) idle: usize,
-            /// Frames once the Start click had been acknowledged by a repaint.
-            pub(super) after_click: usize,
+            /// Frames once the input that opens the launcher had been acknowledged by a repaint.
+            pub(super) after_open: usize,
             /// Frames once the typed command had been acknowledged by a repaint.
             pub(super) after_typing: usize,
             /// Input events sent (press and release count separately).
@@ -16519,7 +16505,7 @@ mod tests {
         }
 
         impl Launcher {
-            pub(super) fn connect_config(self, mut config: ConnectConfig) -> ConnectConfig {
+            pub(super) fn enable_keys_in(self, mut config: ConnectConfig) -> ConnectConfig {
                 if self == Launcher::RunDialog {
                     config.client_info.flags =
                         config.client_info.flags | client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
@@ -16541,7 +16527,7 @@ mod tests {
                 }
             }
 
-            fn open(self, desktop: (u16, u16)) -> Vec<InputEvent> {
+            pub(super) fn open(self, desktop: (u16, u16)) -> Vec<InputEvent> {
                 match self {
                     Launcher::StartSearch => [
                         justrdp_pdu::input::PTRFLAGS_MOVE,
@@ -16566,13 +16552,6 @@ mod tests {
             command: &'static str,
         }
 
-        impl SignOut {
-            pub(super) const FORCED: SignOut = SignOut {
-                through: Launcher::StartSearch,
-                command: SIGN_OUT,
-            };
-        }
-
         /// Run `command` from the Start menu, **checking each step against the frame stream**
         /// instead of sleeping and hoping (issue #198).
         ///
@@ -16595,7 +16574,7 @@ mod tests {
             frames: &Frames,
             desktop: (u16, u16),
             command: &str,
-        ) -> Result<StartMenuRun, String> {
+        ) -> Result<LaunchRun, String> {
             launch(tx, frames, desktop, Launcher::StartSearch, command).await
         }
 
@@ -16605,7 +16584,7 @@ mod tests {
             desktop: (u16, u16),
             through: Launcher,
             command: &str,
-        ) -> Result<StartMenuRun, String> {
+        ) -> Result<LaunchRun, String> {
             let (name, opened_by) = (through.name(), through.opened_by());
             let closed = || "the session loop closed the input channel".to_string();
             let idle = await_desktop(frames, DESKTOP_DEADLINE).await?;
@@ -16621,20 +16600,20 @@ mod tests {
                 .map_err(|why| format!("the desktop never settled after Esc: {why}"))?;
 
             let open = through.open(desktop);
-            let mut after_click = None;
+            let mut after_open = None;
             for attempt in 1..=START_ATTEMPTS {
                 let before = frames.load();
                 sent += open.len();
                 tx.send(open.clone()).await.map_err(|_| closed())?;
                 if painted_since(frames, before, STEP_ACK).await {
-                    after_click = Some(frames.load());
+                    after_open = Some(frames.load());
                     break;
                 }
                 eprintln!(
                     "vm harness: {opened_by}, attempt {attempt}, drew nothing — the shell is not up"
                 );
             }
-            let Some(after_click) = after_click else {
+            let Some(after_open) = after_open else {
                 return Err(format!(
                     "the {opened_by} drew nothing after {START_ATTEMPTS} attempts — the shell \
                      never came up"
@@ -16682,9 +16661,9 @@ mod tests {
             let enter = tap(0x0D);
             sent += enter.len();
             tx.send(enter).await.map_err(|_| closed())?;
-            Ok(StartMenuRun {
+            Ok(LaunchRun {
                 idle,
-                after_click,
+                after_open,
                 after_typing,
                 sent,
             })
@@ -17873,7 +17852,7 @@ mod tests {
         async fn tidy_session(target: Target) -> () {
             let vm = Vm { target };
             let sign_out = target.sign_out();
-            let config = sign_out.through.connect_config(legacy_graphics_config());
+            let config = sign_out.through.enable_keys_in(legacy_graphics_config());
             let capabilities = config.capabilities.clone();
             let Ok(outcome) = vm.try_connect_through(vm.addr(), config, |_| {}).await else {
                 // Nothing to tidy that we can reach; say so rather than failing the test that
@@ -18072,24 +18051,41 @@ mod tests {
             keys
         }
 
+        fn assert_typed_order(sent: &[Vec<InputEvent>], opening: &[InputEvent], command: &str) {
+            assert_eq!(sent[0], tap(0x1B), "Esc first");
+            assert_eq!(sent[1], opening, "then the input that opens the launcher");
+            assert_eq!(
+                sent[2..],
+                typed_then_enter(command),
+                "then the command and Enter"
+            );
+        }
+
+        fn start_click() -> Vec<InputEvent> {
+            [
+                justrdp_pdu::input::PTRFLAGS_MOVE,
+                justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
+                justrdp_pdu::input::PTRFLAGS_BUTTON1,
+            ]
+            .map(|flags| InputEvent::Mouse {
+                flags,
+                wheel_units: 0,
+                x: 24,
+                y: 780,
+            })
+            .to_vec()
+        }
+
         /// A desktop that repaints without pause never settles, and the teardown still has to
         /// sign it out: the sign-out is typed blind, Esc first and Enter last.
         #[tokio::test(start_paused = true)]
         async fn sign_out_drive_types_blind_on_a_desktop_that_never_settles() {
             let (path, sent) = blind_sign_out(Target::Main).await;
             assert_eq!(path, Ok(SignOutPath::Blind));
-            assert_eq!(sent[0], tap(0x1B), "Esc first");
-            assert!(
-                sent[1]
-                    .iter()
-                    .any(|e| matches!(e, InputEvent::Mouse { .. })),
-                "then the Start click: {:?}",
-                sent[1]
-            );
-            assert_eq!(sent[2..], typed_then_enter(SIGN_OUT), "Enter last");
+            assert_typed_order(&sent, &start_click(), SIGN_OUT);
         }
 
-        fn is_windows_r(events: &[InputEvent]) -> bool {
+        fn windows_r() -> Vec<InputEvent> {
             let win = justrdp::input::Scancode {
                 code: 0x5B,
                 extended: true,
@@ -18098,7 +18094,7 @@ mod tests {
                 code: 0x13,
                 extended: false,
             };
-            events == [win.press(), r.press(), r.release(), win.release()]
+            vec![win.press(), r.press(), r.release(), win.release()]
         }
 
         #[tokio::test(start_paused = true)]
@@ -18110,7 +18106,7 @@ mod tests {
                 let open = Arc::new(AtomicBool::new(false));
                 let (mut asked, mut typed, mut other) = (0usize, Vec::new(), Vec::new());
                 while let Some(events) = rx.recv().await {
-                    if is_windows_r(&events) {
+                    if events == windows_r() {
                         asked += 1;
                         if asked == 2 {
                             let (painting, open) = (painting.clone(), open.clone());
@@ -18155,17 +18151,7 @@ mod tests {
         async fn sign_out_drive_on_windows_11_uses_the_run_dialog_blind_too() {
             let (path, sent) = blind_sign_out(Target::AudioInput).await;
             assert_eq!(path, Ok(SignOutPath::Blind));
-            assert_eq!(sent[0], tap(0x1B), "Esc first");
-            assert!(
-                is_windows_r(&sent[1]),
-                "then Windows key + R: {:?}",
-                sent[1]
-            );
-            assert_eq!(
-                sent[2..],
-                typed_then_enter("logoff"),
-                "then the command and Enter"
-            );
+            assert_typed_order(&sent, &windows_r(), "logoff");
         }
 
         async fn typed_command(target: Target, command: &str) -> Vec<Vec<InputEvent>> {
@@ -18186,7 +18172,7 @@ mod tests {
                 &tx,
                 &frames,
                 (1280, 800),
-                target.command_launcher(),
+                target.session_end_launcher(),
                 command,
             )
             .await
@@ -18199,35 +18185,16 @@ mod tests {
         async fn a_command_opens_the_run_dialog_on_windows_11() {
             for command in ["logoff", "tsdiscon"] {
                 let sent = typed_command(Target::AudioInput, command).await;
-                assert_eq!(sent[0], tap(0x1B), "Esc first");
-                assert!(
-                    is_windows_r(&sent[1]),
-                    "then Windows key + R: {:?}",
-                    sent[1]
-                );
-                assert_eq!(sent[2..], typed_then_enter(command));
+                assert_typed_order(&sent, &windows_r(), command);
             }
         }
 
         #[tokio::test(start_paused = true)]
         async fn a_command_goes_into_the_start_search_on_windows_server() {
-            let click = [
-                justrdp_pdu::input::PTRFLAGS_MOVE,
-                justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                justrdp_pdu::input::PTRFLAGS_BUTTON1,
-            ]
-            .map(|flags| InputEvent::Mouse {
-                flags,
-                wheel_units: 0,
-                x: 24,
-                y: 780,
-            });
             for target in [Target::Main, Target::SecondMain, Target::GdiOrders] {
                 for command in ["logoff", "tsdiscon"] {
                     let sent = typed_command(target, command).await;
-                    assert_eq!(sent[0], tap(0x1B), "Esc first");
-                    assert_eq!(sent[1], click, "then the Start click");
-                    assert_eq!(sent[2..], typed_then_enter(command));
+                    assert_typed_order(&sent, &start_click(), command);
                 }
             }
         }
@@ -18237,8 +18204,8 @@ mod tests {
             let windows_key = client_info::ClientInfoFlags::ENABLE_WINDOWS_KEY;
             let flags = |target: Target| {
                 target
-                    .command_launcher()
-                    .connect_config(test_config())
+                    .session_end_launcher()
+                    .enable_keys_in(test_config())
                     .client_info
                     .flags
             };
@@ -18982,8 +18949,8 @@ mod tests {
                 "Esc, three clicks, six letters, Enter"
             );
             assert_eq!(run.idle, 1);
-            assert!(run.after_click > run.idle);
-            assert!(run.after_typing > run.after_click);
+            assert!(run.after_open > run.idle);
+            assert!(run.after_typing > run.after_open);
         }
 
         /// The defect the real VM found in this change, modelled so it cannot come back.
@@ -19065,7 +19032,7 @@ mod tests {
                 SIGN_OUT.chars().count() + 1,
                 "the whole command, and the Enter that commits it"
             );
-            assert!(run.after_typing > run.after_click);
+            assert!(run.after_typing > run.after_open);
         }
 
         /// …and a shell that never comes up at all is a message, not a hang. This is the
@@ -23891,28 +23858,7 @@ mod tests {
                     tokio::time::sleep(Duration::from_millis(120)).await;
                 }
                 // Start menu: the largest single repaint reachable without launching an app.
-                let start = (24u16, desktop.1.saturating_sub(20));
-                let click = vec![
-                    InputEvent::Mouse {
-                        flags: justrdp_pdu::input::PTRFLAGS_MOVE,
-                        wheel_units: 0,
-                        x: start.0,
-                        y: start.1,
-                    },
-                    InputEvent::Mouse {
-                        flags: justrdp_pdu::input::PTRFLAGS_DOWN
-                            | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                        wheel_units: 0,
-                        x: start.0,
-                        y: start.1,
-                    },
-                    InputEvent::Mouse {
-                        flags: justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                        wheel_units: 0,
-                        x: start.0,
-                        y: start.1,
-                    },
-                ];
+                let click = vm::Launcher::StartSearch.open(desktop);
                 if tx.send(click).await.is_err() {
                     return;
                 }
@@ -24165,28 +24111,7 @@ mod tests {
                         }
                         tokio::time::sleep(Duration::from_millis(120)).await;
                     }
-                    let start = (24u16, desktop.1.saturating_sub(20));
-                    let click = vec![
-                        InputEvent::Mouse {
-                            flags: justrdp_pdu::input::PTRFLAGS_MOVE,
-                            wheel_units: 0,
-                            x: start.0,
-                            y: start.1,
-                        },
-                        InputEvent::Mouse {
-                            flags: justrdp_pdu::input::PTRFLAGS_DOWN
-                                | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                            wheel_units: 0,
-                            x: start.0,
-                            y: start.1,
-                        },
-                        InputEvent::Mouse {
-                            flags: justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                            wheel_units: 0,
-                            x: start.0,
-                            y: start.1,
-                        },
-                    ];
+                    let click = vm::Launcher::StartSearch.open(desktop);
                     if tx.send(click).await.is_err() {
                         return;
                     }
@@ -25328,23 +25253,7 @@ mod tests {
                     session_over.clone(),
                 );
                 tokio::spawn(async move {
-                    let (x, y) = (24u16, desktop.1.saturating_sub(20));
-                    let click = SessionCommand::Input(
-                        [
-                            justrdp_pdu::input::PTRFLAGS_MOVE,
-                            justrdp_pdu::input::PTRFLAGS_DOWN
-                                | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                            justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                        ]
-                        .into_iter()
-                        .map(|flags| InputEvent::Mouse {
-                            flags,
-                            wheel_units: 0,
-                            x,
-                            y,
-                        })
-                        .collect(),
-                    );
+                    let click = SessionCommand::Input(vm::Launcher::StartSearch.open(desktop));
                     let count = || ended.lock().unwrap().len();
                     let mut timeline = Vec::new();
                     let alive = |step: &'static str| match *session_over.lock().unwrap() {
@@ -25530,22 +25439,7 @@ mod tests {
                 let tx = tx.clone();
                 async move { tx.send(command).await.expect("the session loop is running") }
             };
-            let (x, y) = (24u16, desktop.1.saturating_sub(20));
-            let click = SessionCommand::Input(
-                [
-                    justrdp_pdu::input::PTRFLAGS_MOVE,
-                    justrdp_pdu::input::PTRFLAGS_DOWN | justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                    justrdp_pdu::input::PTRFLAGS_BUTTON1,
-                ]
-                .into_iter()
-                .map(|flags| InputEvent::Mouse {
-                    flags,
-                    wheel_units: 0,
-                    x,
-                    y,
-                })
-                .collect(),
-            );
+            let click = SessionCommand::Input(vm::Launcher::StartSearch.open(desktop));
             let esc = SessionCommand::Input(tap(0x1B));
             vm::await_desktop(&frames, vm::DESKTOP_DEADLINE)
                 .await
@@ -25762,17 +25656,42 @@ mod tests {
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn logoff_inside_the_session_yields_the_typed_reason() {
         with_vm_session(|vm| async move {
+            let reason = session_ended_by(&vm, "logoff").await;
+            assert_eq!(reason.class(), justrdp::DisconnectClass::UserLogoff);
+        })
+        .await
+    }
+
+    /// Real-VM acceptance (issue #42 C7): a server-side **disconnect** (not logoff) — driven by
+    /// running `tsdiscon` inside the session — ends it with the server's *typed* attribution
+    /// (an MCS Disconnect Provider Ultimatum, or a Set Error Info PDU), i.e.
+    /// [`DisconnectReason::ServerDisconnected`], never an unexplained EOF. The exact class is
+    /// VM-policy-dependent (commonly `ProviderUltimatum`), so it is logged rather than pinned;
+    /// the invariant under test is *attributed vs unexpected*. `tsdiscon` is typed into the
+    /// Start search, and on Windows 11 into the Run dialog, on a connection that sets
+    /// `ENABLE_WINDOWS_KEY` (#790).
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn tsdiscon_inside_the_session_yields_a_typed_server_disconnect() {
+        with_vm_session(|vm| async move {
+            session_ended_by(&vm, "tsdiscon").await;
+        })
+        .await
+    }
+
+    async fn session_ended_by(vm: &vm::Vm, command: &'static str) -> justrdp::DisconnectReason {
         use std::sync::Arc;
 
-        let launcher = vm.command_launcher();
-        let config = launcher.connect_config(test_config());
+        let launcher = vm.session_end_launcher();
+        let config = launcher.enable_keys_in(test_config());
         let session_capabilities = config.capabilities.clone();
         let requested_size = single_monitor_size(&config);
         let outcome = vm.connect(config).await;
         let mut machine = SessionStateMachine::new(
             session_config_from(&outcome, session_capabilities),
             outcome.activation.leftover,
-        ).expect("the test desktop size is within MAX_DESKTOP_DIM");
+        )
+        .expect("the test desktop size is within MAX_DESKTOP_DIM");
         let mut stream = outcome.stream;
 
         let frames_in_sink = Arc::new(vm::Frames::default());
@@ -25785,11 +25704,10 @@ mod tests {
                 }])
                 .await;
             if let Err(why) =
-                vm::launch(&tx, &frames_in_driver, requested_size, launcher, "logoff").await
+                vm::launch(&tx, &frames_in_driver, requested_size, launcher, command).await
             {
-                panic!("could not type the logoff: {why}");
+                panic!("could not type {command}: {why}");
             }
-            // Keep tx alive until the session ends so the input branch stays open.
             tokio::time::sleep(Duration::from_secs(60)).await;
         });
 
@@ -25807,100 +25725,28 @@ mod tests {
         )
         .await;
         let reason = match ended {
-            Ok(result) => result.expect("the logoff close must classify, not fail"),
+            Ok(result) => result.expect("the close must classify, not fail"),
             Err(_elapsed) => {
-                // Dump what the desktop looked like so the failure is diagnosable.
-                let fb = machine.framebuffer();
-                let path = std::env::temp_dir().join("justrdp-issue42-timeout.ppm");
-                let mut ppm = format!("P6\n{} {}\n255\n", fb.width(), fb.height()).into_bytes();
-                for px in fb.pixels().as_chunks::<4>().0 {
-                    ppm.extend_from_slice(&px[..3]);
-                }
-                std::fs::write(&path, ppm).expect("write the visual dump");
+                let path = dump_ppm(
+                    machine.framebuffer(),
+                    &format!("justrdp-{command}-timeout.ppm"),
+                );
                 panic!(
-                    "the server did not close the session after the logoff; desktop dumped to {}",
+                    "the server did not close the session after {command}; desktop dumped to {}",
                     path.display()
                 );
             }
         };
 
-        eprintln!("logoff terminal value: {reason:?} → {:?}", reason.class());
+        eprintln!(
+            "{command} terminal value: {reason:?} → {:?}",
+            reason.class()
+        );
         assert!(
             matches!(reason, justrdp::DisconnectReason::ServerDisconnected(_)),
-            "expected a server-attributed disconnect, got {reason:?}"
+            "{command} should be a server-attributed disconnect, got {reason:?}"
         );
-        assert_eq!(reason.class(), justrdp::DisconnectClass::UserLogoff);
-        })
-        .await
-    }
-
-    /// Real-VM acceptance (issue #42 C7): a server-side **disconnect** (not logoff) — driven by
-    /// running `tsdiscon` inside the session — ends it with the server's *typed* attribution
-    /// (an MCS Disconnect Provider Ultimatum, or a Set Error Info PDU), i.e.
-    /// [`DisconnectReason::ServerDisconnected`], never an unexplained EOF. The exact class is
-    /// VM-policy-dependent (commonly `ProviderUltimatum`), so it is logged rather than pinned;
-    /// the invariant under test is *attributed vs unexpected*. `tsdiscon` is typed into the
-    /// Start search, and on Windows 11 into the Run dialog, on a connection that sets
-    /// `ENABLE_WINDOWS_KEY` (#790).
-    #[tokio::test]
-    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
-    async fn tsdiscon_inside_the_session_yields_a_typed_server_disconnect() {
-        with_vm_session(|vm| async move {
-            use std::sync::Arc;
-
-            let launcher = vm.command_launcher();
-            let config = launcher.connect_config(test_config());
-            let session_capabilities = config.capabilities.clone();
-            let requested_size = single_monitor_size(&config);
-            let outcome = vm.connect(config).await;
-            let mut machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover,
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let frames_in_sink = Arc::new(vm::Frames::default());
-            let frames_in_driver = frames_in_sink.clone();
-            let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(8);
-            tokio::spawn(async move {
-                let _ = tx
-                    .send(vec![InputEvent::Sync {
-                        toggle_flags: keyboard_toggle_flags(),
-                    }])
-                    .await;
-                if let Err(why) =
-                    vm::launch(&tx, &frames_in_driver, requested_size, launcher, "tsdiscon").await
-                {
-                    panic!("could not type tsdiscon: {why}");
-                }
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            });
-
-            let ended = tokio::time::timeout(
-                Duration::from_secs(60),
-                run_session_with_input(
-                    &mut stream,
-                    &mut machine,
-                    |frame, _fb| {
-                        frames_in_sink.count(frame);
-                    },
-                    |_| {},
-                    &mut rx,
-                ),
-            )
-            .await;
-            let reason = ended
-                .expect("the server should disconnect within 60s of tsdiscon")
-                .expect("the disconnect must classify, not fail");
-
-            eprintln!("tsdiscon terminal value: {reason:?} → {:?}", reason.class());
-            assert!(
-                matches!(reason, justrdp::DisconnectReason::ServerDisconnected(_)),
-                "tsdiscon should be a server-attributed disconnect, got {reason:?}"
-            );
-        })
-        .await
+        reason
     }
 
     /// A controllable TCP forwarding proxy in front of the VM: it accepts one client connection,
@@ -26222,7 +26068,7 @@ mod tests {
             eprintln!(
                 "sent {sent} input events; frames: settled={} → after Start click={} → after \
              Start-search typing={} → after typing into Notepad={after_app}",
-                run.idle, run.after_click, run.after_typing
+                run.idle, run.after_open, run.after_typing
             );
             // 10+ mixed events were sent and the session survived them (the timeout fired with
             // no protocol error)…

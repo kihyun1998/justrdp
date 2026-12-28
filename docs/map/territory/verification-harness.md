@@ -153,7 +153,7 @@ grep 'client_common_save_session_info' fr.log   # Logon Info, and whether a cook
   Info flags leave out `ENABLE_WINDOWS_KEY`, so Win+R opened nothing (#461); that is why a test
   launches its program through the Start button. Every other key class worked in that state: plain
   scancodes, the extended-flagged Apps and arrow keys, all mouse paths; and the ironrdp byte
-  differential pins the encoding of a key. `Launcher::connect_config` sets the flag for a
+  differential pins the encoding of a key. `Launcher::enable_keys_in` sets the flag for a
   connection that types into the Run dialog: the Windows 11 teardown, and the logoff and tsdiscon
   tests when they run there (#790). With it Win+R works, on a session the teardown reattaches to
   as well (#781). justrdp was not measured on WS2019 with the flag set. FreeRDP 3.33.1 always sets
@@ -982,7 +982,7 @@ right (2026-11-09).
       allowed in the registry (`NonPackaged`, `Allow`), so it stays.
 
   What the harness does differently there, each measured on it:
-  - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::command_launcher`
+  - **It signs out through the Run dialog (Win+R), not the Start search** (#781). `Target::session_end_launcher`
     picks the way in, `Target::sign_out` the command. Without `ENABLE_WINDOWS_KEY` (the Windows key
     entry above) no dialog opened and the teardown timed out (1 run, 2026-12-23).
     - *What failed.* `logoff` typed into the Start search sometimes opened an Edge search for
