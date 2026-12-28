@@ -23,8 +23,10 @@ pub use justrdp_pdu::tsgu::PaaCookie;
 /// (`verMajor`, `verMinor`).
 const VERSION: (u8, u8) = (1, 0);
 
-/// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): consent messaging.
-pub const ADVERTISED_CAPS: u32 = tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN;
+/// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): consent messaging and
+/// service messages.
+pub const ADVERTISED_CAPS: u32 =
+    tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN | tsgu::HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
 
 /// The longest packet the gateway may send: an `HTTP_TUNNEL_RESPONSE` whose `serverCert` and
 /// `consentMsg` are both 65,535 bytes.
@@ -222,6 +224,15 @@ pub enum GatewayAction {
     ChannelOpen(GatewayChannel),
     /// Bytes the target sent.
     Data(Vec<u8>),
+    /// The gateway sent its administrator's system message (MS-TSGU 2.2.10.13). It asks for no
+    /// answer and changes nothing in the sequence or the channel. It can arrive in any stage, and
+    /// the same message can come again.
+    ServiceMessage {
+        /// The text up to its first NUL, with an unpaired surrogate as U+FFFD and a trailing odd
+        /// byte dropped. It may be empty, and it is otherwise unchecked: control characters are
+        /// kept.
+        message: String,
+    },
     /// The Gateway Channel is closed. Nothing more arrives and nothing more may be sent.
     Closed {
         /// The `statusCode` of the gateway's close packet, an HRESULT.
@@ -249,6 +260,10 @@ impl core::fmt::Debug for GatewayAction {
             GatewayAction::Data(bytes) => {
                 f.debug_struct("Data").field("len", &bytes.len()).finish()
             }
+            GatewayAction::ServiceMessage { message } => f
+                .debug_struct("ServiceMessage")
+                .field("len", &message.len())
+                .finish(),
             GatewayAction::Closed { status_code } => f
                 .debug_struct("Closed")
                 .field("status_code", status_code)
@@ -425,6 +440,13 @@ impl GatewayStateMachine {
                     }
                     self.on_packet(packet, &mut actions);
                 }
+                Err(e) if header.packet_type == tsgu::PKT_TYPE_SERVICE_MESSAGE => {
+                    tracing::debug!(
+                        target: "rdg_packet",
+                        error = %e,
+                        "skipping a service message that does not decode"
+                    );
+                }
                 Err(e) => self.fail(GatewayErrorKind::Decode(e), &mut actions),
             }
             at += len;
@@ -584,6 +606,11 @@ impl GatewayStateMachine {
                     len = body.len(),
                     "skipping a gateway packet"
                 );
+            }
+            (_, Packet::ServiceMessage(message)) => {
+                actions.push(GatewayAction::ServiceMessage {
+                    message: message.to_string_lossy(),
+                });
             }
             (State::Handshake, Packet::HandshakeResponse(response)) => {
                 if response.error_code != 0 {
@@ -788,13 +815,13 @@ mod tests {
     ];
 
     /// The tunnel create for the cookie "tok": what mstsc sends (#613) except `capsFlags`, which
-    /// is `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` where mstsc sends 0x3f. `fieldsPresent` 0x1,
+    /// is [`ADVERTISED_CAPS`] where mstsc sends 0x3f. `fieldsPresent` 0x1,
     /// the cookie as UTF-16LE with a NUL.
     const TUNNEL_CREATE: [u8; 26] = [
         0x04, 0x00, // packetType PKT_TYPE_TUNNEL_CREATE
         0x00, 0x00, // reserved
         0x1A, 0x00, 0x00, 0x00, // packetLength 26
-        0x04, 0x00, 0x00, 0x00, // capsFlags HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
+        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
         0x01, 0x00, // fieldsPresent HTTP_TUNNEL_PACKET_FIELD_PAA_COOKIE
         0x00, 0x00, // reserved
         0x08, 0x00, // cbLen
@@ -1005,7 +1032,7 @@ mod tests {
         0x04, 0x00, // packetType PKT_TYPE_TUNNEL_CREATE
         0x00, 0x00, // reserved
         0x10, 0x00, 0x00, 0x00, // packetLength 16
-        0x04, 0x00, 0x00, 0x00, // capsFlags HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
+        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
         0x00, 0x00, // fieldsPresent
         0x00, 0x00, // reserved
     ];
@@ -1137,13 +1164,13 @@ mod tests {
 
     /// ADR-0016: the tunnel create advertises what this client handles, not mstsc's 0x3f.
     #[test]
-    fn consent_signing_is_the_one_capability_advertised() {
-        assert_eq!(ADVERTISED_CAPS, 0x4);
+    fn consent_signing_and_service_messages_are_the_capabilities_advertised() {
+        assert_eq!(ADVERTISED_CAPS, 0x4 | 0x8);
     }
 
     /// A negotiated `capsFlags` bit outside `ADVERTISED_CAPS` is logged with the bits seen, and
     /// the sequence goes on to the tunnel authorization with the value stored as received; no
-    /// field, zero and the advertised bit alone log nothing.
+    /// field, zero and the advertised bits alone log nothing.
     #[test]
     #[tracing_test::traced_test]
     fn negotiated_caps_outside_the_advertised_ones_are_logged_and_not_refused() {
@@ -1828,18 +1855,151 @@ mod tests {
         }
     }
 
-    /// Service messages, reauth and extended auth were not advertised; one that arrives anyway
-    /// is skipped and the channel carries on.
+    fn service_message_with_body(body: &[u8]) -> Vec<u8> {
+        let mut bytes = tsgu::PKT_TYPE_SERVICE_MESSAGE.to_le_bytes().to_vec();
+        bytes.extend_from_slice(&[0, 0]);
+        bytes.extend_from_slice(&u32::try_from(8 + body.len()).unwrap().to_le_bytes());
+        bytes.extend_from_slice(body);
+        bytes
+    }
+
+    fn service_message(text: &str) -> Vec<u8> {
+        Packet::ServiceMessage(UnicodeString::from_str_nul(text).unwrap())
+            .encode()
+            .unwrap()
+    }
+
+    fn told(message: &str) -> GatewayAction {
+        GatewayAction::ServiceMessage {
+            message: message.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_service_message_reaches_the_host_and_the_channel_carries_on() {
+        let mut machine = open_machine();
+        let mut bytes = data_packet(b"before");
+        bytes.extend(service_message("Maintenance at 18:00"));
+        bytes.extend(service_message("Maintenance at 18:00"));
+        bytes.extend(data_packet(b"after"));
+        assert_eq!(
+            machine.receive(&bytes),
+            [
+                GatewayAction::Data(b"before".to_vec()),
+                told("Maintenance at 18:00"),
+                told("Maintenance at 18:00"),
+                GatewayAction::Data(b"after".to_vec()),
+            ]
+        );
+        assert!(machine.is_open());
+
+        machine.close();
+        assert_eq!(machine.receive(&service_message("late")), [told("late")]);
+        assert_eq!(
+            machine.receive(
+                &Packet::CloseChannelResponse { status_code: 0 }
+                    .encode()
+                    .unwrap()
+            ),
+            [GatewayAction::Closed { status_code: 0 }]
+        );
+    }
+
+    #[test]
+    fn a_service_message_in_any_opening_stage_does_not_disturb_the_sequence() {
+        let mut machine = GatewayStateMachine::new(config()).unwrap();
+        machine.start();
+        assert_eq!(machine.receive(&service_message("1")), [told("1")]);
+        assert_eq!(
+            machine.receive(&handshake_response(0)),
+            [GatewayAction::CookieRequested]
+        );
+        assert_eq!(machine.receive(&service_message("2")), [told("2")]);
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
+        assert_eq!(machine.receive(&service_message("3")), [told("3")]);
+        assert_eq!(
+            machine.receive(&tunnel_response_with_consent("Agree?")),
+            [GatewayAction::ConsentRequested {
+                message: "Agree?".to_string(),
+            }]
+        );
+        assert_eq!(machine.receive(&service_message("4")), [told("4")]);
+        assert_eq!(machine.accept_consent(), [write(&TUNNEL_AUTH)]);
+        assert_eq!(machine.receive(&service_message("5")), [told("5")]);
+        assert_eq!(
+            machine.receive(&tunnel_auth_response(0)),
+            [write(&CHANNEL_CREATE)]
+        );
+        assert_eq!(machine.receive(&service_message("6")), [told("6")]);
+        machine.receive(&channel_response(0));
+        assert!(machine.is_open());
+    }
+
+    #[test]
+    fn a_service_message_that_is_not_valid_utf16_is_still_handed_over() {
+        let mut machine = open_machine();
+        for (body, message) in [
+            (&[0x04, 0x00, 0x00, 0xD8, 0x41, 0x00][..], "\u{FFFD}A"),
+            (&[0x03, 0x00, 0x41, 0x00, 0x42], "A"),
+            (&[0x06, 0x00, 0x41, 0x00, 0x00, 0x00, 0x42, 0x00], "A"),
+            (&[0x00, 0x00], ""),
+        ] {
+            assert_eq!(
+                machine.receive(&service_message_with_body(body)),
+                [told(message)],
+                "{body:02x?}"
+            );
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_service_message_cut_short_is_logged_and_skipped() {
+        let mut cut = service_message_with_body(&[0x06, 0x00, 0x41, 0x00]);
+        cut.extend(service_message_with_body(&[0x06]));
+        let mut machine = GatewayStateMachine::new(config()).unwrap();
+        machine.start();
+        assert_eq!(machine.receive(&cut), []);
+        assert_eq!(
+            machine.receive(&handshake_response(0)),
+            [GatewayAction::CookieRequested]
+        );
+
+        let mut machine = open_machine();
+        cut.extend(data_packet(b"after"));
+        assert_eq!(
+            machine.receive(&cut),
+            [GatewayAction::Data(b"after".to_vec())]
+        );
+        assert!(machine.is_open());
+        logs_assert(|lines: &[&str]| {
+            match lines
+                .iter()
+                .filter(|l| l.contains("rdg_packet") && l.contains("service message"))
+                .count()
+            {
+                4 => Ok(()),
+                n => Err(format!("expected four rdg_packet records, found {n}")),
+            }
+        });
+    }
+
+    #[test]
+    fn a_service_message_is_printed_by_its_length() {
+        assert_eq!(format!("{:?}", told("Notice")), "ServiceMessage { len: 6 }");
+    }
+
+    /// Reauth and extended auth were not advertised; one that arrives anyway is skipped and the
+    /// channel carries on.
     #[test]
     fn a_packet_type_this_client_does_not_read_is_skipped() {
-        let service_message = Packet::Other {
-            packet_type: tsgu::PKT_TYPE_SERVICE_MESSAGE,
+        let mut machine = open_machine();
+        let mut bytes = Packet::Other {
+            packet_type: tsgu::PKT_TYPE_EXTENDED_AUTH_MSG,
             body: &[1, 2, 3],
         }
         .encode()
         .unwrap();
-        let mut machine = open_machine();
-        let mut bytes = service_message;
         bytes.extend(data_packet(b"after"));
         assert_eq!(
             machine.receive(&bytes),
@@ -2032,6 +2192,8 @@ mod tests {
             any::<u32>().prop_map(|code| tunnel_auth_response(code & 1)),
             any::<u32>().prop_map(|code| channel_response(code & 1)),
             proptest::collection::vec(any::<u8>(), 0..=64).prop_map(|data| data_packet(&data)),
+            proptest::collection::vec(any::<u8>(), 0..=8)
+                .prop_map(|body| service_message_with_body(&body)),
             Just(Packet::KeepAlive.encode().unwrap()),
             any::<u32>()
                 .prop_map(|status_code| { Packet::CloseChannel { status_code }.encode().unwrap() }),
@@ -2090,6 +2252,18 @@ mod tests {
     proptest! {
         // ADR-0008: every byte here is the gateway's, and so are packetLength and the order.
         #![proptest_config(ProptestConfig::with_cases(2048))]
+
+        #[test]
+        fn no_service_message_ends_an_open_channel(
+            body in proptest::collection::vec(prop_oneof![0u8..=8, any::<u8>()], 0..=16),
+        ) {
+            let mut machine = open_machine();
+            let mut bytes = service_message_with_body(&body);
+            bytes.extend(data_packet(b"after"));
+            let actions = machine.receive(&bytes);
+            prop_assert_eq!(actions.last(), Some(&GatewayAction::Data(b"after".to_vec())));
+            prop_assert!(machine.is_open());
+        }
 
         /// The machine never panics, never holds more than one packet's worth of bytes, and
         /// says nothing after it failed or closed, and hands on no data after the client's close. A

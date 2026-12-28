@@ -51,7 +51,7 @@ mod secret_bytes;
 mod trust;
 mod websocket;
 pub use gateway::{
-    GatewayClosed, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewayStream,
+    GatewayClosed, GatewayEvent, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewayStream,
     STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway,
     open_gateway_over,
 };
@@ -5603,6 +5603,13 @@ mod tests {
                 .into(),
             domain: std::env::var("JUSTRDP_TEST_DOMAIN").ok(),
         };
+        let hold = std::env::var("JUSTRDP_TEST_GATEWAY_HOLD").map_or(Duration::ZERO, |seconds| {
+            Duration::from_secs(
+                seconds
+                    .parse()
+                    .expect("JUSTRDP_TEST_GATEWAY_HOLD is a number of seconds"),
+            )
+        });
 
         vm::with_self_ending_vm_session(|_vm| async move {
             let sign_in = match &cookie {
@@ -5618,7 +5625,7 @@ mod tests {
                     Some(credentials.clone())
                 }),
             };
-            let tunnel = open_gateway(
+            let mut tunnel = open_gateway(
                 gateway,
                 justrdp::gateway::GatewayConfig {
                     target_host: target.host.clone(),
@@ -5641,6 +5648,14 @@ mod tests {
             .await
             .expect("the tunnel opens");
             eprintln!("gateway channel: {:?}", tunnel.channel());
+            let opened = tokio::time::Instant::now();
+            let mut events = tunnel.take_events().expect("nobody took the receiver");
+            let printer = tokio::spawn(async move {
+                while let Some(event) = events.recv().await {
+                    let at = opened.elapsed().as_secs_f32();
+                    eprintln!("gateway event at {at:.1} s: {event:?}");
+                }
+            });
 
             let config = test_config();
             let session_capabilities = config.capabilities.clone();
@@ -5663,7 +5678,9 @@ mod tests {
                 outcome.activation.desktop_size
             );
             let reason =
-                vm::sign_out_session(outcome, session_capabilities, vm::SignOut::FORCED).await;
+                vm::sign_out_session(outcome, session_capabilities, vm::SignOut::FORCED, hold)
+                    .await;
+            printer.await.expect("the printer ends with the stream");
             assert_eq!(
                 reason.class(),
                 justrdp::DisconnectClass::UserLogoff,
@@ -17846,13 +17863,14 @@ mod tests {
                 eprintln!("vm harness: teardown could not connect — session left as-is");
                 return;
             };
-            sign_out_session(outcome, capabilities, sign_out).await;
+            sign_out_session(outcome, capabilities, sign_out, Duration::ZERO).await;
         }
 
         pub(super) async fn sign_out_session(
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
             sign_out: SignOut,
+            hold: Duration,
         ) -> justrdp::DisconnectReason {
             let desktop = outcome.activation.desktop_size;
             let mut machine = SessionStateMachine::new(
@@ -17865,6 +17883,7 @@ mod tests {
             let frames_in_sink = frames.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(32);
             let driver = tokio::spawn(async move {
+                tokio::time::sleep(hold).await;
                 // A reattach can wait a long time for its first paint (Windows 11 sent nothing
                 // for 60 s after a session dropped 0.1 s into its logon, #540), so the teardown
                 // waits longer than a test does before `launch` waits its own way.
@@ -17894,8 +17913,9 @@ mod tests {
             // acknowledgement (~8 s) = ~130 s, and Windows' own sign-out measures ~20 s on top
             // of a measured ~28 s happy path. A desktop that never settles takes the blind path
             // instead: 90 s + ~11 s of typing, then the sign-out.
+            let limit = hold + Duration::from_secs(180);
             let ended = tokio::time::timeout(
-                Duration::from_secs(180),
+                limit,
                 run_session_with_input(
                     &mut stream,
                     &mut machine,
@@ -17936,7 +17956,7 @@ mod tests {
                     }
                     let _ = std::fs::write(&path, ppm);
                     panic!(
-                        "vm harness: the session did not sign out within 180s — the next \
+                        "vm harness: the session did not sign out within {limit:?} — the next \
                          connection would inherit this desktop; dumped to {}",
                         path.display()
                     );

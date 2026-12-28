@@ -6,8 +6,9 @@ Reaching a server that only an RD Gateway can reach (`[MS-TSGU]`, HTTP transport
 WebSocket). The client opens TLS to the gateway, upgrades an HTTP request to WebSocket, and runs
 four request/response pairs: handshake, tunnel create, tunnel authorize, channel create. A
 gateway may put a consent message in its tunnel response, which the host accepts or declines
-before the tunnel is authorized. After
-that the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
+before the tunnel is authorized, and it may send its administrator's system message at any time,
+which goes to the host as text. Once the channel is open
+the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
 CredSSP) runs end to end with the target inside data packets.
 
 The WebSocket transport is built, with two ways to sign in to the gateway: a PAA cookie, which the
@@ -51,7 +52,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   whole body of a keep-alive, and none for `Other`, which keeps its body. `receive` acts on the
   packet as it would without them, and when the count is not zero writes one debug record under
   the `rdg_packet` target with `packet_type` and `unread`, never the bytes. A field that runs
-  past `packetLength` is still `InvalidField`, and a packet the padding takes past
+  past `packetLength` is still `InvalidField`, which ends the tunnel in every packet but a service
+  message (below), and a packet the padding takes past
   `MAX_PACKET_LEN` is still `PacketTooLong`.
   - Ground: `[MS-TSGU]` 2.2.10.9 calls `packetLength` "the length of the packet" and has no
     MUST that the fields fill it, nor anything about extra bytes. FreeRDP master warns
@@ -60,7 +62,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     path reads `cbDataLen` bytes and does not look at `packetLength`. `ironrdp-mstsgu`
     (`lib.rs`) differs per packet: an error after the handshake response and an extended auth
     message, an `assert!` on the tunnel and channel responses, and no check on the tunnel
-    authorization response or a data packet. A decode failure ends the tunnel in every state,
+    authorization response or a data packet. A decode failure of any packet but a service
+    message ends the tunnel in every state,
     so a refusal would put a session-ending failure on a path nothing has observed, the ground
     ADR-0009's 2026-09-18 amendment kept a skip on. The Windows Server 2019 gateway's
     committed packets (`## Reference behaviour`) fill `packetLength` exactly; the success
@@ -80,10 +83,11 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 - **Binary frame payload is never held whole.** `FrameDecoder` hands payload on as it arrives, so
   a frame's 63-bit length needs no cap. What is capped: a control frame at 125 bytes (RFC 6455
   5.5), the upgrade response header at 16 KiB, and replies not yet written at 256 KiB.
-- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and it is 0x4,
-  `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN`.** That one is handled: a consent message goes to
-  the host (next point). Each of the other five asks the client for something it does not do: a
-  statement of health, a service message put in front of a user, reauthentication, UDP, and for
+- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and it is 0xC:
+  `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` (0x4) and `HTTP_CAPABILITY_MESSAGING_SERVICE_MSG`
+  (0x8, #817).** Those two are handled: a consent message and a service message go to
+  the host (below). Each of the other four asks the client for something it does not do: a
+  statement of health, reauthentication, UDP, and for
   `HTTP_CAPABILITY_IDLE_TIMEOUT` a timer. That timer is the client's: `[MS-TSGU]` 3.5.2.1 has
   the client end the protocol when it expires, and a product note says idle timeout "is
   configured on the RDG server and is enforced on the RDG client". Nothing here runs one. A
@@ -199,6 +203,45 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   - A tunnel response with a non-zero `statusCode` asks for no consent, whatever its fields.
   - The stage stays `gateway-tunnel-create` while the answer is awaited; there is no ninth
     stage.
+- **A service message goes to the host as text, and nothing waits for it** (#817). The gateway sends
+  its administrator's system message as `HTTP_SERVICE_MESSAGE` (`[MS-TSGU]` 2.2.10.13). The core
+  emits `GatewayAction::ServiceMessage`; the adapter puts a `GatewayEvent::ServiceMessage` in a
+  channel whose receiver the host takes with `GatewayStream::take_events`. No answer goes to the
+  gateway, and showing the message is the host's.
+  - The way out is a receiver, not a callback or a read of the stream. After
+    `connect_over_gateway` the `GatewayStream` is inside the target's TLS stream, which only the
+    session runner reads, and a callback would run the host's code inside `poll_read`, where a slow
+    one holds the session up. A receiver is also what the session runners take their commands on.
+  - The host takes it before the connect takes the stream, and the events that came while the
+    tunnel opened are in it. It ends when the stream is dropped.
+  - `MAX_HELD_EVENTS` is 16, and an event that finds the channel full is dropped and logged: waiting
+    for room would hold the session up, and no limit would let a gateway fill the memory of a host
+    that never reads them. One message is at most 65,535 bytes, whose text takes up to 98,301 bytes
+    of UTF-8 in an allocation of 131,072 (measured, #817), so at most about 2 MiB is held.
+  - `GatewayEvent` is `#[non_exhaustive]`, so that a reauthentication request (#819) can be a second
+    variant of it. The two would then share the 16 places,
+    and the newest event is the one dropped: a host that left 16 messages unread would lose the
+    reauthentication request, and with it the session, which the gateway ends 1 to 3 minutes after an
+    unanswered request (3.1.2.2, 3.3.6.2). Whether the request gets room of its own is #819's to
+    settle.
+  - It is accepted in every stage. A gateway that sends one before the channel is open does not
+    fail the connect, as before #817, when it was a packet type the core skipped. After the
+    client's close it is still handed on, unlike data.
+  - 1.3.2.1.3 calls service messages "periodic", so the same one may come again. Each goes to the
+    host; nothing here compares them. The Windows lab gateway sent each message once (`## Reference
+    behaviour`).
+  - 2.2.10.13 calls the text "an array of bytes which specifies the message string" and names no
+    encoding. The Windows lab gateway sends UTF-16LE (`## Reference behaviour`). It is read as the
+    consent message is, UTF-16LE up to the first NUL, an unpaired
+    surrogate as U+FFFD and a trailing odd byte dropped. The RPC transport's form of the same
+    message is a `wchar_t` array (2.2.9.2.1.9.1.1, "Administrative Message"), and FreeRDP also
+    reads this one as UTF-16 (`rdg.c`, `rdg_process_service_message`).
+  - **One whose `cbMessageLen` runs past `packetLength` is logged under `rdg_packet` and skipped.**
+    `tsgu` answers `InvalidField` as for any packet, and `receive` carries on where every other
+    packet's failure ends the tunnel. `packetLength` still says where the next packet starts, the
+    message carries nothing the session needs, and before #817 its body was not read at all, so
+    ending the tunnel would end a session that used to go on. This rests on #817's confirmed rule
+    that reading a message never ends the session; FreeRDP ends the connection there.
 - **A non-zero `errorCode` or `statusCode` ends the sequence**, as `[MS-TSGU]` 3.7.5.2 says.
   FreeRDP ends the handshake, the tunnel create and the channel create on `FAILED(hr)` only, so
   it carries on past a positive non-zero code there; its tunnel authorization admits `S_OK` and
@@ -379,8 +422,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   machine is unchanged.
 - **The cookie is written to the gateway and to nothing else.** `PaaCookie`,
   `GatewayStateMachine`, `GatewayAction` and `GatewayStream` print no cookie byte in `Debug`:
-  an action prints the length of the bytes or the consent text it carries. No log line and no
-  error carries a packet's bytes.
+  an action prints the length of the bytes, the consent text or the service message it carries. No
+  log line and no error carries a packet's bytes.
 - **The cookie is zeroed before any memory it was in is freed** (#658). `PaaCookie::from_token` writes
   into a buffer that never grows, `Packet::encode` writes the header and the body into one buffer
   with the cookie last, and `GatewayAction::WriteBytes` and `GatewayStream`'s write buffer are
@@ -422,10 +465,11 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
   `prepared`, `over_transport`, `open_over`, `upgrade_to_websocket`, `run_sequence`, `Question`, `act`, `host_header`, `guid_text`,
-  `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `GatewayClosed`,
-  `GatewayOptions`, `GatewayFailure`, `GatewayFailureKind`, `MAX_PENDING_OUT`,
-  `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`, `poll_close_response`,
-  `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`, `GATEWAY_CAPTURE_FILE`
+  `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `take_events`,
+  `GatewayEvent`, `MAX_HELD_EVENTS`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
+  `GatewayFailureKind`, `MAX_PENDING_OUT`, `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`,
+  `poll_close_response`, `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`,
+  `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
   `channel_binding`, `UpgradeExchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
 - `justrdp/src/tls.rs` — `end_point_hash`, `EndPointHash`
@@ -493,13 +537,15 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie; unset, the test signs in to the gateway with the target's logon |
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
 | `JUSTRDP_TEST_SERVER` | optional: the VM whose harness lock the test holds, as for the real-VM tests |
+| `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, for a system message set during it |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
 cargo test -p justrdp-tokio --lib a_real_rd_gateway_reaches_the_target_server -- --ignored --nocapture
 ```
 
-The test accepts a consent message and prints it. The capture is server-to-client, after the
+The test accepts a consent message and prints it, and prints each service message with the seconds
+since the tunnel opened. The capture is server-to-client, after the
 WebSocket frames are read, so the cookie is not in it. A consent message would be, a channel
 response's `authnCookie` would be, and so are the target's bytes (TLS records). Read it before
 committing it.
@@ -514,6 +560,29 @@ its Messaging properties to a file holding `justrdp consent test`). The tunnel r
 with `fieldsPresent` 0x13 (tunnel id, caps, consent message), and the message as 42 bytes:
 UTF-16LE with a terminating NUL, the length counting the NUL. The test accepted it and the
 connect reached session-active.
+
+**A system message, set before the connect and changed during it** (#817, 2026-12-28, the same
+gateway, plugin authentication, with a PAA cookie). The tunnel response's `capsFlags` was 0xC, so
+the gateway negotiated service messages, and the consent message came as before. The message was set
+through WMI, `TSGStoreAdminMsg` of `Win32_TSGatewayServerSettings`, with a start time an hour past
+and an end time a day ahead, not in the RD Gateway Manager.
+
+| The message was | It came |
+|---|---|
+| set before the connect | once, after the tunnel authorization response and before the channel response |
+| changed about 65 s after the tunnel opened | once, within the second the call was made |
+
+- Both reached the host as text, while the session ran for the second. Each was `justrdp 817
+  before 점검` or `justrdp 817 during 점검`: 44 bytes of UTF-16LE with a terminating NUL, the length
+  counting the NUL, and no byte after it.
+- Neither came again: the first in the 66 s before the change, the second in the 257 s after it. So
+  the "periodic" of 1.3.2.1.3 was not seen in that time.
+- The session went on for those 257 s. It was to be held 600 s, and ended when another test run
+  logged on to the target directly with the same account and took the session over (the target's
+  LocalSessionManager log, event 25), so this run did not sign out. With no message set, a run on
+  the same day was held 20 s and signed out, and no service message came.
+- Not measured: a change made in the RD Gateway Manager, a message whose start time comes during a
+  session, and one removed during it.
 
 **The cookie given when it is asked for, on the same gateway** (#736, 2026-12-22). The test's host
 was asked once `gateway-tunnel-create` was announced, the gateway took the cookie, and the
@@ -612,10 +681,11 @@ A value unlike it passes too (#669, 2026-11-30, two runs): with every header of 
 `capsFlags` 0x3f, but `Rdg-Correlation-Id` a second fresh GUID, the relay reached the desktop. The
 two values were not captured on the wire; that they differ rests on the relay's request code. A
 second run paired the unlike id with the last row's request (no `User-Agent`,
-`Rdg-Client-Appbuild` or `Rdg-Client-Generation`, `capsFlags` 0x4), the shape justrdp sends:
-desktop too. So the gateway needs the header present, not equal to `RDG-Connection-Id`. Why the
-gateway wants the header is unknown: its code and logs were not available. One gateway; justrdp has not been run against it, since it is
-not reachable from here.
+`Rdg-Client-Appbuild` or `Rdg-Client-Generation`, `capsFlags` 0x4), the shape justrdp sent until
+#817: desktop too. 0xC, which it sends now, was not tried there. So the gateway needs the header
+present, not equal to `RDG-Connection-Id`. Why the gateway wants the header is unknown: its code
+and logs were not available. One gateway; justrdp has not been run against it, since it is not
+reachable from here.
 
 **`Chain` already accepts that gateway's certificate on its relay host** (#667, 2026-11-30,
 closed as not needed). The relay's application puts a self-signed certificate in the current
@@ -650,9 +720,9 @@ presents neither.
   which overwrites and truncates valid packets. The properties here are built the same way, from
   well-formed packets and frames with fields overwritten.
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) —
-  `ADVERTISED_CAPS`, which is why it is consent signing alone. It was 0x2 while #613 was
-  written, on the reading that the gateway enforces the idle timer; the timer in 3.3.6.1 is the
-  server's session timeout, and the idle one is the client's.
+  `ADVERTISED_CAPS`, which is why it is consent signing and service messages alone. It was 0x2
+  while #613 was written, on the reading that the gateway enforces the idle timer; the timer in
+  3.3.6.1 is the server's session timeout, and the idle one is the client's.
 - [A decoded field with no reader is an unstated decision](../invariant/a-decoded-field-with-no-reader-is-an-unstated-decision.md)
   — the tunnel response's `nonce` and `serverCert`, the tunnel authorization's
   `SoHResponse`, and the channel response's `udpPort` and `authnCookie` are decoded and not
@@ -660,7 +730,8 @@ presents neither.
   The tunnel response's `serverVersion` is decoded and not read for another reason: 2.2.10.20
   calls it the version of the RDGHTTP protocol and fixes no value, so no value it carries is a
   divergence, and none is logged. `redirFlags`, `idleTimeout`, the ids and the negotiated
-  capabilities reach the host in `GatewayChannel`, and `consentMsg` in `on_consent`.
+  capabilities reach the host in `GatewayChannel`, `consentMsg` in `on_consent`, and a service
+  message's text in `GatewayEvent`.
   The handshake response's version and `ExtendedAuth` are enforced, and its `serverVersion` is
   recorded on `HandshakeResponse::server_version` as unchecked and logged when non-zero; all
   three are under `## Design model`.
@@ -690,9 +761,8 @@ presents neither.
 
 - **Not built**: Kerberos to the gateway (#45), Basic and Digest HTTP authentication, `SSPI_NTLM`
   extended authentication, the legacy dual-channel HTTP transport and the RPC transport, reauthentication,
-  service messages, UDP, and HTTP proxies. A service message or a reauth message
-  that arrives is skipped; a gateway that then closes for a failed reauthentication says so only
-  in its close status.
+  UDP, and HTTP proxies. A reauth message that arrives is skipped; a gateway that then closes for a
+  failed reauthentication says so only in its close status.
 - **A write that fails on the gateway's close ends the session before the rest of the data
   that came with it is read.** A runner reads at most 16 KiB at a time. When that data is
   longer and the answer to its first part fails, a server attribution further on is never fed,

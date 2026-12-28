@@ -3,8 +3,8 @@
 //! starts with an `HTTP_PACKET_HEADER` whose `packetLength` covers the whole packet.
 //!
 //! [`Packet::decode`] reads one packet from the front of a buffer and [`Packet::encode`] writes
-//! one. Extended auth (2.2.10.7), reauth (2.2.10.12) and service messages (2.2.10.13) decode as
-//! [`Packet::Other`] with their body unparsed.
+//! one. Extended auth (2.2.10.7) and reauth (2.2.10.12) decode as [`Packet::Other`] with their body
+//! unparsed.
 
 use crate::cursor::{ReadCursor, put_utf16_nul, utf16_string};
 use crate::error::{DecodeError, EncodeError};
@@ -388,6 +388,9 @@ pub enum Packet<'a> {
     ChannelResponse(ChannelResponse),
     /// `HTTP_DATA_PACKET` (2.2.10.6): the `data` bytes.
     Data(&'a [u8]),
+    /// `HTTP_SERVICE_MESSAGE` (2.2.10.13): the `message` bytes. The spec does not name their
+    /// encoding; they are kept as sent and read as the UTF-16LE of the protocol's other strings.
+    ServiceMessage(UnicodeString),
     /// `HTTP_KEEPALIVE_PACKET` (2.2.10.8).
     KeepAlive,
     /// `HTTP_CLOSE_PACKET` (2.2.10.23) with `PKT_TYPE_CLOSE_CHANNEL`.
@@ -457,6 +460,7 @@ impl<'a> Packet<'a> {
             Packet::ChannelCreate(_) => PKT_TYPE_CHANNEL_CREATE,
             Packet::ChannelResponse(_) => PKT_TYPE_CHANNEL_RESPONSE,
             Packet::Data(_) => PKT_TYPE_DATA,
+            Packet::ServiceMessage(_) => PKT_TYPE_SERVICE_MESSAGE,
             Packet::KeepAlive => PKT_TYPE_KEEPALIVE,
             Packet::CloseChannel { .. } => PKT_TYPE_CLOSE_CHANNEL,
             Packet::CloseChannelResponse { .. } => PKT_TYPE_CLOSE_CHANNEL_RESPONSE,
@@ -622,6 +626,7 @@ impl<'a> Packet<'a> {
                 }
             }
             Packet::Data(data) => put_blob(body, "data", data)?,
+            Packet::ServiceMessage(message) => put_blob(body, "message", message.as_bytes())?,
             Packet::KeepAlive => {}
             Packet::CloseChannel { status_code } | Packet::CloseChannelResponse { status_code } => {
                 put_u32(body, *status_code);
@@ -832,6 +837,11 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
         PKT_TYPE_DATA => {
             let mut cur = ReadCursor::new(body, "HTTP_DATA_PACKET");
             let packet = Packet::Data(read_blob(&mut cur)?);
+            (packet, cur.remaining())
+        }
+        PKT_TYPE_SERVICE_MESSAGE => {
+            let mut cur = ReadCursor::new(body, "HTTP_SERVICE_MESSAGE");
+            let packet = Packet::ServiceMessage(read_unicode_string(&mut cur)?);
             (packet, cur.remaining())
         }
         PKT_TYPE_KEEPALIVE => (Packet::KeepAlive, body.len()),
@@ -1490,11 +1500,26 @@ mod tests {
         assert_both_ways(&response, Packet::CloseChannelResponse { status_code: 0 });
     }
 
-    /// A service message (2.2.10.13) is left to the caller with its body.
+    #[test]
+    fn service_message_matches_the_spec_layout() {
+        let bytes = [
+            0x0B, 0x00, // packetType PKT_TYPE_SERVICE_MESSAGE
+            0x00, 0x00, // reserved
+            0x10, 0x00, 0x00, 0x00, // packetLength 16
+            0x06, 0x00, // cbMessageLen
+            0x48, 0x00, 0x69, 0x00, 0x00, 0x00, // message "Hi", NUL
+        ];
+        assert_both_ways(
+            &bytes,
+            Packet::ServiceMessage(UnicodeString::from_str_nul("Hi").unwrap()),
+        );
+    }
+
+    /// An extended auth message (2.2.10.7) is left to the caller with its body.
     #[test]
     fn an_unparsed_packet_type_keeps_its_body() {
         let bytes = [
-            0x0B, 0x00, // packetType PKT_TYPE_SERVICE_MESSAGE
+            0x03, 0x00, // packetType PKT_TYPE_EXTENDED_AUTH_MSG
             0x00, 0x00, // reserved
             0x0B, 0x00, 0x00, 0x00, // packetLength 11
             0x01, 0x00, 0x7A, // body
@@ -1502,7 +1527,7 @@ mod tests {
         assert_both_ways(
             &bytes,
             Packet::Other {
-                packet_type: PKT_TYPE_SERVICE_MESSAGE,
+                packet_type: PKT_TYPE_EXTENDED_AUTH_MSG,
                 body: &[0x01, 0x00, 0x7A],
             },
         );
@@ -1584,6 +1609,7 @@ mod tests {
                 authn_cookie: Some(vec![4, 5].into()),
             }),
             Packet::Data(&[0x03, 0x00, 0x00, 0x13]),
+            Packet::ServiceMessage(UnicodeString::from_str_nul("m").unwrap()),
             Packet::KeepAlive,
             Packet::CloseChannel { status_code: 1 },
             Packet::CloseChannelResponse { status_code: 0 },
@@ -1609,7 +1635,7 @@ mod tests {
     #[test]
     fn an_unparsed_packet_type_leaves_no_byte_unread() {
         let bytes = [
-            0x0B, 0x00, // packetType PKT_TYPE_SERVICE_MESSAGE
+            0x03, 0x00, // packetType PKT_TYPE_EXTENDED_AUTH_MSG
             0x00, 0x00, // reserved
             0x0B, 0x00, 0x00, 0x00, // packetLength 11
             0x01, 0x00, 0x7A, // body
@@ -1618,7 +1644,7 @@ mod tests {
             Packet::decode_with_unread(&bytes).unwrap(),
             (
                 Packet::Other {
-                    packet_type: PKT_TYPE_SERVICE_MESSAGE,
+                    packet_type: PKT_TYPE_EXTENDED_AUTH_MSG,
                     body: &[0x01, 0x00, 0x7A],
                 },
                 0
@@ -1688,6 +1714,7 @@ mod tests {
             (PKT_TYPE_CHANNEL_CREATE, 6),
             (PKT_TYPE_CHANNEL_RESPONSE, 8),
             (PKT_TYPE_DATA, 2),
+            (PKT_TYPE_SERVICE_MESSAGE, 2),
             (PKT_TYPE_CLOSE_CHANNEL, 4),
             (PKT_TYPE_CLOSE_CHANNEL_RESPONSE, 4),
         ];
@@ -1901,6 +1928,7 @@ mod tests {
                     authn_cookie: a.map(Zeroizing::new),
                 })),
             Just(Packet::Data(&[0x03, 0x00, 0x00, 0x13])),
+            unicode_string().prop_map(Packet::ServiceMessage),
             Just(Packet::KeepAlive),
             any::<u32>().prop_map(|status_code| Packet::CloseChannel { status_code }),
             any::<u32>().prop_map(|status_code| Packet::CloseChannelResponse { status_code }),

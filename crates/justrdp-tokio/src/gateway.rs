@@ -22,6 +22,7 @@ use justrdp::gateway::{
 };
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
 use tokio::time::{Instant, Interval, Sleep};
 use tokio_rustls::client::TlsStream;
 use zeroize::{Zeroize, Zeroizing};
@@ -43,6 +44,8 @@ pub const STAGE_WEBSOCKET_UPGRADE: &str = "gateway-websocket-upgrade";
 
 /// The most reply bytes held unsent before reading from the gateway pauses.
 const MAX_PENDING_OUT: usize = 256 * 1024;
+
+const MAX_HELD_EVENTS: usize = 16;
 
 /// How many bytes one read from the gateway takes.
 const READ_CHUNK: usize = 16 * 1024;
@@ -220,6 +223,20 @@ enum Question {
     Consent(String),
 }
 
+/// What the RD Gateway itself tells the host, beside the bytes of the target it relays.
+/// [`GatewayStream::take_events`] hands them out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatewayEvent {
+    /// The gateway sent its administrator's system message (`[MS-TSGU]` 2.2.10.13), such as a
+    /// notice of maintenance. Showing it is the host's. The gateway may send the same one again.
+    ServiceMessage {
+        /// The text, which may be empty. It is what the gateway sent, unchecked, so it may hold
+        /// control characters.
+        message: String,
+    },
+}
+
 /// How the stream's read side ended.
 #[derive(Debug)]
 enum Ended {
@@ -242,6 +259,9 @@ enum Ended {
 /// The gateway's keep-alive packets and WebSocket pings are answered, and the client's own
 /// keep-alives sent, while the stream is read, so an idle session must keep reading.
 /// [`GatewayOptions::keep_alive_interval`] says which keep-alives those are.
+///
+/// What the gateway tells the host itself, such as an administrator's message, arrives beside the
+/// stream: [`GatewayStream::take_events`].
 pub struct GatewayStream {
     io: Box<dyn GatewayIo>,
     frames: FrameDecoder,
@@ -276,6 +296,8 @@ pub struct GatewayStream {
     awaits_close_response: bool,
     fill_waker: Option<Waker>,
     close_waker: Option<Waker>,
+    events: mpsc::Sender<GatewayEvent>,
+    untaken_events: Option<mpsc::Receiver<GatewayEvent>>,
 }
 
 impl std::fmt::Debug for GatewayStream {
@@ -321,6 +343,7 @@ impl GatewayStream {
         machine: GatewayStateMachine,
         close_timeout: Duration,
     ) -> Self {
+        let (events, untaken_events) = mpsc::channel(MAX_HELD_EVENTS);
         Self {
             io: Box::new(io),
             frames: FrameDecoder::new(),
@@ -347,6 +370,8 @@ impl GatewayStream {
             awaits_close_response: false,
             fill_waker: None,
             close_waker: None,
+            events,
+            untaken_events: Some(untaken_events),
         }
     }
 
@@ -371,6 +396,19 @@ impl GatewayStream {
     /// [`ConnectOutcome::tls_key_exchange_group`](crate::ConnectOutcome::tls_key_exchange_group).
     pub fn tls_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
         self.tls_key_exchange_group
+    }
+
+    /// The receiver of what the gateway tells the host, [`GatewayEvent`]s in the order they came,
+    /// those from before the Gateway Channel opened included. `None` once it has been taken.
+    ///
+    /// Take it before [`connect_over_gateway`](crate::connect_over_gateway) takes the stream. The
+    /// events arrive while the stream is read, during the connect and the session alike, and the
+    /// receiver ends once the stream is dropped.
+    ///
+    /// The stream never waits for the receiver: 16 events are held, and one that arrives while they
+    /// are is dropped. A host that takes no receiver, or drops it, loses the events and nothing else.
+    pub fn take_events(&mut self) -> Option<mpsc::Receiver<GatewayEvent>> {
+        self.untaken_events.take()
     }
 
     fn pending_out(&self) -> usize {
@@ -439,6 +477,12 @@ impl GatewayStream {
                     self.question = Some(Question::Consent(message));
                 }
                 GatewayAction::Data(bytes) => self.readable.extend_from_slice(&bytes),
+                GatewayAction::ServiceMessage { message } => {
+                    let len = message.len();
+                    let event = GatewayEvent::ServiceMessage { message };
+                    let held = self.events.try_send(event).is_ok();
+                    tracing::debug!(len, held, "the RD Gateway sent a service message");
+                }
                 GatewayAction::ChannelOpen(channel) => self.channel = channel,
                 GatewayAction::Closed { status_code } => self.closed = Some(status_code),
                 GatewayAction::FailWith(error) => {
@@ -1314,15 +1358,22 @@ pub(crate) mod tests {
         /// Answer the four requests of the sequence. Returns them in order. The upgrade has
         /// already happened.
         pub(crate) async fn open_channel(&mut self) -> [Vec<u8>; 4] {
-            let handshake = self.read_packets().await;
-            self.send(&handshake_response(0)).await;
-            let tunnel_create = self.read_packets().await;
-            self.send(&tunnel_response()).await;
-            let tunnel_auth = self.read_packets().await;
-            self.send(&tunnel_auth_response()).await;
-            let channel_create = self.read_packets().await;
-            self.send(&channel_response()).await;
-            [handshake, tunnel_create, tunnel_auth, channel_create]
+            self.open_channel_answering([
+                handshake_response(0),
+                tunnel_response(),
+                tunnel_auth_response(),
+                channel_response(),
+            ])
+            .await
+        }
+
+        async fn open_channel_answering(&mut self, answers: [Vec<u8>; 4]) -> [Vec<u8>; 4] {
+            let mut requests: [Vec<u8>; 4] = Default::default();
+            for (request, answer) in requests.iter_mut().zip(answers) {
+                *request = self.read_packets().await;
+                self.send(&answer).await;
+            }
+            requests
         }
     }
 
@@ -1639,11 +1690,11 @@ pub(crate) mod tests {
     ];
 
     /// The tunnel create for the cookie "tok": what mstsc sends (#613) except `capsFlags`, which
-    /// is `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` where mstsc sends 0x3f. `fieldsPresent` 0x1,
+    /// is [`justrdp::gateway::ADVERTISED_CAPS`] where mstsc sends 0x3f. `fieldsPresent` 0x1,
     /// the cookie as UTF-16LE with a NUL.
     const TUNNEL_CREATE: [u8; 26] = [
         0x04, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, // header, packetLength 26
-        0x04, 0x00, 0x00, 0x00, // capsFlags HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
+        0x0C, 0x00, 0x00, 0x00, // capsFlags MESSAGING_CONSENT_SIGN | MESSAGING_SERVICE_MSG
         0x01, 0x00, 0x00, 0x00, // fieldsPresent PAA_COOKIE, reserved
         0x08, 0x00, b't', 0x00, b'o', 0x00, b'k', 0x00, 0x00, 0x00, // "tok\0"
     ];
@@ -1957,6 +2008,101 @@ pub(crate) mod tests {
         assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
         assert_eq!(gateway.read_frame().await, (OPCODE_PONG, b"p1".to_vec()));
         assert_eq!(gateway.read_packets().await, keep_alive);
+    }
+
+    fn service_message(text: &str) -> Vec<u8> {
+        Packet::ServiceMessage(tsgu::UnicodeString::from_str_nul(text).unwrap())
+            .encode()
+            .unwrap()
+    }
+
+    fn told(message: impl Into<String>) -> GatewayEvent {
+        GatewayEvent::ServiceMessage {
+            message: message.into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_service_message_reaches_the_host_while_the_stream_is_read() {
+        let (mut stream, mut gateway) = opened().await;
+        let mut events = stream.take_events().expect("nobody took the receiver");
+        assert!(stream.take_events().is_none(), "it is handed out once");
+
+        let mut packets = service_message("Maintenance at 18:00");
+        packets.extend(data_packet(b"x"));
+        gateway.send(&packets).await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
+        assert_eq!(events.try_recv(), Ok(told("Maintenance at 18:00")));
+
+        gateway.send(&service_message("Now")).await;
+        let mut byte = [0];
+        tokio::select! {
+            read = stream.read(&mut byte) => panic!("the target sent nothing: {read:?}"),
+            event = within(events.recv()) => assert_eq!(event, Some(told("Now"))),
+        }
+
+        gateway.send(&data_packet(b"y")).await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'y');
+        drop(stream);
+        assert_eq!(within(events.recv()).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_service_message_sent_while_the_tunnel_opens_is_held_for_the_host() {
+        let (client, mut gateway) = pipe();
+        let serve = tokio::spawn(async move {
+            gateway.upgrade().await;
+            gateway
+                .open_channel_answering([
+                    handshake_response(0),
+                    [tunnel_response(), service_message("early")].concat(),
+                    tunnel_auth_response(),
+                    [service_message("later"), channel_response()].concat(),
+                ])
+                .await;
+            gateway
+        });
+        let mut stream = open_over(
+            client,
+            UPGRADE,
+            machine(),
+            |_| {},
+            gives("tok"),
+            consent_never_asked,
+            TIMEOUT,
+        )
+        .await
+        .unwrap();
+        let _gateway = serve.await.unwrap();
+        let mut events = stream.take_events().unwrap();
+        assert_eq!(events.try_recv(), Ok(told("early")));
+        assert_eq!(events.try_recv(), Ok(told("later")));
+        assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[tokio::test]
+    async fn service_messages_nobody_receives_hold_up_nothing() {
+        let sent = MAX_HELD_EVENTS + 5;
+        let flood = || {
+            let mut packets: Vec<u8> = (0..sent)
+                .flat_map(|i| service_message(&i.to_string()))
+                .collect();
+            packets.extend(data_packet(b"x"));
+            packets
+        };
+
+        let (mut stream, mut gateway) = opened().await;
+        gateway.send(&flood()).await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
+        let mut events = stream.take_events().unwrap();
+        for i in 0..MAX_HELD_EVENTS {
+            assert_eq!(events.try_recv(), Ok(told(i.to_string())));
+        }
+        assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        drop(events);
+        gateway.send(&flood()).await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
     }
 
     /// MS-TSGU 3.7.5.4, server-initiated: the close is answered, a failure status is an error
