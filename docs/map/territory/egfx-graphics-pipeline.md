@@ -151,8 +151,8 @@ acknowledge frames. It is server→client only, and it is reachable only if
   - **`SUSPEND_FRAME_ACKNOWLEDGEMENT` is not used.** By 3.2.5.13 the server then *"MUST clear the
     Unacknowledged Frames"* and *"MUST NOT wait or block on unacknowledged frames"*: it frees the
     server from the flow control that a slow host is taking over to keep.
-  - `run_session` and `run_session_with_input` cannot acknowledge; with `Host` set their server
-    stops at the window above. `run_session_with_commands` turns the notice into
+  - `run_session` and `run_session_with_input` cannot acknowledge, so they refuse a `Host` machine
+    at start (#697, [Adapter drive loop](adapter-drive-loop.md)). `run_session_with_commands` turns the notice into
     `SessionEvent::GraphicsFrameEnded` and takes `SessionCommand::AcknowledgeFrame`.
 - **The cache belongs to the connection, not the share** — it survives
   Deactivation–Reactivation, which is stated in the session code and matters here.

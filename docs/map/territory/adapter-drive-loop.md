@@ -140,8 +140,25 @@ growing a third of its size.
   send that shape: with the host acknowledging each notice at once and the Start button clicked
   every 300 ms for 30 s, 220 frames ended, the release announced none of them, and no two
   notices were more than 662 ms apart (2026-12-11, a throwaway probe). Only
-  `run_session_with_commands` can answer them; the other two runners log each and let the server
-  stop.
+  `run_session_with_commands` can answer them.
+- **The two runners that cannot acknowledge refuse such a machine at start** (#697), as
+  `SessionFailure::CannotAcknowledgeFrames`. The machine knows the mode
+  (`SessionStateMachine::host_acknowledges_frames`) and only the runner knows whether it can
+  acknowledge, so the runner's entry is the one place that knows both. The check comes before the
+  first `process_bytes`, which would consume the connect's leftover bytes: the host can hand the
+  same stream and machine to `run_session_with_commands`. It follows the setting alone, so it also
+  refuses where the server would never open the Graphics Pipeline. The maintainer chose it
+  (2026-12-28) over:
+  - a type that carries the mode, which stops the same misuse but changes
+    `run_session_with_commands`' signature and splits a host that picks the mode at run time;
+  - documentation alone, which leaves the stall;
+  - acknowledging on the host's behalf once `on_frame` returned. A host that queues pixels has not
+    presented them by then. Written at the `GraphicsFrameEnded` itself it would also overtake a
+    `WriteBytes` later in the same batch, which Standard RDP Security had already encrypted first:
+    the peer's decryption failed with a MAC mismatch (reproduced by the decision's review).
+
+  `run_session_with_commands` can still stall the same way when the host ignores the notice or drops
+  its command sender. No other output the two runners drop is known to stop the whole session.
 - **Tokio's paused clock does not wait for a loopback socket.** It jumps to the next timer
   whenever the runtime has nothing ready, and a byte written on loopback is not always readable
   by then (presumably because readiness reaches the runtime through IOCP on this Windows host; not

@@ -1316,6 +1316,11 @@ pub enum SessionFailure {
     /// processor asked for that the framebuffer then refused is
     /// [`SessionError::Framebuffer`] with `channel` set (ADR-0014 and its amendments).
     Protocol(SessionError),
+    /// [`run_session`] or [`run_session_with_input`] was given a machine whose host acknowledges
+    /// frames ([`justrdp::EgfxFrameAcknowledgement::Host`]), which only
+    /// [`run_session_with_commands`] can do: the server would stop sending frames. Nothing was
+    /// read, written or processed, so the same stream and machine can go to that runner.
+    CannotAcknowledgeFrames,
 }
 
 impl core::fmt::Display for SessionFailure {
@@ -1323,6 +1328,9 @@ impl core::fmt::Display for SessionFailure {
         match self {
             SessionFailure::Io(e) => write!(f, "session I/O failed: {e}"),
             SessionFailure::Protocol(e) => write!(f, "session protocol failure: {e}"),
+            SessionFailure::CannotAcknowledgeFrames => f.write_str(
+                "the host acknowledges frames, which only run_session_with_commands lets it do",
+            ),
         }
     }
 }
@@ -1372,6 +1380,10 @@ fn settle_session_end(
 /// status 0 included, and any other failed write is [`SessionFailure::Io`]. Protocol violations
 /// still surface as `Err`. The future may also simply be dropped (the caller owns cancellation);
 /// the machine is borrowed, so the caller keeps access to its framebuffer afterwards.
+///
+/// A machine whose host acknowledges frames
+/// ([`justrdp::EgfxFrameAcknowledgement::Host`]) is refused before anything is read or written, as
+/// [`SessionFailure::CannotAcknowledgeFrames`]: only [`run_session_with_commands`] can acknowledge.
 pub async fn run_session(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     machine: &mut SessionStateMachine,
@@ -1393,6 +1405,8 @@ pub async fn run_session(
 /// [`InputEvent::Sync`] with the OS lock state — [`keyboard_toggle_flags`] on Windows — right
 /// after the session starts, and again whenever a lock LED changes). Closing the channel
 /// disables the input branch; the session keeps running output-only.
+///
+/// Refuses a machine whose host acknowledges frames, as [`run_session`] does.
 pub async fn run_session_with_input(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     machine: &mut SessionStateMachine,
@@ -1400,6 +1414,9 @@ pub async fn run_session_with_input(
     on_cursor: impl FnMut(&CursorEvent),
     input: &mut tokio::sync::mpsc::Receiver<Vec<InputEvent>>,
 ) -> Result<DisconnectReason, SessionFailure> {
+    if machine.host_acknowledges_frames() {
+        return Err(SessionFailure::CannotAcknowledgeFrames);
+    }
     let ended = drive_session_with_input(stream, machine, on_frame, on_cursor, input).await;
     settle_session_end(machine, ended)
 }
@@ -1481,7 +1498,8 @@ async fn drive_session_with_input(
                 }
                 SessionOutput::MonitorLayout(_)
                 | SessionOutput::NetworkCharacteristics(_)
-                | SessionOutput::Heartbeat(_) => {}
+                | SessionOutput::Heartbeat(_)
+                | SessionOutput::GraphicsFrameEnded { .. } => {}
                 SessionOutput::PersistentBitmap(_) => {
                     // No event sink here: a host that keeps persistent bitmaps receives them
                     // through run_session_with_commands.
@@ -1505,13 +1523,6 @@ async fn drive_session_with_input(
                     // No event sink here either; the core keeps no per-message record.
                     let channel_id = channel.channel_id();
                     tracing::debug!(target: "rdp_drdynvc", channel_id, bytes = data.len(), "host dynamic channel message");
-                }
-                SessionOutput::GraphicsFrameEnded { frame_id } => {
-                    tracing::debug!(
-                        target: "rdp_egfx",
-                        frame_id,
-                        "frame ended; only run_session_with_commands can acknowledge it"
-                    );
                 }
             }
         }
@@ -1732,7 +1743,8 @@ pub enum SessionEvent {
     /// A Graphics Pipeline frame ended and the host acknowledges frames
     /// ([`justrdp::SessionOutput::GraphicsFrameEnded`]): its pixels reached `on_frame` before
     /// this. Send [`SessionCommand::AcknowledgeFrame`] once it is presented; until then the
-    /// server counts it as unacknowledged.
+    /// server counts it as unacknowledged, and it stops sending frames once enough of them wait. A
+    /// host that dropped its command sender can no longer acknowledge any.
     GraphicsFrameEnded {
         /// The frame's ID.
         frame_id: u32,
@@ -19038,6 +19050,10 @@ mod tests {
     }
 
     fn drdynvc_machine_with(egfx: justrdp::EgfxConfig) -> SessionStateMachine {
+        drdynvc_machine_after(egfx, Vec::new())
+    }
+
+    fn drdynvc_machine_after(egfx: justrdp::EgfxConfig, leftover: Vec<u8>) -> SessionStateMachine {
         let config = justrdp::SessionConfig {
             user_channel_id: 1007,
             io_channel_id: 1003,
@@ -19053,7 +19069,7 @@ mod tests {
             egfx,
             persistent_bitmaps: Vec::new(),
         };
-        SessionStateMachine::new(config, Vec::new())
+        SessionStateMachine::new(config, leftover)
             .expect("the test desktop size is within MAX_DESKTOP_DIM")
     }
 
@@ -19246,6 +19262,54 @@ mod tests {
             "the Frame Acknowledge for frame 7 reached the server"
         );
         assert_eq!(ended, [7]);
+    }
+
+    #[tokio::test]
+    async fn a_runner_that_cannot_acknowledge_refuses_a_host_acknowledging_machine_untouched() {
+        let request = drdynvc_capabilities_request();
+        for with_input in [false, true] {
+            let mut machine = drdynvc_machine_after(
+                justrdp::EgfxConfig {
+                    frame_acknowledgement: justrdp::EgfxFrameAcknowledgement::Host,
+                    ..justrdp::EgfxConfig::default()
+                },
+                request.clone(),
+            );
+            let mut stream = tokio::io::join(request.as_slice(), Vec::new());
+
+            let refused = if with_input {
+                let (_input_tx, mut input) = tokio::sync::mpsc::channel(1);
+                run_session_with_input(&mut stream, &mut machine, |_, _| {}, |_| {}, &mut input)
+                    .await
+            } else {
+                run_session(&mut stream, &mut machine, |_, _| {}, |_| {}).await
+            };
+
+            assert!(
+                matches!(refused, Err(SessionFailure::CannotAcknowledgeFrames)),
+                "expected the refusal, got {refused:?}"
+            );
+            assert_eq!(stream.reader().len(), request.len(), "nothing was read");
+            assert!(stream.writer().is_empty(), "nothing was written");
+
+            let mut only_leftover = tokio::io::join(tokio::io::empty(), Vec::new());
+            let (_commands_tx, mut commands) = tokio::sync::mpsc::channel(1);
+            run_session_with_commands(
+                &mut only_leftover,
+                &mut machine,
+                |_, _| {},
+                |_| {},
+                |_| {},
+                &mut commands,
+                &CancellationToken::new(),
+            )
+            .await
+            .expect("the session ends at the end of the stream");
+            assert!(
+                !only_leftover.writer().is_empty(),
+                "the runner that can acknowledge answers the request the connect left over"
+            );
+        }
     }
 
     #[tokio::test]

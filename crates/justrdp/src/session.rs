@@ -2338,6 +2338,13 @@ impl SessionStateMachine {
         }
     }
 
+    /// Whether the host acknowledges Graphics Pipeline frames
+    /// ([`crate::EgfxFrameAcknowledgement::Host`], fixed for the machine's life), so whatever drives
+    /// this machine has to call [`Self::acknowledge_frame`].
+    pub fn host_acknowledges_frames(&self) -> bool {
+        self.config.egfx.frame_acknowledgement == crate::EgfxFrameAcknowledgement::Host
+    }
+
     /// Acknowledge the Graphics Pipeline frame `frame_id` that a
     /// [`SessionOutput::GraphicsFrameEnded`] named, once the host has presented it: the returned
     /// frames carry its Frame Acknowledge (`[MS-RDPEGFX]` 2.2.2.13), with `queueDepth`
@@ -7535,6 +7542,12 @@ mod tests {
             acked_on(&sm.acknowledge_frame(2).unwrap(), 2),
             [false, true]
         );
+    }
+
+    #[test]
+    fn the_machine_says_whether_the_host_acknowledges_frames() {
+        assert!(host_acknowledging_graphics().host_acknowledges_frames());
+        assert!(!graphics_machine(config()).host_acknowledges_frames());
     }
 
     fn host_acknowledging_graphics() -> SessionStateMachine {

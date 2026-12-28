@@ -136,7 +136,8 @@ let reason = run_session(
 ```
 
 `run_session_with_input` adds an input channel, and `run_session_with_commands` adds resize,
-redraw and pause requests, virtual channel writes and cancellation.
+redraw and pause requests, virtual channel writes, frame acknowledgement by the host and
+cancellation.
 
 ## Design
 

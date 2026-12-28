@@ -91,7 +91,9 @@ pub enum EgfxFrameAcknowledgement {
     /// [`crate::SessionOutput::GraphicsFrameEnded`], after the Frame Updates that carry its
     /// pixels, and [`crate::SessionStateMachine::acknowledge_frame`] sends its acknowledgement.
     /// Until then the server counts it as unacknowledged, so a host slower than the server slows
-    /// the server down.
+    /// the server down, and one that never acknowledges stops it. What drives the machine must be
+    /// able to acknowledge: of `justrdp-tokio`'s runners only `run_session_with_commands` is, and
+    /// the other two refuse the machine.
     Host,
 }
 
