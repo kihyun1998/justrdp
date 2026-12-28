@@ -465,8 +465,8 @@ impl ServerAddr {
     }
 }
 
-/// The CredSSP service principal name for `host`: `TERMSRV/<host>`, with the host in whatever form
-/// the caller dialed (hostname-based SPNs are what Kerberos requires — #45).
+/// The CredSSP service principal name for `host`: `TERMSRV/<host>`, with [`ServerAddr::host`] in
+/// whatever form the caller wrote it (hostname-based SPNs are what Kerberos requires — #45).
 fn credssp_spn(host: &str) -> String {
     format!("TERMSRV/{host}")
 }
@@ -2269,7 +2269,8 @@ pub fn tls_key_exchange_group<IO>(stream: &TlsStream<IO>) -> Option<rustls::Name
 /// - `server_public_key` is the certificate's inner `subjectPublicKey`, not the whole SPKI:
 ///   [`tls_server_public_key`] for a [`TlsStream`], or
 ///   [`justrdp::tls::extract_subject_public_key`] for a leaf certificate from another TLS stack.
-/// - `server_name` is the host as dialed; the SPN is `TERMSRV/<server_name>`.
+/// - `server_name` is the name the target is checked against ([`ServerAddr::host`]), not the address
+///   dialed; the SPN is `TERMSRV/<server_name>`.
 /// - The caller decides whether to trust the peer on `stream`. The exchange sends the account
 ///   name and the NTLM response before `pubKeyAuth` is checked; only the delegated password waits
 ///   for that check.
