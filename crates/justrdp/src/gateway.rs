@@ -23,9 +23,10 @@ pub use justrdp_pdu::tsgu::PaaCookie;
 /// (`verMajor`, `verMinor`).
 const VERSION: (u8, u8) = (1, 0);
 
-/// The `capsFlags` the tunnel create advertises (MS-TSGU 2.2.5.3.9): the idle timeout, consent
+/// The `capsFlags` every tunnel create advertises (MS-TSGU 2.2.5.3.9): the idle timeout, consent
 /// messaging and service messages. The idle timeout is the adapter's to carry out
-/// ([`GatewayChannel::idle_timeout_minutes`]).
+/// ([`GatewayChannel::idle_timeout_minutes`]). `HTTP_CAPABILITY_REAUTH` joins them where the host
+/// asks for it ([`GatewayConfig::takes_reauthentication`]).
 pub const ADVERTISED_CAPS: u32 = tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT
     | tsgu::HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN
     | tsgu::HTTP_CAPABILITY_MESSAGING_SERVICE_MSG;
@@ -60,6 +61,12 @@ pub struct GatewayConfig {
     /// The client's name, sent in the tunnel authorization. [`GatewayStateMachine::new`] refuses
     /// one holding U+0000.
     pub client_name: String,
+    /// Whether the host answers a gateway that asks it to authenticate again while the session
+    /// runs ([`GatewayAction::ReauthenticationRequested`]). `true` advertises
+    /// `HTTP_CAPABILITY_REAUTH` in the tunnel create; `false` leaves it out. The request reaches the
+    /// host either way: Windows Server 2019 also asks a client that did not advertise it, and closes
+    /// the channel when it gets no answer.
+    pub takes_reauthentication: bool,
 }
 
 /// Why [`GatewayStateMachine::new`] refused a [`GatewayConfig`].
@@ -96,7 +103,7 @@ pub struct GatewayChannel {
     /// `channelId` of the channel response.
     pub channel_id: Option<u32>,
     /// `capsFlags` of the tunnel response: the capabilities the gateway negotiated, as received,
-    /// which can hold bits outside [`ADVERTISED_CAPS`].
+    /// which can hold bits this client did not advertise.
     pub negotiated_caps: Option<u32>,
     /// `redirFlags` of the tunnel authorization response: the device redirections the gateway's
     /// policy allows, as `HTTP_TUNNEL_REDIR_*` flags (MS-TSGU 2.2.5.3.7).
@@ -237,6 +244,18 @@ pub enum GatewayAction {
         /// kept.
         message: String,
     },
+    /// The gateway asks the client to authenticate again (MS-TSGU 2.2.10.12), as it does when its
+    /// session timeout expires. The answer is a second connection to the gateway, run by a machine
+    /// of its own ([`GatewayStateMachine::reauthenticating`]) up to its
+    /// [`GatewayAction::ChannelOpen`]. This machine sends nothing and its channel carries on; a
+    /// gateway that gets no answer closes it 1 to 3 minutes later (MS-TSGU 3.1.2.2).
+    ///
+    /// It can arrive in any stage, and from a gateway this client did not advertise
+    /// `HTTP_CAPABILITY_REAUTH` to.
+    ReauthenticationRequested {
+        /// `reauthTunnelContext`: which tunnel the second connection authenticates again.
+        tunnel_context: u64,
+    },
     /// The Gateway Channel is closed. Nothing more arrives and nothing more may be sent.
     Closed {
         /// The `statusCode` of the gateway's close packet, an HRESULT.
@@ -268,6 +287,10 @@ impl core::fmt::Debug for GatewayAction {
                 .debug_struct("ServiceMessage")
                 .field("len", &message.len())
                 .finish(),
+            GatewayAction::ReauthenticationRequested { tunnel_context } => f
+                .debug_struct("ReauthenticationRequested")
+                .field("tunnel_context", tunnel_context)
+                .finish(),
             GatewayAction::Closed { status_code } => f
                 .debug_struct("Closed")
                 .field("status_code", status_code)
@@ -298,6 +321,8 @@ pub struct GatewayStateMachine {
     state: State,
     stage: &'static str,
     extended_auth: u16,
+    caps_flags: u32,
+    reauth_tunnel_context: Option<u64>,
     tunnel_auth: Vec<u8>,
     channel_create: Vec<u8>,
     /// Received bytes that do not yet make a whole packet.
@@ -366,12 +391,33 @@ impl GatewayStateMachine {
             state: State::Handshake,
             stage: STAGE_HANDSHAKE,
             extended_auth,
+            caps_flags: if config.takes_reauthentication {
+                ADVERTISED_CAPS | tsgu::HTTP_CAPABILITY_REAUTH
+            } else {
+                ADVERTISED_CAPS
+            },
+            reauth_tunnel_context: None,
             tunnel_auth,
             channel_create,
             inbox: ReceiveBuffer::default(),
             channel: GatewayChannel::default(),
             keep_alive_awaits_answer: false,
         })
+    }
+
+    /// This machine, for the second connection that answers a gateway's request to authenticate
+    /// again: its tunnel create names `tunnel_context`, the one
+    /// [`GatewayAction::ReauthenticationRequested`] carried (`HTTP_TUNNEL_PACKET_FIELD_REAUTH`,
+    /// MS-TSGU 2.2.10.19). The sequence runs whole, for the same target, since the gateway counts the
+    /// client as authenticated again only after the channel create (MS-TSGU 3.3.6.2), and where the
+    /// channel opens [`GatewayStateMachine::close`] ends it: the session stays on the first
+    /// connection. Windows Server 2019 ends the second one at the channel create instead, with no
+    /// response, whether it authorized the target or not.
+    ///
+    /// Call it before the first [`GatewayStateMachine::receive`].
+    pub fn reauthenticating(mut self, tunnel_context: u64) -> Self {
+        self.reauth_tunnel_context = Some(tunnel_context);
+        self
     }
 
     /// The current stage label. After a failure or a close it stays the stage that ended.
@@ -444,11 +490,17 @@ impl GatewayStateMachine {
                     }
                     self.on_packet(packet, &mut actions);
                 }
-                Err(e) if header.packet_type == tsgu::PKT_TYPE_SERVICE_MESSAGE => {
+                Err(e)
+                    if matches!(
+                        header.packet_type,
+                        tsgu::PKT_TYPE_SERVICE_MESSAGE | tsgu::PKT_TYPE_REAUTH_MESSAGE
+                    ) =>
+                {
                     tracing::debug!(
                         target: "rdg_packet",
+                        packet_type = header.packet_type,
                         error = %e,
-                        "skipping a service message that does not decode"
+                        "skipping a gateway message that does not decode"
                     );
                 }
                 Err(e) => self.fail(GatewayErrorKind::Decode(e), &mut actions),
@@ -520,7 +572,7 @@ impl GatewayStateMachine {
         if self.state != State::Cookie {
             return actions;
         }
-        match tunnel_create(Some(cookie)).encode() {
+        match self.tunnel_create(Some(cookie)).encode() {
             Ok(request) => {
                 self.state = State::TunnelCreate;
                 actions.push(write_bytes(request));
@@ -616,6 +668,16 @@ impl GatewayStateMachine {
                     message: message.to_string_lossy(),
                 });
             }
+            (
+                _,
+                Packet::ReauthMessage {
+                    reauth_tunnel_context,
+                },
+            ) => {
+                actions.push(GatewayAction::ReauthenticationRequested {
+                    tunnel_context: reauth_tunnel_context,
+                });
+            }
             (State::Handshake, Packet::HandshakeResponse(response)) => {
                 if response.error_code != 0 {
                     return self.refuse(response.error_code, actions);
@@ -641,7 +703,7 @@ impl GatewayStateMachine {
                     actions.push(GatewayAction::CookieRequested);
                 } else {
                     self.enter(State::TunnelCreate, STAGE_TUNNEL_CREATE);
-                    actions.push(write_bytes(encode_fixed(&tunnel_create(None))));
+                    actions.push(write_bytes(encode_fixed(&self.tunnel_create(None))));
                 }
             }
             (State::TunnelCreate, Packet::TunnelResponse(response)) => {
@@ -650,7 +712,7 @@ impl GatewayStateMachine {
                 }
                 self.channel.tunnel_id = response.tunnel_id;
                 self.channel.negotiated_caps = response.caps_flags;
-                let unadvertised = response.caps_flags.unwrap_or(0) & !ADVERTISED_CAPS;
+                let unadvertised = response.caps_flags.unwrap_or(0) & !self.caps_flags;
                 if unadvertised != 0 {
                     tracing::debug!(
                         target: "rdg_tunnel",
@@ -723,14 +785,14 @@ impl GatewayStateMachine {
     fn refuse(&mut self, code: u32, actions: &mut Vec<GatewayAction>) {
         self.fail(GatewayErrorKind::Refused { code }, actions);
     }
-}
 
-fn tunnel_create(paa_cookie: Option<PaaCookie>) -> Packet<'static> {
-    Packet::TunnelCreate(TunnelCreate {
-        caps_flags: ADVERTISED_CAPS,
-        reauth_tunnel_context: None,
-        paa_cookie,
-    })
+    fn tunnel_create(&self, paa_cookie: Option<PaaCookie>) -> Packet<'static> {
+        Packet::TunnelCreate(TunnelCreate {
+            caps_flags: self.caps_flags,
+            reauth_tunnel_context: self.reauth_tunnel_context,
+            paa_cookie,
+        })
+    }
 }
 
 /// Encode a packet whose fields all fit their length prefixes by construction.
@@ -759,6 +821,7 @@ mod tests {
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
+            takes_reauthentication: false,
         }
     }
 
@@ -1174,28 +1237,65 @@ mod tests {
         assert_eq!(ADVERTISED_CAPS, 0x2 | 0x4 | 0x8);
     }
 
+    /// ADR-0016: a gateway that asks for a second sign-in has to find a host that gives one, so the
+    /// bit is the host's to set.
+    #[test]
+    fn reauthentication_is_advertised_only_where_the_host_takes_it() {
+        let takes = |takes_reauthentication| GatewayConfig {
+            takes_reauthentication,
+            ..config()
+        };
+        for (takes_reauthentication, caps_flags) in [(false, 0x0E), (true, 0x1E)] {
+            let mut by_cookie = GatewayStateMachine::new(takes(takes_reauthentication)).unwrap();
+            by_cookie.start();
+            by_cookie.receive(&handshake_response(0));
+            let mut expected = TUNNEL_CREATE;
+            expected[8] = caps_flags;
+            assert_eq!(by_cookie.supply_cookie(cookie()), [write(&expected)]);
+
+            let mut authenticated =
+                GatewayStateMachine::without_cookie(takes(takes_reauthentication)).unwrap();
+            authenticated.start();
+            let mut expected = TUNNEL_CREATE_WITHOUT_COOKIE;
+            expected[8] = caps_flags;
+            assert_eq!(
+                authenticated.receive(&handshake_response(0)),
+                [write(&expected)]
+            );
+        }
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_negotiated_reauthentication_is_unadvertised_only_where_the_host_does_not_take_it() {
+        let negotiated = tunnel_response_with_caps(Some(tsgu::HTTP_CAPABILITY_REAUTH));
+        let after_tunnel = |takes_reauthentication| {
+            let mut machine = GatewayStateMachine::new(GatewayConfig {
+                takes_reauthentication,
+                ..config()
+            })
+            .unwrap();
+            machine.start();
+            machine.receive(&handshake_response(0));
+            machine.supply_cookie(cookie());
+            assert_eq!(machine.receive(&negotiated), [write(&TUNNEL_AUTH)]);
+        };
+        after_tunnel(true);
+        assert!(!logs_contain("rdg_tunnel"));
+        after_tunnel(false);
+        assert!(logs_contain("unadvertised=16"));
+    }
+
     /// A negotiated `capsFlags` bit outside `ADVERTISED_CAPS` is logged with the bits seen, and
     /// the sequence goes on to the tunnel authorization with the value stored as received; no
     /// field, zero and the advertised bits alone log nothing.
     #[test]
     #[tracing_test::traced_test]
     fn negotiated_caps_outside_the_advertised_ones_are_logged_and_not_refused() {
-        let response = |caps_flags| {
-            Packet::TunnelResponse(TunnelResponse {
-                server_version: 0,
-                status_code: 0,
-                tunnel_id: Some(7),
-                caps_flags,
-                soh_request: None,
-                consent_msg: None,
-            })
-            .encode()
-            .unwrap()
-        };
         let after_tunnel = |caps_flags| {
             let mut machine = machine_awaiting_tunnel_response();
             assert_eq!(
-                machine.receive(&response(caps_flags)),
+                machine.receive(&tunnel_response_with_caps(caps_flags)),
                 [write(&TUNNEL_AUTH)]
             );
             assert_eq!(machine.stage(), STAGE_TUNNEL_AUTH);
@@ -1219,6 +1319,19 @@ mod tests {
                 n => Err(format!("expected one rdg_tunnel record, found {n}")),
             }
         });
+    }
+
+    fn tunnel_response_with_caps(caps_flags: Option<u32>) -> Vec<u8> {
+        Packet::TunnelResponse(TunnelResponse {
+            server_version: 0,
+            status_code: 0,
+            tunnel_id: Some(7),
+            caps_flags,
+            soh_request: None,
+            consent_msg: None,
+        })
+        .encode()
+        .unwrap()
     }
 
     /// A tunnel response that carries `text` as its consent message.
@@ -1862,7 +1975,11 @@ mod tests {
     }
 
     fn service_message_with_body(body: &[u8]) -> Vec<u8> {
-        let mut bytes = tsgu::PKT_TYPE_SERVICE_MESSAGE.to_le_bytes().to_vec();
+        packet_with_body(tsgu::PKT_TYPE_SERVICE_MESSAGE, body)
+    }
+
+    fn packet_with_body(packet_type: u16, body: &[u8]) -> Vec<u8> {
+        let mut bytes = packet_type.to_le_bytes().to_vec();
         bytes.extend_from_slice(&[0, 0]);
         bytes.extend_from_slice(&u32::try_from(8 + body.len()).unwrap().to_le_bytes());
         bytes.extend_from_slice(body);
@@ -1981,7 +2098,7 @@ mod tests {
         logs_assert(|lines: &[&str]| {
             match lines
                 .iter()
-                .filter(|l| l.contains("rdg_packet") && l.contains("service message"))
+                .filter(|l| l.contains("rdg_packet") && l.contains("packet_type=11"))
                 .count()
             {
                 4 => Ok(()),
@@ -1995,8 +2112,120 @@ mod tests {
         assert_eq!(format!("{:?}", told("Notice")), "ServiceMessage { len: 6 }");
     }
 
-    /// Reauth and extended auth were not advertised; one that arrives anyway is skipped and the
-    /// channel carries on.
+    fn reauth_message(reauth_tunnel_context: u64) -> Vec<u8> {
+        Packet::ReauthMessage {
+            reauth_tunnel_context,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn asked(tunnel_context: u64) -> GatewayAction {
+        GatewayAction::ReauthenticationRequested { tunnel_context }
+    }
+
+    #[test]
+    fn a_reauthentication_request_reaches_the_host_and_the_channel_carries_on() {
+        let mut machine = open_machine();
+        let mut bytes = data_packet(b"before");
+        bytes.extend(reauth_message(0x0102_0304_0506_0708));
+        bytes.extend(data_packet(b"after"));
+        assert_eq!(
+            machine.receive(&bytes),
+            [
+                GatewayAction::Data(b"before".to_vec()),
+                asked(0x0102_0304_0506_0708),
+                GatewayAction::Data(b"after".to_vec()),
+            ]
+        );
+        assert!(machine.is_open());
+    }
+
+    #[test]
+    fn a_reauthentication_request_in_any_opening_stage_does_not_disturb_the_sequence() {
+        let mut machine = GatewayStateMachine::new(config()).unwrap();
+        machine.start();
+        assert_eq!(machine.receive(&reauth_message(1)), [asked(1)]);
+        machine.receive(&handshake_response(0));
+        assert_eq!(machine.receive(&reauth_message(2)), [asked(2)]);
+        assert_eq!(machine.supply_cookie(cookie()), [write(&TUNNEL_CREATE)]);
+        assert_eq!(machine.receive(&reauth_message(3)), [asked(3)]);
+        assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
+        machine.receive(&tunnel_auth_response(0));
+        assert_eq!(machine.receive(&reauth_message(4)), [asked(4)]);
+        machine.receive(&channel_response(0));
+        assert!(machine.is_open());
+    }
+
+    #[test]
+    #[tracing_test::traced_test]
+    fn a_reauthentication_request_cut_short_is_logged_and_skipped() {
+        let mut bytes = packet_with_body(tsgu::PKT_TYPE_REAUTH_MESSAGE, &[1; 7]);
+        bytes.extend(data_packet(b"after"));
+        let mut machine = open_machine();
+        assert_eq!(
+            machine.receive(&bytes),
+            [GatewayAction::Data(b"after".to_vec())]
+        );
+        assert!(machine.is_open());
+        assert!(logs_contain("packet_type=12"));
+    }
+
+    /// MS-TSGU 2.2.10.18 and 2.2.10.19 with both optional fields, the context first.
+    #[test]
+    fn a_reauthenticating_tunnel_create_names_the_context_and_the_sequence_runs_whole() {
+        const WITH_COOKIE: [u8; 34] = [
+            0x04, 0x00, 0x00, 0x00, 0x22, 0x00, 0x00, 0x00, // header, packetLength 34
+            0x0E, 0x00, 0x00, 0x00, // capsFlags
+            0x03, 0x00, // fieldsPresent PAA_COOKIE | REAUTH
+            0x00, 0x00, // reserved
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // reauthTunnelContext
+            0x08, 0x00, // cbLen
+            b't', 0x00, b'o', 0x00, b'k', 0x00, 0x00, 0x00, // "tok\0"
+        ];
+        const WITHOUT_COOKIE: [u8; 24] = [
+            0x04, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, // header, packetLength 24
+            0x0E, 0x00, 0x00, 0x00, // capsFlags
+            0x02, 0x00, // fieldsPresent REAUTH
+            0x00, 0x00, // reserved
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // reauthTunnelContext
+        ];
+        const CONTEXT: u64 = 0x0102_0304_0506_0708;
+
+        let mut by_cookie = GatewayStateMachine::new(config())
+            .unwrap()
+            .reauthenticating(CONTEXT);
+        assert_eq!(by_cookie.start(), [write(&HANDSHAKE_REQUEST)]);
+        assert_eq!(
+            by_cookie.receive(&handshake_response(0)),
+            [GatewayAction::CookieRequested]
+        );
+        assert_eq!(by_cookie.supply_cookie(cookie()), [write(&WITH_COOKIE)]);
+
+        let mut authenticated = GatewayStateMachine::without_cookie(config())
+            .unwrap()
+            .reauthenticating(CONTEXT);
+        authenticated.start();
+        assert_eq!(
+            authenticated.receive(&handshake_response(0)),
+            [write(&WITHOUT_COOKIE)]
+        );
+
+        for mut machine in [by_cookie, authenticated] {
+            assert_eq!(machine.receive(&tunnel_response(0)), [write(&TUNNEL_AUTH)]);
+            assert_eq!(
+                machine.receive(&tunnel_auth_response(0)),
+                [write(&CHANNEL_CREATE)]
+            );
+            assert_eq!(
+                machine.receive(&channel_response(0)),
+                [GatewayAction::ChannelOpen(granted())]
+            );
+        }
+    }
+
+    /// Extended auth was not asked for; one that arrives anyway is skipped and the channel carries
+    /// on.
     #[test]
     fn a_packet_type_this_client_does_not_read_is_skipped() {
         let mut machine = open_machine();
@@ -2200,6 +2429,7 @@ mod tests {
             proptest::collection::vec(any::<u8>(), 0..=64).prop_map(|data| data_packet(&data)),
             proptest::collection::vec(any::<u8>(), 0..=8)
                 .prop_map(|body| service_message_with_body(&body)),
+            any::<u64>().prop_map(reauth_message),
             Just(Packet::KeepAlive.encode().unwrap()),
             any::<u32>()
                 .prop_map(|status_code| { Packet::CloseChannel { status_code }.encode().unwrap() }),
@@ -2260,11 +2490,15 @@ mod tests {
         #![proptest_config(ProptestConfig::with_cases(2048))]
 
         #[test]
-        fn no_service_message_ends_an_open_channel(
+        fn no_message_for_the_host_ends_an_open_channel(
+            packet_type in proptest::sample::select(vec![
+                tsgu::PKT_TYPE_SERVICE_MESSAGE,
+                tsgu::PKT_TYPE_REAUTH_MESSAGE,
+            ]),
             body in proptest::collection::vec(prop_oneof![0u8..=8, any::<u8>()], 0..=16),
         ) {
             let mut machine = open_machine();
-            let mut bytes = service_message_with_body(&body);
+            let mut bytes = packet_with_body(packet_type, &body);
             bytes.extend(data_packet(b"after"));
             let actions = machine.receive(&bytes);
             prop_assert_eq!(actions.last(), Some(&GatewayAction::Data(b"after".to_vec())));

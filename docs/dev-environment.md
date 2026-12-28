@@ -48,6 +48,7 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 | `JUSTRDP_TEST_GATEWAY`, `JUSTRDP_TEST_GATEWAY_TARGET`, `JUSTRDP_TEST_GATEWAY_COOKIE`(선택) | RD Gateway 테스트. 쿠키가 없으면 VM 계정의 비밀번호로 게이트웨이에 로그인합니다. 끝날 때 대상 서버에서 그 계정의 세션을 로그오프합니다 |
 | `JUSTRDP_TEST_GATEWAY_HOLD`(선택) | RD Gateway 테스트가 로그오프하기 전에 세션을 유지할 시간(초). 그동안 20초마다 포인터를 움직입니다. 세션 도중에 설정한 시스템 메시지가 오는지, 사용 중인 세션이 게이트웨이의 유휴 시간을 넘겨도 끊기지 않는지 볼 때 씁니다 |
 | `JUSTRDP_TEST_GATEWAY_IDLE`(선택) | 설정하면 RD Gateway 테스트가 세션에 아무것도 보내지 않고 기다립니다. 게이트웨이가 정한 유휴 시간으로 세션이 끝나야 통과합니다. 게이트웨이의 연결 권한 부여 정책에 유휴 시간이 있어야 합니다. 이때는 `JUSTRDP_TEST_SERVER`를 대상 서버의 VM으로 맞춰야 합니다. 테스트가 끝난 뒤 그 변수가 가리키는 VM(비어 있으면 .136)에서 세션을 로그오프하기 때문입니다 |
+| `JUSTRDP_TEST_GATEWAY_REAUTH`(선택) | 게이트웨이의 세션 제한 시간이 "다시 인증"으로 설정돼 있을 때 씁니다. `answer`는 요청이 올 때마다 다시 로그인하고, 세션이 끝까지 이어져 로그오프하면 통과합니다. `refuse`는 없는 계정으로 다시 로그인하고, `ignore`는 재인증을 지원한다고 알리지 않습니다. 이 둘은 게이트웨이가 세션을 끊어야 통과합니다. `JUSTRDP_TEST_GATEWAY_HOLD`를 제한 시간보다 3분 넘게 길게 주고, `refuse`와 `ignore`에서는 `JUSTRDP_TEST_SERVER`를 대상 서버의 VM으로 맞춰야 합니다. 정책을 만든 뒤 `TSGateway` 서비스를 다시 시작해야 제한 시간이 적용됩니다 |
 | `JUSTRDP_XRDP_ADDR` | xrdp 주소. WSL IP가 WSL을 재시작할 때마다 바뀝니다 |
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
 | `JUSTRDP_REDIRECTOR` | Server Redirection 테스트가 접속할 서버의 `주소:포트`. 서버는 저장소의 `crates/justrdp-tokio/tests/fixtures/freerdp_redirector/`에 있고, 실행 방법은 그 폴더의 README에 있습니다 |

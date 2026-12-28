@@ -75,7 +75,7 @@ wrote, unapplied.
 - [RD Gateway](../territory/rd-gateway.md) — `tsgu` decodes every optional field of the four
   responses, and the sequence reads the ones a host can act on (`redirFlags`, `idleTimeout`,
   the ids, the negotiated capabilities, the consent message), as it does a service message's
-  text (#817). The rest belong to capabilities
+  text (#817) and a reauthentication request's context (#819). The rest belong to capabilities
   the client does not advertise or to the UDP transport, and the territory lists them (#613).
   The handshake response's version and `ExtendedAuth`, the answer to what the client asked
   for, were an instance read by nothing. **Closed by #621, taking two ways out on one packet**:

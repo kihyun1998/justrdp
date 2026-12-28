@@ -7,7 +7,8 @@ WebSocket). The client opens TLS to the gateway, upgrades an HTTP request to Web
 four request/response pairs: handshake, tunnel create, tunnel authorize, channel create. A
 gateway may put a consent message in its tunnel response, which the host accepts or declines
 before the tunnel is authorized, and it may send its administrator's system message at any time,
-which goes to the host as text. Once the channel is open
+which goes to the host as text. It may also ask the client to authenticate again while the session
+runs, which the host answers over a second connection. Once the channel is open
 the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
 CredSSP) runs end to end with the target inside data packets.
 
@@ -26,7 +27,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   certificate is checked under a `TrustPolicy` of its own, chosen by the host.
 - [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) — `capsFlags` is an implementation
   flag: the core advertises what it handles, not what `mstsc.exe` sends. Whether a consent
-  message is accepted is the host's policy, so nothing here accepts one for it.
+  message is accepted is the host's policy, so nothing here accepts one for it, and so is whether a
+  reauthentication request is answered, which is why that one bit is the host's to set (#819).
 - [ADR-0008](../../adr/0008-robustness-testing-fuzz-and-property.md) — every parser here reads
   the gateway's bytes.
 
@@ -53,7 +55,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   packet as it would without them, and when the count is not zero writes one debug record under
   the `rdg_packet` target with `packet_type` and `unread`, never the bytes. A field that runs
   past `packetLength` is still `InvalidField`, which ends the tunnel in every packet but a service
-  message (below), and a packet the padding takes past
+  message and a reauthentication request (below), and a packet the padding takes past
   `MAX_PACKET_LEN` is still `PacketTooLong`.
   - Ground: `[MS-TSGU]` 2.2.10.9 calls `packetLength` "the length of the packet" and has no
     MUST that the fields fill it, nor anything about extra bytes. FreeRDP master warns
@@ -62,8 +64,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     path reads `cbDataLen` bytes and does not look at `packetLength`. `ironrdp-mstsgu`
     (`lib.rs`) differs per packet: an error after the handshake response and an extended auth
     message, an `assert!` on the tunnel and channel responses, and no check on the tunnel
-    authorization response or a data packet. A decode failure of any packet but a service
-    message ends the tunnel in every state,
+    authorization response or a data packet. A decode failure of any packet but those two
+    ends the tunnel in every state,
     so a refusal would put a session-ending failure on a path nothing has observed, the ground
     ADR-0009's 2026-09-18 amendment kept a skip on. The Windows Server 2019 gateway's
     committed packets (`## Reference behaviour`) fill `packetLength` exactly; the success
@@ -83,18 +85,20 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 - **Binary frame payload is never held whole.** `FrameDecoder` hands payload on as it arrives, so
   a frame's 63-bit length needs no cap. What is capped: a control frame at 125 bytes (RFC 6455
   5.5), the upgrade response header at 16 KiB, and replies not yet written at 256 KiB.
-- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and it is 0xE:
+- **`capsFlags` is one constant, `ADVERTISED_CAPS`, and one bit the host decides. The constant is 0xE:
   `HTTP_CAPABILITY_IDLE_TIMEOUT` (0x2, #818), `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` (0x4) and
   `HTTP_CAPABILITY_MESSAGING_SERVICE_MSG` (0x8, #817).** Those three are handled: the adapter runs
-  the idle timer, and a consent message and a service message go to the host (all below). Each of
-  the other three asks the client for something it does not do: a statement of health,
-  reauthentication and UDP.
+  the idle timer, and a consent message and a service message go to the host (all below).
+  `HTTP_CAPABILITY_REAUTH` (0x10, #819) joins them, for 0x1E, only where the host sets
+  `GatewayConfig::takes_reauthentication`: the second sign-in is the host's to make, so whether to
+  promise it is the host's too (ADR-0016). Each of the other two asks the client for something it
+  does not do: a statement of health and UDP.
   `mstsc.exe` sends 0x3f, FreeRDP 0x0D (`rdg.c`, `rdg_send_tunnel_request`) and IronRDP 0x14,
   consent and reauth, under the comment "No observed server works without this capability"
   (`ironrdp-mstsgu`, `src/lib.rs`). **It was 0 until a Windows gateway refused it** (see
   `## Reference behaviour`): `[MS-TSGU]` 2.2.6 gives `E_PROXY_CAPABILITYMISMATCH` to a client
   without consent signing when the gateway is configured to allow only clients that have it.
-  **A negotiated `capsFlags` bit outside `ADVERTISED_CAPS` is logged, not refused.** The
+  **A negotiated `capsFlags` bit outside what this client advertised is logged, not refused.** The
   tunnel response stores the value as received in `negotiated_caps`; when it holds a bit this
   client did not advertise, one debug record under the `rdg_tunnel` target names those bits
   (`unadvertised`) and the value (`negotiated`). 2.2.10.21 calls the field "the capabilities
@@ -108,7 +112,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   asks for the record. FreeRDP logs every negotiated value at debug
   with no subset check (`rdg.c`, `rdg_process_tunnel_response_optional`); `ironrdp-mstsgu`
   decodes the field and reads none (`proto.rs`). Logging only the bits outside
-  `ADVERTISED_CAPS` is **the maintainer's judgement** (#634), confirmed again once the
+  the advertised ones is **the maintainer's judgement** (#634), confirmed again once the
   2026-08-25 scoping of §2 was put to them, and chosen over logging every
   negotiated value as FreeRDP does and over no record with this note alone. It does not cover
   the `idleTimeout` filter, which drops an `idleTimeout` without the capability negotiated and
@@ -214,12 +218,12 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     for room would hold the session up, and no limit would let a gateway fill the memory of a host
     that never reads them. One message is at most 65,535 bytes, whose text takes up to 98,301 bytes
     of UTF-8 in an allocation of 131,072 (measured, #817), so at most about 2 MiB is held.
-  - `GatewayEvent` is `#[non_exhaustive]`, so that a reauthentication request (#819) can be a second
-    variant of it. The two would then share the 16 places,
-    and the newest event is the one dropped: a host that left 16 messages unread would lose the
-    reauthentication request, and with it the session, which the gateway ends 1 to 3 minutes after an
-    unanswered request (3.1.2.2, 3.3.6.2). Whether the request gets room of its own is #819's to
-    settle.
+  - `GatewayEvent` is `#[non_exhaustive]`, and a reauthentication request (#819) is its second
+    variant. The newest event is the one dropped when the channel is full, and losing that request
+    loses the session, so service messages take at most `MAX_HELD_MESSAGES`, 15 of the 16 places,
+    and the last is kept for a request. One place is enough: the gateway asks again only after the
+    session timeout has run once more, and a second request unread beside the first names the same
+    tunnel.
   - It is accepted in every stage. A gateway that sends one before the channel is open does not
     fail the connect, as before #817, when it was a packet type the core skipped. After the
     client's close it is still handed on, unlike data.
@@ -238,6 +242,37 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     message carries nothing the session needs, and before #817 its body was not read at all, so
     ending the tunnel would end a session that used to go on. This rests on #817's confirmed rule
     that reading a message never ends the session; FreeRDP ends the connection there.
+- **A reauthentication request goes to the host, and the host answers it over a second connection**
+  (#819). When its session timeout is set to reauthenticate, the gateway sends
+  `HTTP_REAUTH_MESSAGE` (`[MS-TSGU]` 2.2.10.12, 3.3.6.1) and starts a timer of 1 to 3 minutes
+  (3.1.2.2). The core emits `GatewayAction::ReauthenticationRequested` with the tunnel context, the
+  adapter a `GatewayEvent` of the same name, and the host calls `reauthenticate_gateway`. That
+  dials the gateway, signs in, puts the context in the tunnel create's `reauthTunnelContext`, goes
+  through the channel create and closes. The session never leaves the first connection.
+  - **The host signs in anew.** The library keeps no cookie, account or password from the first
+    sign-in, so it cannot answer the request by itself, and it hands the request out where IronRDP
+    answers it in the background with a connection factory it holds (`ironrdp-mstsgu`, `lib.rs`).
+  - **An unanswered channel create is not a failure.** `Ok` means that nothing refused the second
+    sign-in, not that the session is saved. Windows Server 2019 resets the second connection at the
+    channel create whether its resource policy allowed the target or not, and behind the sample
+    plug-ins it says nothing at all (`## Reference behaviour`). So a connection that ends there
+    without a code, or the stage timeout there, is `Ok`. The verdict comes on the first connection:
+    it goes on, or it closes with the gateway's code. A write of the channel create that fails looks
+    the same and is `Ok` too; the session then ends with the gateway's code within its timer.
+    Before the channel create, every failure is the host's to see, with its stage and code.
+  - How closing the second connection went is only logged, since the sign-in is over by then.
+  - `reauthenticate_gateway_over` takes a connection the host dialled, as `open_gateway_over` does
+    (#736): a host that could open its tunnel only that way could not answer otherwise.
+  - The second connection is a whole sequence with the session's `GatewayConfig`, so the gateway's
+    consent message is put to the host again, and the lab gateway does send it again. A service
+    message or a request that arrives on the second connection goes to nobody. Its timers end with
+    it.
+  - The request reaches the host in every stage, and also when the capability was not advertised or
+    not negotiated: the lab gateway asks either way.
+  - One whose body is shorter than its 8 bytes is logged under `rdg_packet` and skipped, as a
+    service message that does not decode is: `packetLength` still says where the next packet starts,
+    and before #819 its body was not read at all. FreeRDP fails the connection there (`rdg.c`), and
+    ignores a whole one, since it does not advertise the capability.
 - **The gateway's idle timeout ends a session on which the host sends nothing** (#818). The timer is
   the client's: `[MS-TSGU]` 3.5.2.1 has the client end the protocol when it expires, and a product
   note says idle timeout "is configured on the RDG server and is enforced on the RDG client". The
@@ -358,8 +393,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   ([Session loop & dispatch](session-loop-dispatch.md)). A close with status 0 is an orderly end
   and stays an unexpected disconnect. `class()` puts every status in `DisconnectClass::Unknown`:
   mapping HRESULTs to host reactions was left out of #622 at its confirm stop. What a Windows
-  gateway sends when it ends a session itself is not measured; what it sends after the target
-  ended one is in *Reference behaviour* (#774). `GatewayStream::close_status` still returns the
+  gateway sends when its session timeout ends a session (#819) and after the target ended one (#774)
+  is in *Reference behaviour*. `GatewayStream::close_status` still returns the
   code.
 - **The client runs the keep-alive timer of `[MS-TSGU]` 3.3.3.1 and 3.3.6.4** (#623). The interval
   is `GatewayOptions::keep_alive_interval`, 15 minutes by default, the period 3.3.3.1 gives, and
@@ -495,16 +530,18 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 
 - `justrdp-pdu/src/tsgu.rs` — `Packet`, `decode_with_unread`, `PacketHeader`, `PaaCookie`,
   `UnicodeString`, `TunnelCreate`, `TunnelResponse`, `SohRequest`, `TunnelAuth`, `TunnelAuthResponse`,
-  `ChannelCreate`, `ChannelResponse`
+  `ChannelCreate`, `ChannelResponse`, `ReauthMessage`
 - `justrdp-pdu/src/error.rs` — `EncodeError`, which `Packet::encode` returns (crate-level since
   #670)
 - `justrdp/src/gateway.rs` — `GatewayStateMachine`, `GatewayConfig`, `GatewayConfigError` (#708), `GatewayAction`,
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
-  `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`
-- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`,
+  `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`,
+  `takes_reauthentication`, `reauthenticating`
+- `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`, `reauthenticate_gateway`,
+  `reauthenticate_gateway_over`, `reauthenticated`, `dial`,
   `prepared`, `over_transport`, `open_over`, `upgrade_to_websocket`, `run_sequence`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `take_events`,
-  `GatewayEvent`, `MAX_HELD_EVENTS`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
+  `GatewayEvent`, `MAX_HELD_EVENTS`, `MAX_HELD_MESSAGES`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
   `GatewayFailureKind`, `MAX_PENDING_OUT`, `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`,
   `GatewayIdleTimeout`, `IdleTimer`, `idle_out`, `send_close`,
   `poll_close_response`, `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`,
@@ -524,8 +561,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `gateway-handshake`, `gateway-tunnel-create`, `gateway-tunnel-auth`, `gateway-channel-create`,
   `gateway-channel-open`
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
-- Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.3.3.1,
-  3.3.5.1, 3.3.5.3.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
+- Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.1.2.2, 3.3.3.1,
+  3.3.5.1, 3.3.5.3.2, 3.3.6.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
   RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4
 
 ## Reference behaviour
@@ -575,9 +612,10 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_TARGET` | the target as the gateway resolves it, `host` or `host:port` (3389 when omitted) |
 | `JUSTRDP_TEST_GATEWAY_COOKIE` | the PAA cookie; unset, the test signs in to the gateway with the target's logon |
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
-| `JUSTRDP_TEST_SERVER` | the VM whose harness lock the test holds, as for the real-VM tests; optional, but with `JUSTRDP_TEST_GATEWAY_IDLE` it has to name the target's VM, since the test then signs out the account's session there, on .136 when unset |
+| `JUSTRDP_TEST_SERVER` | the VM whose harness lock the test holds, as for the real-VM tests; optional, but with `JUSTRDP_TEST_GATEWAY_IDLE`, or `JUSTRDP_TEST_GATEWAY_REAUTH` set to `refuse` or `ignore`, it has to name the target's VM, since the test then signs out the account's session there, on .136 when unset |
 | `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, its pointer moved every 20 s: for a system message set during it, or to pass the gateway's idle timeout in use |
 | `JUSTRDP_TEST_GATEWAY_IDLE` | optional: when set, the session is left alone, and the test passes only when the gateway's idle timeout ends it |
+| `JUSTRDP_TEST_GATEWAY_REAUTH` | optional, for a gateway whose session timeout is set to reauthenticate, with a `JUSTRDP_TEST_GATEWAY_HOLD` more than 3 minutes past it: `answer` signs in again at each request and passes when the session outlives them; `refuse` signs in again as an account that does not exist and `ignore` does not advertise the capability, and both pass when the gateway closes the channel |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
@@ -697,6 +735,48 @@ One run of each. What the gateway does when a client does not end an idle sessio
 neither is what `mstsc.exe` counts as activity. After the switch to native
 authentication the policies #744 had made were not there, so a run like this makes its own.
 
+**The session timeout set to reauthenticate, on the same gateway** (#819, 2026-12-28). In native
+authentication, with one connection authorization policy (`SessionTimeout` 2,
+`SessionTimeoutAction` 1, which the class describes as 0 to disconnect and 1 to reauthenticate) and one
+resource authorization policy (any computer, port 3389), both made over WMI for these runs and
+deleted after them. The session was given a pointer move every 20 s. Times are from the channel's
+opening:
+
+| The client | What the gateway did |
+|---|---|
+| advertised 0x1E and signed in again at each request | asked at 120 s, reset the second connection at its channel create with no response, asked again at 300 s and did the same; the session was signed out by the test at 427 s |
+| advertised 0x1E and signed in again with a wrong account (401 on the upgrade) | asked at 119.7 s, closed the channel at 179.7 s with `0x800759FA`, `E_PROXY_REAUTH_AUTHN_FAILED` |
+| did not advertise the capability (0xE) and did not answer | the same: asked at 119.4 s, closed at 179.4 s with `0x800759FA` |
+| signed in again after the resource policy was disabled during the session | reset the second connection at its channel create in the same way, and closed the session's channel in the same second with `0x800759FC`, `E_PROXY_REAUTH_RAP_FAILED` |
+
+- So a client without the capability is asked all the same, and loses the session one minute later.
+- 300 s is the 2 minutes of the session timeout, the 1 minute of the reauthentication timer and the 2
+  minutes again: the session timeout starts over when the other timer expires (3.3.6.2), not when
+  the client has signed in. That is when the gateway logs event 310 in
+  `TerminalServices-Gateway/Operational`, "reauthenticated". A failure is event 309, and 202 for the client that had not advertised the
+  capability.
+- **The session timeout took effect only after the `TSGateway` service was restarted.** Before that,
+  with the same policy read back over WMI, a session of 503 s that advertised the capability and one
+  of 317 s that did not were neither asked nor ended. `Restart-Service` gave up while the service was
+  still stopping and left it stopped, so check it and start it. The service restarted in native
+  authentication does not load the plug-ins when their names are set again: a cookie got
+  `0x800759D8` in `gateway-tunnel-create` until the service was restarted once more.
+- Two runs of the first row, the second asked at 119.5 s and 299.5 s; one of each other.
+
+With the sample plug-ins the timeout is not the gateway's. The authorization plug-in hands it a
+session timeout of 0, and `Timeout` and `TimeoutAction` of `RDGPluginPolicy.xml` make a thread of
+the authentication plug-in call `ReauthenticateUser` (action 0) or `DisconnectUser` (action 1) after
+that many minutes (the sample's source). With `Timeout` 2:
+
+| `TimeoutAction` | The client | What the gateway did |
+|---|---|---|
+| 1 | advertised the capability, or not | closed the channel at 120.0 s with `0x800704D4` |
+| 0 | signed in again | asked at 120.1 s, and never answered the second connection's channel create: 15 s in one run, 150 s in another. The sessions went on to 443 s and 312 s, when the test signed them out |
+| 0 | signed in again with a cookie the plug-in refuses | `0x800759F8` in `gateway-tunnel-create`; the session went on to 445 s, when the test signed it out |
+
+What the gateway does there with a client that does not advertise the capability is not measured.
+What `mstsc.exe` does with a request is not measured either.
+
 **Keep-alives, the close and the user's name on the same gateway** (#623, 2026-12-22, native
 authentication). A probe that is not this client signed in over HTTP NTLM on the WebSocket
 transport with `capsFlags` 0x4 and never logged on to the target:
@@ -781,7 +861,8 @@ presents neither.
   which overwrites and truncates valid packets. The properties here are built the same way, from
   well-formed packets and frames with fields overwritten.
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) —
-  `ADVERTISED_CAPS`, which is why it is the idle timeout, consent signing and service messages alone.
+  `ADVERTISED_CAPS`, which is why it is the idle timeout, consent signing and service messages alone,
+  and why `HTTP_CAPABILITY_REAUTH` waits for the host to say that it answers the requests (#819).
   The idle timeout was advertised while #613 was written, on the reading that the gateway enforces
   it, and taken out by its review: the timer in 3.3.6.1 is the server's session timeout, and the idle
   one is the client's. #818 put it back with the timer.
@@ -793,7 +874,7 @@ presents neither.
   calls it the version of the RDGHTTP protocol and fixes no value, so no value it carries is a
   divergence, and none is logged. `redirFlags`, `idleTimeout`, the ids and the negotiated
   capabilities reach the host in `GatewayChannel`, `consentMsg` in `on_consent`, and a service
-  message's text in `GatewayEvent`.
+  message's text and a reauthentication request's context in `GatewayEvent`.
   The handshake response's version and `ExtendedAuth` are enforced, and its `serverVersion` is
   recorded on `HandshakeResponse::server_version` as unchecked and logged when non-zero; all
   three are under `## Design model`.
@@ -824,9 +905,9 @@ presents neither.
 ## Known holes / open
 
 - **Not built**: Kerberos to the gateway (#45), Basic and Digest HTTP authentication, `SSPI_NTLM`
-  extended authentication, the legacy dual-channel HTTP transport and the RPC transport, reauthentication,
-  UDP, and HTTP proxies. A reauth message that arrives is skipped; a gateway that then closes for a
-  failed reauthentication says so only in its close status.
+  extended authentication, the legacy dual-channel HTTP transport and the RPC transport, UDP, and HTTP proxies.
+- **`Ok` from `reauthenticate_gateway` is not the gateway's verdict** (#819), which reaches the client
+  only on the session's own connection (`## Design model`).
 - **What still waits in the socket when the idle timeout passes is not read** (#818). A host that had
   stopped reading by then gets `GatewayIdleTimeout`, also where data, a server attribution or the
   gateway's own close had arrived before it. A session runner reads all the time, so it meets this

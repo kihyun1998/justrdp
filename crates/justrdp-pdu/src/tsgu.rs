@@ -3,8 +3,7 @@
 //! starts with an `HTTP_PACKET_HEADER` whose `packetLength` covers the whole packet.
 //!
 //! [`Packet::decode`] reads one packet from the front of a buffer and [`Packet::encode`] writes
-//! one. Extended auth (2.2.10.7) and reauth (2.2.10.12) decode as [`Packet::Other`] with their body
-//! unparsed.
+//! one. Extended auth (2.2.10.7) decodes as [`Packet::Other`] with its body unparsed.
 
 use crate::cursor::{ReadCursor, put_utf16_nul, utf16_string};
 use crate::error::{DecodeError, EncodeError};
@@ -391,6 +390,12 @@ pub enum Packet<'a> {
     /// `HTTP_SERVICE_MESSAGE` (2.2.10.13): the `message` bytes. The spec does not name their
     /// encoding; they are kept as sent and read as the UTF-16LE of the protocol's other strings.
     ServiceMessage(UnicodeString),
+    /// `HTTP_REAUTH_MESSAGE` (2.2.10.12).
+    ReauthMessage {
+        /// `reauthTunnelContext`: the tunnel to authenticate again, which the client names in
+        /// [`TunnelCreate::reauth_tunnel_context`].
+        reauth_tunnel_context: u64,
+    },
     /// `HTTP_KEEPALIVE_PACKET` (2.2.10.8).
     KeepAlive,
     /// `HTTP_CLOSE_PACKET` (2.2.10.23) with `PKT_TYPE_CLOSE_CHANNEL`.
@@ -461,6 +466,7 @@ impl<'a> Packet<'a> {
             Packet::ChannelResponse(_) => PKT_TYPE_CHANNEL_RESPONSE,
             Packet::Data(_) => PKT_TYPE_DATA,
             Packet::ServiceMessage(_) => PKT_TYPE_SERVICE_MESSAGE,
+            Packet::ReauthMessage { .. } => PKT_TYPE_REAUTH_MESSAGE,
             Packet::KeepAlive => PKT_TYPE_KEEPALIVE,
             Packet::CloseChannel { .. } => PKT_TYPE_CLOSE_CHANNEL,
             Packet::CloseChannelResponse { .. } => PKT_TYPE_CLOSE_CHANNEL_RESPONSE,
@@ -627,6 +633,9 @@ impl<'a> Packet<'a> {
             }
             Packet::Data(data) => put_blob(body, "data", data)?,
             Packet::ServiceMessage(message) => put_blob(body, "message", message.as_bytes())?,
+            Packet::ReauthMessage {
+                reauth_tunnel_context,
+            } => body.extend_from_slice(&reauth_tunnel_context.to_le_bytes()),
             Packet::KeepAlive => {}
             Packet::CloseChannel { status_code } | Packet::CloseChannelResponse { status_code } => {
                 put_u32(body, *status_code);
@@ -842,6 +851,13 @@ fn decode_body(packet_type: u16, body: &[u8]) -> Result<(Packet<'_>, usize), Dec
         PKT_TYPE_SERVICE_MESSAGE => {
             let mut cur = ReadCursor::new(body, "HTTP_SERVICE_MESSAGE");
             let packet = Packet::ServiceMessage(read_unicode_string(&mut cur)?);
+            (packet, cur.remaining())
+        }
+        PKT_TYPE_REAUTH_MESSAGE => {
+            let mut cur = ReadCursor::new(body, "HTTP_REAUTH_MESSAGE");
+            let packet = Packet::ReauthMessage {
+                reauth_tunnel_context: cur.read_u64_le()?,
+            };
             (packet, cur.remaining())
         }
         PKT_TYPE_KEEPALIVE => (Packet::KeepAlive, body.len()),
@@ -1116,6 +1132,7 @@ mod tests {
             PKT_TYPE_DATA,
             PKT_TYPE_KEEPALIVE,
             PKT_TYPE_HANDSHAKE_REQUEST,
+            PKT_TYPE_REAUTH_MESSAGE,
         ] {
             assert_eq!(
                 Packet::Other {
@@ -1129,7 +1146,7 @@ mod tests {
         }
         assert!(
             Packet::Other {
-                packet_type: PKT_TYPE_REAUTH_MESSAGE,
+                packet_type: PKT_TYPE_EXTENDED_AUTH_MSG,
                 body: &[0; 8],
             }
             .encode()
@@ -1515,6 +1532,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn reauth_message_matches_the_spec_layout() {
+        let bytes = [
+            0x0C, 0x00, // packetType PKT_TYPE_REAUTH_MESSAGE
+            0x00, 0x00, // reserved
+            0x10, 0x00, 0x00, 0x00, // packetLength 16
+            0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, // reauthTunnelContext
+        ];
+        assert_both_ways(
+            &bytes,
+            Packet::ReauthMessage {
+                reauth_tunnel_context: 0x0102_0304_0506_0708,
+            },
+        );
+    }
+
     /// An extended auth message (2.2.10.7) is left to the caller with its body.
     #[test]
     fn an_unparsed_packet_type_keeps_its_body() {
@@ -1610,6 +1643,9 @@ mod tests {
             }),
             Packet::Data(&[0x03, 0x00, 0x00, 0x13]),
             Packet::ServiceMessage(UnicodeString::from_str_nul("m").unwrap()),
+            Packet::ReauthMessage {
+                reauth_tunnel_context: 1,
+            },
             Packet::KeepAlive,
             Packet::CloseChannel { status_code: 1 },
             Packet::CloseChannelResponse { status_code: 0 },
@@ -1715,6 +1751,7 @@ mod tests {
             (PKT_TYPE_CHANNEL_RESPONSE, 8),
             (PKT_TYPE_DATA, 2),
             (PKT_TYPE_SERVICE_MESSAGE, 2),
+            (PKT_TYPE_REAUTH_MESSAGE, 8),
             (PKT_TYPE_CLOSE_CHANNEL, 4),
             (PKT_TYPE_CLOSE_CHANNEL_RESPONSE, 4),
         ];
@@ -1774,7 +1811,7 @@ mod tests {
     use proptest::prelude::*;
 
     /// The packet types this module parses, plus one it leaves to the caller.
-    const TYPES: [u16; 13] = [
+    const TYPES: [u16; 14] = [
         PKT_TYPE_HANDSHAKE_REQUEST,
         PKT_TYPE_HANDSHAKE_RESPONSE,
         PKT_TYPE_TUNNEL_CREATE,
@@ -1788,6 +1825,7 @@ mod tests {
         PKT_TYPE_CLOSE_CHANNEL,
         PKT_TYPE_CLOSE_CHANNEL_RESPONSE,
         PKT_TYPE_SERVICE_MESSAGE,
+        PKT_TYPE_REAUTH_MESSAGE,
     ];
 
     /// A packet with a known type most of the time, a `packetLength` that matches its body most
@@ -1929,6 +1967,9 @@ mod tests {
                 })),
             Just(Packet::Data(&[0x03, 0x00, 0x00, 0x13])),
             unicode_string().prop_map(Packet::ServiceMessage),
+            any::<u64>().prop_map(|reauth_tunnel_context| Packet::ReauthMessage {
+                reauth_tunnel_context,
+            }),
             Just(Packet::KeepAlive),
             any::<u32>().prop_map(|status_code| Packet::CloseChannel { status_code }),
             any::<u32>().prop_map(|status_code| Packet::CloseChannelResponse { status_code }),

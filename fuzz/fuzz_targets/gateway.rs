@@ -83,6 +83,7 @@ fuzz_target!(|data: &[u8]| {
         target_host: "target".to_string(),
         target_port: 3389,
         client_name: "client".to_string(),
+        takes_reauthentication: shape & 4 != 0,
     };
     for machine in [
         GatewayStateMachine::new(config.clone()),

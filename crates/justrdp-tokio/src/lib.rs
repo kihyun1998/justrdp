@@ -54,7 +54,7 @@ mod websocket;
 pub use gateway::{
     GatewayClosed, GatewayEvent, GatewayFailure, GatewayFailureKind, GatewayIdleTimeout,
     GatewayOptions, GatewayStream, STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE,
-    open_gateway, open_gateway_over,
+    open_gateway, open_gateway_over, reauthenticate_gateway, reauthenticate_gateway_over,
 };
 pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
 #[cfg(windows)]
@@ -5380,6 +5380,7 @@ mod tests {
             target_host: target.ip().to_string(),
             target_port: target.port(),
             client_name: "pc".to_string(),
+            takes_reauthentication: false,
         }
     }
 
@@ -5722,6 +5723,9 @@ mod tests {
     ///
     /// Both certificates are accepted unchecked, as a lab's are self-signed. A consent message
     /// the gateway sends is printed and accepted. The client sends a keep-alive every 10 ms.
+    ///
+    /// `docs/map/territory/rd-gateway.md` lists the variables that hold the session open or wait for
+    /// the gateway to act on it.
     #[tokio::test]
     #[ignore = "requires a real RD Gateway and the JUSTRDP_TEST_GATEWAY* env vars"]
     async fn a_real_rd_gateway_reaches_the_target_server() {
@@ -5755,39 +5759,51 @@ mod tests {
         });
 
         let idle = std::env::var_os("JUSTRDP_TEST_GATEWAY_IDLE").is_some();
+        let reauth = std::env::var("JUSTRDP_TEST_GATEWAY_REAUTH").ok();
+        let (takes_reauthentication, closed_by_gateway) = match reauth.as_deref() {
+            None => (false, false),
+            Some("answer") => (true, false),
+            Some("refuse") => (true, true),
+            Some("ignore") => (false, true),
+            Some(other) => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
+        };
+        async fn accept_consent(message: &str) -> bool {
+            eprintln!("gateway consent message, accepted: {message:?}");
+            true
+        }
         let run = |_vm| async move {
-            let sign_in = match &cookie {
-                Some(cookie) => GatewaySignIn::Cookie(async || {
+            let sign_in = |cookie: Option<String>, credentials: Credentials| match cookie {
+                Some(cookie) => GatewaySignIn::Cookie(async move || {
                     eprintln!("gateway asks for the PAA cookie");
                     Some(
-                        justrdp::gateway::PaaCookie::from_token(cookie)
+                        justrdp::gateway::PaaCookie::from_token(&cookie)
                             .expect("JUSTRDP_TEST_GATEWAY_COOKIE holds no U+0000"),
                     )
                 }),
-                None => GatewaySignIn::Password(async || {
+                None => GatewaySignIn::Password(async move || {
                     eprintln!("gateway asks for the credentials");
                     Some(credentials.clone())
                 }),
             };
+            let config = justrdp::gateway::GatewayConfig {
+                target_host: target.host.clone(),
+                target_port: target.port,
+                client_name: "justrdp".to_string(),
+                takes_reauthentication,
+            };
+            let options = GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                user_id: Some("justrdp".to_string()),
+                keep_alive_interval: Some(Duration::from_millis(10)),
+                ..GatewayOptions::default()
+            };
             let mut tunnel = open_gateway(
-                gateway,
-                justrdp::gateway::GatewayConfig {
-                    target_host: target.host.clone(),
-                    target_port: target.port,
-                    client_name: "justrdp".to_string(),
-                },
+                gateway.clone(),
+                config.clone(),
                 |stage| eprintln!("gateway stage: {stage}"),
-                sign_in,
-                async |message: &str| {
-                    eprintln!("gateway consent message, accepted: {message:?}");
-                    true
-                },
-                GatewayOptions {
-                    trust: TrustPolicy::DangerAcceptAny,
-                    user_id: Some("justrdp".to_string()),
-                    keep_alive_interval: Some(Duration::from_millis(10)),
-                    ..GatewayOptions::default()
-                },
+                sign_in(cookie.clone(), credentials.clone()),
+                accept_consent,
+                options.clone(),
             )
             .await
             .expect("the tunnel opens");
@@ -5795,11 +5811,41 @@ mod tests {
             let idle_timeout = tunnel.channel().idle_timeout_minutes;
             let opened = tokio::time::Instant::now();
             let mut events = tunnel.take_events().expect("nobody took the receiver");
-            let printer = tokio::spawn(async move {
+            let (second_cookie, second_credentials) = if closed_by_gateway {
+                let nobody = Credentials {
+                    username: "nobody".to_string(),
+                    ..credentials.clone()
+                };
+                (cookie.map(|_| "nobody".to_string()), nobody)
+            } else {
+                (cookie, credentials.clone())
+            };
+            let host = tokio::spawn(async move {
+                let mut answers = Vec::new();
                 while let Some(event) = events.recv().await {
                     let at = opened.elapsed().as_secs_f32();
                     eprintln!("gateway event at {at:.1} s: {event:?}");
+                    let GatewayEvent::ReauthenticationRequested { tunnel_context } = event else {
+                        continue;
+                    };
+                    if !takes_reauthentication {
+                        continue;
+                    }
+                    let answer = reauthenticate_gateway(
+                        gateway.clone(),
+                        config.clone(),
+                        tunnel_context,
+                        |stage| eprintln!("reauthentication stage: {stage}"),
+                        sign_in(second_cookie.clone(), second_credentials.clone()),
+                        accept_consent,
+                        options.clone(),
+                    )
+                    .await;
+                    let at = opened.elapsed().as_secs_f32();
+                    eprintln!("reauthentication at {at:.1} s: {answer:?}");
+                    answers.push(answer.is_ok());
                 }
+                answers
             });
 
             let config = test_config();
@@ -5827,7 +5873,7 @@ mod tests {
                     .filter(|minutes| *minutes != 0)
                     .expect("the gateway sets an idle timeout");
                 let reason = vm::leave_session_idle(outcome, session_capabilities, minutes).await;
-                printer.await.expect("the printer ends with the stream");
+                host.await.expect("the events end with the stream");
                 assert_eq!(
                     reason,
                     justrdp::DisconnectReason::GatewayIdleTimeout { minutes }
@@ -5841,7 +5887,28 @@ mod tests {
                 hold,
             )
             .await;
-            printer.await.expect("the printer ends with the stream");
+            let ended = opened.elapsed().as_secs_f32();
+            eprintln!("the session ended at {ended:.1} s: {reason:?}");
+            let answers = host.await.expect("the events end with the stream");
+            if closed_by_gateway {
+                assert!(
+                    matches!(reason, justrdp::DisconnectReason::GatewayClosed { .. }),
+                    "the gateway did not end the session: {reason:?}"
+                );
+                assert_eq!(
+                    answers.contains(&false),
+                    takes_reauthentication,
+                    "{answers:?}"
+                );
+                return;
+            }
+            if takes_reauthentication {
+                assert!(
+                    !answers.is_empty(),
+                    "the gateway asked for no reauthentication"
+                );
+                assert!(!answers.contains(&false), "{answers:?}");
+            }
             assert_eq!(
                 reason.class(),
                 justrdp::DisconnectClass::UserLogoff,
@@ -5849,7 +5916,7 @@ mod tests {
             );
             eprintln!("signed out through the gateway");
         };
-        if idle {
+        if idle || closed_by_gateway {
             vm::with_vm_session(run).await
         } else {
             vm::with_self_ending_vm_session(run).await

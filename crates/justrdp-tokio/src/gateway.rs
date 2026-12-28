@@ -4,6 +4,8 @@
 //! [`open_gateway`] drives [`justrdp::gateway::GatewayStateMachine`] to an open Gateway Channel
 //! and returns a [`GatewayStream`], which [`crate::connect_over_gateway`] runs the connection
 //! over. [`open_gateway_over`] does the same on a connection the host dialled.
+//! [`reauthenticate_gateway`] and [`reauthenticate_gateway_over`] answer a gateway that asks the
+//! client to authenticate again while the session runs.
 
 use std::future::poll_fn;
 use std::io;
@@ -46,6 +48,7 @@ pub const STAGE_WEBSOCKET_UPGRADE: &str = "gateway-websocket-upgrade";
 const MAX_PENDING_OUT: usize = 256 * 1024;
 
 const MAX_HELD_EVENTS: usize = 16;
+const MAX_HELD_MESSAGES: usize = MAX_HELD_EVENTS - 1;
 
 /// How many bytes one read from the gateway takes.
 const READ_CHUNK: usize = 16 * 1024;
@@ -59,7 +62,8 @@ const GATEWAY_CAPTURE_FILE: &str = "JUSTRDP_GATEWAY_CAPTURE_FILE";
 /// The WebSocket status code of a normal closure (RFC 6455 section 7.4.1).
 const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 
-/// The adapter-level knobs of [`open_gateway`] and [`open_gateway_over`]. The trust policy and
+/// The adapter-level knobs of [`open_gateway`], [`open_gateway_over`] and the two
+/// `reauthenticate_gateway` functions. The trust policy and
 /// the crypto provider are the gateway's own: they are separate from the ones the target's
 /// handshake uses (ADR-0005).
 ///
@@ -234,6 +238,18 @@ pub enum GatewayEvent {
         /// The text, which may be empty. It is what the gateway sent, unchecked, so it may hold
         /// control characters.
         message: String,
+    },
+    /// The gateway asks the client to authenticate again (`[MS-TSGU]` 2.2.10.12), as one does whose
+    /// session timeout is set to reauthenticate. [`reauthenticate_gateway`] answers it, on a
+    /// connection of its own, while the session goes on over this one.
+    ///
+    /// A gateway that gets no answer closes the Gateway Channel 1 to 3 minutes later
+    /// (`[MS-TSGU]` 3.1.2.2), and the session ends with its code
+    /// ([`justrdp::DisconnectReason::GatewayClosed`]). It asks again each time its session timeout
+    /// expires.
+    ReauthenticationRequested {
+        /// Which tunnel to authenticate again, for [`reauthenticate_gateway`].
+        tunnel_context: u64,
     },
 }
 
@@ -476,7 +492,9 @@ impl GatewayStream {
     /// receiver ends once the stream is dropped.
     ///
     /// The stream never waits for the receiver: 16 events are held, and one that arrives while they
-    /// are is dropped. A host that takes no receiver, or drops it, loses the events and nothing else.
+    /// are is dropped. The last place is kept for a [`GatewayEvent::ReauthenticationRequested`], so
+    /// unread messages do not push one out. A host that takes no receiver, or drops it, loses the
+    /// events, and with a reauthentication request the session the gateway then ends.
     pub fn take_events(&mut self) -> Option<mpsc::Receiver<GatewayEvent>> {
         self.untaken_events.take()
     }
@@ -550,8 +568,14 @@ impl GatewayStream {
                 GatewayAction::ServiceMessage { message } => {
                     let len = message.len();
                     let event = GatewayEvent::ServiceMessage { message };
-                    let held = self.events.try_send(event).is_ok();
+                    let has_room = self.events.capacity() > MAX_HELD_EVENTS - MAX_HELD_MESSAGES;
+                    let held = has_room && self.events.try_send(event).is_ok();
                     tracing::debug!(len, held, "the RD Gateway sent a service message");
+                }
+                GatewayAction::ReauthenticationRequested { tunnel_context } => {
+                    let event = GatewayEvent::ReauthenticationRequested { tunnel_context };
+                    let held = self.events.try_send(event).is_ok();
+                    tracing::debug!(held, "the RD Gateway asked for a reauthentication");
                 }
                 GatewayAction::ChannelOpen(channel) => {
                     self.idle = IdleTimer::start(channel.idle_timeout_minutes);
@@ -988,15 +1012,7 @@ pub async fn open_gateway(
 ) -> Result<GatewayStream, GatewayFailure> {
     let gateway = gateway.into();
     let machine = prepared(config, &sign_in, &options)?;
-
-    on_stage(STAGE_TCP_CONNECT);
-    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
-    let tcp = in_stage(STAGE_TCP_CONNECT, options.timeouts.tcp_connect, async {
-        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
-    })
-    .await?;
+    let tcp = dial(&gateway, &mut on_stage, options.timeouts.tcp_connect).await?;
     over_transport(
         tcp, &gateway, machine, on_stage, sign_in, on_consent, options,
     )
@@ -1033,6 +1049,118 @@ where
     over_transport(
         transport, &gateway, machine, on_stage, sign_in, on_consent, options,
     )
+    .await
+}
+
+/// Answer an RD Gateway that asked the client to authenticate again
+/// ([`GatewayEvent::ReauthenticationRequested`]), so that the session it asked about goes on: open a
+/// second connection to the gateway at `gateway`, sign in on it, name `tunnel_context` in its tunnel
+/// create, ask for the Gateway Channel, and close it. The session stays on the first connection,
+/// whose [`GatewayStream`] has to be read meanwhile, so run this beside the session.
+///
+/// `gateway` and `config` are the ones the session's tunnel was opened with, and `tunnel_context`
+/// is the event's. `sign_in` is asked anew: this library keeps no cookie, account or password from
+/// the first sign-in. The other arguments are [`open_gateway`]'s, and the stages are the same.
+///
+/// `Ok` means that the gateway took the sign-in and did not refuse the channel create that followed.
+/// It does not mean that the gateway authorized the target again: Windows Server 2019 cuts the
+/// second connection off at the channel create, unanswered, whether it did or not, so a connection
+/// that ends there, or that hears nothing for the `stage` timeout, is `Ok` too. The session shows
+/// which it was: it goes on, or it ends with the gateway's code
+/// ([`justrdp::DisconnectReason::GatewayClosed`]).
+///
+/// A failure carries the stage and what went wrong there, the gateway's code where it gave one. It
+/// does not touch the session, whose end is the gateway's to decide: `[MS-TSGU]` 3.1.2.2 has it
+/// close the channel 1 to 3 minutes after its request, and a Windows gateway whose request came from
+/// an authentication plug-in left the session open.
+pub async fn reauthenticate_gateway(
+    gateway: impl Into<ServerAddr>,
+    config: GatewayConfig,
+    tunnel_context: u64,
+    mut on_stage: impl FnMut(&str),
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<(), GatewayFailure> {
+    let gateway = gateway.into();
+    let machine = prepared(config, &sign_in, &options)?.reauthenticating(tunnel_context);
+    let tcp = dial(&gateway, &mut on_stage, options.timeouts.tcp_connect).await?;
+    let second = over_transport(
+        tcp, &gateway, machine, on_stage, sign_in, on_consent, options,
+    )
+    .await;
+    reauthenticated(second).await
+}
+
+/// [`reauthenticate_gateway`] over `transport`, a second connection to the RD Gateway that the host
+/// made itself, as [`open_gateway_over`] is to [`open_gateway`].
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open_gateway_over's arguments and the tunnel context"
+)]
+pub async fn reauthenticate_gateway_over<T>(
+    transport: T,
+    gateway: impl Into<ServerAddr>,
+    config: GatewayConfig,
+    tunnel_context: u64,
+    on_stage: impl FnMut(&str),
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<(), GatewayFailure>
+where
+    T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    let gateway = gateway.into();
+    let machine = prepared(config, &sign_in, &options)?.reauthenticating(tunnel_context);
+    let second = over_transport(
+        transport, &gateway, machine, on_stage, sign_in, on_consent, options,
+    )
+    .await;
+    reauthenticated(second).await
+}
+
+async fn reauthenticated(
+    second: Result<GatewayStream, GatewayFailure>,
+) -> Result<(), GatewayFailure> {
+    match second {
+        Ok(mut second) => {
+            let closed = second.shutdown().await;
+            tracing::debug!(?closed, "the client authenticated again to the RD Gateway");
+        }
+        Err(GatewayFailure {
+            stage: STAGE_CHANNEL_CREATE,
+            kind:
+                unanswered @ (GatewayFailureKind::Io(_)
+                | GatewayFailureKind::Timeout
+                | GatewayFailureKind::Closed { status_code: None }),
+        }) => tracing::debug!(
+            ?unanswered,
+            "the RD Gateway did not answer the second channel create"
+        ),
+        Err(refused) => return Err(refused),
+    }
+    Ok(())
+}
+
+async fn dial(
+    gateway: &ServerAddr,
+    on_stage: &mut impl FnMut(&str),
+    timeout: Duration,
+) -> Result<TcpStream, GatewayFailure> {
+    on_stage(STAGE_TCP_CONNECT);
+    tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
+    in_stage(STAGE_TCP_CONNECT, timeout, async {
+        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
+        tcp.set_nodelay(true)?;
+        Ok(tcp)
+    })
     .await
 }
 
@@ -1501,9 +1629,16 @@ pub(crate) mod tests {
         }
 
         async fn open_channel_answering(&mut self, answers: [Vec<u8>; 4]) -> [Vec<u8>; 4] {
-            let mut requests: [Vec<u8>; 4] = Default::default();
-            for (request, answer) in requests.iter_mut().zip(answers) {
-                *request = self.read_packets().await;
+            self.answer_each(answers).await.try_into().unwrap()
+        }
+
+        async fn answer_each(
+            &mut self,
+            answers: impl IntoIterator<Item = Vec<u8>>,
+        ) -> Vec<Vec<u8>> {
+            let mut requests = Vec::new();
+            for answer in answers {
+                requests.push(self.read_packets().await);
                 self.send(&answer).await;
             }
             requests
@@ -1613,6 +1748,7 @@ pub(crate) mod tests {
             target_host: "srv".to_string(),
             target_port: 3389,
             client_name: "pc".to_string(),
+            takes_reauthentication: false,
         }
     }
 
@@ -2237,7 +2373,7 @@ pub(crate) mod tests {
         gateway.send(&flood()).await;
         assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
         let mut events = stream.take_events().unwrap();
-        for i in 0..MAX_HELD_EVENTS {
+        for i in 0..MAX_HELD_MESSAGES {
             assert_eq!(events.try_recv(), Ok(told(i.to_string())));
         }
         assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
@@ -2245,6 +2381,285 @@ pub(crate) mod tests {
         drop(events);
         gateway.send(&flood()).await;
         assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
+    }
+
+    const CONTEXT: u64 = 0x0102_0304_0506_0708;
+
+    fn reauth_message(reauth_tunnel_context: u64) -> Vec<u8> {
+        Packet::ReauthMessage {
+            reauth_tunnel_context,
+        }
+        .encode()
+        .unwrap()
+    }
+
+    fn asked(tunnel_context: u64) -> GatewayEvent {
+        GatewayEvent::ReauthenticationRequested { tunnel_context }
+    }
+
+    #[tokio::test]
+    async fn a_reauthentication_request_is_held_past_messages_nobody_reads() {
+        let (mut stream, mut gateway) = opened().await;
+        let mut packets: Vec<u8> = (0..MAX_HELD_EVENTS + 5)
+            .flat_map(|i| service_message(&i.to_string()))
+            .collect();
+        for context in [CONTEXT, 2] {
+            packets.extend(reauth_message(context));
+        }
+        packets.extend(data_packet(b"x"));
+        gateway.send(&packets).await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
+
+        let mut events = stream.take_events().unwrap();
+        for i in 0..MAX_HELD_MESSAGES {
+            assert_eq!(events.try_recv(), Ok(told(i.to_string())));
+        }
+        assert_eq!(events.try_recv(), Ok(asked(CONTEXT)));
+        assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+
+        gateway
+            .send(&[reauth_message(3), data_packet(b"y")].concat())
+            .await;
+        assert_eq!(within(stream.read_u8()).await.unwrap(), b'y');
+        assert_eq!(events.try_recv(), Ok(asked(3)), "a place is kept again");
+    }
+
+    async fn reauthenticated_by<T>(
+        sign_in: GatewaySignIn<
+            impl AsyncFnMut() -> Option<PaaCookie>,
+            impl AsyncFnMut() -> Option<Credentials>,
+        >,
+        serve: impl AsyncFnOnce(GatewayEnd) -> T,
+    ) -> (Result<(), GatewayFailure>, Vec<String>, T) {
+        let mut stages = Vec::new();
+        let answer = |client| {
+            reauthenticate_gateway_over(
+                client,
+                ServerAddr::new("localhost", 443),
+                config(),
+                CONTEXT,
+                |stage| stages.push(stage.to_string()),
+                sign_in,
+                consent_never_asked,
+                GatewayOptions {
+                    trust: TrustPolicy::DangerAcceptAny,
+                    ..GatewayOptions::default()
+                },
+            )
+        };
+        let (answered, served) = beside_a_gateway(P256, answer, |second, _| serve(second)).await;
+        (answered, stages, served)
+    }
+
+    fn assert_names_the_context(request: &[u8], cookie: Option<&str>) {
+        let Ok(Packet::TunnelCreate(create)) = Packet::decode(request) else {
+            panic!("the second request is the tunnel create: {request:02x?}");
+        };
+        assert_eq!(create.reauth_tunnel_context, Some(CONTEXT));
+        let cookie = cookie.map(|token| PaaCookie::from_token(token).unwrap());
+        assert_eq!(create.paa_cookie, cookie);
+    }
+
+    #[tokio::test]
+    async fn a_reauthentication_opens_a_second_channel_closes_it_and_leaves_the_session_alone() {
+        let (mut session, mut first) = opened().await;
+        let mut events = session.take_events().unwrap();
+        let ask = [reauth_message(CONTEXT), data_packet(b"1")].concat();
+        first.send(&ask).await;
+        assert_eq!(within(session.read_u8()).await.unwrap(), b'1');
+        assert_eq!(events.try_recv(), Ok(asked(CONTEXT)));
+
+        let (answered, stages, ()) = reauthenticated_by(gives("new"), async |mut second| {
+            second.upgrade().await;
+            let requests = second.open_channel().await;
+            assert_names_the_context(&requests[1], Some("new"));
+            assert!(matches!(
+                Packet::decode(&requests[3]),
+                Ok(Packet::ChannelCreate(_))
+            ));
+            assert_eq!(
+                second.read_packets().await,
+                close_packet(),
+                "and nothing before it"
+            );
+            second.send(&close_response()).await;
+            assert_eq!(second.read_frame().await.0, OPCODE_CLOSE);
+            assert_eq!(second.try_read_frame().await, None);
+        })
+        .await;
+        answered.unwrap();
+        assert_eq!(
+            stages,
+            [
+                STAGE_TLS_HANDSHAKE,
+                STAGE_WEBSOCKET_UPGRADE,
+                STAGE_HANDSHAKE,
+                STAGE_TUNNEL_CREATE,
+                STAGE_TUNNEL_AUTH,
+                STAGE_CHANNEL_CREATE,
+                STAGE_CHANNEL_OPEN,
+            ]
+        );
+
+        first.send(&data_packet(b"2")).await;
+        assert_eq!(within(session.read_u8()).await.unwrap(), b'2');
+        session.write_all(b"3").await.unwrap();
+        session.flush().await.unwrap();
+        assert_eq!(first.read_packets().await, data_packet(b"3"));
+    }
+
+    #[tokio::test]
+    async fn a_reauthentication_succeeds_whatever_the_gateway_does_after_the_second_channel() {
+        let (answered, _, ()) = reauthenticated_by(gives("tok"), async |mut second| {
+            second.upgrade().await;
+            second.open_channel().await;
+        })
+        .await;
+        answered.unwrap();
+    }
+
+    /// What a Windows gateway does with the second channel create, and what it does behind its
+    /// sample plug-ins (`docs/map/territory/rd-gateway.md`).
+    #[tokio::test(start_paused = true)]
+    async fn a_reauthentication_whose_channel_create_gets_no_answer_succeeds() {
+        enum End {
+            Connection,
+            WebSocket,
+            Nothing,
+        }
+        for end in [End::Connection, End::WebSocket, End::Nothing] {
+            let (answered, stages, _second) =
+                reauthenticated_by(gives("tok"), async |mut second| {
+                    second.upgrade().await;
+                    second
+                        .answer_each([
+                            handshake_response(0),
+                            tunnel_response(),
+                            tunnel_auth_response(),
+                        ])
+                        .await;
+                    let request = second.read_packets().await;
+                    assert!(matches!(
+                        Packet::decode(&request),
+                        Ok(Packet::ChannelCreate(_))
+                    ));
+                    match end {
+                        End::Connection => None,
+                        End::WebSocket => {
+                            second.write_frame(0x88, &[0x03, 0xE8]).await;
+                            Some(second)
+                        }
+                        End::Nothing => Some(second),
+                    }
+                })
+                .await;
+            answered.unwrap();
+            assert_eq!(stages.last().unwrap(), STAGE_CHANNEL_CREATE);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reauthentication_cut_off_before_its_channel_create_fails() {
+        let (answered, _, ()) = reauthenticated_by(gives("tok"), async |mut second| {
+            second.upgrade().await;
+            second
+                .answer_each([handshake_response(0), tunnel_response()])
+                .await;
+            second.read_packets().await;
+        })
+        .await;
+        let failure = answered.unwrap_err();
+        assert_eq!(failure.stage, STAGE_TUNNEL_AUTH);
+        assert!(
+            matches!(failure.kind, GatewayFailureKind::Io(_)),
+            "{failure}"
+        );
+    }
+
+    /// MS-TSGU 3.3.6.2: the gateway tells a client that failed to authenticate from one it did not
+    /// authorize, by the step that refused it.
+    #[tokio::test]
+    async fn a_refused_reauthentication_names_the_stage_and_the_code() {
+        const CODE: u32 = 0x8007_59F8;
+        let refused_tunnel = Packet::TunnelResponse(TunnelResponse {
+            server_version: 0,
+            status_code: CODE,
+            tunnel_id: None,
+            caps_flags: None,
+            soh_request: None,
+            consent_msg: None,
+        });
+        let refused_auth = Packet::TunnelAuthResponse(TunnelAuthResponse {
+            error_code: CODE,
+            redir_flags: None,
+            idle_timeout: None,
+            soh_response: None,
+        });
+        let refused_channel = Packet::ChannelResponse(ChannelResponse {
+            error_code: CODE,
+            channel_id: None,
+            udp_port: None,
+            authn_cookie: None,
+        });
+        for (refusal, stage, granted) in [
+            (refused_tunnel, STAGE_TUNNEL_CREATE, 1),
+            (refused_auth, STAGE_TUNNEL_AUTH, 2),
+            (refused_channel, STAGE_CHANNEL_CREATE, 3),
+        ] {
+            let refusal = refusal.encode().unwrap();
+            let (answered, _, ()) = reauthenticated_by(gives("tok"), async |mut second| {
+                second.upgrade().await;
+                let grants = [
+                    handshake_response(0),
+                    tunnel_response(),
+                    tunnel_auth_response(),
+                ];
+                second
+                    .answer_each(grants.into_iter().take(granted).chain([refusal]))
+                    .await;
+            })
+            .await;
+            let failure = answered.unwrap_err();
+            assert_eq!(failure.stage, stage);
+            assert!(
+                matches!(
+                    failure.kind,
+                    GatewayFailureKind::Protocol(GatewayErrorKind::Refused { code: CODE })
+                ),
+                "{failure}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reauthentication_dials_the_gateway_itself() {
+        let (acceptor, _) = tls_acceptor(P256);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut stages = Vec::new();
+        let answer = reauthenticate_gateway(
+            addr,
+            config(),
+            CONTEXT,
+            |stage| stages.push(stage.to_string()),
+            gives("tok"),
+            consent_never_asked,
+            GatewayOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..GatewayOptions::default()
+            },
+        );
+        let gateway = async {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut second = StandIn::new(acceptor.accept(tcp).await.unwrap());
+            second.upgrade().await;
+            let requests = second.open_channel().await;
+            assert_names_the_context(&requests[1], Some("tok"));
+            assert_eq!(second.read_packets().await, close_packet());
+        };
+        let (answered, ()) = tokio::join!(answer, gateway);
+        answered.unwrap();
+        assert_eq!(stages[..2], [STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE]);
     }
 
     /// MS-TSGU 3.7.5.4, server-initiated: the close is answered, a failure status is an error
@@ -2388,6 +2803,19 @@ pub(crate) mod tests {
 
     pub(crate) const P256: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
 
+    fn tls_acceptor(algorithm: &'static rcgen::SignatureAlgorithm) -> (TlsAcceptor, Vec<u8>) {
+        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
+        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
+            .unwrap()
+            .self_signed(&key)
+            .unwrap();
+        let config = crate::tests::server_config(certificate.der().clone(), key.serialize_der());
+        (
+            TlsAcceptor::from(Arc::new(config)),
+            certificate.der().to_vec(),
+        )
+    }
+
     pub(crate) async fn open_with<C, P, F, Fut, T>(
         algorithm: &'static rcgen::SignatureAlgorithm,
         sign_in: GatewaySignIn<C, P>,
@@ -2400,34 +2828,36 @@ pub(crate) mod tests {
         F: FnOnce(GatewayEnd, Vec<u8>) -> Fut,
         Fut: Future<Output = T>,
     {
-        let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
-        let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
-            .unwrap()
-            .self_signed(&key)
-            .unwrap();
-        let acceptor = TlsAcceptor::from(Arc::new(crate::tests::server_config(
-            certificate.der().clone(),
-            key.serialize_der(),
-        )));
-        let (client, server) = duplex(64 * 1024);
         let options = GatewayOptions {
             trust: TrustPolicy::DangerAcceptAny,
             ..options
         };
-        let open = open_gateway_over(
-            client,
-            crate::ServerAddr::new("localhost", 443),
-            config(),
-            |_| {},
-            sign_in,
-            consent_never_asked,
-            options,
-        );
-        let gateway = async {
-            let tls = acceptor.accept(server).await.unwrap();
-            serve(StandIn::new(tls), certificate.der().to_vec()).await
+        let open = |client| {
+            open_gateway_over(
+                client,
+                crate::ServerAddr::new("localhost", 443),
+                config(),
+                |_| {},
+                sign_in,
+                consent_never_asked,
+                options,
+            )
         };
-        tokio::join!(open, gateway)
+        beside_a_gateway(algorithm, open, serve).await
+    }
+
+    async fn beside_a_gateway<O, Fut: Future>(
+        algorithm: &'static rcgen::SignatureAlgorithm,
+        client: impl AsyncFnOnce(DuplexStream) -> O,
+        serve: impl FnOnce(GatewayEnd, Vec<u8>) -> Fut,
+    ) -> (O, Fut::Output) {
+        let (acceptor, certificate) = tls_acceptor(algorithm);
+        let (near, far) = duplex(64 * 1024);
+        let gateway = async {
+            let tls = acceptor.accept(far).await.unwrap();
+            serve(StandIn::new(tls), certificate).await
+        };
+        tokio::join!(client(near), gateway)
     }
 
     async fn opened_with(options: GatewayOptions) -> (GatewayStream, GatewayEnd) {
