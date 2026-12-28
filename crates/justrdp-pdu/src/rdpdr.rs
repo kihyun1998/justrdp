@@ -1,9 +1,12 @@
 //! Device redirection virtual channel PDUs (MS-RDPEFS), and the printer ones MS-RDPEPC adds,
-//! carried over the static channel [`CHANNEL_NAME`]. Every PDU is one whole channel message starting with an `RDPDR_HEADER`
-//! (2.2.1.1). The initialization sequence (1.3.1) is Server Announce, then Client Announce
+//! carried over the static channel [`CHANNEL_NAME`]. MS-RDPESP adds no message for the serial and
+//! parallel ports; the buffers of its serial controls are in [`serial`]. Every PDU is one whole
+//! channel message starting with an `RDPDR_HEADER` (2.2.1.1). The initialization sequence (1.3.1) is Server Announce, then Client Announce
 //! Reply and Client Name, answered by Server Core Capability Request and Server Client ID
 //! Confirm, then Client Core Capability Response and, after User Logged On, Client Device List
 //! Announce.
+
+pub mod serial;
 
 use crate::cursor::{ReadCursor, put_utf16_nul, read_utf16_fixed};
 use crate::error::{DecodeError, EncodeError, length_up_to, u16_length, u32_length};
@@ -57,12 +60,16 @@ pub const PAKID_PRN_USING_XPS: u16 = 0x5543;
 pub const CAP_GENERAL_TYPE: u16 = 0x0001;
 /// `CAP_PRINTER_TYPE` (2.2.1.2).
 pub const CAP_PRINTER_TYPE: u16 = 0x0002;
+/// `CAP_PORT_TYPE` (2.2.1.2).
+pub const CAP_PORT_TYPE: u16 = 0x0003;
 /// `CAP_DRIVE_TYPE` (2.2.1.2).
 pub const CAP_DRIVE_TYPE: u16 = 0x0004;
 /// `GENERAL_CAPABILITY_VERSION_02`: the General set carries `SpecialTypeDeviceCap` (2.2.1.2).
 pub const GENERAL_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
 /// `PRINT_CAPABILITY_VERSION_01` (2.2.1.2).
 pub const PRINT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
+/// `PORT_CAPABILITY_VERSION_01` (2.2.1.2).
+pub const PORT_CAPABILITY_VERSION_01: u32 = 0x0000_0001;
 /// `DRIVE_CAPABILITY_VERSION_02`: a drive's full name may travel in `DeviceData` (2.2.1.2).
 pub const DRIVE_CAPABILITY_VERSION_02: u32 = 0x0000_0002;
 
@@ -77,6 +84,10 @@ pub const RDPDR_USER_LOGGEDON_PDU: u32 = 0x0000_0004;
 /// `extraFlags1`: the server may send several reads or writes on one file at once (2.2.2.7.1).
 pub const ENABLE_ASYNCIO: u32 = 0x0000_0001;
 
+/// `RDPDR_DTYP_SERIAL` (2.2.1.3).
+pub const RDPDR_DTYP_SERIAL: u32 = 0x0000_0001;
+/// `RDPDR_DTYP_PARALLEL` (2.2.1.3).
+pub const RDPDR_DTYP_PARALLEL: u32 = 0x0000_0002;
 /// `RDPDR_DTYP_PRINT` (2.2.1.3).
 pub const RDPDR_DTYP_PRINT: u32 = 0x0000_0004;
 /// `RDPDR_DTYP_FILESYSTEM` (2.2.1.3).
@@ -258,7 +269,7 @@ pub struct IoRequest {
     pub body: Result<IoBody, DecodeError>,
 }
 
-/// The body of a Device I/O Request a drive or a printer answers (2.2.1.4, 2.2.3.3).
+/// The body of a Device I/O Request a drive, a printer or a port answers (2.2.1.4, 2.2.3.3).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IoBody {
     /// Device Create Request (2.2.1.4.1).
@@ -304,6 +315,15 @@ pub enum IoBody {
         /// The search path, its terminating NUL removed; empty when not `initial`, since
         /// 2.2.3.3.10 says to ignore it then.
         path: Vec<u16>,
+    },
+    /// Device Control Request (2.2.1.4.5).
+    DeviceControl {
+        /// `IoControlCode`.
+        code: u32,
+        /// `InputBuffer`.
+        input: Vec<u8>,
+        /// `OutputBufferLength`: the most bytes the response's `OutputBuffer` holds.
+        output_length: u32,
     },
     /// Any other request, whose body this decoder does not read.
     Other,
@@ -684,6 +704,19 @@ fn decode_io_body(major: u32, minor: u32, body: &[u8]) -> Result<IoBody, DecodeE
                 class,
                 initial,
                 path,
+            })
+        }
+        (IRP_MJ_DEVICE_CONTROL, _) => {
+            let mut cur = ReadCursor::new(body, "DR_CONTROL_REQ");
+            let output_length = cur.read_u32_le()?;
+            let input_length = cur.read_u32_le()? as usize;
+            let code = cur.read_u32_le()?;
+            let _padding = cur.read_slice(20)?;
+            let input = cur.read_slice(input_length)?.to_vec();
+            Ok(IoBody::DeviceControl {
+                code,
+                input,
+                output_length,
             })
         }
         _ => Ok(IoBody::Other),
@@ -1545,6 +1578,55 @@ mod tests {
         );
     }
 
+    /// A Device Control Request of `header`'s fields and then `input`.
+    fn device_control(code: u32, output_length: u32, input_length: u32, input: &[u8]) -> Vec<u8> {
+        let mut message = io_header(IRP_MJ_DEVICE_CONTROL, 0);
+        for field in [output_length, input_length, code] {
+            message.extend_from_slice(&field.to_le_bytes());
+        }
+        message.extend_from_slice(&[0xEE; 20]);
+        message.extend_from_slice(input);
+        message
+    }
+
+    #[test]
+    fn a_device_control_request_decodes_to_its_code_and_buffers() {
+        let body = |message: &[u8]| match RdpdrPdu::decode(message) {
+            Ok(RdpdrPdu::IoRequest(request)) => request.body,
+            other => panic!("not an I/O request: {other:?}"),
+        };
+        assert_eq!(
+            body(&device_control(
+                0x001B_0004,
+                0,
+                4,
+                &[0x80, 0x25, 0, 0, 0xAA]
+            )),
+            Ok(IoBody::DeviceControl {
+                code: 0x001B_0004,
+                input: vec![0x80, 0x25, 0, 0],
+                output_length: 0,
+            }),
+            "bytes after InputBufferLength are not the input"
+        );
+        assert_eq!(
+            body(&device_control(0x001B_0050, 4, 0, &[])),
+            Ok(IoBody::DeviceControl {
+                code: 0x001B_0050,
+                input: Vec::new(),
+                output_length: 4,
+            })
+        );
+        assert_eq!(
+            body(&device_control(0x001B_0004, 0, 4, &[0x80, 0x25, 0])),
+            Err(DecodeError::NotEnoughBytes {
+                context: "DR_CONTROL_REQ",
+                needed: 4,
+                got: 3,
+            })
+        );
+    }
+
     #[test]
     fn failure_bodies_follow_each_response_layout() {
         let lengths: Vec<_> = [
@@ -2151,6 +2233,30 @@ mod tests {
         #[test]
         fn decode_never_panics_on_arbitrary_input(bytes in proptest::collection::vec(0u8.., 0..256)) {
             let _ = RdpdrPdu::decode(&bytes);
+        }
+
+        #[test]
+        fn a_device_control_request_never_panics_and_yields_the_input_it_declares(
+            function in 0u32..48,
+            output_length in 0u32..,
+            input_length in proptest::prop_oneof![8 => 0u32..40, 1 => 0u32..],
+            tail in proptest::collection::vec(0u8.., 0..40),
+        ) {
+            let code = 0x001B_0000 | function << 2;
+            let message = device_control(code, output_length, input_length, &tail);
+            let Ok(RdpdrPdu::IoRequest(IoRequest { body, .. })) = RdpdrPdu::decode(&message) else {
+                panic!("the header decodes");
+            };
+            let fits = input_length as usize <= tail.len();
+            proptest::prop_assert_eq!(body.is_ok(), fits);
+            if fits {
+                let input = tail[..input_length as usize].to_vec();
+                let _ = serial::SerialRequest::decode(code, &input);
+                proptest::prop_assert_eq!(
+                    body,
+                    Ok(IoBody::DeviceControl { code, input, output_length })
+                );
+            }
         }
 
         #[test]

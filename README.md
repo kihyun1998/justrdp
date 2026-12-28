@@ -85,8 +85,8 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 - Static and dynamic virtual channels. Any static channel the core does not handle is passed to
   the host as raw messages
 - Display Control (resize)
-- Sans-IO helpers for clipboard (`justrdp::cliprdr`), drive and printer redirection
-  (`justrdp::rdpdr`), printers whose driver the server lacks (`justrdp::rdpexps`), audio output
+- Sans-IO helpers for clipboard (`justrdp::cliprdr`), drive, printer, serial port and parallel port
+  redirection (`justrdp::rdpdr`), printers whose driver the server lacks (`justrdp::rdpexps`), audio output
   (`justrdp::rdpsnd`), audio input (`justrdp::audin`), the client's location
   (`justrdp::location`) and WebAuthn requests (`justrdp::webauthn`). The host drives them, so the
   session itself interprets none of these protocols

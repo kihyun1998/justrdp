@@ -1,15 +1,16 @@
 //! The device redirection channel (MS-RDPEFS) as a sans-IO helper the host drives: the
-//! initialization sequence (1.3.1), the announcement of the host's drives and printers
-//! (MS-RDPEPC), and the requests the server sends, which reach the host as
-//! [`DeviceRedirectionOutput::DriveRequest`] and [`DeviceRedirectionOutput::PrinterRequest`] and
-//! are answered by `CompletionId`. The printer settings the server has the client keep reach the
-//! host as [`DeviceRedirectionOutput::PrinterSettings`], which nothing answers. The session never
+//! initialization sequence (1.3.1), the announcement of the host's drives, printers (MS-RDPEPC)
+//! and serial and parallel ports (MS-RDPESP), and the requests the server sends, which reach the
+//! host as [`DeviceRedirectionOutput::DriveRequest`], [`DeviceRedirectionOutput::PrinterRequest`]
+//! and [`DeviceRedirectionOutput::PortRequest`] and are answered by `CompletionId`. The printer
+//! settings the server has the client keep reach the host as
+//! [`DeviceRedirectionOutput::PrinterSettings`], which nothing answers. The session never
 //! interprets `rdpdr` bytes: the host requests the channel with [`channel_def`], feeds each
 //! `SessionOutput::ChannelData` message on it to [`DeviceRedirection::process`], and passes
 //! every [`DeviceRedirectionOutput::Send`] to `SessionStateMachine::send_channel`.
 //!
 //! This server starts the channel only when `rdpsnd` is requested too (`[MS-RDPEFS]` 2.1,
-//! footnote 1), so a host that wants drives or printers requests both. Nothing has to answer
+//! footnote 1), so a host that wants drives, printers or ports requests both. Nothing has to answer
 //! `rdpsnd`.
 
 use justrdp_pdu::{DecodeError, EncodeError};
@@ -29,7 +30,7 @@ use justrdp_pdu::rdpdr::{
     STATUS_NOT_SUPPORTED, STATUS_OBJECT_NAME_INVALID, STATUS_SUCCESS, STATUS_TOO_MANY_OPENED_FILES,
     STATUS_UNSUCCESSFUL, SetInformation,
 };
-pub use justrdp_pdu::rdpdr::{BasicInformation, FileInformation, VolumeInformation};
+pub use justrdp_pdu::rdpdr::{BasicInformation, FileInformation, VolumeInformation, serial};
 
 /// The `VersionMinor` values a client may send, highest first (2.2.2.3).
 const CLIENT_VERSIONS: [u16; 5] = [0x000D, 0x000C, 0x000A, 0x0005, 0x0002];
@@ -136,6 +137,42 @@ pub enum DriveError {
     Encode(EncodeError),
 }
 
+/// Which kind of port a [`Port`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PortKind {
+    /// A serial port.
+    Serial,
+    /// A parallel port.
+    Parallel,
+}
+
+/// A serial or parallel port the host redirects (`[MS-RDPESP]`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Port {
+    /// The ID the server's requests for this port name, unique among the host's devices.
+    pub device_id: u32,
+    /// Which kind of port it is.
+    pub kind: PortKind,
+    /// The port's name on the server. Windows programs look for `COM` and a number, or `LPT` and
+    /// a number.
+    pub name: String,
+}
+
+/// Why [`DeviceRedirection::add_port`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortError {
+    /// The name is empty, longer than seven characters, not ASCII, holds a NUL or one of
+    /// `< > " / \ |`, or has a `:` before its end (2.2.1.3).
+    InvalidName(String),
+    /// Another device the host redirects has this `device_id`.
+    DuplicateId(u32),
+    /// The devices were announced already, and a port is announced only with them.
+    AlreadyAnnounced,
+    /// The announcement of the devices the host redirects, this one added, is longer than the
+    /// `u32::MAX` bytes its message carries.
+    Encode(EncodeError),
+}
+
 /// Why [`DeviceRedirection::remove_drive`] or [`DeviceRedirection::remove_printer`] refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RemoveError {
@@ -161,6 +198,7 @@ struct HeldDevice {
 enum DeviceKind {
     Drive { device_names: DeviceNames },
     Printer { port: u32, uses_xps: bool },
+    Port,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -189,7 +227,7 @@ impl DeviceState {
 /// `STATUS_INSUFFICIENT_RESOURCES`.
 pub const MAX_PENDING_REQUESTS: usize = 100;
 
-/// The most files and print jobs kept open at once; a Create past it is answered with
+/// The most files, print jobs and ports kept open at once; a Create past it is answered with
 /// `STATUS_TOO_MANY_OPENED_FILES`.
 pub const MAX_OPEN_FILES: usize = 1024;
 
@@ -229,6 +267,18 @@ pub enum DeviceRedirectionOutput {
     /// The server changed the settings the host keeps for its printers (`[MS-RDPEPC]` 3.1.1.1).
     /// Nothing is answered.
     PrinterSettings(PrinterSettingsChange),
+    /// The server accepted a port: its requests may now arrive.
+    PortAccepted {
+        /// The port's `device_id`.
+        device_id: u32,
+    },
+    /// The server refused a port.
+    PortRefused {
+        /// The port's `device_id`.
+        device_id: u32,
+        /// The server's `ResultCode`, an NTSTATUS.
+        status: u32,
+    },
     /// The server refused a printer.
     PrinterRefused {
         /// The printer's `device_id`.
@@ -257,6 +307,25 @@ pub enum DeviceRedirectionOutput {
         device_id: u32,
         /// What the server asks.
         request: PrinterRequest,
+    },
+    /// The server asks the host about a port. The host answers with the `respond_*` method the
+    /// request names, by `completion_id`, in any order. Several requests on one opened port may
+    /// wait at once: a program can wait for data or an event while it writes.
+    PortRequest {
+        /// The ID the answer is paired by.
+        completion_id: u32,
+        /// The port's `device_id`.
+        device_id: u32,
+        /// What the server asks.
+        request: PortRequest,
+    },
+    /// A port the host opened is closed without its [`PortRequest::Close`], because the channel
+    /// started over or ended. Requests about it that the host still owes are no longer awaited.
+    PortAborted {
+        /// The port's `device_id`.
+        device_id: u32,
+        /// The opened port's ID, from its [`PortRequest::Open`].
+        file_id: u32,
     },
     /// A job the host opened ended without its [`PrinterRequest::Close`], so its data may be cut
     /// short: its printer was removed, or the channel started over or ended. Requests about it
@@ -464,6 +533,54 @@ pub enum PrinterRequest {
     },
 }
 
+/// What the server asks the host about a port. The helper passes on what the server's program and
+/// driver ask: what a request means is between them and the host's port.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PortRequest {
+    /// Open the port as `file_id`. Answer with [`DeviceRedirection::respond_port`]. The server
+    /// also opens a port only to look at it, as when a program lists the ports. Whether a port that
+    /// is open already opens again is the host's to say.
+    Open {
+        /// The ID later requests name this opening by, chosen by the helper.
+        file_id: u32,
+        /// `DesiredAccess`, the access the server asks for.
+        desired_access: u32,
+    },
+    /// Read at most `length` bytes. Answer with [`DeviceRedirection::respond_read`], with fewer
+    /// bytes or none where the port's timeouts say so.
+    Read {
+        /// The opened port.
+        file_id: u32,
+        /// The most bytes to read, as the server sized it, possibly zero.
+        length: u32,
+    },
+    /// Write `data`. Answer with [`DeviceRedirection::respond_write`].
+    Write {
+        /// The opened port.
+        file_id: u32,
+        /// The bytes to write, possibly none.
+        data: Vec<u8>,
+    },
+    /// Do what the control `code` asks. Answer with [`DeviceRedirection::respond_control`]. For a
+    /// serial port, [`serial::SerialRequest::decode`] reads `code` and `input`.
+    Control {
+        /// The opened port.
+        file_id: u32,
+        /// `IoControlCode`.
+        code: u32,
+        /// `InputBuffer`.
+        input: Vec<u8>,
+        /// The most bytes the answer may hold, as the server sized it.
+        output_length: u32,
+    },
+    /// Close the port. Answer with [`DeviceRedirection::respond_port`]. Every other request about
+    /// `file_id` that the host still owes is no longer awaited.
+    Close {
+        /// The opened port.
+        file_id: u32,
+    },
+}
+
 /// A change to the settings the host keeps for its printers, one record for each printer name, to
 /// give back as [`Printer::settings`] on a later connect to the same server.
 ///
@@ -551,12 +668,12 @@ pub enum RespondError {
     NotRequested,
     /// The request under that `completion_id` asks for a different answer.
     WrongKind,
-    /// The answer holds more bytes than the read asked for, or counts more than the write
-    /// carried.
+    /// The answer holds more bytes than the read or the control asked for, or counts more than the
+    /// write carried.
     TooLong,
-    /// The answer cannot be encoded: the bytes read, a volume's label or file system name, or the
-    /// name of a listed entry, make the response longer than the `u32::MAX` bytes its message
-    /// carries. The request still waits.
+    /// The answer cannot be encoded: the bytes read or a control's output, a volume's label or file
+    /// system name, or the name of a listed entry, make the response longer than the `u32::MAX`
+    /// bytes its message carries. The request still waits.
     Encode(EncodeError),
 }
 
@@ -586,6 +703,9 @@ enum PendingKind {
         length: u32,
         delete: Option<bool>,
     },
+    Control {
+        output_length: u32,
+    },
     Volume {
         class: u32,
     },
@@ -596,24 +716,35 @@ enum PendingKind {
         class: u32,
         pattern: Vec<char>,
     },
-    OpenJob,
-    CloseJob,
+    OpenHandle(HandleKind),
+    CloseHandle(HandleKind),
 }
 
 impl PendingKind {
+    fn write(data: &[u8]) -> Self {
+        Self::Write {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "the request's Length, read from 32 bits"
+            )]
+            length: data.len() as u32,
+        }
+    }
+
     /// The body of a failed response to the request this stands for: its response layout's
     /// fields zeroed, a Set Information's `Length` repeated (2.2.3.4.9).
     fn failed_body(&self) -> Vec<u8> {
         let major = match self {
-            Self::Open { .. } => pdu::IRP_MJ_CREATE,
+            Self::Open { .. } | Self::OpenHandle(HandleKind::Port) => pdu::IRP_MJ_CREATE,
             Self::Read { .. } => pdu::IRP_MJ_READ,
             Self::Write { .. } => pdu::IRP_MJ_WRITE,
             Self::Set { length, .. } => return length.to_le_bytes().to_vec(),
+            Self::Control { .. } => pdu::IRP_MJ_DEVICE_CONTROL,
             Self::Volume { .. } => pdu::IRP_MJ_QUERY_VOLUME_INFORMATION,
             Self::Information { .. } => pdu::IRP_MJ_QUERY_INFORMATION,
             Self::Listing { .. } => pdu::IRP_MJ_DIRECTORY_CONTROL,
-            Self::OpenJob => return PRINT_CREATE_FAILED.to_vec(),
-            Self::CloseJob => pdu::IRP_MJ_CLOSE,
+            Self::OpenHandle(HandleKind::Job) => return PRINT_CREATE_FAILED.to_vec(),
+            Self::CloseHandle(_) => pdu::IRP_MJ_CLOSE,
         };
         pdu::failure_body(major).to_vec()
     }
@@ -623,10 +754,20 @@ impl PendingKind {
 /// 2.2.2.10).
 const PRINT_CREATE_FAILED: [u8; 4] = [0; 4];
 
+/// A Port Create Response's `Information` (`[MS-RDPESP]` 3.2.5.1.7).
+const PORT_CREATE_INFORMATION: u8 = 0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Job {
+enum HandleKind {
+    Job,
+    Port,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Handle {
     device_id: u32,
-    job_id: u32,
+    file_id: u32,
+    kind: HandleKind,
 }
 
 /// A file the host opened.
@@ -661,7 +802,7 @@ pub struct DeviceRedirection {
     pending: Vec<Pending>,
     /// Files the host opened and the server has not closed.
     files: Vec<OpenFile>,
-    jobs: Vec<Job>,
+    handles: Vec<Handle>,
     last_file_id: u32,
     /// Whether the host registered both Easy Print dynamic channels.
     easy_print_channels: bool,
@@ -697,7 +838,7 @@ impl DeviceRedirection {
             terminated: false,
             pending: Vec::new(),
             files: Vec::new(),
-            jobs: Vec::new(),
+            handles: Vec::new(),
             last_file_id: 0,
             easy_print_channels: false,
         };
@@ -719,6 +860,23 @@ impl DeviceRedirection {
         self.room_for(announce.device_data.len(), None)
             .map_err(DriveError::Encode)?;
         Ok(self.add_device(announce, DeviceKind::Drive { device_names }, None))
+    }
+
+    /// Redirect one more port. It is announced with the other devices the host holds when User
+    /// Logged On arrives, and none is added after that until the server starts the channel over. A
+    /// port cannot be removed: `[MS-RDPESP]` 2.2.2.1 leaves the message that would do it out.
+    pub fn add_port(&mut self, port: Port) -> Result<(), PortError> {
+        if self.holds(port.device_id) {
+            return Err(PortError::DuplicateId(port.device_id));
+        }
+        let announce = port_announce(port)?;
+        if self.logged_on {
+            return Err(PortError::AlreadyAnnounced);
+        }
+        self.room_for(announce.device_data.len(), None)
+            .map_err(PortError::Encode)?;
+        self.add_device(announce, DeviceKind::Port, None);
+        Ok(())
     }
 
     /// Tell the helper the session's host dynamic channel names, the list
@@ -878,7 +1036,7 @@ impl DeviceRedirection {
                     delete: f.delete,
                 }),
         );
-        outputs.extend(self.abort_jobs(|job| job.device_id == device_id));
+        outputs.extend(self.abort_handles(|handle| handle.device_id == device_id));
         if state == (DeviceState::Waiting { removed: false }) {
             self.devices[at].state = DeviceState::Waiting { removed: true };
             return Ok(outputs);
@@ -937,8 +1095,8 @@ impl DeviceRedirection {
         })
     }
 
-    /// The answer to [`DriveRequest::Read`]: the bytes read, at most the `length` asked for
-    /// and fewer at the file's end, or the NTSTATUS the host failed with.
+    /// The answer to [`DriveRequest::Read`] and [`PortRequest::Read`]: the bytes read, at most the
+    /// `length` asked for and fewer at the file's end, or the NTSTATUS the host failed with.
     pub fn respond_read(
         &mut self,
         completion_id: u32,
@@ -969,8 +1127,8 @@ impl DeviceRedirection {
         ))
     }
 
-    /// The answer to [`DriveRequest::Write`] and [`PrinterRequest::Write`]: how many bytes were
-    /// written, at most the data's length, or the NTSTATUS the host failed with.
+    /// The answer to [`DriveRequest::Write`], [`PrinterRequest::Write`] and [`PortRequest::Write`]:
+    /// how many bytes were written, at most the data's length, or the NTSTATUS the host failed with.
     pub fn respond_write(
         &mut self,
         completion_id: u32,
@@ -1005,20 +1163,66 @@ impl DeviceRedirection {
         completion_id: u32,
         answer: Result<(), u32>,
     ) -> Result<Vec<u8>, RespondError> {
-        let pending = self.take_pending(completion_id, |k| {
-            matches!(k, PendingKind::OpenJob | PendingKind::CloseJob)
-        })?;
+        self.respond_handle(completion_id, answer, HandleKind::Job)
+    }
+
+    /// The answer to [`PortRequest::Open`] and [`PortRequest::Close`]: done, or the NTSTATUS the
+    /// host failed with. A port whose Close failed is closed too.
+    pub fn respond_port(
+        &mut self,
+        completion_id: u32,
+        answer: Result<(), u32>,
+    ) -> Result<Vec<u8>, RespondError> {
+        self.respond_handle(completion_id, answer, HandleKind::Port)
+    }
+
+    fn respond_handle(
+        &mut self,
+        completion_id: u32,
+        answer: Result<(), u32>,
+        kind: HandleKind,
+    ) -> Result<Vec<u8>, RespondError> {
+        let pending = self.take_pending(
+            completion_id,
+            |k| matches!(k, PendingKind::OpenHandle(of) | PendingKind::CloseHandle(of) if *of == kind),
+        )?;
         Ok(match answer {
-            Ok(()) if matches!(pending.kind, PendingKind::OpenJob) => {
-                self.jobs.push(Job {
+            Ok(()) if matches!(pending.kind, PendingKind::OpenHandle(_)) => {
+                self.handles.push(Handle {
                     device_id: pending.device_id,
-                    job_id: pending.file_id,
+                    file_id: pending.file_id,
+                    kind,
                 });
-                complete(&pending, STATUS_SUCCESS, &pending.file_id.to_le_bytes())
+                let mut body = pending.file_id.to_le_bytes().to_vec();
+                if kind == HandleKind::Port {
+                    body.push(PORT_CREATE_INFORMATION);
+                }
+                complete(&pending, STATUS_SUCCESS, &body)
             }
             Ok(()) => complete(&pending, STATUS_SUCCESS, &pending.kind.failed_body()),
             Err(status) => complete(&pending, status, &pending.kind.failed_body()),
         })
+    }
+
+    /// The answer to [`PortRequest::Control`]: `status`, the NTSTATUS the port gave, and
+    /// `output`, at most the `output_length` asked for. For a serial port,
+    /// [`serial::SerialAnswer::encode`] makes `output`.
+    pub fn respond_control(
+        &mut self,
+        completion_id: u32,
+        status: u32,
+        output: &[u8],
+    ) -> Result<Vec<u8>, RespondError> {
+        let at = self.pending_at(completion_id, |k| matches!(k, PendingKind::Control { .. }))?;
+        let PendingKind::Control { output_length } = self.pending[at].kind else {
+            unreachable!("pending_at matched a Control")
+        };
+        if output.len() > output_length as usize {
+            return Err(RespondError::TooLong);
+        }
+        let body = pdu::length_prefixed(output, false).map_err(RespondError::Encode)?;
+        let pending = self.pending.remove(at);
+        Ok(complete(&pending, status, &body))
     }
 
     /// The answer to [`DriveRequest::SetEndOfFile`], [`DriveRequest::SetAllocationSize`],
@@ -1192,7 +1396,7 @@ impl DeviceRedirection {
                     .unwrap_or(0);
                 vec![Send(
                     pdu::encode_client_capabilities(&client_capabilities(version))
-                        .expect("client_capabilities builds three sets"),
+                        .expect("client_capabilities builds four sets"),
                 )]
             }
             RdpdrPdu::ClientIdConfirm { client_id, .. } => match self.announced_as {
@@ -1269,6 +1473,13 @@ impl DeviceRedirection {
                         DeviceRedirectionOutput::PrinterAccepted { device_id }
                     }
                     DeviceKind::Printer { .. } => DeviceRedirectionOutput::PrinterRefused {
+                        device_id,
+                        status: result_code,
+                    },
+                    DeviceKind::Port if accepted => {
+                        DeviceRedirectionOutput::PortAccepted { device_id }
+                    }
+                    DeviceKind::Port => DeviceRedirectionOutput::PortRefused {
                         device_id,
                         status: result_code,
                     },
@@ -1429,6 +1640,9 @@ impl DeviceRedirection {
         };
         let body = match &request.body {
             Ok(body) => body.clone(),
+            Err(_) if request.major == pdu::IRP_MJ_DEVICE_CONTROL && kind != DeviceKind::Port => {
+                return refuse_on(kind, &request, STATUS_NOT_SUPPORTED);
+            }
             Err(error) => {
                 tracing::warn!(target: "rdp_rdpdr", %error, major = request.major, "Device I/O Request refused");
                 return refuse_on(kind, &request, STATUS_UNSUCCESSFUL);
@@ -1437,6 +1651,7 @@ impl DeviceRedirection {
         match kind {
             DeviceKind::Drive { device_names } => self.drive_request(&request, body, device_names),
             DeviceKind::Printer { .. } => self.printer_request(kind, &request, body),
+            DeviceKind::Port => self.port_request(&request, body),
         }
     }
 
@@ -1450,9 +1665,10 @@ impl DeviceRedirection {
         body: IoBody,
     ) -> Vec<DeviceRedirectionOutput> {
         let reject = |status| refuse_on(kind, request, status);
-        let job = Job {
+        let job = Handle {
             device_id: request.device_id,
-            job_id: request.file_id,
+            file_id: request.file_id,
+            kind: HandleKind::Job,
         };
         match (request.major, body) {
             (pdu::IRP_MJ_CREATE, _) => {
@@ -1462,21 +1678,15 @@ impl DeviceRedirection {
                 }
                 self.open_job(request)
             }
-            (pdu::IRP_MJ_WRITE | pdu::IRP_MJ_CLOSE, _) if !self.jobs.contains(&job) => {
+            (pdu::IRP_MJ_WRITE | pdu::IRP_MJ_CLOSE, _) if !self.handles.contains(&job) => {
                 reject(STATUS_UNSUCCESSFUL)
             }
             (pdu::IRP_MJ_WRITE, IoBody::Write { data, .. }) => self.ask_printer(
                 request,
-                job.job_id,
-                PendingKind::Write {
-                    #[expect(
-                        clippy::cast_possible_truncation,
-                        reason = "the request's Length, read from 32 bits"
-                    )]
-                    length: data.len() as u32,
-                },
+                job.file_id,
+                PendingKind::write(&data),
                 PrinterRequest::Write {
-                    job_id: job.job_id,
+                    job_id: job.file_id,
                     data,
                     xps: matches!(kind, DeviceKind::Printer { uses_xps: true, .. }),
                 },
@@ -1484,38 +1694,142 @@ impl DeviceRedirection {
             (pdu::IRP_MJ_CLOSE, _) if self.is_waiting(request.completion_id) => {
                 reject(STATUS_UNSUCCESSFUL)
             }
-            (pdu::IRP_MJ_CLOSE, _) => self.close_job(request, job),
+            (pdu::IRP_MJ_CLOSE, _) => self.close_handle(request, job),
             (major, _) if pdu::is_known_major(major) => reject(STATUS_NOT_SUPPORTED),
             _ => reject(STATUS_UNSUCCESSFUL),
         }
     }
 
-    /// A job's Close answers the writes the host still owes `STATUS_CANCELLED` (3.2.5.2.5).
-    fn close_job(&mut self, request: &IoRequest, job: Job) -> Vec<DeviceRedirectionOutput> {
-        self.jobs.retain(|j| *j != job);
-        let mut outputs =
-            self.cancel_pending(|p| p.device_id == job.device_id && p.file_id == job.job_id);
+    /// A job's or a port's Close answers what the host still owes on it `STATUS_CANCELLED`
+    /// (3.2.5.2.5, `[MS-RDPESP]` 3.2.5.1.3).
+    fn close_handle(
+        &mut self,
+        request: &IoRequest,
+        handle: Handle,
+    ) -> Vec<DeviceRedirectionOutput> {
+        self.handles.retain(|h| *h != handle);
+        let Handle {
+            device_id,
+            file_id,
+            kind,
+        } = handle;
+        let completion_id = request.completion_id;
+        let mut outputs = self.cancel_pending(|p| p.device_id == device_id && p.file_id == file_id);
         self.pending.push(Pending {
-            completion_id: request.completion_id,
-            device_id: job.device_id,
-            file_id: job.job_id,
-            kind: PendingKind::CloseJob,
+            completion_id,
+            device_id,
+            file_id,
+            kind: PendingKind::CloseHandle(kind),
         });
-        outputs.push(DeviceRedirectionOutput::PrinterRequest {
-            completion_id: request.completion_id,
-            device_id: job.device_id,
-            request: PrinterRequest::Close { job_id: job.job_id },
+        outputs.push(match kind {
+            HandleKind::Job => DeviceRedirectionOutput::PrinterRequest {
+                completion_id,
+                device_id,
+                request: PrinterRequest::Close { job_id: file_id },
+            },
+            HandleKind::Port => DeviceRedirectionOutput::PortRequest {
+                completion_id,
+                device_id,
+                request: PortRequest::Close { file_id },
+            },
         });
         outputs
     }
 
-    fn abort_jobs(&mut self, which: impl Fn(&Job) -> bool) -> Vec<DeviceRedirectionOutput> {
-        self.jobs
-            .extract_if(.., |job| which(job))
-            .map(|job| DeviceRedirectionOutput::JobAborted {
-                device_id: job.device_id,
-                job_id: job.job_id,
-            })
+    /// A port's request: each one `[MS-RDPESP]` names reaches the host, and every other known one is
+    /// `STATUS_NOT_SUPPORTED`.
+    fn port_request(&mut self, request: &IoRequest, body: IoBody) -> Vec<DeviceRedirectionOutput> {
+        let reject = |status| refuse(request, status);
+        let port = Handle {
+            device_id: request.device_id,
+            file_id: request.file_id,
+            kind: HandleKind::Port,
+        };
+        match (request.major, body) {
+            (pdu::IRP_MJ_CREATE, IoBody::Create(create)) => {
+                if self.open_count() >= MAX_OPEN_FILES {
+                    tracing::warn!(target: "rdp_rdpdr", "port open refused: too many files open");
+                    return reject(STATUS_TOO_MANY_OPENED_FILES);
+                }
+                let file_id = self.new_file_id();
+                self.ask_port(
+                    request,
+                    file_id,
+                    PendingKind::OpenHandle(HandleKind::Port),
+                    PortRequest::Open {
+                        file_id,
+                        desired_access: create.desired_access,
+                    },
+                )
+            }
+            (
+                pdu::IRP_MJ_READ
+                | pdu::IRP_MJ_WRITE
+                | pdu::IRP_MJ_DEVICE_CONTROL
+                | pdu::IRP_MJ_CLOSE,
+                _,
+            ) if !self.handles.contains(&port) => reject(STATUS_UNSUCCESSFUL),
+            (pdu::IRP_MJ_READ, IoBody::Read { length, .. }) => self.ask_port(
+                request,
+                port.file_id,
+                PendingKind::Read { length },
+                PortRequest::Read {
+                    file_id: port.file_id,
+                    length,
+                },
+            ),
+            (pdu::IRP_MJ_WRITE, IoBody::Write { data, .. }) => self.ask_port(
+                request,
+                port.file_id,
+                PendingKind::write(&data),
+                PortRequest::Write {
+                    file_id: port.file_id,
+                    data,
+                },
+            ),
+            (
+                pdu::IRP_MJ_DEVICE_CONTROL,
+                IoBody::DeviceControl {
+                    code,
+                    input,
+                    output_length,
+                },
+            ) => self.ask_port(
+                request,
+                port.file_id,
+                PendingKind::Control { output_length },
+                PortRequest::Control {
+                    file_id: port.file_id,
+                    code,
+                    input,
+                    output_length,
+                },
+            ),
+            (pdu::IRP_MJ_CLOSE, _) if self.is_waiting(request.completion_id) => {
+                reject(STATUS_UNSUCCESSFUL)
+            }
+            (pdu::IRP_MJ_CLOSE, _) => self.close_handle(request, port),
+            (major, _) if pdu::is_known_major(major) => reject(STATUS_NOT_SUPPORTED),
+            _ => reject(STATUS_UNSUCCESSFUL),
+        }
+    }
+
+    fn abort_handles(&mut self, which: impl Fn(&Handle) -> bool) -> Vec<DeviceRedirectionOutput> {
+        self.handles
+            .extract_if(.., |handle| which(handle))
+            .map(
+                |Handle {
+                     device_id,
+                     file_id,
+                     kind,
+                 }| match kind {
+                    HandleKind::Job => DeviceRedirectionOutput::JobAborted {
+                        device_id,
+                        job_id: file_id,
+                    },
+                    HandleKind::Port => DeviceRedirectionOutput::PortAborted { device_id, file_id },
+                },
+            )
             .collect()
     }
 
@@ -1526,11 +1840,13 @@ impl DeviceRedirection {
             .filter(|p| {
                 matches!(
                     p.kind,
-                    PendingKind::Open { .. } | PendingKind::OpenJob | PendingKind::CloseJob
+                    PendingKind::Open { .. }
+                        | PendingKind::OpenHandle(_)
+                        | PendingKind::CloseHandle(_)
                 )
             })
             .count();
-        self.files.len() + self.jobs.len() + waiting
+        self.files.len() + self.handles.len() + waiting
     }
 
     fn is_waiting(&self, completion_id: u32) -> bool {
@@ -1544,16 +1860,17 @@ impl DeviceRedirection {
         self.ask_printer(
             request,
             job_id,
-            PendingKind::OpenJob,
+            PendingKind::OpenHandle(HandleKind::Job),
             PrinterRequest::Open { job_id },
         )
     }
 
     fn new_file_id(&mut self) -> u32 {
-        let (files, jobs, pending) = (&self.files, &self.jobs, &self.pending);
+        let (files, handles) = (&self.files, &self.handles);
+        let pending = &self.pending;
         next_id(&mut self.last_file_id, |id| {
             files.iter().any(|f| f.file_id == id)
-                || jobs.iter().any(|j| j.job_id == id)
+                || handles.iter().any(|h| h.file_id == id)
                 || pending.iter().any(|p| p.file_id == id)
         })
     }
@@ -1771,13 +2088,7 @@ impl DeviceRedirection {
         self.ask(
             request,
             file_id,
-            PendingKind::Write {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "the request's Length, read from 32 bits"
-                )]
-                length: data.len() as u32,
-            },
+            PendingKind::write(&data),
             DriveRequest::Write {
                 file_id,
                 offset,
@@ -1916,14 +2227,12 @@ impl DeviceRedirection {
         kind: PendingKind,
         drive_request: DriveRequest,
     ) -> Vec<DeviceRedirectionOutput> {
-        if let Err(refusal) = self.wait(request, file_id, kind) {
-            return vec![refusal];
-        }
-        vec![DeviceRedirectionOutput::DriveRequest {
+        let output = DeviceRedirectionOutput::DriveRequest {
             completion_id: request.completion_id,
             device_id: request.device_id,
             request: drive_request,
-        }]
+        };
+        self.wait(request, file_id, kind, output)
     }
 
     fn ask_printer(
@@ -1933,14 +2242,27 @@ impl DeviceRedirection {
         kind: PendingKind,
         printer_request: PrinterRequest,
     ) -> Vec<DeviceRedirectionOutput> {
-        if let Err(refusal) = self.wait(request, file_id, kind) {
-            return vec![refusal];
-        }
-        vec![DeviceRedirectionOutput::PrinterRequest {
+        let output = DeviceRedirectionOutput::PrinterRequest {
             completion_id: request.completion_id,
             device_id: request.device_id,
             request: printer_request,
-        }]
+        };
+        self.wait(request, file_id, kind, output)
+    }
+
+    fn ask_port(
+        &mut self,
+        request: &IoRequest,
+        file_id: u32,
+        kind: PendingKind,
+        port_request: PortRequest,
+    ) -> Vec<DeviceRedirectionOutput> {
+        let output = DeviceRedirectionOutput::PortRequest {
+            completion_id: request.completion_id,
+            device_id: request.device_id,
+            request: port_request,
+        };
+        self.wait(request, file_id, kind, output)
     }
 
     fn wait(
@@ -1948,7 +2270,8 @@ impl DeviceRedirection {
         request: &IoRequest,
         file_id: u32,
         kind: PendingKind,
-    ) -> Result<(), DeviceRedirectionOutput> {
+        output: DeviceRedirectionOutput,
+    ) -> Vec<DeviceRedirectionOutput> {
         let status = if self.pending.len() >= MAX_PENDING_REQUESTS {
             tracing::warn!(target: "rdp_rdpdr", "Device I/O Request refused: too many waiting");
             STATUS_INSUFFICIENT_RESOURCES
@@ -1958,12 +2281,12 @@ impl DeviceRedirection {
             STATUS_SUCCESS
         };
         if status != STATUS_SUCCESS {
-            return Err(DeviceRedirectionOutput::Send(pdu::encode_io_completion(
+            return vec![DeviceRedirectionOutput::Send(pdu::encode_io_completion(
                 request.device_id,
                 request.completion_id,
                 status,
                 &kind.failed_body(),
-            )));
+            ))];
         }
         self.pending.push(Pending {
             completion_id: request.completion_id,
@@ -1971,7 +2294,7 @@ impl DeviceRedirection {
             file_id,
             kind,
         });
-        Ok(())
+        vec![output]
     }
 
     fn take_pending(
@@ -2013,7 +2336,8 @@ impl DeviceRedirection {
             .collect()
     }
 
-    /// Forget every file, job and waiting request, telling the host of each file and job.
+    /// Forget every file, job, open port and waiting request, telling the host of each but the
+    /// requests.
     fn close_all(&mut self) -> Vec<DeviceRedirectionOutput> {
         self.pending.clear();
         let mut outputs: Vec<_> = self
@@ -2025,7 +2349,7 @@ impl DeviceRedirection {
                 delete: f.delete,
             })
             .collect();
-        outputs.extend(self.abort_jobs(|_| true));
+        outputs.extend(self.abort_handles(|_| true));
         outputs
     }
 
@@ -2213,8 +2537,8 @@ fn client_version(server: u16) -> u16 {
         .unwrap_or(CLIENT_VERSIONS[CLIENT_VERSIONS.len() - 1])
 }
 
-/// The General, Printer and Drive capability sets this client supports (2.2.2.8).
-fn client_capabilities(version: u16) -> [CapabilitySet; 3] {
+/// The General, Printer, Port and Drive capability sets this client supports (2.2.2.8).
+fn client_capabilities(version: u16) -> [CapabilitySet; 4] {
     [
         CapabilitySet::General(GeneralCapability {
             version: GENERAL_CAPABILITY_VERSION_02,
@@ -2233,24 +2557,32 @@ fn client_capabilities(version: u16) -> [CapabilitySet; 3] {
             version: pdu::PRINT_CAPABILITY_VERSION_01,
         },
         CapabilitySet::Other {
+            kind: pdu::CAP_PORT_TYPE,
+            version: pdu::PORT_CAPABILITY_VERSION_01,
+        },
+        CapabilitySet::Other {
             kind: CAP_DRIVE_TYPE,
             version: DRIVE_CAPABILITY_VERSION_02,
         },
     ]
 }
 
+/// Whether `PreferredDosName` may hold `name`'s characters (2.2.1.3), whatever its length.
+fn is_dos_name(name: &str) -> bool {
+    let last = name.len().saturating_sub(1);
+    !name.is_empty()
+        && name.bytes().enumerate().all(|(at, b)| {
+            b.is_ascii() && b != 0 && !b"<>\"/\\|".contains(&b) && (b != b':' || at == last)
+        })
+}
+
 /// A drive's announcement: its name cut to fit `PreferredDosName`, and in full as
 /// NUL-terminated ASCII in `DeviceData`, which the server reads as 8-bit characters.
 fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
-    let name = &drive.name;
-    let last = name.len().saturating_sub(1);
-    let valid = !name.is_empty()
-        && name.bytes().enumerate().all(|(at, b)| {
-            b.is_ascii() && b != 0 && !b"<>\"/\\|".contains(&b) && (b != b':' || at == last)
-        });
-    if !valid {
+    if !is_dos_name(&drive.name) {
         return Err(DriveError::InvalidName(drive.name));
     }
+    let name = &drive.name;
     let mut preferred_dos_name = [0; DOS_NAME_SIZE];
     let fits = name.len().min(DOS_NAME_SIZE - 1);
     preferred_dos_name[..fits].copy_from_slice(&name.as_bytes()[..fits]);
@@ -2260,6 +2592,25 @@ fn drive_announce(drive: Drive) -> Result<DeviceAnnounce, DriveError> {
         device_id: drive.device_id,
         preferred_dos_name,
         device_data,
+    })
+}
+
+/// A port's announcement: its name whole in `PreferredDosName`, and no `DeviceData`
+/// (`[MS-RDPESP]` 2.2.2.1).
+fn port_announce(port: Port) -> Result<DeviceAnnounce, PortError> {
+    if !is_dos_name(&port.name) || port.name.len() >= DOS_NAME_SIZE {
+        return Err(PortError::InvalidName(port.name));
+    }
+    let mut preferred_dos_name = [0; DOS_NAME_SIZE];
+    preferred_dos_name[..port.name.len()].copy_from_slice(port.name.as_bytes());
+    Ok(DeviceAnnounce {
+        device_type: match port.kind {
+            PortKind::Serial => pdu::RDPDR_DTYP_SERIAL,
+            PortKind::Parallel => pdu::RDPDR_DTYP_PARALLEL,
+        },
+        device_id: port.device_id,
+        preferred_dos_name,
+        device_data: Vec::new(),
     })
 }
 
@@ -2412,9 +2763,9 @@ mod tests {
     }
 
     /// The capability response carries General (always-set ioCode1, no security bits, no async
-    /// I/O, User Logged On), Printer version 1 and Drive version 2, and nothing else.
+    /// I/O, User Logged On), Printer version 1, Port version 1 and Drive version 2, and nothing else.
     #[test]
-    fn capabilities_are_answered_with_general_printer_and_drive() {
+    fn capabilities_are_answered_with_general_printer_port_and_drive() {
         let mut h = helper();
         h.process(&server_announce(0x0c, 7));
         let outputs = h.process(&SERVER_CAPABILITIES);
@@ -2426,7 +2777,7 @@ mod tests {
                     .as_slice()
             ]
         );
-        let [CapabilitySet::General(general), _, drive] = client_capabilities(0x0c) else {
+        let [CapabilitySet::General(general), _, _, drive] = client_capabilities(0x0c) else {
             unreachable!()
         };
         assert_eq!(general.io_code1, 0x3FFF);
@@ -2567,6 +2918,19 @@ mod tests {
         for field in [1, file_id, completion_id, major, minor] {
             m.extend_from_slice(&field.to_le_bytes());
         }
+        m
+    }
+
+    fn to_device(device_id: u8, mut request: Vec<u8>) -> Vec<u8> {
+        request[4] = device_id;
+        request
+    }
+
+    fn answer_from(device_id: u8, completion_id: u8, status: u32, body: &[u8]) -> Vec<u8> {
+        let mut m = vec![0x72, 0x44, 0x43, 0x49, device_id, 0, 0, 0];
+        m.extend_from_slice(&[completion_id, 0, 0, 0]);
+        m.extend_from_slice(&status.to_le_bytes());
+        m.extend_from_slice(body);
         m
     }
 
@@ -4312,31 +4676,17 @@ mod tests {
 
     /// `[MS-RDPEPC]` 4.1.9's layout, with its `Offset` and data.
     fn print_write(completion_id: u8, job_id: u32, offset: u64, data: &[u8]) -> Vec<u8> {
-        let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0];
-        m.extend_from_slice(&job_id.to_le_bytes());
-        m.extend_from_slice(&[completion_id, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]);
-        m.extend_from_slice(&(data.len() as u32).to_le_bytes());
-        m.extend_from_slice(&offset.to_le_bytes());
-        m.extend_from_slice(&[0; 20]);
-        m.extend_from_slice(data);
-        m
+        to_device(2, write(completion_id.into(), job_id, offset, data))
     }
 
     /// `[MS-RDPEPC]` 4.1.8.
     fn print_close(completion_id: u8, job_id: u32) -> Vec<u8> {
-        let mut m = vec![0x72, 0x44, 0x52, 0x49, 2, 0, 0, 0];
-        m.extend_from_slice(&job_id.to_le_bytes());
-        m.extend_from_slice(&[completion_id, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0]);
-        m.extend_from_slice(&[0; 32]);
-        m
+        to_device(2, close(completion_id.into(), job_id))
     }
 
     /// A response from printer 2, laid out as `[MS-RDPEPC]` 4.1.10-12.
     fn printed(completion_id: u8, status: u32, body: &[u8]) -> Vec<u8> {
-        let mut m = vec![0x72, 0x44, 0x43, 0x49, 2, 0, 0, 0, completion_id, 0, 0, 0];
-        m.extend_from_slice(&status.to_le_bytes());
-        m.extend_from_slice(body);
-        m
+        answer_from(2, completion_id, status, body)
     }
 
     fn print_request(completion_id: u32, request: PrinterRequest) -> Vec<DeviceRedirectionOutput> {
@@ -5029,16 +5379,509 @@ mod tests {
         ));
     }
 
-    /// `[MS-RDPEFS]` 3.2.5.1.8: the client lists what it can support, so the Printer capability
-    /// set (2.2.2.7.2) goes out before the host redirects any printer.
+    /// `[MS-RDPEFS]` 3.2.5.1.8: the client lists what it can support, so the Printer and Port
+    /// capability sets (2.2.2.7.2, 2.2.2.7.3) go out before the host redirects a printer or a port.
     #[test]
-    fn the_printer_capability_set_is_sent_without_a_printer() {
+    fn the_printer_and_port_capability_sets_are_sent_without_either() {
         let mut h = helper();
         h.process(&server_announce(0x0d, 7));
         let outputs = h.process(&SERVER_CAPABILITIES);
         let sets = sent(&outputs)[0];
-        assert_eq!(sets[4], 3, "numCapabilities");
+        assert_eq!(sets[4], 4, "numCapabilities");
         assert_eq!(&sets[52..60], &[2, 0, 8, 0, 1, 0, 0, 0]);
+        assert_eq!(&sets[60..68], &[3, 0, 8, 0, 1, 0, 0, 0]);
+        assert_eq!(&sets[68..], &[4, 0, 8, 0, 2, 0, 0, 0]);
+    }
+
+    fn port(device_id: u32, kind: PortKind, name: &str) -> Port {
+        Port {
+            device_id,
+            kind,
+            name: name.to_string(),
+        }
+    }
+
+    /// Port 1 is COM1 and port 2 is LPT1, both accepted, beside drive 9.
+    fn with_ports() -> DeviceRedirection {
+        let mut h = DeviceRedirection::new("host", vec![drive(9, "d")], 0).unwrap();
+        h.add_port(port(1, PortKind::Serial, "COM1")).unwrap();
+        h.add_port(port(2, PortKind::Parallel, "LPT1")).unwrap();
+        let mut h = logged_on(h);
+        for device_id in [1, 2, 9] {
+            h.process(&device_reply(device_id, STATUS_SUCCESS));
+        }
+        h
+    }
+
+    /// `[MS-RDPESP]` 4.2.
+    fn port_create(device_id: u8, completion_id: u8) -> Vec<u8> {
+        let mut m = header(0, completion_id.into(), IRP_MJ_CREATE, 0);
+        m.extend_from_slice(&[0x80, 0, 0x10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        m.extend_from_slice(&[7, 0, 0, 0, 1, 0, 0, 0, 0x60, 0, 0, 0, 0, 0, 0, 0]);
+        to_device(device_id, m)
+    }
+
+    /// `[MS-RDPESP]` 4.4's close request.
+    fn port_close(device_id: u8, file_id: u32, completion_id: u8) -> Vec<u8> {
+        to_device(device_id, close(completion_id.into(), file_id))
+    }
+
+    fn port_request(
+        device_id: u32,
+        completion_id: u32,
+        request: PortRequest,
+    ) -> Vec<DeviceRedirectionOutput> {
+        vec![DeviceRedirectionOutput::PortRequest {
+            completion_id,
+            device_id,
+            request,
+        }]
+    }
+
+    fn open_port(h: &mut DeviceRedirection, device_id: u8) -> u32 {
+        let outputs = h.process(&port_create(device_id, 0));
+        let [
+            DeviceRedirectionOutput::PortRequest {
+                request: PortRequest::Open { file_id, .. },
+                ..
+            },
+        ] = outputs[..]
+        else {
+            panic!("not one Open: {outputs:?}");
+        };
+        h.respond_port(0, Ok(())).unwrap();
+        file_id
+    }
+
+    #[test]
+    fn a_port_is_opened_and_closed_by_the_host() {
+        let mut h = with_ports();
+        let outputs = h.process(&port_create(1, 1));
+        assert_eq!(
+            outputs,
+            port_request(
+                1,
+                1,
+                PortRequest::Open {
+                    file_id: 1,
+                    desired_access: 0x0010_0080
+                }
+            )
+        );
+        assert_eq!(h.respond_job(1, Ok(())), Err(RespondError::WrongKind));
+        assert_eq!(
+            h.respond_port(1, Ok(())),
+            Ok(answer_from(1, 1, STATUS_SUCCESS, &[1, 0, 0, 0, 0])),
+            "4.3: FileId, and an Information of 0 whatever the disposition"
+        );
+        assert_eq!(
+            h.process(&port_close(1, 1, 2)),
+            port_request(1, 2, PortRequest::Close { file_id: 1 })
+        );
+        assert_eq!(
+            h.respond_port(2, Ok(())),
+            Ok(answer_from(1, 2, STATUS_SUCCESS, &[0; 4]))
+        );
+        assert_eq!(
+            sent(&h.process(&port_close(1, 1, 3))),
+            vec![answer_from(1, 3, STATUS_UNSUCCESSFUL, &[0; 4]).as_slice()],
+            "a port closed already"
+        );
+        assert_eq!(h.respond_port(2, Ok(())), Err(RespondError::NotRequested));
+    }
+
+    /// `[MS-RDPESP]` 4.4's read request, with an `Offset` 3.2.5.1.4 says to ignore.
+    fn port_read(device_id: u8, file_id: u32, completion_id: u8, length: u32) -> Vec<u8> {
+        to_device(
+            device_id,
+            read(completion_id.into(), file_id, u64::MAX, length),
+        )
+    }
+
+    /// `[MS-RDPESP]` 4.4's write request, with an `Offset` 3.2.5.1.5 says to ignore.
+    fn port_write(device_id: u8, file_id: u32, completion_id: u8, data: &[u8]) -> Vec<u8> {
+        to_device(
+            device_id,
+            write(completion_id.into(), file_id, u64::MAX, data),
+        )
+    }
+
+    fn port_control(
+        device_id: u8,
+        file_id: u32,
+        completion_id: u8,
+        code: u32,
+        input: &[u8],
+        output_length: u32,
+    ) -> Vec<u8> {
+        let mut m = header(file_id, completion_id.into(), pdu::IRP_MJ_DEVICE_CONTROL, 0);
+        for field in [output_length, input.len() as u32, code] {
+            m.extend_from_slice(&field.to_le_bytes());
+        }
+        m.extend_from_slice(&[0; 20]);
+        m.extend_from_slice(input);
+        to_device(device_id, m)
+    }
+
+    #[test]
+    fn a_ports_reads_and_writes_are_answered_by_the_host() {
+        let mut h = with_ports();
+        let file_id = open_port(&mut h, 1);
+        for length in [0x208, 0] {
+            assert_eq!(
+                h.process(&port_read(1, file_id, 1, length)),
+                port_request(1, 1, PortRequest::Read { file_id, length })
+            );
+            assert_eq!(
+                h.respond_read(1, Ok(&[0; 0x209])),
+                Err(RespondError::TooLong)
+            );
+            assert_eq!(
+                h.respond_read(1, Ok(b"")),
+                Ok(answer_from(1, 1, STATUS_SUCCESS, &[0; 4]))
+            );
+        }
+        h.process(&port_read(1, file_id, 2, 8));
+        assert_eq!(
+            h.respond_control(2, STATUS_SUCCESS, b""),
+            Err(RespondError::WrongKind)
+        );
+        assert_eq!(
+            h.respond_read(2, Ok(b"abc")),
+            Ok(answer_from(1, 2, STATUS_SUCCESS, b"\x03\0\0\0abc"))
+        );
+        for data in [&b"AT\r"[..], b""] {
+            assert_eq!(
+                h.process(&port_write(1, file_id, 3, data)),
+                port_request(
+                    1,
+                    3,
+                    PortRequest::Write {
+                        file_id,
+                        data: data.to_vec()
+                    }
+                )
+            );
+            let written = data.len() as u8;
+            assert_eq!(
+                h.respond_write(3, Ok(data.len() as u32)),
+                Ok(answer_from(1, 3, STATUS_SUCCESS, &[written, 0, 0, 0, 0]))
+            );
+        }
+        h.process(&port_write(1, file_id, 4, b"abc"));
+        assert_eq!(h.respond_write(4, Ok(4)), Err(RespondError::TooLong));
+        assert_eq!(
+            h.respond_write(4, Err(STATUS_CANCELLED)),
+            Ok(answer_from(1, 4, STATUS_CANCELLED, &[0; 5]))
+        );
+    }
+
+    #[test]
+    fn a_ports_control_reaches_the_host_raw_and_is_answered_with_bytes_and_a_status() {
+        let mut h = with_ports();
+        let serial = open_port(&mut h, 1);
+        assert_eq!(
+            h.process(&port_control(1, serial, 0, 0x001B_0050, &[], 4)),
+            port_request(
+                1,
+                0,
+                PortRequest::Control {
+                    file_id: serial,
+                    code: 0x001B_0050,
+                    input: Vec::new(),
+                    output_length: 4,
+                }
+            )
+        );
+        assert_eq!(
+            h.respond_control(0, STATUS_SUCCESS, &[0; 5]),
+            Err(RespondError::TooLong)
+        );
+        assert_eq!(
+            h.respond_control(0, STATUS_SUCCESS, &[0x80, 0x25, 0, 0]),
+            Ok(answer_from(
+                1,
+                0,
+                STATUS_SUCCESS,
+                &[4, 0, 0, 0, 0x80, 0x25, 0, 0]
+            )),
+            "4.4"
+        );
+        let parallel = open_port(&mut h, 2);
+        assert_eq!(
+            h.process(&port_control(2, parallel, 7, 0x0016_0004, &[1, 2], 1)),
+            port_request(
+                2,
+                7,
+                PortRequest::Control {
+                    file_id: parallel,
+                    code: 0x0016_0004,
+                    input: vec![1, 2],
+                    output_length: 1,
+                }
+            )
+        );
+        assert_eq!(
+            h.respond_control(7, 0x8000_0005, &[9]),
+            Ok(answer_from(2, 7, 0x8000_0005, &[1, 0, 0, 0, 9])),
+            "STATUS_BUFFER_OVERFLOW is a warning, whose bytes count"
+        );
+        h.process(&port_control(1, serial, 8, 0x001B_0068, &[], 4));
+        assert_eq!(h.respond_read(8, Ok(b"")), Err(RespondError::WrongKind));
+        assert_eq!(h.respond_port(8, Ok(())), Err(RespondError::WrongKind));
+        assert_eq!(
+            h.respond_control(8, STATUS_NOT_SUPPORTED, &[]),
+            Ok(answer_from(1, 8, STATUS_NOT_SUPPORTED, &[0; 4]))
+        );
+    }
+
+    #[test]
+    fn a_request_no_port_answers_is_refused() {
+        let mut h = with_ports();
+        let file_id = open_port(&mut h, 1);
+        for request in [
+            port_read(1, file_id + 1, 1, 8),
+            port_read(2, file_id, 1, 8),
+            port_control(1, file_id + 1, 1, 0x001B_0050, &[], 4),
+            port_close(2, file_id, 1),
+        ] {
+            assert_eq!(
+                sent(&h.process(&request)),
+                [answer_from(request[4], 1, STATUS_UNSUCCESSFUL, &[0; 4])],
+                "a port that is not open"
+            );
+        }
+        assert_eq!(
+            sent(&h.process(&port_write(2, file_id, 1, b"x"))),
+            [answer_from(2, 1, STATUS_UNSUCCESSFUL, &[0; 5])]
+        );
+        for (major, status, body) in [
+            (pdu::IRP_MJ_QUERY_INFORMATION, STATUS_NOT_SUPPORTED, 4),
+            (pdu::IRP_MJ_LOCK_CONTROL, STATUS_NOT_SUPPORTED, 5),
+            (1, STATUS_UNSUCCESSFUL, 0),
+        ] {
+            let mut request = header(file_id, 1, major, 0);
+            request.extend_from_slice(&[0; 32]);
+            assert_eq!(
+                sent(&h.process(&request)),
+                [answer_from(1, 1, status, &vec![0; body])],
+                "major {major}"
+            );
+        }
+        let mut short = port_control(1, file_id, 1, 0x001B_0004, &[0; 4], 0);
+        short.pop();
+        assert_eq!(
+            sent(&h.process(&short)),
+            [answer_from(1, 1, STATUS_UNSUCCESSFUL, &[0; 4])],
+            "InputBufferLength past the message"
+        );
+        assert_eq!(h.process(&port_read(1, file_id, 1, 8)).len(), 1);
+    }
+
+    /// A drive or a printer does no device control, so what the request holds does not matter.
+    #[test]
+    fn a_device_control_a_drive_or_printer_gets_is_not_supported_however_short() {
+        let mut h = with_a_printer();
+        h.add_drive(drive(9, "d")).unwrap();
+        for device_id in [2, 9] {
+            for length in [24, 56, 59] {
+                let mut request = port_control(device_id, 1, 1, 0x0009_0000, &[0; 4], 0);
+                request.truncate(length);
+                assert_eq!(
+                    sent(&h.process(&request)),
+                    [answer_from(device_id, 1, STATUS_NOT_SUPPORTED, &[0; 4])],
+                    "device {device_id}, {length} bytes"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn open_ports_are_bounded_with_files_and_jobs() {
+        let mut h = with_ports();
+        let first = open_port(&mut h, 1);
+        for _ in 2..MAX_OPEN_FILES {
+            open_port(&mut h, 2);
+        }
+        let refused = [answer_from(1, 1, STATUS_TOO_MANY_OPENED_FILES, &[0; 5])];
+        h.process(&port_create(1, 0));
+        assert_eq!(sent(&h.process(&port_create(1, 1))), refused);
+        h.respond_port(0, Ok(())).unwrap();
+        assert_eq!(sent(&h.process(&port_create(1, 1))), refused);
+        h.process(&port_close(1, first, 2));
+        assert_eq!(sent(&h.process(&port_create(1, 1))), refused);
+        h.respond_port(2, Ok(())).unwrap();
+        open_port(&mut h, 1);
+    }
+
+    #[test]
+    fn a_ports_close_is_never_turned_away_for_waiting_requests() {
+        let mut h = with_ports();
+        let file_id = open_port(&mut h, 1);
+        for completion_id in 0..MAX_PENDING_REQUESTS as u8 {
+            assert_eq!(h.process(&port_create(2, completion_id)).len(), 1);
+        }
+        assert_eq!(
+            sent(&h.process(&port_control(1, file_id, 200, 0x001B_0050, &[], 4))),
+            [answer_from(1, 200, STATUS_INSUFFICIENT_RESOURCES, &[0; 4])]
+        );
+        assert_eq!(
+            sent(&h.process(&port_close(1, file_id, 5))),
+            [answer_from(1, 5, STATUS_UNSUCCESSFUL, &[0; 4])],
+            "CompletionId 5 waits already"
+        );
+        assert_eq!(
+            h.process(&port_close(1, file_id, 201)),
+            port_request(1, 201, PortRequest::Close { file_id })
+        );
+    }
+
+    #[test]
+    fn an_open_ports_id_is_not_given_again() {
+        let mut h = with_ports();
+        let file_id = open_port(&mut h, 1);
+        h.last_file_id = file_id - 1;
+        assert_ne!(open_port(&mut h, 2), file_id);
+    }
+
+    #[test]
+    fn a_ports_close_cancels_what_is_owed_on_it_alone() {
+        let mut h = with_ports();
+        let (file_id, again) = (open_port(&mut h, 1), open_port(&mut h, 1));
+        h.process(&port_control(1, file_id, 1, 0x001B_0048, &[], 4));
+        h.process(&port_read(1, file_id, 2, 8));
+        h.process(&port_write(1, file_id, 3, b"abc"));
+        h.process(&port_read(1, again, 4, 8));
+        let outputs = h.process(&port_close(1, file_id, 5));
+        assert_eq!(
+            sent(&outputs),
+            [
+                answer_from(1, 1, STATUS_CANCELLED, &[0; 4]),
+                answer_from(1, 2, STATUS_CANCELLED, &[0; 4]),
+                answer_from(1, 3, STATUS_CANCELLED, &[0; 5]),
+            ]
+        );
+        assert_eq!(
+            outputs[3..],
+            port_request(1, 5, PortRequest::Close { file_id })
+        );
+        assert_eq!(h.respond_read(2, Ok(b"")), Err(RespondError::NotRequested));
+        assert!(h.respond_read(4, Ok(b"x")).is_ok());
+    }
+
+    #[test]
+    fn a_port_the_host_does_not_open_is_not_open() {
+        let mut h = with_ports();
+        h.process(&port_create(1, 4));
+        assert_eq!(
+            h.respond_port(4, Err(STATUS_ACCESS_DENIED)),
+            Ok(answer_from(1, 4, STATUS_ACCESS_DENIED, &[0; 5]))
+        );
+        assert_eq!(
+            sent(&h.process(&port_close(1, 1, 5))),
+            vec![answer_from(1, 5, STATUS_UNSUCCESSFUL, &[0; 4]).as_slice()]
+        );
+        let file_id = open_port(&mut h, 1);
+        h.process(&port_close(1, file_id, 6));
+        assert_eq!(
+            h.respond_port(6, Err(STATUS_ACCESS_DENIED)),
+            Ok(answer_from(1, 6, STATUS_ACCESS_DENIED, &[0; 4]))
+        );
+        assert_eq!(
+            h.process(&server_announce(0x0d, 9)).len(),
+            2,
+            "a port whose close failed is closed, so none is aborted"
+        );
+    }
+
+    #[test]
+    fn starting_over_or_ending_the_channel_aborts_open_ports() {
+        for end in [server_announce(0x0d, 9), vec![0x72, 0x44, 0x99, 0x99]] {
+            let mut h = with_ports();
+            let file_id = open_port(&mut h, 2);
+            assert_eq!(
+                h.process(&end)[0],
+                DeviceRedirectionOutput::PortAborted {
+                    device_id: 2,
+                    file_id
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn invalid_ports_are_refused() {
+        let mut h = helper();
+        for name in [
+            "",
+            "COM12345",
+            "CO/M1",
+            "C:M1",
+            "caf\u{e9}",
+            "COM1\0",
+            "a|b",
+        ] {
+            assert_eq!(
+                h.add_port(port(2, PortKind::Serial, name)),
+                Err(PortError::InvalidName(name.to_string())),
+                "{name:?}"
+            );
+        }
+        for (device_id, name) in [(2, "COM1234"), (3, "COM1:")] {
+            assert_eq!(h.add_port(port(device_id, PortKind::Serial, name)), Ok(()));
+        }
+        for device_id in [1, 2] {
+            assert_eq!(
+                h.add_port(port(device_id, PortKind::Parallel, "LPT1")),
+                Err(PortError::DuplicateId(device_id))
+            );
+        }
+    }
+
+    #[test]
+    fn a_port_is_added_only_before_the_devices_are_announced() {
+        let mut h = ready();
+        let late = port(2, PortKind::Serial, "COM1");
+        assert_eq!(h.add_port(late.clone()), Err(PortError::AlreadyAnnounced));
+        h.process(&server_announce(0x0d, 8));
+        assert_eq!(h.add_port(late), Ok(()));
+        let outputs = h.process(&USER_LOGGED_ON);
+        assert_eq!(sent(&outputs)[0][4], 2, "DeviceCount");
+        h.process(&[0x72, 0x44, 0x99, 0x99]);
+        assert_eq!(
+            h.add_port(port(3, PortKind::Serial, "COM2")),
+            Err(PortError::AlreadyAnnounced),
+            "an ended channel announces nothing"
+        );
+    }
+
+    /// `[MS-RDPESP]` 4.1: the COM2 of its first example and the LPT1 of its second.
+    #[test]
+    fn ports_are_announced_with_the_other_devices_and_their_answers_surfaced() {
+        let mut h = helper();
+        assert_eq!(h.add_port(port(3, PortKind::Serial, "COM2")), Ok(()));
+        h.process(&server_announce(0x0d, 7));
+        h.process(&SERVER_CAPABILITIES);
+        assert_eq!(h.add_port(port(2, PortKind::Parallel, "LPT1")), Ok(()));
+        let mut expected = vec![0x72, 0x44, 0x41, 0x44, 3, 0, 0, 0];
+        expected.extend_from_slice(&[8, 0, 0, 0, 1, 0, 0, 0]);
+        expected.extend_from_slice(b"justrdp\0\x08\0\0\0justrdp\0");
+        expected.extend_from_slice(&[1, 0, 0, 0, 3, 0, 0, 0]);
+        expected.extend_from_slice(b"COM2\0\0\0\0\0\0\0\0");
+        expected.extend_from_slice(&[2, 0, 0, 0, 2, 0, 0, 0]);
+        expected.extend_from_slice(b"LPT1\0\0\0\0\0\0\0\0");
+        assert_eq!(sent(&h.process(&USER_LOGGED_ON)), vec![expected.as_slice()]);
+        assert_eq!(
+            h.process(&device_reply(3, STATUS_SUCCESS)),
+            vec![DeviceRedirectionOutput::PortAccepted { device_id: 3 }]
+        );
+        assert_eq!(
+            h.process(&device_reply(2, STATUS_ACCESS_DENIED)),
+            vec![DeviceRedirectionOutput::PortRefused {
+                device_id: 2,
+                status: STATUS_ACCESS_DENIED
+            }]
+        );
     }
 
     #[test]

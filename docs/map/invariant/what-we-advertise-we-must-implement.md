@@ -63,7 +63,8 @@ about what we owe; both start at the same bytes.
   core encodes, and version 2 promises only that Format Change PDUs are taken (#401).
 - [Device redirection](../territory/device-redirection.md) — `extendedPDU`'s User Logged On
   bit is what makes the server send it, and so what makes drives be announced (#336); the
-  Printer set promises print jobs, which reach the host (#783).
+  Printer set promises print jobs, which reach the host (#783), and the Port set a port's requests,
+  which do too (#422).
 - [Easy Print](../territory/easy-print.md) — a printer announced as taking XPS promises answers on two
   dynamic channels, so the announcement is refused unless both are registered (#784).
 - [Virtual channels](../territory/virtual-channels.md) — `VCCAPS_NO_COMPR`, the dynamic

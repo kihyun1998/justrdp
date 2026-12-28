@@ -11460,6 +11460,387 @@ mod tests {
         .await
     }
 
+    struct LoopbackPort {
+        baud_rate: u32,
+        line: justrdp::rdpdr::serial::LineControl,
+        timeouts: justrdp::rdpdr::serial::Timeouts,
+        chars: justrdp::rdpdr::serial::SpecialChars,
+        flow: justrdp::rdpdr::serial::HandFlow,
+        wait_mask: u32,
+        events: u32,
+        waiting: Option<u32>,
+        received: Vec<u8>,
+        open: bool,
+    }
+
+    impl LoopbackPort {
+        const EV_RXCHAR: u32 = 1;
+
+        fn new() -> Self {
+            use justrdp::rdpdr::serial::{HandFlow, LineControl, SpecialChars, Timeouts};
+            Self {
+                baud_rate: 9600,
+                line: LineControl {
+                    stop_bits: 0,
+                    parity: 0,
+                    word_length: 8,
+                },
+                timeouts: Timeouts {
+                    read_interval: 0,
+                    read_total_multiplier: 0,
+                    read_total_constant: 0,
+                    write_total_multiplier: 0,
+                    write_total_constant: 0,
+                },
+                chars: SpecialChars {
+                    eof: 0,
+                    error: 0,
+                    break_char: 0,
+                    event: 0,
+                    xon: 0x11,
+                    xoff: 0x13,
+                },
+                flow: HandFlow {
+                    control_handshake: 0,
+                    flow_replace: 0,
+                    xon_limit: 0,
+                    xoff_limit: 0,
+                },
+                wait_mask: 0,
+                events: 0,
+                waiting: None,
+                received: Vec::new(),
+                open: false,
+            }
+        }
+
+        fn open(&mut self) -> Result<(), u32> {
+            const STATUS_ACCESS_DENIED: u32 = 0xC000_0022;
+            let was_open = std::mem::replace(&mut self.open, true);
+            (!was_open).then_some(()).ok_or(STATUS_ACCESS_DENIED)
+        }
+
+        fn close(&mut self) {
+            self.open = false;
+            self.waiting = None;
+        }
+
+        fn read(&mut self, length: u32) -> Vec<u8> {
+            let count = self.received.len().min(length as usize);
+            self.received.drain(..count).collect()
+        }
+
+        fn write(&mut self, data: Vec<u8>) -> Option<EndedWait> {
+            self.received.extend(data);
+            self.events |= Self::EV_RXCHAR;
+            let events = self.events & self.wait_mask;
+            if events == 0 {
+                return None;
+            }
+            let completion_id = self.waiting.take()?;
+            self.events = 0;
+            Some(EndedWait {
+                completion_id,
+                events,
+            })
+        }
+
+        fn control(
+            &mut self,
+            completion_id: u32,
+            request: justrdp::rdpdr::serial::SerialRequest,
+        ) -> (Option<Vec<u8>>, Option<EndedWait>) {
+            use justrdp::rdpdr::serial::{
+                SerialAnswer, SerialProperties, SerialRequest, SerialStatus,
+            };
+            let answer = match request {
+                SerialRequest::GetBaudRate => SerialAnswer::BaudRate(self.baud_rate),
+                SerialRequest::GetLineControl => SerialAnswer::LineControl(self.line),
+                SerialRequest::GetTimeouts => SerialAnswer::Timeouts(self.timeouts),
+                SerialRequest::GetChars => SerialAnswer::Chars(self.chars),
+                SerialRequest::GetHandFlow => SerialAnswer::HandFlow(self.flow),
+                SerialRequest::GetWaitMask => SerialAnswer::WaitMask(self.wait_mask),
+                SerialRequest::GetModemStatus => SerialAnswer::ModemStatus(0x30),
+                SerialRequest::GetProperties => SerialAnswer::Properties(SerialProperties {
+                    max_baud: 0x1000_0000,
+                    settable_baud: 0x1000_0000,
+                    provider_sub_type: 1,
+                    ..SerialProperties::default()
+                }),
+                SerialRequest::GetCommStatus => SerialAnswer::Status(SerialStatus {
+                    in_queue: self.received.len() as u32,
+                    ..SerialStatus::default()
+                }),
+                SerialRequest::WaitOnMask => {
+                    self.waiting = Some(completion_id);
+                    return (None, None);
+                }
+                SerialRequest::SetWaitMask(mask) => {
+                    self.wait_mask = mask;
+                    let ended = self.waiting.take().map(|completion_id| EndedWait {
+                        completion_id,
+                        events: 0,
+                    });
+                    return (Some(Vec::new()), ended);
+                }
+                set => {
+                    match set {
+                        SerialRequest::SetBaudRate(rate) => self.baud_rate = rate,
+                        SerialRequest::SetLineControl(line) => self.line = line,
+                        SerialRequest::SetTimeouts(timeouts) => self.timeouts = timeouts,
+                        SerialRequest::SetChars(chars) => self.chars = chars,
+                        SerialRequest::SetHandFlow(flow) => self.flow = flow,
+                        _ => {}
+                    }
+                    return (Some(Vec::new()), None);
+                }
+            };
+            (Some(answer.encode()), None)
+        }
+    }
+
+    struct EndedWait {
+        completion_id: u32,
+        events: u32,
+    }
+
+    /// Real-VM acceptance for #422: the server's own programs open a redirected COM3, set it, write
+    /// to it, read back what they wrote and wait for events on it and on a redirected COM4 at once,
+    /// and write each result to a redirected LPT1, on which they reach the host. The server itself
+    /// refuses to open COM3 twice.
+    #[tokio::test]
+    #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
+    async fn serial_and_parallel_ports_are_used_on_the_real_vm() {
+        use justrdp::rdpdr::serial::{SerialAnswer, SerialRequest};
+        use justrdp::rdpdr::{
+            self, DeviceRedirection, DeviceRedirectionOutput, Port, PortKind, PortRequest,
+        };
+        use std::sync::Arc;
+
+        const COM3: u32 = 1;
+        const LPT1: u32 = 2;
+        const COM4: u32 = 3;
+        const STATUS_SUCCESS: u32 = 0;
+        const SCRIPT: &str = "function say($s){cmd /c \"echo $s >LPT1\"};\
+            function why{$x=$_.Exception;while($x.InnerException){$x=$x.InnerException};\
+            $x.GetType().Name};\
+            try{say \"ports $([IO.Ports.SerialPort]::GetPortNames()|sort)\";\
+            $p=New-Object IO.Ports.SerialPort 'COM3',19200,'Even',7,'Two';\
+            $p.ReadTimeout=9000;$p.WriteTimeout=9000;$p.Open();\
+            $p.Write(\"AT+GMR`r\");$r=$p.ReadTo(\"`r\");say \"echo $r cts $($p.CtsHolding)\";\
+            $c=New-Object IO.Ports.SerialPort 'COM4';$c.Open();\
+            Register-ObjectEvent $p DataReceived d;Register-ObjectEvent $c DataReceived e;\
+            $c.Write('ab');$p.Write('xyz');\
+            $e=Wait-Event d -Timeout 20;say \"COM3 $($e.SourceEventArgs.EventType) $($p.BytesToRead)\";\
+            $e=Wait-Event e -Timeout 20;say \"COM4 $($e.SourceEventArgs.EventType) $($c.BytesToRead)\";$c.Close();\
+            try{$p.BaseStream.Flush();$f='ok'}catch{$f=why};say \"flush $f\";\
+            try{$q=New-Object IO.Ports.SerialPort 'COM3';$q.Open();$o='twice'}catch{$o=why};\
+            say \"again $o\";$p.Close();\
+            $m=[regex]::Matches((cmd /c mode COM3),'[0-9]+')|%{$_.Value};say \"mode $m\"}\
+            catch{say \"failed $(why)\"};say 'done'";
+
+        with_vm_session(|vm| async move {
+            let mut config = legacy_graphics_config();
+            config.channels = vec![
+                rdpdr::channel_def(),
+                gcc::ChannelDef::new("rdpsnd", gcc::CHANNEL_OPTION_INITIALIZED).unwrap(),
+            ];
+            let session_capabilities = config.capabilities.clone();
+            let outcome = vm.connect(config).await;
+            let device_channel = vm::channel_id(&outcome, "rdpdr");
+            let session_config = session_config_from(&outcome, session_capabilities);
+            let desktop = session_config.desktop_size;
+            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let mut stream = outcome.stream;
+
+            let (commands_tx, mut commands) = tokio::sync::mpsc::channel(4096);
+            let cancel = CancellationToken::new();
+            let frames = Arc::new(vm::Frames::default());
+            let input_tx = vm::forward_input(&commands_tx);
+            let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
+            let driver = {
+                let (frames, cancel) = (frames.clone(), cancel.clone());
+                tokio::spawn(async move {
+                    let result: Result<(), String> = async {
+                        vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await?;
+                        vm::type_in_powershell(&input_tx, &frames, desktop, SCRIPT).await?;
+                        let limit = Duration::from_secs(120);
+                        loop {
+                            match tokio::time::timeout(limit, lines.recv()).await {
+                                Ok(Some(line)) if line == "done" => return Ok(()),
+                                Ok(Some(_)) => {}
+                                ended => return Err(format!("no line on LPT1: {ended:?}")),
+                            }
+                        }
+                    }
+                    .await;
+                    cancel.cancel();
+                    result
+                })
+            };
+
+            let mut redirection = DeviceRedirection::new("justrdp-test", Vec::new(), 0x5EED_1D00)
+                .expect("no drive is valid");
+            for (device_id, kind, name) in [
+                (COM3, PortKind::Serial, "COM3"),
+                (LPT1, PortKind::Parallel, "LPT1"),
+                (COM4, PortKind::Serial, "COM4"),
+            ] {
+                redirection
+                    .add_port(Port {
+                        device_id,
+                        kind,
+                        name: name.to_string(),
+                    })
+                    .expect("a port held at connect");
+            }
+            let mut serial_ports = std::collections::HashMap::from([
+                (COM3, LoopbackPort::new()),
+                (COM4, LoopbackPort::new()),
+            ]);
+            let mut accepted = Vec::new();
+            let mut unexpected = Vec::new();
+            let mut printed = Vec::new();
+            let mut readings: Vec<String> = Vec::new();
+            let mut both_waited = false;
+            let ended = tokio::time::timeout(
+                Duration::from_secs(300),
+                run_session_with_commands(
+                    &mut stream,
+                    &mut machine,
+                    |frame, _| {
+                        frames.count(frame);
+                    },
+                    |_| {},
+                    |event| {
+                        let SessionEvent::ChannelData { channel, data } = event else {
+                            return;
+                        };
+                        if channel != device_channel {
+                            return;
+                        }
+                        let send = |data| {
+                            commands_tx
+                                .try_send(SessionCommand::ChannelData { channel, data })
+                                .expect("the command queue has room")
+                        };
+                        for output in redirection.process(&data) {
+                            let (id, device_id, request) = match output {
+                                DeviceRedirectionOutput::Send(data) => {
+                                    eprintln!("the helper answers {data:02x?}");
+                                    send(data);
+                                    continue;
+                                }
+                                DeviceRedirectionOutput::PortAccepted { device_id } => {
+                                    accepted.push(device_id);
+                                    continue;
+                                }
+                                DeviceRedirectionOutput::PortRequest {
+                                    completion_id,
+                                    device_id,
+                                    request,
+                                } => (completion_id, device_id, request),
+                                other => {
+                                    unexpected.push(other);
+                                    continue;
+                                }
+                            };
+                            eprintln!("port {device_id} #{id}: {request:x?}");
+                            let mut ended_wait = None;
+                            let answer = match (request, serial_ports.get_mut(&device_id)) {
+                                (PortRequest::Open { .. }, port) => redirection
+                                    .respond_port(id, port.map_or(Ok(()), LoopbackPort::open)),
+                                (PortRequest::Close { .. }, port) => {
+                                    if let Some(port) = port {
+                                        port.close();
+                                    }
+                                    redirection.respond_port(id, Ok(()))
+                                }
+                                (PortRequest::Read { length, .. }, Some(port)) => {
+                                    redirection.respond_read(id, Ok(&port.read(length)))
+                                }
+                                (PortRequest::Write { data, .. }, Some(port)) => {
+                                    let written = data.len() as u32;
+                                    ended_wait = port.write(data);
+                                    redirection.respond_write(id, Ok(written))
+                                }
+                                (PortRequest::Write { data, .. }, None) => {
+                                    let written = data.len() as u32;
+                                    printed.extend(data);
+                                    while let Some(end) = printed.iter().position(|&b| b == b'\n') {
+                                        let line: Vec<u8> = printed.drain(..=end).collect();
+                                        let line =
+                                            String::from_utf8_lossy(&line).trim().to_string();
+                                        eprintln!("LPT1: {line}");
+                                        readings.push(line.clone());
+                                        let _ = lines_tx.send(line);
+                                    }
+                                    redirection.respond_write(id, Ok(written))
+                                }
+                                (PortRequest::Control { code, input, .. }, Some(port)) => {
+                                    let request = SerialRequest::decode(code, &input)
+                                        .expect("the input has its layout")
+                                        .expect("a code 2.2.2.6 lists");
+                                    eprintln!("  {request:?}");
+                                    let (output, ended) = port.control(id, request);
+                                    ended_wait = ended;
+                                    let Some(output) = output else {
+                                        both_waited |= serial_ports
+                                            .values()
+                                            .all(|port| port.waiting.is_some());
+                                        continue;
+                                    };
+                                    redirection.respond_control(id, STATUS_SUCCESS, &output)
+                                }
+                                (request, None) => panic!("LPT1 was asked {request:?}"),
+                            };
+                            if let Some(EndedWait {
+                                completion_id,
+                                events,
+                            }) = ended_wait
+                            {
+                                let events = SerialAnswer::Events(events).encode();
+                                send(
+                                    redirection
+                                        .respond_control(completion_id, STATUS_SUCCESS, &events)
+                                        .expect("the wait is still awaited"),
+                                );
+                            }
+                            send(answer.expect("the request waits for this answer"));
+                        }
+                    },
+                    &mut commands,
+                    &cancel,
+                ),
+            )
+            .await;
+            let driven = driver.await.expect("the driver task");
+            eprintln!("driven {driven:?}, readings {readings:?}");
+            ended
+                .expect("the session ended within 300 s")
+                .expect("the session ran without a protocol failure");
+            driven.expect("the script ran to its end");
+            assert_eq!(unexpected, Vec::new());
+            assert_eq!(accepted, [COM3, LPT1, COM4]);
+            assert!(both_waited, "two ports wait for an event at once");
+            assert_eq!(
+                readings,
+                [
+                    "ports COM3 COM4",
+                    "echo AT+GMR cts True",
+                    "COM3 Chars 3",
+                    "COM4 Chars 2",
+                    "flush ok",
+                    "again IOException",
+                    "mode 3 19200 7 2",
+                    "done"
+                ]
+            );
+        })
+        .await
+    }
+
     /// The width and height of the first page's `MediaBox`.
     fn page_size(pdf: &[u8]) -> [f32; 2] {
         let pdf = String::from_utf8_lossy(pdf);

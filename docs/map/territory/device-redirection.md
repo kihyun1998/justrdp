@@ -6,13 +6,14 @@ The `rdpdr` static channel (`[MS-RDPEFS]`): the client announces devices, and th
 drives them with Device I/O Requests (IRPs) that the client completes. `justrdp-pdu::rdpdr`
 holds the PDUs and `justrdp::rdpdr::DeviceRedirection` is a sans-IO helper the host drives,
 as `cliprdr::Clipboard` is: the host feeds it each message received on the channel and sends
-what it returns. Drives (#13) and printers (#420) are redirected; smartcards, serial ports and
-USB are not. The helper completes the initialization sequence and announces the host's drives
+what it returns. Drives (#13), printers (#420) and serial and parallel ports (#422) are redirected;
+smartcards and USB are not. The helper completes the initialization sequence and announces the host's drives
 (#336), the server can open, describe and list a drive's folders (#337), read its files
 (#338), and write, rename and delete them (#339), and the host adds and removes drives
 during a session (#340). A printer (`[MS-RDPEPC]`) is a device of the same lifetime whose print
 jobs reach the host as an open, writes and a close (#783), and whose settings the server has the
-host keep from one connect to the next (#787).
+host keep from one connect to the next (#787). A port (`[MS-RDPESP]`) is announced at the connect,
+and its opens, reads, writes, controls and closes reach the host (#422).
 
 ## Governing decisions
 
@@ -129,14 +130,19 @@ host keep from one connect to the next (#787).
   during a session, and Easy Print and its dialogs are in scope (#784 on); those are the
   maintainer's calls. The driver name being the host's and required, and a job reaching the host
   as requests it answers, are recorded there as derivations.
+- **The #422 confirm stop (2026-12-28)**: serial and parallel ports in one change; a port is held
+  before the devices are announced and is not added or removed during a session; a control reaches the
+  host as its code, its input and the output length, for both kinds, with a typed reading of the serial
+  ones beside it and none of the parallel ones; no port backend ships. Those are the maintainer's calls.
 
 ## Design model
 
 - **The sequence** (1.3.1). Server Announce is answered with Client Announce Reply and Client
-  Name. Server Core Capability Request is answered at once (3.2.5.1.8) with General, Printer and
-  Drive capability sets. Server Client ID Confirm must carry the reply's `ClientId` (3.2.5.1.6).
-  The devices held at User Logged On are announced then, as IronRDP and FreeRDP do; 3.2.5.1.9
-  would also allow announcing earlier.
+  Name. Server Core Capability Request is answered at once (3.2.5.1.8) with General, Printer,
+  Port and Drive capability sets. Server Client ID Confirm must carry the reply's `ClientId` (3.2.5.1.6).
+  The devices held at User Logged On are announced then, as FreeRDP does; 3.2.5.1.9 would also allow
+  announcing earlier. IronRDP announces smart cards and serial ports before the logon, and a comment
+  there says mstsc does; here a serial port is announced with the other devices (#422).
 - **Version and `ClientId`.** The client sends the highest version it knows (0x0D) not above
   the server's. From server version 12 it echoes the server's `ClientId`; below it, 3.2.5.1.3
   requires a random one, and the sans-IO core has no randomness, so the host passes one to
@@ -151,7 +157,8 @@ host keep from one connect to the next (#787).
   since a host may add its first printer later: 3.2.5.1.8 has the client list what it can
   support, and 1.7 reads a missing set as not supported. Sending it always was the maintainer's
   call (2026-12-23, #783); the alternative shown was sending it only with a printer held, which
-  WS2019 accepts too (measured below). No port or smartcard set is sent.
+  WS2019 accepts too (measured below). The Port set (2.2.2.7.3) goes out always as well, as those two
+  do (#422). No smartcard set is sent.
 - **Of the server's capability sets, only the General set's `extendedPDU` is read**: its
   `RDPDR_DEVICE_REMOVE_PDUS` is what allows a removal, and it is forgotten on a new Server
   Announce. `osType` and `osVersion` are ones 2.2.2.7.1 says to ignore; nothing else in them
@@ -179,9 +186,9 @@ host keep from one connect to the next (#787).
   Information repeating its `Length`. One that arrives between the removal and the server's
   answer to the announcement is failed too (#783); whether a server sends one there is not
   measured. A request for a device never announced is still ignored (3.1.5.2).
-- **Drives and printers share one device lifetime**: one `device_id` space, the same announce,
+- **Drives, printers and ports share one device lifetime**: one `device_id` space, the same announce,
   accepted, refused and removed states, and one list of removed devices. `remove_drive` and
-  `remove_printer` each take only their own kind.
+  `remove_printer` each take only their own kind, and a port is not removed.
 - **A printer is announced with `CodePage` and `PnPNameLen` zero** (`[MS-RDPEPC]` 2.2.2.1), its
   names UTF-16. Its `PreferredDosName` is `PRN` and the lowest
   number no held printer has, one being removed included; the field's eight bytes with their NUL
@@ -237,6 +244,35 @@ host keep from one connect to the next (#787).
   printer not marked, or not announced, is ignored with a warning: the message answers a flag that
   was not sent. Its `Flags` is not read. What follows is
   [Easy Print](easy-print.md)'s.
+- **A port is announced by its name alone** (`[MS-RDPESP]` 2.2.2.1): `PreferredDosName` holds it and
+  `DeviceData` is empty, so a name is at most seven ASCII characters, held to the rules a drive's name
+  is. `add_port` refuses one once the devices were announced (`PortError::AlreadyAnnounced`).
+- **A port's open and close are the host's to answer** (`respond_port`), a close as a print job's is and
+  for the same reason: it tells the host that the server is done with the port. What the host still owes
+  on the open is answered `STATUS_CANCELLED` first, a waiting `IOCTL_SERIAL_WAIT_ON_MASK` among it. A
+  port that is open when a new Server Announce or the channel's end comes is `PortAborted`. Open ports
+  count against `MAX_OPEN_FILES` with files and jobs, and draw their `file_id` from the same IDs.
+- **A read and a write of a port carry no offset**: it MUST be zero, and any other value is ignored
+  (`[MS-RDPESP]` 3.2.5.1.4, 3.2.5.1.5). A zero-length one reaches the host, unlike a file's Read:
+  2.2.2.4 and 2.2.2.5 leave its meaning to the client's driver.
+- **A control is answered with bytes and a status together** (`respond_control`), since a driver can
+  return data with a status that is not success. An output longer than the request's
+  `OutputBufferLength` is `RespondError::TooLong` and the request keeps waiting.
+- **An empty control answer is its `OutputBufferLength` of zero and nothing after it**, as
+  `[MS-RDPEFS]` 2.2.1.5.5 (v20240423) lays it out. FreeRDP sends the same; a comment there says the
+  section requires one padding byte and that WS2008 R2 "gets lost" with it, and that version of the
+  section has no such byte. WS2019 takes the answer as sent here (measured below).
+- **`rdpdr::serial` reads and writes the serial controls' buffers** by the layouts of the Windows Driver
+  Kit's `ntddser.h`, since `[MS-RDPESP]` 2.2.2.6 names the codes and leaves the buffers to it. The host
+  calls it on a `PortRequest::Control`; the helper does not, so a code it does not know, or an input
+  shorter than its layout, still reaches the host.
+- **`[MS-RDPESP]` 2.2.2.6 (v20240423) swaps two codes.** It gives `IOCTL_SERIAL_SET_CHARS` 0x001B0058 and
+  `IOCTL_SERIAL_GET_CHARS` 0x001B005C, while `ntddser.h` computes the reverse, and WS2019 sends the
+  header's (measured below). `serial` has the header's values. FreeRDP does too, with a comment on the
+  swap; IronRDP has the specification's. The other 35 codes agree. The three codes only `ntddser.h`
+  has, `GET_COMMCONFIG`, `SET_COMMCONFIG` and `APPLY_DEFAULT_CONFIGURATION`, are not read.
+- **A Flush Buffers is refused as an unknown major**, since `[MS-RDPEFS]` 2.2.1.4 does not define one.
+  .NET's `SerialPort.BaseStream.Flush` sends none (measured below). IronRDP hands it to its backend.
 - **A drive's name** goes in full into `DeviceData` and cut to seven ASCII characters into
   `PreferredDosName`. **`DeviceData` is ASCII, not the UTF-16 2.2.3.1 names**: WS2019 reads
   it as 8-bit characters, so a UTF-16 name registers as its first letter (measured below).
@@ -250,15 +286,15 @@ host keep from one connect to the next (#787).
   maintainer's call, 2026-12-14).
 - **A device, a computer name or an answer that a message cannot carry is refused before anything
   changes** (#720). Each message is one static channel message of at most `u32::MAX` bytes,
-  and User Logged On announces every held device in one. So `add_drive` and `add_printer` refuse a
-  device when the announcement of all the devices held and it would pass that (`DriveError::Encode`,
-  `PrinterError::Encode`), and `new` a computer name past its message. `respond_read` refuses the
-  bytes read, `respond_volume` a label or file system name, and `respond_listing` a matched entry's
+  and User Logged On announces every held device in one. So `add_drive`, `add_printer` and `add_port` refuse
+  a device when the announcement of all the devices held and it would pass that (`DriveError::Encode`,
+  `PrinterError::Encode`, `PortError::Encode`), and `new` a computer name past its message. `respond_read` refuses the
+  bytes read, `respond_control` an output, `respond_volume` a label or file system name, and `respond_listing` a matched entry's
   name, with `RespondError::Encode`, and the request keeps waiting. A printer's settings change
   comes from the server, so there is no host call to refuse: one whose announcement would not fit is
-  not kept, with a `rdp_rdpdr` warning. The tests check the sum of the devices held, not that `add_drive` and
-  `add_printer` ask for it, the refusals of a read's bytes and of the names, or that warning, which
-  need about 4 GiB of data. The read's was run once, with a test not kept (2026-12-28): a `Length` of
+  not kept, with a `rdp_rdpdr` warning. The tests check the sum of the devices held, not that `add_drive`,
+  `add_printer` and `add_port` ask for it, the refusals of a read's bytes, of a control's output and of
+  the names, or that warning, which need about 4 GiB of data. The read's was run once, with a test not kept (2026-12-28): a `Length` of
   `u32::MAX` answered with `u32::MAX` − 19 bytes is refused, and a shorter answer is then taken. The
   bounds are in [Wire framing](wire-framing.md).
 - **The host answers facts; the helper speaks the wire.** A Create reaches the host as
@@ -363,7 +399,7 @@ host keep from one connect to the next (#787).
   label, Basic is 36 bytes, Standard 22, Attribute Tag 8, and a Both entry's name starts at 93.
 - **What waits is bounded**: at most `MAX_PENDING_REQUESTS` (100, #331's shape) requests
   wait for the host, and one past it is `STATUS_INSUFFICIENT_RESOURCES`; a `CompletionId`
-  already waiting is `STATUS_UNSUCCESSFUL`. At most `MAX_OPEN_FILES` (1024) files are open,
+  already waiting is `STATUS_UNSUCCESSFUL`, whichever device the new request is for. At most `MAX_OPEN_FILES` (1024) files are open,
   counting Creates the host has not answered, and a Create past it is
   `STATUS_TOO_MANY_OPENED_FILES`. A directory's listing is held until its next first query or
   its Close, and is as long as the host made it.
@@ -399,28 +435,34 @@ host keep from one connect to the next (#787).
   `is_known_major`, `IO_CODE1_ALWAYS_SET`,
   `FILE_DELETE_ON_CLOSE`, `RDPDR_DEVICE_REMOVE_PDUS`, `PAKID_CORE_DEVICELIST_REMOVE`,
   `encode_printer_data`, `PrinterCacheData`, `RDPDR_CTYP_PRN`,
-  `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`
+  `RDPDR_PRINTER_ANNOUNCE_FLAG_XPSFORMAT`, `IoBody::DeviceControl`, `RDPDR_DTYP_SERIAL`,
+  `RDPDR_DTYP_PARALLEL`, `CAP_PORT_TYPE`
+- `justrdp-pdu/src/rdpdr/serial.rs` — the `IOCTL_SERIAL_*` codes, `SerialRequest`, `SerialAnswer` and the
+  structures they carry
 - `justrdp/src/device_names.rs` — `DeviceNames`, `is_device_path`, `names_device`
 - `justrdp/src/rdpdr.rs` — `DeviceRedirection`, `DeviceRedirectionOutput`, `DriveRequest`,
   `Opened`, `OpenKind`, `Disposition`, `WriteOffset`, `DirectoryEntry`, `RespondError`,
   `Drive`, `note_registered_channels`,
   `DriveError`, `Printer`, `PrinterError`, `PrinterRequest`, `PrinterSettingsChange`,
-  `MAX_PRINTERS`, `RemoveError`,
+  `MAX_PRINTERS`, `RemoveError`, `Port`, `PortKind`, `PortError`, `PortRequest`,
   `channel_def`, `MAX_PENDING_REQUESTS`, `MAX_OPEN_FILES`,
   `drive_path`,
   `matches_pattern`
-- `fuzz/fuzz_targets/rdpdr.rs` — `RdpdrPdu`
+- `fuzz/fuzz_targets/rdpdr.rs` — `RdpdrPdu`, and `SerialRequest` on a Device Control Request's input
 - `justrdp-tokio/src/lib.rs` — `the_device_redirection_handshake_accepts_a_drive_on_the_real_vm`,
   `the_server_lists_reads_and_writes_a_host_drive_on_the_real_vm`,
   `a_drive_added_and_removed_mid_session_comes_and_goes_on_the_real_vm`,
   `printers_held_and_added_mid_session_take_jobs_on_the_real_vm`,
   `a_printers_settings_go_back_on_the_next_connect_on_the_real_vm`, `printer_run`, the host both
-  printer tests answer from, and `drive_host`, the in-memory host both drive tests answer from
+  printer tests answer from, `drive_host`, the in-memory host both drive tests answer from,
+  `serial_and_parallel_ports_are_used_on_the_real_vm`, and `LoopbackPort`, the serial port it answers
+  from
 - Spec sections cited inline: `[MS-RDPEFS]` 1.3.1, 1.7, 2.1, 2.2.1.3, 2.2.1.4, 2.2.1.5.1-5,
   2.2.1.4.3, 2.2.1.4.4, 2.2.1.5.3, 2.2.1.5.4, 2.2.2.3, 2.2.2.7.1, 2.2.3.1, 2.2.3.2, 2.2.3.3.6, 2.2.3.3.8, 2.2.3.3.9, 2.2.3.3.9.1, 2.2.3.3.10, 2.2.3.4, 2.2.3.4.9, 3.1.5.2, 3.2.5.1.2,
   3.2.5.1.3, 3.2.5.1.6, 3.2.5.1.8, 3.2.5.1.9, 3.2.5.2.2, 3.2.5.2.3, 3.2.5.2.5, 4.11; `[MS-FSA]` 2.1.4.4, 2.1.5.3, 2.1.5.4,
   2.1.5.15.3, 2.1.5.15.5; `[MS-FSCC]` 2.4.7; `[MS-RDPEPC]` 2.2.1.1, 2.2.2.1-6,
-  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.1.1.1, 3.2.5.1.2-6, 3.3.5.1.1, 3.3.5.1.2, 4.1.1-12
+  2.2.2.7, 2.2.2.9, 2.2.2.10, 3.1.1.1, 3.2.5.1.2-6, 3.3.5.1.1, 3.3.5.1.2, 4.1.1-12; `[MS-RDPESP]` 2.2.2.1, 2.2.2.4-6,
+  3.2.5.1.3-5, 3.2.5.1.7
 
 ## Reference behaviour
 
@@ -592,12 +634,38 @@ capability set:**
   when elevated. On WS2019, whose test user is no administrator, adding, renaming and
   removing were all refused. The three are proven by unit tests alone.
 
+**Measured against the WS2019 test VM's clone (.131) (#422, 2026-12-28)**, with an in-memory `COM3` and
+`COM4` whose output is their input and an `LPT1` that collects what is written. The script's results came
+back over `LPT1`. The numbers are of the last of 5 sessions, the only one with a `COM4`; the other 4 had
+`COM3` and `LPT1` alone, and the last 2 of those the same controls.
+
+- .NET's `SerialPort.GetPortNames` lists both serial ports. Opening `COM3` at 19200, even parity, 7 data bits and 2
+  stop bits set each of them, and `mode COM3`, run after the close, read the four back.
+- What was written to `COM3` was read back, and `DataReceived` fired for a later write: the server keeps
+  an `IOCTL_SERIAL_WAIT_ON_MASK` waiting and sends other requests meanwhile, under another
+  `CompletionId`.
+- **With `COM3` and `COM4` both waiting for an event, every request that waited at once had a
+  `CompletionId` of its own across the two devices** (0 to 4), the helper refused none, and each port's
+  `DataReceived` fired. 1 session.
+- **19 of the 37 codes came**: `GET` and `SET` of the baud rate, line control, timeouts, `CHARS` and
+  handflow; `GET` of the modem status, the comm status and the properties; `SET` of the wait mask and
+  the queue size; `WAIT_ON_MASK`, `PURGE`, `CLR_RTS` and `CLR_DTR`. Each one's input and output length is its
+  `ntddser.h` structure's: 64 bytes for the properties, 20 for the comm status and the timeouts.
+- **0x001B0058 came with no input and an output length of 6, 0x001B005C with 6 bytes of input**: the first
+  is `GET_CHARS`, the second `SET_CHARS`.
+- `BaseStream.Flush` returned without an error, and no request came for it.
+- **A second open of `COM3` while it was open failed with `IOException` and sent no Create.** The host
+  sees an open that is only a look: `mode COM3` created and closed the port once before the Create it
+  used, and `change port /query`, with FreeRDP as the client, created and closed every port.
+- `echo … >LPT1` in `cmd` is one Create, one Write and one Close. No control came for `LPT1`.
+
 ## Cross-cutting invariants
 
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md)
   — `extendedPDU`'s User Logged On bit is what makes the server send it, and so what makes
   the drives be announced; Device List Remove is set since #340 implements it, and the Printer
-  set is what lets the server ask for print jobs, answered since #783.
+  set is what lets the server ask for print jobs, answered since #783, and the Port set for a port's
+  requests, answered since #422.
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — every
   message here is server-supplied; `RdpdrPdu::decode` has a fuzz target and a proptest, and
   a path is decoded from a server-declared length.
@@ -625,4 +693,14 @@ capability set:**
   connect. What a server does with another driver's settings was not measured.
 - Printing was measured on WS2019 only, with `Out-Printer` as the only application, and the
   backslash name there only.
-- Smartcard, serial and USB redirection are outside #13.
+- The other 18 serial controls were not sent by a server, nor was any parallel one: the serial ones'
+  layouts are proven by unit tests alone. Ports were measured with .NET, `mode` and `cmd` as the only
+  applications, on WS2019 only, and never against a real device behind the host. WS2008 R2, which
+  FreeRDP's comment on the control answer is about, was not measured: its VM was off (2026-12-28).
+- **A `CompletionId` is matched without its `DeviceId`**, while `[MS-RDPEFS]` 3.1.1 matches a response by
+  both. A server that gave two devices one `CompletionId` at once would have the second request refused,
+  and one that sent a waiting request again would get two completions for it, though 2.2.1.5 allows one.
+  WS2019 did neither (#422). A comment in FreeRDP says mstsc was sent a waiting
+  `IOCTL_SERIAL_WAIT_ON_MASK` again, and FreeRDP drops such a request unanswered. A port makes this more
+  likely than a drive, since its event wait lasts until an event comes.
+- Smartcard and USB redirection are outside #13.
