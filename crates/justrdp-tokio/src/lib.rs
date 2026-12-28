@@ -6351,17 +6351,7 @@ mod tests {
             // has painted and settled, as every other VM test does before it lets go.
             let frames = Arc::new(vm::Frames::default());
             let seen = Arc::new(AtomicBool::new(false));
-            let watcher = {
-                let (frames, seen, done) = (frames.clone(), seen.clone(), cancel.clone());
-                tokio::spawn(async move {
-                    let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
-                    while !seen.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    done.cancel();
-                    settled
-                })
-            };
+            let watcher = vm::cancel_once_settled(&frames, &seen, Duration::ZERO, &cancel);
             let frames_in_sink = frames.clone();
             let started = std::time::Instant::now();
             let mut opened: Vec<(String, justrdp::DynamicChannelHandle, Duration)> = Vec::new();
@@ -7927,17 +7917,7 @@ mod tests {
             // settled, as every other VM test does before it lets go of the session.
             let frames = Arc::new(vm::Frames::default());
             let exchanged = Arc::new(AtomicBool::new(false));
-            let watcher = {
-                let (frames, exchanged, done) = (frames.clone(), exchanged.clone(), cancel.clone());
-                tokio::spawn(async move {
-                    let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
-                    while !exchanged.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    done.cancel();
-                    settled
-                })
-            };
+            let watcher = vm::cancel_once_settled(&frames, &exchanged, Duration::ZERO, &cancel);
             let frames_in_sink = frames.clone();
             let mut received: Vec<(u16, Vec<u8>)> = Vec::new();
             let ended = tokio::time::timeout(
@@ -8050,17 +8030,7 @@ mod tests {
             // settled, as every other VM test does before it lets go of the session.
             let frames = Arc::new(vm::Frames::default());
             let answered = Arc::new(AtomicBool::new(false));
-            let watcher = {
-                let (frames, answered, done) = (frames.clone(), answered.clone(), cancel.clone());
-                tokio::spawn(async move {
-                    let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
-                    while !answered.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    done.cancel();
-                    settled
-                })
-            };
+            let watcher = vm::cancel_once_settled(&frames, &answered, Duration::ZERO, &cancel);
             let frames_in_sink = frames.clone();
             let mut clipboard = Clipboard::new(DeviceNames::Pass);
             let mut responses = Vec::new();
@@ -10395,18 +10365,8 @@ mod tests {
             let answered = Arc::new(AtomicBool::new(false));
             // The session ends once the drive is answered, the server has had 10 s more to send
             // requests of its own, and the desktop has painted and settled.
-            let watcher = {
-                let (frames, answered, done) = (frames.clone(), answered.clone(), cancel.clone());
-                tokio::spawn(async move {
-                    let settled = vm::await_desktop(&frames, vm::DESKTOP_DEADLINE).await;
-                    while !answered.load(Ordering::SeqCst) {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                    }
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                    done.cancel();
-                    settled
-                })
-            };
+            let watcher =
+                vm::cancel_once_settled(&frames, &answered, Duration::from_secs(10), &cancel);
             let frames_in_sink = frames.clone();
             let mut redirection = DeviceRedirection::new(
                 "justrdp-test",
@@ -15415,6 +15375,16 @@ mod tests {
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
         use std::task::Poll;
+        #[cfg(windows)]
+        use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
+        #[cfg(windows)]
+        use windows_sys::Win32::Security::Credentials::{
+            CRED_PERSIST_SESSION, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredDeleteW,
+            CredEnumerateW, CredFree, CredWriteW,
+        };
+
+        #[cfg(windows)]
+        use crate::os_credssp::wide;
 
         /// The test VM, Windows Server 2019. Deliberately private: see the module docs.
         const VM_ADDR: &str = "192.168.136.136:3389";
@@ -15661,37 +15631,18 @@ mod tests {
             }
 
             /// Save the test account in Windows Credential Manager for `TERMSRV/<VM ip>`, as a
-            /// domain-password credential (`cmdkey /add`), until the returned guard drops. Refuses
-            /// to run where one is saved already, so a credential the machine's user keeps is
-            /// never overwritten or deleted.
+            /// domain-password credential, until the returned guard drops. Refuses to run where
+            /// one is saved already, so a credential the machine's user keeps is never
+            /// overwritten or deleted.
             #[cfg(windows)]
             pub(super) fn save_credential(&self) -> SavedCredential {
-                let target = format!("TERMSRV/{}", self.addr().ip());
-                let listed = std::process::Command::new("cmdkey")
-                    .arg(format!("/list:{target}"))
-                    .output()
-                    .expect("run cmdkey /list");
-                let listed = String::from_utf8_lossy(&listed.stdout);
-                assert_eq!(
-                    listed.matches(target.as_str()).count(),
-                    1,
-                    "a credential is already saved for {target} (cmdkey /list names it beyond its \
-                     header); remove it before running this test: {listed}"
-                );
                 let account = credentials();
                 let user = match &account.domain {
                     Some(domain) => format!("{domain}\\{}", account.username),
                     None => account.username.clone(),
                 };
-                let added = std::process::Command::new("cmdkey")
-                    .arg(format!("/add:{target}"))
-                    .arg(format!("/user:{user}"))
-                    .arg(format!("/pass:{}", account.password.as_str()))
-                    .output()
-                    .expect("run cmdkey /add");
-                let guard = SavedCredential { target };
-                assert!(added.status.success(), "cmdkey /add failed: {added:?}");
-                guard
+                let target = format!("TERMSRV/{}", self.addr().ip());
+                SavedCredential::new(&target, &user, account.password.as_str())
             }
         }
 
@@ -15725,25 +15676,73 @@ mod tests {
         #[cfg(windows)]
         pub(super) const OS_CREDSSP_ADDR: &str = "JUSTRDP_OS_CREDSSP_ADDR";
 
-        /// A credential [`Vm::save_credential`] saved, deleted when this drops.
+        /// A credential saved in Windows Credential Manager, deleted when this drops.
         #[cfg(windows)]
         pub(super) struct SavedCredential {
             target: String,
         }
 
         #[cfg(windows)]
+        impl SavedCredential {
+            pub(super) fn new(target: &str, user: &str, password: &str) -> Self {
+                assert!(
+                    !holds_credential(target),
+                    "a credential is already saved for {target}; remove it before running this test"
+                );
+                let (mut name, mut user) = (wide(target), wide(user));
+                let mut password: Vec<u16> = password.encode_utf16().collect();
+                let credential = CREDENTIALW {
+                    Type: CRED_TYPE_DOMAIN_PASSWORD,
+                    TargetName: name.as_mut_ptr(),
+                    CredentialBlobSize: size_of_val(password.as_slice()) as u32,
+                    CredentialBlob: password.as_mut_ptr().cast(),
+                    Persist: CRED_PERSIST_SESSION,
+                    UserName: user.as_mut_ptr(),
+                    ..Default::default()
+                };
+                // SAFETY: `credential` and the buffers it points at outlive the call.
+                let written = unsafe { CredWriteW(&credential, 0) };
+                assert_ne!(written, 0, "{target}: {}", io::Error::last_os_error());
+                Self {
+                    target: target.to_string(),
+                }
+            }
+        }
+
+        #[cfg(windows)]
         impl Drop for SavedCredential {
             fn drop(&mut self) {
-                let deleted = std::process::Command::new("cmdkey")
-                    .arg(format!("/delete:{}", self.target))
-                    .status();
-                if !matches!(deleted, Ok(status) if status.success()) {
+                let name = wide(&self.target);
+                // SAFETY: `name` is a live NUL-terminated string.
+                if unsafe { CredDeleteW(name.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0) } == 0 {
                     eprintln!(
-                        "vm harness: cmdkey /delete:{} failed ({deleted:?}); remove it by hand",
-                        self.target
+                        "vm harness: deleting the credential saved for {} failed ({}); remove it \
+                         by hand",
+                        self.target,
+                        io::Error::last_os_error()
                     );
                 }
             }
+        }
+
+        #[cfg(windows)]
+        fn holds_credential(target: &str) -> bool {
+            let name = wide(target);
+            let mut count = 0u32;
+            let mut found: *mut *mut CREDENTIALW = std::ptr::null_mut();
+            // SAFETY: `name` is a live NUL-terminated string, and both out pointers are to locals.
+            if unsafe { CredEnumerateW(name.as_ptr(), 0, &mut count, &mut found) } == 0 {
+                let error = io::Error::last_os_error();
+                assert_eq!(
+                    error.raw_os_error(),
+                    Some(ERROR_NOT_FOUND as i32),
+                    "{target}: {error}"
+                );
+                return false;
+            }
+            // SAFETY: the call succeeded, so `found` is one block it allocated, freed once.
+            unsafe { CredFree(found.cast()) };
+            true
         }
 
         /// The child half of the OS CredSSP memory tests, run by [`Vm::run_os_credssp_child`]:
@@ -15934,6 +15933,24 @@ mod tests {
                 }
                 last = now;
             }
+        }
+
+        pub(super) fn cancel_once_settled(
+            frames: &Arc<Frames>,
+            seen: &Arc<AtomicBool>,
+            linger: Duration,
+            cancel: &CancellationToken,
+        ) -> tokio::task::JoinHandle<Result<usize, String>> {
+            let (frames, seen, cancel) = (frames.clone(), seen.clone(), cancel.clone());
+            tokio::spawn(async move {
+                let settled = await_desktop(&frames, DESKTOP_DEADLINE).await;
+                while !seen.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                tokio::time::sleep(linger).await;
+                cancel.cancel();
+                settled
+            })
         }
 
         /// Updates at most this wide are left out of [`Frames`] (#732).
@@ -25492,12 +25509,9 @@ mod tests {
         use super::vm::{self, with_vm_session};
         use super::*;
         use std::sync::{Arc, Mutex};
-        use windows_sys::Win32::Security::Credentials::{
-            CRED_PERSIST_SESSION, CRED_TYPE_DOMAIN_PASSWORD, CREDENTIALW, CredDeleteW, CredWriteW,
-        };
         use windows_sys::core::w;
 
-        use crate::os_credssp::{names_every_server, wide};
+        use crate::os_credssp::names_every_server;
 
         /// The path [`Vm::run_os_credssp_child`](vm::Vm::run_os_credssp_child) runs.
         fn child_test() -> String {
@@ -26774,36 +26788,6 @@ mod tests {
             }
         }
 
-        struct SavedForThisSession(Vec<u16>);
-
-        impl SavedForThisSession {
-            fn new(target: &str) -> Self {
-                let mut saved = Self(wide(target));
-                let mut user = wide(r"EXAMPLE\test");
-                let mut password: Vec<u16> = "test".encode_utf16().collect();
-                let credential = CREDENTIALW {
-                    Type: CRED_TYPE_DOMAIN_PASSWORD,
-                    TargetName: saved.0.as_mut_ptr(),
-                    CredentialBlobSize: size_of_val(password.as_slice()) as u32,
-                    CredentialBlob: password.as_mut_ptr().cast(),
-                    Persist: CRED_PERSIST_SESSION,
-                    UserName: user.as_mut_ptr(),
-                    ..Default::default()
-                };
-                // SAFETY: `credential` and the buffers it points at outlive the call.
-                let written = unsafe { CredWriteW(&credential, 0) };
-                assert_ne!(written, 0, "{target}: {}", io::Error::last_os_error());
-                saved
-            }
-        }
-
-        impl Drop for SavedForThisSession {
-            fn drop(&mut self) {
-                // SAFETY: the target is a live NUL-terminated string.
-                unsafe { CredDeleteW(self.0.as_ptr(), CRED_TYPE_DOMAIN_PASSWORD, 0) };
-            }
-        }
-
         #[tokio::test]
         async fn the_os_credssp_path_in_restricted_admin_mode_signs_in_with_a_saved_credential() {
             let domain = format!("justrdp-{}.example.test", std::process::id());
@@ -26813,7 +26797,7 @@ mod tests {
                 host.clone(),
                 format!("*.{domain}"),
             ] {
-                let _saved = SavedForThisSession::new(&target);
+                let _saved = vm::SavedCredential::new(&target, r"EXAMPLE\test", "test");
                 let (connected, delegated) = connect_to_a_domain_account(
                     &host,
                     OsCredential::Saved,

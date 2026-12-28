@@ -100,8 +100,7 @@ struct Channel {
     sizes: Option<SecPkgContext_StreamSizes>,
     unread: Unread,
     /// A sealed record not yet written, and how much of it was written.
-    sealed: Vec<u8>,
-    sealed_at: usize,
+    sealed: Sealed,
     /// The server closed the TLS session or the connection.
     closed: bool,
 }
@@ -209,6 +208,22 @@ impl Unread {
     }
 }
 
+#[derive(Default)]
+struct Sealed {
+    record: Vec<u8>,
+    at: usize,
+}
+
+impl Sealed {
+    fn new(record: Vec<u8>) -> Self {
+        Self { record, at: 0 }
+    }
+
+    fn unwritten(&self) -> &[u8] {
+        &self.record[self.at..]
+    }
+}
+
 enum Direction {
     Read,
     Write,
@@ -255,8 +270,7 @@ impl OsCredSspStream {
             held: None,
             sizes: None,
             unread: Unread::default(),
-            sealed: Vec::new(),
-            sealed_at: 0,
+            sealed: Sealed::default(),
             closed: false,
         };
         loop {
@@ -678,21 +692,18 @@ impl Channel {
         }
         let sealed = buffers[..3].iter().map(|b| b.cbBuffer as usize).sum();
         record.truncate(sealed);
-        self.sealed = std::mem::take(&mut *record);
-        self.sealed_at = 0;
+        self.sealed = Sealed::new(std::mem::take(&mut *record));
         Ok(())
     }
 
     fn poll_write_sealed(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        while self.sealed_at < self.sealed.len() {
-            let n = ready!(Pin::new(&mut self.io).poll_write(cx, &self.sealed[self.sealed_at..]))?;
+        while !self.sealed.unwritten().is_empty() {
+            let n = ready!(Pin::new(&mut self.io).poll_write(cx, self.sealed.unwritten()))?;
             if n == 0 {
                 return Poll::Ready(Err(io::ErrorKind::WriteZero.into()));
             }
-            self.sealed_at += n;
+            self.sealed.at += n;
         }
-        self.sealed.clear();
-        self.sealed_at = 0;
         Poll::Ready(Ok(()))
     }
 }
