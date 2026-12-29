@@ -116,7 +116,8 @@ property of the whole untrusted surface.
   `heartbeat::Heartbeat::decode` (#773), four fixed reads, has a property and the `heartbeat` target.
 - [Server redirection](../territory/server-redirection.md) — one packet of eleven optional fields, each behind
   its own length; `ServerRedirection::decode` and `decode_enhanced` have two properties, one of them past a
-  valid header, and share the `server_redirection` fuzz target (#820).
+  valid header, and share the `server_redirection` fuzz target (#820). `rdstls::Capabilities::decode` and
+  `AuthenticationResponse::decode` (#821), fixed reads, share a property and the `rdstls` target.
 - [X.224 negotiation](../territory/x224-negotiation.md) — the connect-sequence entry point.
 - [Logon & Save Session Info](../territory/logon-session-info.md) — three fixed pads (576,
   570, 558) and four server-declared lengths in one PDU, dispatched on both legs. Added by

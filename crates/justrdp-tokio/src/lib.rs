@@ -47,6 +47,7 @@ mod gateway;
 mod gateway_auth;
 #[cfg(windows)]
 mod os_credssp;
+mod rdstls;
 mod secret_bytes;
 mod server_redirection;
 mod trust;
@@ -61,6 +62,7 @@ pub use gateway::{
 pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
+pub use rdstls::{RdstlsSignIn, RdstlsUnavailable, SignIn};
 use secret_bytes::SecretBytes;
 pub use two_connections::ChunkError;
 pub use websocket::{FrameError, UpgradeError};
@@ -522,12 +524,18 @@ pub enum ConnectFailure {
         /// pin refusal included.
         refused_by_host: bool,
     },
+    /// The [`SignIn`] and `ConnectConfig::requested` do not go together, so nothing was dialed: RDSTLS
+    /// is requested with an [`RdstlsSignIn`] and with nothing else.
+    SignInMismatch,
+    /// Under RDSTLS, the server's certificate is not the one the redirection names as the target's.
+    /// Nothing was sent to it past the TLS handshake, and [`ConnectOptions::trust`] was not asked.
+    NotTheRedirectedServer,
     /// The server redirected the client to another server (`[MS-RDPBCGR]` 2.2.13) before the
     /// session was active, and the connection is closed. Nothing went wrong: whether to follow is the
     /// host's, with [`justrdp::RedirectionChain`] for the next configuration,
     /// [`justrdp::server_redirection::targets`] for the addresses to try,
     /// [`ConnectOptions::dial_address`] to dial one of them under another name, and
-    /// [`Credentials::redirected`] for the sign-in.
+    /// [`Credentials::redirected`] or [`Credentials::redirected_rdstls`] for the sign-in.
     ///
     /// After [`connect_over_gateway`] the next server is reached by a new tunnel through the same
     /// gateway: [`justrdp::server_redirection::gateway_targets`] names what to ask it for, and
@@ -577,6 +585,13 @@ impl std::fmt::Display for ConnectFailure {
             ConnectFailure::TlsHandshake { reason, .. } => {
                 write!(f, "TLS handshake failed: {reason}")
             }
+            ConnectFailure::SignInMismatch => f.write_str(
+                "refused before connecting: RDSTLS is requested with an RdstlsSignIn, and with \
+                 nothing else",
+            ),
+            ConnectFailure::NotTheRedirectedServer => f.write_str(
+                "the server's certificate is not the one the redirection names as the target's",
+            ),
             ConnectFailure::Redirected(_) => {
                 f.write_str("the server redirected the client to another server")
             }
@@ -626,7 +641,7 @@ pub async fn connect(
         server,
         dial,
         config,
-        credentials,
+        credentials.into(),
         on_stage,
         ConnectOptions::default(),
     )
@@ -639,8 +654,8 @@ pub async fn connect(
 /// name. In `tls-handshake` one bound covers the handshake and the platform verifier's check of
 /// the server's certificate together, and not a [`TrustPolicy::Decider`]'s decision. In
 /// `nla-credssp` the bound applies to each read that waits for a server `TsRequest`
-/// (and to the HYBRID_EX Early User Authorization Result), not to the exchange as a whole, so
-/// an exchange of several round trips may take longer than `stage` in total. Its writes, like
+/// (and to the HYBRID_EX Early User Authorization Result, or to each of RDSTLS's two messages),
+/// not to the exchange as a whole, so an exchange of several round trips may take longer than `stage` in total. Its writes, like
 /// the MCS ones, are not bounded. [`connect`] uses [`ConnectTimeouts::default`] (10 s dial / 15 s per wait,
 /// each wait bounded on its own, not cumulatively); hosts with tighter UX budgets inject their own
 /// via [`connect_with_timeouts`].
@@ -679,7 +694,8 @@ pub async fn connect_with_timeouts(
     };
     let server = server.into();
     let dial = dial_tcp(&server);
-    connect_inner(server, dial, config, credentials, on_stage, options).await
+    let sign_in = credentials.into();
+    connect_inner(server, dial, config, sign_in, on_stage, options).await
 }
 
 /// The adapter-level knobs for [`connect`] that are not protocol configuration: the per-stage
@@ -701,7 +717,8 @@ pub struct ConnectOptions {
     /// [`TrustPolicy::Tofu`], [`TrustPolicy::Decider`] and [`TrustPolicy::Chain`] verify the
     /// server's handshake signature with it; `Chain`'s certificate-chain validation is the
     /// platform verifier's, which on Windows, Apple platforms and Android is the operating
-    /// system's own and not this provider's (ADR-0005); [`TrustPolicy::DangerAcceptAny`] verifies nothing. A provider that
+    /// system's own and not this provider's (ADR-0005); [`TrustPolicy::DangerAcceptAny`] verifies nothing,
+    /// except under RDSTLS, where every policy verifies the signature. A provider that
     /// shares no group, cipher suite or signature scheme with the server, or that has none, fails
     /// the connect with [`ConnectFailure::TlsHandshake`] in the `tls-handshake` stage.
     ///
@@ -818,17 +835,18 @@ pub enum OsCredential {
 }
 
 /// [`connect`] with the caller's [`ConnectOptions`] (timeouts, trust policy and crypto provider)
-/// instead of the defaults.
+/// instead of the defaults, and with [`Credentials`] or, at the target of a redirection, an
+/// [`RdstlsSignIn`].
 pub async fn connect_with_options(
     server: impl Into<ServerAddr>,
     config: ConnectConfig,
-    credentials: Credentials,
+    sign_in: impl Into<SignIn>,
     on_stage: impl FnMut(&str),
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
     let server = server.into();
     let dial = dial_tcp(&options.endpoint(&server));
-    connect_inner(server, dial, config, credentials, on_stage, options).await
+    connect_inner(server, dial, config, sign_in.into(), on_stage, options).await
 }
 
 /// Run the connect sequence to `server` over `tunnel`, a Gateway Channel [`open_gateway`] or
@@ -857,7 +875,8 @@ pub async fn connect_over_gateway(
         return Err(ConnectFailure::OsCredSspOverGateway);
     }
     let dial = std::future::ready(Ok(tunnel));
-    connect_inner(server.into(), dial, config, credentials, on_stage, options).await
+    let sign_in = credentials.into();
+    connect_inner(server.into(), dial, config, sign_in, on_stage, options).await
 }
 
 /// The TCP dial to `server`, with the session socket options applied.
@@ -888,18 +907,18 @@ fn configure_session_socket(s: &TcpStream) -> io::Result<()> {
 /// The monomorphic body of [`connect`], instrumented once the server identity is concrete.
 #[tracing::instrument(
     name = "connect",
-    skip(dial, config, credentials, on_stage, options),
+    skip(dial, config, sign_in, on_stage, options),
     fields(host = %server.host, port = server.port),
 )]
 async fn connect_inner<W: ConnectWire>(
     server: ServerAddr,
     dial: impl Future<Output = io::Result<W>>,
     config: ConnectConfig,
-    credentials: Credentials,
+    sign_in: SignIn,
     on_stage: impl FnMut(&str),
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
-    let connected = connect_stages(server, dial, config, credentials, on_stage, options).await;
+    let connected = connect_stages(server, dial, config, sign_in, on_stage, options).await;
     match &connected {
         Ok(_) | Err(ConnectFailure::Redirected(_)) => {}
         Err(failure) => tracing::error!(error = %failure),
@@ -911,13 +930,15 @@ async fn connect_stages<W: ConnectWire>(
     server: ServerAddr,
     dial: impl Future<Output = io::Result<W>>,
     config: ConnectConfig,
-    credentials: Credentials,
+    sign_in: SignIn,
     mut on_stage: impl FnMut(&str),
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
     let timeouts = options.timeouts;
     let restricted_admin = config.restricted_admin;
+    let requested = config.requested;
     let mut sm = ConnectStateMachine::new(config).map_err(ConnectFailure::Config)?;
+    sign_in.check(requested)?;
     let mut transport = Transport::Absent;
     let mut dial = Some(dial);
     let mut readbuf = Zeroizing::new([0u8; 8192]);
@@ -982,7 +1003,7 @@ async fn connect_stages<W: ConnectWire>(
                             OsCredSspStream::handshake_tls(
                                 Box::new(stream),
                                 &server.host,
-                                &credentials,
+                                sign_in.credentials()?,
                                 credential,
                                 restricted_admin,
                             ),
@@ -1017,6 +1038,7 @@ async fn connect_stages<W: ConnectWire>(
                         &options.crypto_provider,
                         stream,
                         timeouts.stage,
+                        sign_in.target_certificate(),
                     )
                     .await
                     .map_err(tls_failure)?;
@@ -1056,7 +1078,7 @@ async fn connect_stages<W: ConnectWire>(
                     drive_credssp(
                         stream,
                         server_public_key,
-                        &credentials,
+                        sign_in.credentials()?,
                         &server.host,
                         restricted_admin,
                         Some(timeouts.stage),
@@ -1065,6 +1087,10 @@ async fn connect_stages<W: ConnectWire>(
                     tracing::debug!("CredSSP exchange complete");
                     queue.extend(sm.process(Event::NlaComplete));
                     announce_stage(&mut sm, &mut announced, &mut on_stage);
+                }
+                Action::SendRdstlsRequest => {
+                    transport.write_all(sign_in.rdstls()?.request()).await?;
+                    tracing::debug!("wrote the RDSTLS Authentication Request");
                 }
                 Action::AwaitEarlyUserAuth => {
                     // HYBRID_EX: the server sends a 4-byte Early User Authorization Result PDU right
@@ -1414,6 +1440,7 @@ fn tls_failure(failure: trust::TlsFailure) -> ConnectFailure {
         trust::TlsFailure::Timeout => ConnectFailure::Timeout {
             stage: "tls-handshake",
         },
+        trust::TlsFailure::NotTheRedirectedServer => ConnectFailure::NotTheRedirectedServer,
         failure => ConnectFailure::TlsHandshake {
             reason: failure.reason(),
             refused_by_host: matches!(failure, trust::TlsFailure::RefusedByHost),
@@ -13755,7 +13782,7 @@ mod tests {
     }
 
     /// Write `ppm` of the framebuffer's RGB to the temp directory and return its path.
-    fn dump_ppm(fb: &justrdp::Framebuffer, name: &str) -> std::path::PathBuf {
+    pub(crate) fn dump_ppm(fb: &justrdp::Framebuffer, name: &str) -> std::path::PathBuf {
         let path = std::env::temp_dir().join(name);
         let mut ppm = format!("P6\n{} {}\n255\n", fb.width(), fb.height()).into_bytes();
         for px in fb.pixels().as_chunks::<4>().0 {
@@ -22847,7 +22874,7 @@ mod tests {
     }
 
     /// How many distinct colours `fb` holds, up to `limit`.
-    fn colour_count(fb: &justrdp::Framebuffer, limit: usize) -> usize {
+    pub(crate) fn colour_count(fb: &justrdp::Framebuffer, limit: usize) -> usize {
         let mut distinct = std::collections::HashSet::new();
         for px in fb.pixels().as_chunks::<4>().0 {
             distinct.insert([px[0], px[1], px[2]]);
@@ -27630,7 +27657,7 @@ mod tests {
                     restricted_admin,
                     ..test_config()
                 },
-                credentials,
+                credentials.into(),
                 |_| {},
                 vm::os_credssp_options(credential, TrustPolicy::DangerAcceptAny),
             )

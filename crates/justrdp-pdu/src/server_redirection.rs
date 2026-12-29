@@ -74,7 +74,7 @@ pub enum RedirectionPassword {
     /// A password in clear text, for the next connection's sign-in.
     Text(Zeroizing<String>),
     /// A blob the server marked `LB_PASSWORD_IS_PK_ENCRYPTED`. Only the RDSTLS protocol can carry it
-    /// (`[MS-RDPBCGR]` 5.4.5.3), which justrdp does not speak.
+    /// (`[MS-RDPBCGR]` 5.4.5.3, [`crate::rdstls`]).
     Rdstls(Zeroizing<Vec<u8>>),
     /// Bytes without that mark that are no clear text password either: not whole UTF-16 ended by
     /// its one null, or with a control character in it. The cookies in `[MS-RDPBCGR]` 4.5 and 4.6
@@ -125,6 +125,7 @@ pub struct ServerRedirection {
     pub redirection_guid: Option<Vec<u8>>,
     /// The X.509 certificate in `TargetCertificate`, DER: what the server says the target will
     /// present. It is information for the host's trust decision, and nothing trusts it by itself.
+    /// Under RDSTLS the target has to present exactly this one (5.4.5.3.1).
     /// `None` too where the field holds no certificate in that encoding.
     pub target_certificate: Option<Vec<u8>>,
     /// `TargetNetAddresses`: every address of the target, in the server's order. Empty when the

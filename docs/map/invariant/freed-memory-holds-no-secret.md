@@ -65,7 +65,7 @@ collecting an iterator, none of which a type at the other end can see.
 - [Logon & Save Session Info](../territory/logon-session-info.md): the reconnect random in, the
   verifier out.
 - [Server redirection](../territory/server-redirection.md): the packet's password, from the read buffer to
-  the event or the failure that hands it to the host.
+  the event or the failure that hands it to the host, and from there to the RDSTLS request (#821).
 - [Licensing](../territory/licensing.md): the licensing secrets, and `justrdp-security`'s keys.
 - [Session loop & PDU dispatch](../territory/session-loop-dispatch.md): the receive buffer, the
   decrypted payload and the decompressed one a Save Session Info passes through, and the bulk

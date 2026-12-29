@@ -1408,6 +1408,7 @@ where
         &options.crypto_provider,
         transport,
         options.timeouts.stage,
+        None,
     )
     .await
     .map_err(|failure| GatewayFailure {
@@ -3793,6 +3794,7 @@ pub(crate) mod tests {
             &crate::trust::default_crypto_provider(),
             stream,
             TIMEOUT,
+            None,
         )
         .await
         .map_err(|_| "the target's TLS handshake failed")

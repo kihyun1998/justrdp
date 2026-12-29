@@ -204,12 +204,17 @@ screen that carries the orders. Traps, each measured once:
   Updates (and 2 fast-path New Pointers), measured from a session capture on 2026-10-16. That is
   the screen the order slices compare against.
 
-**A server that redirects** (#820). No VM here sends a Server Redirection PDU, so
+**A server that redirects** (#820). No Windows VM here sends a Server Redirection PDU, so
 `justrdp-tokio/tests/fixtures/freerdp_redirector/` holds a small server on FreeRDP's server library that does,
 and that reports what the redirected client then connects with. `run.sh` builds and serves it in WSL; its
 README has the ports, the commands and the variables (`JUSTRDP_REDIRECTOR`, `JUSTRDP_REDIRECTOR_LOG`, and
 `JUSTRDP_TEST_GATEWAY_REDIRECTOR` for the run through the RD Gateway, #822). What it
 proved is in [Server redirection](server-redirection.md).
+
+GNOME's remote login in system mode sends them too (#821), from a Linux VM the `JUSTRDP_GNOME_*` variables name
+([dev-environment](../../dev-environment.md)). The desktop account has to be the first one the greeter lists, with a
+password of lower-case letters and digits, and with GNOME's first-login wizard done or switched off by empty
+`~/.config/gnome-initial-setup-done` and `~/.config/gnome-initial-setup/upgrade-26.04-done` (Ubuntu 26.04).
 
 **What FreeRDP sends, not only what it receives** (#306). `/dump:record,file:<path>` writes every
 PDU **before TLS**, in both directions, as records of `u64` tick, `u8` direction, `u32` CRC,

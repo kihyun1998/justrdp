@@ -74,6 +74,9 @@ Admin mode. `sspi` owns the protocol; this territory owns driving its loop, fram
     an NTSTATUS built from its error type, so the tests against it compare with what it sent.
   - The peer's identity is the caller's. The account name and NTLM response are sent before
     `pubKeyAuth` is checked; only the delegated password waits for it.
+- **RDSTLS takes this stage's place at a redirection's target** (#821). `nla-credssp` is then the stage of its three
+  messages, with no CredSSP in it: the core reads the server's two and `SignIn` holds the password blob instead of
+  `Credentials` ([Server redirection](server-redirection.md)).
 - **Restricted Admin mode delegates empty credentials** (#798, decided in #425).
   - `ConnectConfig::restricted_admin` is the one switch: the core negotiates with it
     ([X.224 negotiation](x224-negotiation.md)) and `connect_inner` reads the same field before it

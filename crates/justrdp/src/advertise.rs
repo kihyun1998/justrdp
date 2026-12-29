@@ -189,6 +189,13 @@ pub enum ConnectConfigError {
         /// The `requested` refused.
         requested: SecurityProtocol,
     },
+    /// [`ConnectConfig::requested`] names `RDSTLS` beside a protocol other than `SSL`. The password a
+    /// redirected client signs in with over RDSTLS is of no use to another sign-in, so a server
+    /// that selected one would end the connect.
+    RdstlsBesideAnotherSignIn {
+        /// The `requested` refused.
+        requested: SecurityProtocol,
+    },
     /// `earlyCapabilityFlags` outside [`HONOURED_EARLY_CAPABILITY_FLAGS`]: the refused bits.
     EarlyCapabilityFlags(ClientEarlyCapabilityFlags),
     /// Client Info `flags` outside [`HONOURED_CLIENT_INFO_FLAGS`]: the refused bits.
@@ -275,6 +282,11 @@ impl core::fmt::Display for ConnectConfigError {
             Self::RestrictedAdminWithoutNla { requested } => write!(
                 f,
                 "Restricted Admin mode needs HYBRID or HYBRID_EX in `requested`, which is {:#x}",
+                requested.bits()
+            ),
+            Self::RdstlsBesideAnotherSignIn { requested } => write!(
+                f,
+                "RDSTLS can be requested beside SSL alone, and `requested` is {:#x}",
                 requested.bits()
             ),
             Self::EarlyCapabilityFlags(bits) => write!(
@@ -367,6 +379,15 @@ pub fn check_standard_security(config: &ConnectConfig) -> Result<(), ConnectConf
     }
     if config.security.ext_encryption_methods != 0 {
         return refuse("`ext_encryption_methods` is only for a French-locale legacy client");
+    }
+    Ok(())
+}
+
+fn check_rdstls(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
+    let requested = config.requested;
+    let with_ssl = SecurityProtocol::SSL | SecurityProtocol::RDSTLS;
+    if requested.contains(SecurityProtocol::RDSTLS) && !with_ssl.contains(requested) {
+        return Err(ConnectConfigError::RdstlsBesideAnotherSignIn { requested });
     }
     Ok(())
 }
@@ -480,10 +501,12 @@ fn check_routing_token(config: &ConnectConfig) -> Result<(), ConnectConfigError>
 /// [`ConnectConfig::routing_token`] longer than the Connection Request holds, or with a CR LF before
 /// its end ([`ConnectConfigError::RoutingTokenEndsEarly`]); and
 /// [`ConnectConfig::restricted_admin`] with neither `HYBRID` nor `HYBRID_EX` in
-/// [`ConnectConfig::requested`] ([`ConnectConfigError::RestrictedAdminWithoutNla`]).
+/// [`ConnectConfig::requested`] ([`ConnectConfigError::RestrictedAdminWithoutNla`]); and `RDSTLS` there
+/// beside a protocol other than `SSL` ([`ConnectConfigError::RdstlsBesideAnotherSignIn`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
     check_restricted_admin(config)?;
+    check_rdstls(config)?;
     if let Some(id) = config.correlation_id {
         check_correlation_id(id)?;
     }
@@ -2615,7 +2638,7 @@ mod tests {
             config.requested = SecurityProtocol::from_bits(requested);
             check(&config)
         };
-        for without_nla in [0x01, 0x04, 0x10, 0x15] {
+        for without_nla in [0x01, 0x04, 0x05, 0x10] {
             assert_eq!(
                 asking(true, without_nla),
                 Err(ConnectConfigError::RestrictedAdminWithoutNla {
@@ -2627,6 +2650,28 @@ mod tests {
         }
         for with_nla in [0x02, 0x08, 0x03, 0x09, 0x0A, 0x0B] {
             assert_eq!(asking(true, with_nla), Ok(()), "{with_nla:#x}");
+        }
+    }
+
+    #[test]
+    fn rdstls_beside_another_sign_in_is_refused() {
+        let requesting = |requested| {
+            check(&ConnectConfig {
+                requested: SecurityProtocol::from_bits(requested),
+                ..config()
+            })
+        };
+        for alone in [0x04, 0x05] {
+            assert_eq!(requesting(alone), Ok(()), "{alone:#x}");
+        }
+        for beside in [0x06, 0x0C, 0x0F, 0x14, 0x15, 0x8000_0005] {
+            assert_eq!(
+                requesting(beside),
+                Err(ConnectConfigError::RdstlsBesideAnotherSignIn {
+                    requested: SecurityProtocol::from_bits(beside)
+                }),
+                "{beside:#x}"
+            );
         }
     }
 

@@ -6,7 +6,7 @@ The first protocol exchange after the TCP socket opens: the client sends an X.22
 Connection Request carrying an RDP Negotiation Request (requested security
 protocols), optionally followed by a correlation id (#441), and the server answers with a
 Connection Confirm carrying either a Negotiation Response (the *selected* protocol
-— TLS, HYBRID, HYBRID_EX) or a Negotiation Failure code. Everything downstream —
+— TLS, HYBRID, HYBRID_EX, RDSTLS) or a Negotiation Failure code. Everything downstream —
 which transport wraps the socket, whether NLA runs at all, whether an Early User
 Authorization Result PDU arrives — is decided here, by one byte the server picks. The
 request may also start with a routing token, from a server redirection or the host
@@ -37,7 +37,7 @@ deciding the exchange itself.
 - The negotiation result **fans out into three later territories** and is the reason
   they are separate: `PROTOCOL_SSL` → TLS only; `HYBRID` → TLS + CredSSP;
   `HYBRID_EX` → TLS + CredSSP + a 4-byte Early User Authorization Result read by
-  the adapter before the MCS phase.
+  the adapter before the MCS phase. A fourth, `RDSTLS`, is TLS and then the sign-in of a redirected client (#821).
 - The machine emits `Action::StartTls { selected }` and never sees a TLS record —
   the handshake belongs to the adapter (ADR-0002; [TLS transport security](tls-transport-security.md)).
 - **TLS-only security is a path of its own** (#474). When the server selects `PROTOCOL_SSL`,
@@ -74,6 +74,11 @@ deciding the exchange itself.
   upgrade request carries it as `RDG-Correlation-Id` when the host gives the gateway the same
   bytes (#666), held to the same rule by `advertise::check_correlation_id`
   ([RD Gateway](rd-gateway.md)).
+
+- **A host that requests `RDSTLS` gets that or nothing** (#821). It goes with `SSL` alone
+  (`ConnectConfigError::RdstlsBesideAnotherSignIn`), and a confirm that selects anything but exactly `RDSTLS`, `SSL`
+  included, fails with `ConnectError::RdstlsNotSelected` before TLS: the password it would sign in with is of no use
+  elsewhere, and the confirm is plaintext ([Server redirection](server-redirection.md)).
 
 - **Restricted Admin mode is asked for and checked here** (#798, decided in #425).
   `ConnectConfig::restricted_admin` sets `RESTRICTED_ADMIN_MODE_REQUIRED` in the request, and the
@@ -225,7 +230,7 @@ on has never been written down for this territory.
 - [PDU constants & flag tables](pdu-constants.md) — the protocol bits are constants
   there, and a wrong bit fails the connection silently rather than loudly.
 - [Server redirection](server-redirection.md) — its routing token goes in front of the request, in the
-  same 248 bytes as the correlation id.
+  same 248 bytes as the correlation id, and `RDSTLS` is requested for its target.
 
 ## Known holes / open
 

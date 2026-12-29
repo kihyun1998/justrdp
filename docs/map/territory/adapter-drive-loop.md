@@ -53,13 +53,18 @@ growing a third of its size.
   Result, and the session comes back as `SessionStream::OsCredSsp`. `ConnectWire` is `'static`
   for it, because the package's stream boxes the wire ([NLA / CredSSP](nla-credssp.md)).
 
+- **A connect signs in with `Credentials` or with a redirection's RDSTLS sign-in** (#821): `connect_with_options`
+  takes either as a `SignIn`, and the other entry points take `Credentials`. `SignIn::check` holds it against
+  `requested` before the dial, and `Action::SendRdstlsRequest` writes what it holds
+  ([Server redirection](server-redirection.md)).
+
 - **Policy is injected, never decided here either** — the host supplies credentials,
   the trust policy, the frame sink, the cursor sink, an RD Gateway's PAA cookie and the answer to
   its consent message; the adapter wires them.
 - **One timeout seam.** Every stage's I/O goes through `with_stage_timeout`, so the
   timeout/error policy exists once and a failure is reported *with its stage name*. In the
   X.224, CredSSP and MCS stages the bound is per read, not per stage as a whole: each X.224/MCS
-  read, and in `nla-credssp` each read that waits for a server `TsRequest` (#615), gets the full
+  read, and in `nla-credssp` each read that waits for a server `TsRequest` (#615) or for one of RDSTLS's two messages, gets the full
   `ConnectTimeouts::stage`, so a CredSSP exchange of several round trips may take longer than
   `stage` in total. A whole-exchange bound would fail a slow server that answers every message in
   time, and would not match what `ConnectTimeouts` promises. Writes in those stages are not

@@ -204,7 +204,7 @@ Worked example, `ironrdp-pdu` 0.11.0 â†’ 0.11.1 and `ironrdp-graphics` 0.11.0 â†
   no CONTEXT block, its REGION clipping budget, and `ProgressiveContextPdu::uses_reduce_extrapolate`'s
   deprecation (no differential drives `ProgressiveDecoder`); `PointerBitmapTarget::Software`
   premultiplying (`differential_pointer_ironrdp` uses `Accelerated`); the new `alpha::encode`,
-  `nscodec`, `orders`, `rdstls` and `server_notifications` modules and the NSCodec client
+  `nscodec`, `orders`, `rdstls` (until #821) and `server_notifications` modules and the NSCodec client
   capability; the Progressive, `LogonInfoVersion*`, `ClientCoreData` and `ShareDataPdu` raw-bytes
   encoder fixes (no differential encodes those with theirs); the alpha-plane fix to
   `encode_bitmap_alpha` and `encode_channels_stream_alpha` (`differential_ironrdp_graphics`

@@ -43,5 +43,17 @@ start "$port" --report "$dir/target.log"
 if [ -n "$real" ]; then
     start $((port + 1)) --at connect --address "$real" ${fqdn:+--fqdn "$fqdn"}
 fi
+# RDSTLS: PORT+4 redirects to PORT+5, which takes only the sign-in it was sent; PORT+6 does so with
+# the certificate of another server.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=target.example.test \
+    -keyout "$dir/other-key.pem" -out "$dir/other-cert.pem" 2>/dev/null
+start_rdstls() {
+    start "$@" --user alice --domain CORP --password "encrypted for the target" --guid RmFrZUd1aWQ=
+}
+start_rdstls $(($1 + 4)) --at connect --address 127.0.0.1 --fqdn target.example.test \
+    --target-cert "$dir/cert.pem"
+start_rdstls $(($1 + 5)) --report "$dir/target.log"
+start_rdstls $(($1 + 6)) --at connect --address 127.0.0.1 --fqdn target.example.test \
+    --target-cert "$dir/other-cert.pem"
 echo "serving from port $1"
 wait

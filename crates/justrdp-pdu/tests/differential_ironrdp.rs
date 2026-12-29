@@ -4,7 +4,7 @@
 
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::nego::{NegRequest, NegResponse, SecurityProtocol};
-use justrdp_pdu::{autodetect, client_info, gcc, heartbeat, mcs};
+use justrdp_pdu::{autodetect, client_info, gcc, heartbeat, mcs, rdstls};
 
 use ironrdp_pdu::decode as ironrdp_decode;
 use ironrdp_pdu::encode_vec as ironrdp_encode_vec;
@@ -1769,6 +1769,83 @@ mod server_connect {
                 requested_channel_id: 1004,
                 channel_id: 1005,
             })
+        );
+    }
+}
+
+/// The RDSTLS PDUs (`[MS-RDPBCGR]` 2.2.17): ironrdp reads the request justrdp writes, and justrdp
+/// reads the server's two that ironrdp writes.
+#[test]
+fn the_rdstls_pdus_agree_with_ironrdp() {
+    use ironrdp_pdu::rdp::rdstls as iron;
+
+    let ours = rdstls::PasswordRequest {
+        redirection_guid: b"Z\0w\0=\0=\0",
+        user_name: "ab\\c가😀",
+        domain: "",
+        password: &[0x00, 0xD8, 0xFF, 0x00],
+    };
+    let theirs: iron::RdstlsPasswordAuthenticationRequest =
+        ironrdp_decode(&ours.encode().unwrap()).expect("ironrdp decodes our request");
+    assert_eq!(theirs.redirection_guid, ours.redirection_guid);
+    assert_eq!(theirs.username, ours.user_name);
+    assert_eq!(theirs.domain, ours.domain);
+    assert_eq!(theirs.password, ours.password);
+
+    let bytes = ironrdp_encode_vec(&iron::RdstlsCapabilities {
+        supported_versions: 3,
+    })
+    .unwrap();
+    assert_eq!(bytes.len(), rdstls::CAPABILITIES_LEN);
+    assert_eq!(
+        rdstls::Capabilities::decode(&bytes),
+        Ok(rdstls::Capabilities {
+            supported_versions: 3
+        })
+    );
+
+    for (theirs, ours) in [
+        (
+            iron::RdstlsResultCode::SUCCESS,
+            rdstls::RdstlsResultCode::SUCCESS,
+        ),
+        (
+            iron::RdstlsResultCode::ACCESS_DENIED,
+            rdstls::RdstlsResultCode::ACCESS_DENIED,
+        ),
+        (
+            iron::RdstlsResultCode::LOGON_FAILURE,
+            rdstls::RdstlsResultCode::LOGON_FAILURE,
+        ),
+        (
+            iron::RdstlsResultCode::INVALID_LOGON_HOURS,
+            rdstls::RdstlsResultCode::INVALID_LOGON_HOURS,
+        ),
+        (
+            iron::RdstlsResultCode::PASSWORD_EXPIRED,
+            rdstls::RdstlsResultCode::PASSWORD_EXPIRED,
+        ),
+        (
+            iron::RdstlsResultCode::ACCOUNT_DISABLED,
+            rdstls::RdstlsResultCode::ACCOUNT_DISABLED,
+        ),
+        (
+            iron::RdstlsResultCode::PASSWORD_MUST_CHANGE,
+            rdstls::RdstlsResultCode::PASSWORD_MUST_CHANGE,
+        ),
+        (
+            iron::RdstlsResultCode::ACCOUNT_LOCKED_OUT,
+            rdstls::RdstlsResultCode::ACCOUNT_LOCKED_OUT,
+        ),
+    ] {
+        let bytes = ironrdp_encode_vec(&iron::RdstlsAuthenticationResponse {
+            result_code: theirs,
+        })
+        .unwrap();
+        assert_eq!(bytes.len(), rdstls::AUTHENTICATION_RESPONSE_LEN);
+        assert_eq!(
+            rdstls::AuthenticationResponse::decode(&bytes),
+            Ok(rdstls::AuthenticationResponse { result: ours })
         );
     }
 }

@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::{DigitallySignedStruct, SignatureScheme};
+use rustls::{CertificateError, DigitallySignedStruct, OtherError, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -71,6 +71,8 @@ pub enum TrustPolicy {
     Tofu(Arc<dyn PinStore>),
     /// Accept **any** certificate, with no validation of any kind — the connection is open to
     /// man-in-the-middle interception. Lab and test use only; never reachable via `Default`.
+    /// A connect with an [`RdstlsSignIn`](crate::RdstlsSignIn) still takes only the certificate the
+    /// redirection names, from a server that holds its key.
     DangerAcceptAny,
     /// The host decides, taking as long as it needs: once the handshake has completed, and
     /// before anything else is sent, the [`TrustDecider`] is handed the presented certificate
@@ -553,6 +555,7 @@ pub(crate) enum TlsFailure {
     Handshake(String),
     Timeout,
     RefusedByHost,
+    NotTheRedirectedServer,
 }
 
 impl TlsFailure {
@@ -561,9 +564,21 @@ impl TlsFailure {
             TlsFailure::Handshake(reason) => reason.clone(),
             TlsFailure::Timeout => "timed out".to_string(),
             TlsFailure::RefusedByHost => "the host refused the server's certificate".to_string(),
+            TlsFailure::NotTheRedirectedServer => NotTheRedirectedServer.to_string(),
         }
     }
 }
+
+#[derive(Debug)]
+struct NotTheRedirectedServer;
+
+impl std::fmt::Display for NotTheRedirectedServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the server's certificate is not the one the redirection names")
+    }
+}
+
+impl std::error::Error for NotTheRedirectedServer {}
 
 pub(crate) async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     trust: &TrustPolicy,
@@ -571,10 +586,18 @@ pub(crate) async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
     provider: &Arc<rustls::crypto::CryptoProvider>,
     stream: IO,
     stage: Duration,
+    redirected_to: Option<&[u8]>,
 ) -> Result<TlsStream<IO>, TlsFailure> {
-    handshake_then_judge(trust, server, provider, stream, stage, || {
-        rustls_platform_verifier::Verifier::new(provider.clone())
-    })
+    let platform = || rustls_platform_verifier::Verifier::new(provider.clone());
+    handshake_then_judge(
+        trust,
+        server,
+        provider,
+        stream,
+        stage,
+        redirected_to,
+        platform,
+    )
     .await
 }
 
@@ -584,6 +607,7 @@ async fn handshake_then_judge<IO, V>(
     provider: &Arc<rustls::crypto::CryptoProvider>,
     stream: IO,
     stage: Duration,
+    redirected_to: Option<&[u8]>,
     platform: impl FnOnce() -> Result<V, rustls::Error>,
 ) -> Result<TlsStream<IO>, TlsFailure>
 where
@@ -591,7 +615,8 @@ where
     V: ServerCertVerifier + 'static,
 {
     let building = |e| TlsFailure::Handshake(format!("building the TLS configuration: {e}"));
-    let (config, recorded) = verified_config(trust, &server.host, provider).map_err(building)?;
+    let (config, recorded) =
+        verified_config(trust, &server.host, provider, redirected_to).map_err(building)?;
     let judge = match recorded {
         Some(recorded) => Some((platform().map_err(building)?, recorded)),
         None => None,
@@ -607,7 +632,7 @@ where
         let tls = connector
             .connect(server_name.clone(), stream)
             .await
-            .map_err(|e| TlsFailure::Handshake(e.to_string()))?;
+            .map_err(handshake_failure)?;
         let Some((platform, recorded)) = judge else {
             return Ok((tls, None));
         };
@@ -626,6 +651,16 @@ where
     Ok(tls)
 }
 
+fn handshake_failure(error: io::Error) -> TlsFailure {
+    let verdict = error.get_ref().and_then(|e| e.downcast_ref());
+    if let Some(rustls::Error::InvalidCertificate(CertificateError::Other(why))) = verdict
+        && why.0.is::<NotTheRedirectedServer>()
+    {
+        return TlsFailure::NotTheRedirectedServer;
+    }
+    TlsFailure::Handshake(error.to_string())
+}
+
 type PresentedSlot = Arc<OnceLock<Presented>>;
 
 #[cfg(test)]
@@ -634,13 +669,14 @@ pub(crate) fn client_config(
     host: &str,
     provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    Ok(verified_config(trust, host, provider)?.0)
+    Ok(verified_config(trust, host, provider, None)?.0)
 }
 
 fn verified_config(
     trust: &TrustPolicy,
     host: &str,
     provider: &Arc<rustls::crypto::CryptoProvider>,
+    redirected_to: Option<&[u8]>,
 ) -> Result<(rustls::ClientConfig, Option<PresentedSlot>), rustls::Error> {
     let signatures = HandshakeSignatures(provider.clone());
     let mut recorded = None;
@@ -661,6 +697,14 @@ fn verified_config(
         TrustPolicy::DangerAcceptAny => Arc::new(AcceptAnyServerCert {
             provider: provider.clone(),
         }),
+    };
+    let verifier = match redirected_to {
+        Some(certificate) => Arc::new(RedirectedServerVerifier {
+            signatures: HandshakeSignatures(provider.clone()),
+            certificate: certificate.to_vec(),
+            then: verifier,
+        }),
+        None => verifier,
     };
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()?
@@ -731,6 +775,56 @@ impl ServerCertVerifier for RecordingVerifier {
             at: now,
         });
         Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.tls12(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.signatures.tls13(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.signatures.schemes()
+    }
+}
+
+/// `[MS-RDPBCGR]` 5.4.5.3.1: the target's certificate has to be the one the redirection names.
+#[derive(Debug)]
+struct RedirectedServerVerifier {
+    signatures: HandshakeSignatures,
+    certificate: Vec<u8>,
+    then: Arc<dyn ServerCertVerifier>,
+}
+
+impl ServerCertVerifier for RedirectedServerVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if end_entity.as_ref() != self.certificate {
+            let why = OtherError(Arc::new(NotTheRedirectedServer));
+            return Err(rustls::Error::InvalidCertificate(CertificateError::Other(
+                why,
+            )));
+        }
+        self.then
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
 
     fn verify_tls12_signature(
@@ -934,6 +1028,7 @@ mod tests {
                 &provider,
                 stream,
                 Duration::from_secs(5),
+                None,
                 || Ok(chain),
             )
             .await
@@ -1296,6 +1391,7 @@ mod tests {
             &default_crypto_provider(),
             stream,
             stage,
+            None,
             || Ok(verifier),
         )
         .await

@@ -46,6 +46,7 @@ pub mod pointer;
 pub mod rdpdr;
 pub mod rdpexps;
 pub mod rdpsnd;
+pub mod rdstls;
 #[cfg(test)]
 mod redirection_packet;
 pub mod rfx;

@@ -150,3 +150,13 @@ the thread, so a host's test that connects on one under `Chain` or `Decider` can
 
 What it did not cover: `Tofu`'s pin store is still read and written inside the handshake, so a slow
 `PinStore` blocks the thread as before.
+
+## Amendment (2026-12-29, #821): under RDSTLS the certificate also has to be the redirection's
+
+- Kind: **judgement**. The maintainer decided it in #821, on [MS-RDPBCGR] 5.4.5.3.1; the maintainer reopens it.
+
+A connect that signs in with RDSTLS sends a password the first server encrypted for one target. It compares
+the certificate the server presents with the one the redirection names, byte for byte, and verifies the
+handshake signature, both under every policy: `DangerAcceptAny` accepts nothing else there. This is added to
+the host's decision and does not replace it: the policy is asked about a certificate that matched. A mismatch is
+`ConnectFailure::NotTheRedirectedServer`, before the policy pins or asks anything.

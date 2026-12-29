@@ -19,6 +19,8 @@ impl SecurityProtocol {
     pub const SSL: Self = Self(0x0000_0001);
     /// CredSSP / NLA (`PROTOCOL_HYBRID`).
     pub const HYBRID: Self = Self(0x0000_0002);
+    /// RDSTLS (`PROTOCOL_RDSTLS`), the sign-in of a redirected client ([`crate::rdstls`]).
+    pub const RDSTLS: Self = Self(0x0000_0004);
     /// CredSSP with Early User Authorization (`PROTOCOL_HYBRID_EX`).
     pub const HYBRID_EX: Self = Self(0x0000_0008);
 

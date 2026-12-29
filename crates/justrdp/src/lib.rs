@@ -78,6 +78,8 @@ pub use justrdp_pdu::session_info::{
 pub use justrdp_pdu::autodetect::NetworkCharacteristicsResult;
 // `SessionOutput::Heartbeat` carries this (issue #773).
 pub use justrdp_pdu::heartbeat::Heartbeat;
+// `ConnectError::RdstlsRefused` carries this (issue #821).
+pub use justrdp_pdu::rdstls::RdstlsResultCode;
 // `Monitor` carries these (issue #356).
 pub use justrdp_pdu::displaycontrol::{DeviceScaleFactor, Orientation};
 pub use server_redirection::{

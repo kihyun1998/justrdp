@@ -32,6 +32,8 @@ struct options
 	const char* user;
 	const char* domain;
 	const char* password;
+	const char* guid;
+	const char* target_cert;
 	UINT32 session_id;
 };
 
@@ -53,6 +55,50 @@ static void set_string(rdpRedirection* redirection, UINT32* flags, UINT32 flag, 
 	*flags |= flag;
 }
 
+static BYTE* utf16(const char* text, size_t* length)
+{
+	const size_t units = strlen(text) + 1;
+	BYTE* out = calloc(units, 2);
+	require(out != NULL, "calloc");
+	for (size_t i = 0; i < units; i++)
+		out[2 * i] = (BYTE)text[i];
+	*length = 2 * units;
+	return out;
+}
+
+static void set_utf16(rdpRedirection* redirection, UINT32* flags, UINT32 flag, const char* text)
+{
+	if (!text)
+		return;
+	size_t length = 0;
+	BYTE* bytes = utf16(text, &length);
+	require(redirection_set_byte_option(redirection, flag, bytes, length), "setting UTF-16 bytes");
+	free(bytes);
+	*flags |= flag;
+}
+
+/* A TARGET_CERTIFICATE_CONTAINER with one element: a certificate (32) in DER (1). */
+static void set_target_certificate(rdpRedirection* redirection, UINT32* flags)
+{
+	size_t length = 0;
+	rdpCertificate* cert = freerdp_certificate_new_from_file(options.target_cert);
+	require(cert != NULL, "reading the target's certificate");
+	BYTE* der = freerdp_certificate_get_der(cert, &length);
+	BYTE* container = calloc(1, 12 + length);
+	require(der && container, "the target's certificate");
+	container[0] = 32;
+	container[4] = 1;
+	for (int i = 0; i < 4; i++)
+		container[8 + i] = (BYTE)(length >> (8 * i));
+	memcpy(container + 12, der, length);
+	require(redirection_set_byte_option(redirection, LB_TARGET_CERTIFICATE, container, 12 + length),
+	        "setting the target's certificate");
+	free(container);
+	free(der);
+	freerdp_certificate_free(cert);
+	*flags |= LB_TARGET_CERTIFICATE;
+}
+
 static BOOL redirect(freerdp_peer* peer)
 {
 	UINT32 flags = 0;
@@ -70,17 +116,12 @@ static BOOL redirect(freerdp_peer* peer)
 		        "setting the token");
 		flags |= LB_LOAD_BALANCE_INFO;
 	}
-	if (options.password)
+	set_utf16(redirection, &flags, LB_PASSWORD, options.password);
+	set_utf16(redirection, &flags, LB_REDIRECTION_GUID, options.guid);
+	if (options.target_cert)
 	{
-		const size_t units = strlen(options.password) + 1;
-		BYTE* utf16 = calloc(units, 2);
-		require(utf16 != NULL, "calloc");
-		for (size_t i = 0; i < units; i++)
-			utf16[2 * i] = (BYTE)options.password[i];
-		require(redirection_set_byte_option(redirection, LB_PASSWORD, utf16, 2 * units),
-		        "setting the password");
-		free(utf16);
-		flags |= LB_PASSWORD;
+		set_target_certificate(redirection, &flags);
+		flags |= LB_PASSWORD_IS_PK_ENCRYPTED;
 	}
 	require(redirection_set_session_id(redirection, options.session_id), "setting the session");
 	require(redirection_set_flags(redirection, flags), "setting the flags");
@@ -140,6 +181,20 @@ static BOOL on_activate(freerdp_peer* peer)
 	return TRUE;
 }
 
+/* FreeRDP compares the RDSTLS request with these settings, the password as a string. */
+static void expect_rdstls(rdpSettings* settings)
+{
+	size_t length = 0;
+	BYTE* guid = utf16(options.guid, &length);
+	require(freerdp_settings_set_bool(settings, FreeRDP_RdstlsSecurity, TRUE) &&
+	            freerdp_settings_set_pointer_len(settings, FreeRDP_RedirectionGuid, guid, length) &&
+	            freerdp_settings_set_string(settings, FreeRDP_Username, options.user) &&
+	            freerdp_settings_set_string(settings, FreeRDP_Domain, options.domain) &&
+	            freerdp_settings_set_string(settings, FreeRDP_Password, options.password),
+	        "the RDSTLS settings");
+	free(guid);
+}
+
 static void serve(int fd)
 {
 	freerdp_peer* peer = freerdp_peer_new(fd);
@@ -158,6 +213,8 @@ static void serve(int fd)
 	                                        ENCRYPTION_LEVEL_CLIENT_COMPATIBLE) &&
 	            freerdp_settings_set_uint32(settings, FreeRDP_ColorDepth, 32),
 	        "the settings");
+	if (options.report && options.guid)
+		expect_rdstls(settings);
 	peer->Capabilities = on_capabilities;
 	peer->PostConnect = on_post_connect;
 	peer->Activate = on_activate;
@@ -205,6 +262,10 @@ static void parse(int argc, char** argv)
 			options.domain = value;
 		else if (strcmp(name, "--password") == 0)
 			options.password = value;
+		else if (strcmp(name, "--guid") == 0)
+			options.guid = value;
+		else if (strcmp(name, "--target-cert") == 0)
+			options.target_cert = value;
 		else if (strcmp(name, "--session") == 0)
 			options.session_id = (UINT32)strtoul(value, NULL, 0);
 		else

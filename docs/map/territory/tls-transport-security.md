@@ -78,6 +78,10 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `Trusted` verdict is proved at the verifier seam, the platform verifier given the test's root as
   an extra root (`Verifier::new_with_extra_roots`, rustls-platform-verifier 0.7.1), so nothing is
   installed on the machine.
+- **Under RDSTLS the certificate has to be the redirection's first** (#821). `verified_config` puts
+  `RedirectedServerVerifier` in front of the policy's own verifier: it refuses any other leaf inside the handshake, before
+  a pin is stored or the host is asked, and checks the handshake signature under every policy, `DangerAcceptAny`
+  included. Why is in [Server redirection](server-redirection.md).
 - **The platform verifier is asked after the handshake, on a thread of its own** (#802, ADR-0005's
   amendment). Its call is synchronous and on Windows may wait for a CRL or OCSP server, so inside
   rustls's verifier it held the thread that polls the connect. For `Chain` and `Decider`,
@@ -116,7 +120,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `Chain`'s certificate-chain validation, though, is the operating system's on Windows, Apple
   platforms and Android, not the provider's; only rustls-platform-verifier 0.7.1's backend for
   platforms without a native verifier (`verification/others.rs`, Linux among them) validates the
-  chain with the provider, through webpki. `DangerAcceptAny` verifies nothing but still offers the
+  chain with the provider, through webpki. `DangerAcceptAny` verifies nothing, except under RDSTLS (above), but still offers the
   provider's schemes. Its groups are neither filtered nor reordered. A provider with no group, or
   with no cipher suite for TLS 1.2 or 1.3, fails while the config is built (rustls refuses it in
   `with_protocol_versions`); one that shares no group or signature scheme with the server fails in
@@ -218,7 +222,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `pin_fingerprint`, `verified_config` (the config each policy asks for; `client_config` is its
   test-only wrapper), `TrustDecider` and what it is handed, `tls_handshake` (the
   handshake of the target and of the gateway, then the verdict and the decider, in
-  `handshake_then_judge`), `RecordingVerifier`, `evaluate_tls_chain` (the policy on another stack's
+  `handshake_then_judge`), `RedirectedServerVerifier`, `RecordingVerifier`, `evaluate_tls_chain` (the policy on another stack's
   chain), `platform_verdict`, `chain_verdict`, `apply_verdict`, `check_pin`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream::handshake_tls`, the
   Schannel handshake inside the OS `CREDSSP` package, and `Handles::remote_chain`
@@ -263,7 +267,7 @@ behavioural question no spec section answers, and it is unrecorded.
 - [X.224 negotiation](x224-negotiation.md) — decides whether this runs at all and
   under which protocol.
 - [Server redirection](server-redirection.md) — a target is dialed by address and its certificate checked
-  against another name (`ConnectOptions::dial_address`).
+  against another name (`ConnectOptions::dial_address`), and under RDSTLS against the packet's certificate too.
 - [Adapter drive loop](adapter-drive-loop.md) — owns the `Transport` switch from
   plaintext to TLS stream, so every later write goes through code this territory
   changed.

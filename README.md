@@ -53,7 +53,7 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 ## What it does
 
 **Connection**
-- X.224 negotiation of TLS, HYBRID (NLA) and HYBRID_EX
+- X.224 negotiation of TLS, HYBRID (NLA), HYBRID_EX and, at a redirection's target, RDSTLS
 - NLA through CredSSP with NTLM, and Restricted Admin mode, which hands the server no password
 - Server certificate checking against the OS trust store, with trust-on-first-use pinning
 - Licensing, client info and capability exchange through to an active session
@@ -86,8 +86,10 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
   `justrdp::server_redirection` builds the next configuration, and `ConnectOptions::dial_address` dials an
   address while the certificate is checked against a name. Behind an RD Gateway,
   `server_redirection::gateway_targets` and `GatewayConfig::redirected` name the next tunnel's target
-- Tested against a server on FreeRDP's library, directly and through a Windows Server 2019 RD Gateway. A
-  Windows farm with a connection broker is untested
+- RDSTLS sign-in at the target with the encrypted password the server sent, only to the server whose certificate the
+  redirection names
+- Tested against a server on FreeRDP's library, directly and through a Windows Server 2019 RD Gateway, and against
+  GNOME's remote login. A Windows farm with a connection broker is untested
 
 **Input and channels**
 - Keyboard (scancodes), mouse and lock-key sync, sent fast-path when the server supports it

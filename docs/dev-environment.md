@@ -55,6 +55,9 @@ VM에 맞춘 설정은 저장소가 담을 수 없습니다. VM을 새로 만들
 | `JUSTRDP_STANDARD_SECURITY_SERVER` | Standard RDP Security 테스트 |
 | `JUSTRDP_REDIRECTOR` | Server Redirection 테스트가 접속할 서버의 `주소:포트`. 서버는 저장소의 `crates/justrdp-tokio/tests/fixtures/freerdp_redirector/`에 있고, 실행 방법은 그 폴더의 README에 있습니다 |
 | `JUSTRDP_REDIRECTOR_LOG` | 그 서버가 두 번째 연결의 내용을 적는 `target.log`의 경로 |
+| `JUSTRDP_GNOME_SERVER` | GNOME 원격 로그인(시스템 모드) 테스트가 접속할 서버의 주소. 포트는 3389 |
+| `JUSTRDP_GNOME_LOGIN_USER`, `JUSTRDP_GNOME_LOGIN_PASSWORD` | 첫 연결에 쓰는 원격 로그인 자체의 계정 |
+| `JUSTRDP_GNOME_PASSWORD` | 로그인 화면에 입력하는 데스크톱 계정의 비밀번호. 영문 소문자와 숫자만 됩니다 |
 | `JUSTRDP_WRITE_CONNECT_FIXTURES` | 연결 fixture를 의도적으로 다시 쓸 때만 |
 
 나머지 `JUSTRDP_*_CAPTURE_*` 변수는 corpus를 캡처하는 도구용입니다. `rg JUSTRDP_ crates/justrdp-tokio/src`로 전체 목록을 볼 수 있습니다.

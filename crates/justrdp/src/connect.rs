@@ -14,6 +14,7 @@ use justrdp_pdu::client_info;
 use justrdp_pdu::cursor::ReadCursor;
 use justrdp_pdu::gcc::{ClientGccBlocks, ClientNetworkData, ServerEarlyCapabilityFlags};
 use justrdp_pdu::nego::{self, NegFailureCode, NegRequest, NegResponse, SecurityProtocol};
+use justrdp_pdu::rdstls::{self, RdstlsResultCode};
 use justrdp_pdu::server_redirection::has_enhanced_packet_flags;
 use justrdp_pdu::{EncodeError, finalization, gcc, license, mcs, share, tpkt, x224};
 use justrdp_security::license_crypto;
@@ -154,6 +155,11 @@ impl ClientCoreConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectConfig {
     /// Protocols to advertise in the X.224 security negotiation.
+    ///
+    /// `RDSTLS` is for the target of a server redirection whose password is
+    /// [`crate::RedirectionPassword::Rdstls`], beside `SSL` or alone
+    /// ([`ConnectConfigError::RdstlsBesideAnotherSignIn`]). A server that then selects anything else
+    /// fails the connect with [`ConnectError::RdstlsNotSelected`].
     pub requested: SecurityProtocol,
     /// The `correlationId` to send in the X.224 Connection Request's `RDP_NEG_CORRELATION_INFO`
     /// (`[MS-RDPBCGR]` 2.2.1.1.2), which a server or broker records for diagnostics. `None`
@@ -404,7 +410,8 @@ pub enum Action {
     /// The X.224 negotiation selected `selected`; the adapter must now upgrade the socket to TLS
     /// (rustls handshake) and hand the server's leaf certificate back via
     /// [`Event::TlsEstablished`]. Under `SSL` the machine answers that with the MCS
-    /// Connect-Initial; under `HYBRID` and `HYBRID_EX`, with [`Action::StartNla`]. The TLS
+    /// Connect-Initial; under `HYBRID` and `HYBRID_EX`, with [`Action::StartNla`]; under `RDSTLS` it
+    /// waits for the server's first message, and then answers [`Action::SendRdstlsRequest`]. The TLS
     /// records themselves never enter this machine (ADR-0002 — the handshake runs in the adapter,
     /// outside the connect state machine).
     StartTls { selected: SecurityProtocol },
@@ -427,6 +434,15 @@ pub enum Action {
     /// [`Event::EarlyUserAuthResult`]. (Failing to consume it desyncs capability exchange;
     /// see `docs/map/territory/nla-credssp.md`.)
     AwaitEarlyUserAuth,
+    /// The server selected RDSTLS and takes the version the client speaks: the adapter must now write
+    /// its RDSTLS Authentication Request (`[MS-RDPBCGR]` 2.2.17.2,
+    /// [`justrdp_pdu::rdstls::PasswordRequest`]) to the TLS stream, and then go on delivering what
+    /// arrives as [`Event::Received`]. The request holds the password blob of the Server
+    /// Redirection, so the adapter keeps it and it never enters this machine (ADR-0002).
+    ///
+    /// The adapter must have ended the connect before this where the server's certificate is not
+    /// byte for byte the one in the Server Redirection (5.4.5.3.1).
+    SendRdstlsRequest,
     /// The MCS connect sequence completed: GCC settings exchanged, user attached, channels
     /// joined (or the join legitimately skipped). A **milestone, not the end**: the machine
     /// continues through licensing, capability exchange, and activation — keep feeding it
@@ -485,6 +501,7 @@ impl core::fmt::Debug for Action {
                 .field("server_public_key", server_public_key)
                 .finish(),
             Self::AwaitEarlyUserAuth => f.write_str("AwaitEarlyUserAuth"),
+            Self::SendRdstlsRequest => f.write_str("SendRdstlsRequest"),
             Self::McsConnected { result } => f
                 .debug_struct("McsConnected")
                 .field("result", result)
@@ -671,6 +688,22 @@ pub enum ConnectError {
     /// HYBRID_EX only: the server's Early User Authorization Result PDU denied access
     /// (`AUTHZ_ACCESS_DENIED`) — user authorization failed, so the connection must be dropped.
     EarlyUserAuthDenied,
+    /// The client requested RDSTLS and the server selected something else, so the password blob it
+    /// holds has no use there. Nothing past the Connection Request was sent.
+    RdstlsNotSelected {
+        /// The `selectedProtocol` the server sent.
+        selected: SecurityProtocol,
+    },
+    /// The server takes no RDSTLS version the client speaks. The password blob was not sent.
+    RdstlsVersionUnsupported {
+        /// The `SupportedVersions` the server sent.
+        supported_versions: u16,
+    },
+    /// The server refused the RDSTLS sign-in.
+    RdstlsRefused {
+        /// The `ResultCode` the server sent.
+        result: RdstlsResultCode,
+    },
     /// Standard RDP Security refused: a method or level it does not implement, a malformed
     /// security header, or a wrong MAC (ADR-0020).
     StandardSecurity(StandardSecurityError),
@@ -777,7 +810,7 @@ enum Stage {
     X224Negotiate,
     /// X.224 selected a TLS-based protocol; the adapter is running the rustls handshake, after
     /// which it hands back the server certificate via [`Event::TlsEstablished`]. Under `SSL` the
-    /// MCS phase follows; under `HYBRID` and `HYBRID_EX`, NLA.
+    /// MCS phase follows; under `HYBRID` and `HYBRID_EX`, NLA; under `RDSTLS`, its three messages.
     TlsHandshake { selected: SecurityProtocol },
     /// TLS is up and the server's public key extracted; the adapter is running the CredSSP
     /// token exchange, completion signalled via [`Event::NlaComplete`].
@@ -785,6 +818,12 @@ enum Stage {
     /// HYBRID_EX only: CredSSP finished and the adapter is reading the 4-byte Early User
     /// Authorization Result PDU. Still the `nla-credssp` stage to observers.
     EarlyUserAuth { selected: SecurityProtocol },
+    /// RDSTLS only: TLS is up, awaiting the server's RDSTLS Capabilities. Still the `nla-credssp`
+    /// stage to observers, as the sign-in that takes NLA's place.
+    RdstlsCapabilities,
+    /// RDSTLS only: the adapter is sending the Authentication Request, awaiting the server's
+    /// Authentication Response.
+    RdstlsResponse,
     /// The MCS Connect-Initial is on the wire, awaiting the Connect-Response with the server's
     /// GCC blocks.
     GccExchange { selected: SecurityProtocol },
@@ -823,7 +862,10 @@ impl Stage {
             Stage::TcpConnect => "tcp-connect",
             Stage::X224Negotiate => "x224-negotiate",
             Stage::TlsHandshake { .. } => "tls-handshake",
-            Stage::NlaCredssp { .. } | Stage::EarlyUserAuth { .. } => "nla-credssp",
+            Stage::NlaCredssp { .. }
+            | Stage::EarlyUserAuth { .. }
+            | Stage::RdstlsCapabilities
+            | Stage::RdstlsResponse => "nla-credssp",
             Stage::GccExchange { .. }
             | Stage::McsAttach { .. }
             | Stage::ChannelJoin { .. }
@@ -841,7 +883,20 @@ impl Stage {
 
     /// True for the stages that consume raw socket bytes ([`Event::Received`]).
     fn accepts_received(self) -> bool {
-        matches!(self, Stage::X224Negotiate) || self.reads_mcs()
+        matches!(
+            self,
+            Stage::X224Negotiate | Stage::RdstlsCapabilities | Stage::RdstlsResponse
+        ) || self.reads_mcs()
+    }
+
+    /// The length of the frame at the front of `inbox`: an RDSTLS PDU has one size and no TPKT
+    /// header to state it.
+    fn frame_len(self, inbox: &[u8]) -> Result<usize, justrdp_pdu::DecodeError> {
+        match self {
+            Stage::RdstlsCapabilities => Ok(rdstls::CAPABILITIES_LEN),
+            Stage::RdstlsResponse => Ok(rdstls::AUTHENTICATION_RESPONSE_LEN),
+            _ => tpkt::frame_len(inbox),
+        }
     }
 
     /// True for the stages whose frames are X.224 Data TPDUs carrying an MCS PDU.
@@ -1095,6 +1150,12 @@ impl ConnectStateMachine {
                 // TLS-only security: the handshake was the whole security exchange.
                 self.start_mcs(selected)
             }
+            (Stage::TlsHandshake { selected }, Event::TlsEstablished(_))
+                if selected == SecurityProtocol::RDSTLS =>
+            {
+                self.stage = Stage::RdstlsCapabilities;
+                Vec::new()
+            }
             (Stage::TlsHandshake { selected }, Event::TlsEstablished(cert_der)) => {
                 match crate::tls::extract_subject_public_key(cert_der) {
                     Ok(server_public_key) => {
@@ -1177,7 +1238,7 @@ impl ConnectStateMachine {
         vec![write_bytes(frame)]
     }
 
-    /// Process as many complete TPKT frames as the inbox holds. Stops on the first failure or
+    /// Process as many complete frames as the inbox holds. Stops on the first failure or
     /// terminal action, and at a bandwidth measurement whose time the adapter owes; any unconsumed
     /// bytes stay buffered.
     fn drain_frames(&mut self) -> Vec<Action> {
@@ -1186,7 +1247,7 @@ impl ConnectStateMachine {
             if matches!(self.stage, Stage::Done { .. }) || self.bandwidth.awaits_elapsed() {
                 break;
             }
-            let frame_len = match tpkt::frame_len(&self.inbox) {
+            let frame_len = match self.stage.frame_len(&self.inbox) {
                 Ok(n) => n,
                 // The 4-byte header is still incomplete: wait for more bytes.
                 Err(justrdp_pdu::DecodeError::NotEnoughBytes { .. }) => break,
@@ -1204,7 +1265,7 @@ impl ConnectStateMachine {
         actions
     }
 
-    /// Handle one complete TPKT frame according to the current stage. The frame is complete, so
+    /// Handle one complete frame according to the current stage. The frame is complete, so
     /// any decode shortfall inside it is a malformed PDU, not a partial read.
     fn on_frame(&mut self, frame: &[u8]) -> Vec<Action> {
         if self.stage.reads_disconnect_request()
@@ -1231,6 +1292,13 @@ impl ConnectStateMachine {
         }
         match self.stage {
             Stage::X224Negotiate => match decode_confirm(frame) {
+                Ok(NegResponse::Selected {
+                    protocol: selected, ..
+                }) if self.config.requested.contains(SecurityProtocol::RDSTLS)
+                    && selected != SecurityProtocol::RDSTLS =>
+                {
+                    self.fail(ConnectError::RdstlsNotSelected { selected })
+                }
                 Ok(NegResponse::Selected {
                     protocol: selected,
                     flags,
@@ -1284,6 +1352,40 @@ impl ConnectStateMachine {
                     protocol: selected, ..
                 }) => self.fail(ConnectError::UnsupportedProtocol(selected)),
                 Ok(NegResponse::Failure(code)) => self.fail(ConnectError::NegotiationFailed(code)),
+                Err(e) => self.fail(ConnectError::Decode(e)),
+            },
+            Stage::RdstlsCapabilities => match rdstls::Capabilities::decode(frame) {
+                Ok(rdstls::Capabilities { supported_versions })
+                    if supported_versions & rdstls::VERSION_1 == 0 =>
+                {
+                    self.fail(ConnectError::RdstlsVersionUnsupported { supported_versions })
+                }
+                Ok(rdstls::Capabilities { supported_versions }) => {
+                    tracing::debug!(
+                        target: "rdp_rdstls",
+                        step = "capabilities",
+                        supported_versions = format_args!("{supported_versions:#x}"),
+                        "RDSTLS Capabilities"
+                    );
+                    self.stage = Stage::RdstlsResponse;
+                    vec![Action::SendRdstlsRequest]
+                }
+                Err(e) => self.fail(ConnectError::Decode(e)),
+            },
+            Stage::RdstlsResponse => match rdstls::AuthenticationResponse::decode(frame) {
+                Ok(rdstls::AuthenticationResponse { result }) => {
+                    tracing::debug!(
+                        target: "rdp_rdstls",
+                        step = "response",
+                        %result,
+                        "RDSTLS Authentication Response"
+                    );
+                    if result == RdstlsResultCode::SUCCESS {
+                        self.start_mcs(SecurityProtocol::RDSTLS)
+                    } else {
+                        self.fail(ConnectError::RdstlsRefused { result })
+                    }
+                }
                 Err(e) => self.fail(ConnectError::Decode(e)),
             },
             Stage::GccExchange { selected } => {
@@ -2788,6 +2890,118 @@ pub(crate) mod tests {
             actions,
             vec![Action::FailWith(ConnectError::UnsupportedProtocol(rdstls))]
         );
+    }
+
+    fn rdstls_config() -> ConnectConfig {
+        ConnectConfig {
+            requested: SecurityProtocol::SSL | SecurityProtocol::RDSTLS,
+            ..config()
+        }
+    }
+
+    const RDSTLS_CAPABILITIES: [u8; 8] = [1, 0, 1, 0, 1, 0, 3, 0];
+
+    fn awaiting_rdstls_capabilities() -> ConnectStateMachine {
+        past_tls(awaiting_tls_with(rdstls_config(), SecurityProtocol::RDSTLS))
+    }
+
+    fn awaiting_rdstls_response() -> ConnectStateMachine {
+        let mut sm = awaiting_rdstls_capabilities();
+        sm.process(Event::Received(&RDSTLS_CAPABILITIES));
+        sm
+    }
+
+    fn rdstls_response(code: u32) -> Vec<u8> {
+        [&[1, 0, 4, 0, 1, 0][..], &code.to_le_bytes()].concat()
+    }
+
+    #[test]
+    fn rdstls_sends_the_request_after_the_capabilities_and_goes_on_after_the_answer() {
+        let mut sm = awaiting_tls_with(rdstls_config(), SecurityProtocol::RDSTLS);
+        assert_eq!(sm.stage(), "tls-handshake");
+        assert_eq!(sm.process(Event::TlsEstablished(b"no DER")), []);
+        assert_eq!(sm.stage(), "nla-credssp");
+        assert_eq!(sm.process(Event::Received(&RDSTLS_CAPABILITIES[..7])), []);
+        assert_eq!(
+            sm.process(Event::Received(&RDSTLS_CAPABILITIES[7..])),
+            [Action::SendRdstlsRequest]
+        );
+        assert_eq!(sm.stage(), "nla-credssp");
+        let answer = rdstls_response(0);
+        assert_eq!(sm.process(Event::Received(&answer[..9])), []);
+        let actions = sm.process(Event::Received(&answer[9..]));
+        assert_eq!(sm.stage(), "capability-exchange");
+        let [Action::WriteBytes(frame)] = actions.as_slice() else {
+            panic!("expected only the Connect-Initial write, got {actions:?}");
+        };
+        let blocks = mcs::decode_connect_initial(decode_mcs_frame(frame).unwrap()).unwrap();
+        assert_eq!(
+            blocks.core.server_selected_protocol,
+            SecurityProtocol::RDSTLS
+        );
+    }
+
+    #[test]
+    fn a_refused_rdstls_sign_in_fails_with_the_servers_code() {
+        for code in [0x52E, 5, 0x8009_030C] {
+            assert_eq!(
+                awaiting_rdstls_response().process(Event::Received(&rdstls_response(code))),
+                [Action::FailWith(ConnectError::RdstlsRefused {
+                    result: RdstlsResultCode(code)
+                })]
+            );
+        }
+    }
+
+    #[test]
+    fn a_server_without_rdstls_version_1_is_not_asked() {
+        let mut sm = awaiting_rdstls_capabilities();
+        assert_eq!(
+            sm.process(Event::Received(&[1, 0, 1, 0, 1, 0, 2, 0])),
+            [Action::FailWith(ConnectError::RdstlsVersionUnsupported {
+                supported_versions: 2
+            })]
+        );
+    }
+
+    #[test]
+    fn an_rdstls_pdu_out_of_order_fails_with_decode() {
+        type Make = fn() -> ConnectStateMachine;
+        let cases: [(Make, Vec<u8>); 2] = [
+            (awaiting_rdstls_capabilities, rdstls_response(0)),
+            (
+                awaiting_rdstls_response,
+                [&RDSTLS_CAPABILITIES[..], &[0, 0]].concat(),
+            ),
+        ];
+        for (make, sent) in cases {
+            let actions = make().process(Event::Received(&sent));
+            assert!(
+                matches!(
+                    actions[..],
+                    [Action::FailWith(ConnectError::Decode(
+                        justrdp_pdu::DecodeError::InvalidField {
+                            field: "RDSTLS PduType",
+                            ..
+                        }
+                    ))]
+                ),
+                "{actions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_confirm_that_selects_anything_but_the_requested_rdstls_fails() {
+        for selected in [0, 1, 2, 5, 8].map(SecurityProtocol::from_bits) {
+            let mut sm = negotiating_with(rdstls_config());
+            assert_eq!(
+                sm.process(Event::Received(&connection_confirm(selected))),
+                [Action::FailWith(ConnectError::RdstlsNotSelected {
+                    selected
+                })]
+            );
+        }
     }
 
     /// A host that asked only for NLA is not downgraded to TLS-only (#474): `SSL` is honoured
@@ -4838,7 +5052,7 @@ pub(crate) mod tests {
         // expect yields FailWith(UnexpectedEvent { stage, event }) — never a panic, never a
         // silent misparse.
         type Make = fn() -> ConnectStateMachine;
-        let stages: [(Make, &str, &[EventKind]); 13] = [
+        let stages: [(Make, &str, &[EventKind]); 15] = [
             (
                 || ConnectStateMachine::new(config()).unwrap(),
                 "tcp-connect",
@@ -4859,6 +5073,16 @@ pub(crate) mod tests {
                 awaiting_early_user_auth,
                 "nla-credssp",
                 &[EventKind::EarlyUserAuthResult],
+            ),
+            (
+                awaiting_rdstls_capabilities,
+                "nla-credssp",
+                &[EventKind::Received],
+            ),
+            (
+                awaiting_rdstls_response,
+                "nla-credssp",
+                &[EventKind::Received],
             ),
             (
                 || awaiting_connect_response(config()),

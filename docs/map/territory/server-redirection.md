@@ -19,7 +19,8 @@ tunnel's configuration are made for that (#822).
 
 Adjacent but not governing: [ADR-0016](../../adr/0016-policy-flags-are-the-hosts.md) makes
 `REDIRECTION_SUPPORTED` the host's flag and the core's to honour;
-[ADR-0005](../../adr/0005-tls-trust-policy.md) leaves trust in the target to the host;
+[ADR-0005](../../adr/0005-tls-trust-policy.md) leaves trust in the target to the host, and under RDSTLS
+the comparison with the packet's certificate comes before it;
 [ADR-0002](../../adr/0002-dependency-boundary.md) keeps the user's password out of
 the core, so the next sign-in is built in the adapter.
 
@@ -32,7 +33,7 @@ The maintainer's decisions in #24, which #820 builds:
   `Credentials::redirected`. The server's user name and domain replace the first ones, each where the
   server sent one that is not empty.
 - **The limit is on redirections in a row**, 4 by default and the host's to change
-  (`RedirectionChain`): twice the two hops seen with GNOME's remote login. Being sent to the same
+  (`RedirectionChain`): twice the two hops measured with GNOME's remote login (below). Being sent to the same
   address twice is no loop, since a broker redirects to itself with a token.
 - **The routing token is opaque.** It goes out as it came, and a host may give one for its first
   connection too. Only its length and its end are checked, and a `tsv://` one against the `TsvUrl` that
@@ -46,8 +47,40 @@ The maintainer's decisions in #24, which #820 builds:
 - **The auto-reconnect cookie does not go to the next server** (`next_config`). It is a secret between the
   client and the session on the server that issued it (5.5), and the next server is one the first one
   chose. A server that finds no usable cookie signs in with the credentials (3.3.5.3.11).
-- **The certificate in the packet is information.** The host may compare it in its own trust decision;
-  nothing trusts it by itself.
+- **The certificate in the packet is information**, except under RDSTLS (below). The host may compare it in
+  its own trust decision; nothing trusts it by itself.
+- **RDSTLS is asked for by the host, for a redirection that needs it** (#821, next).
+
+**RDSTLS** (2.2.17, 5.4.5.3) signs in at the target with a password the client cannot read:
+
+- **The host picks it twice, and the two have to agree.** `Credentials::redirected_rdstls` makes the sign-in
+  from a packet that has the encrypted password, the target's certificate and a GUID, and refuses one that lacks any
+  (`RdstlsUnavailable`). The host puts `SSL | RDSTLS` in `requested` itself, as every flag is its own
+  (ADR-0016); FreeRDP and IronRDP request the same pair. A sign-in and a `requested` that do not go together are
+  `ConnectFailure::SignInMismatch` before anything is dialed, and `advertise::check` refuses `RDSTLS` beside
+  anything but `SSL`, since the blob is of no use to another sign-in.
+- **A server that selects anything else ends the connect** (`ConnectError::RdstlsNotSelected`), `SSL` included.
+- **The core orders the messages and the adapter holds the password.** After TLS the machine reads the server's
+  Capabilities, returns `Action::SendRdstlsRequest`, reads the answer and goes on to MCS. The PDUs have no TPKT header
+  and no length, so `Stage::frame_len` gives the two sizes. The stage stays `nla-credssp` to the host: it is the
+  sign-in in NLA's place, and the seven Connect Stages stay the whole set.
+- **The certificate is compared inside the TLS handshake**, byte for byte, by `RedirectedServerVerifier`, before
+  the trust policy is asked. So a server that is not the target leaves no TOFU pin and reaches no `TrustDecider`, and
+  the connect ends with `ConnectFailure::NotTheRedirectedServer`. 5.4.5.3.1 has the client not go on with the handshake
+  then. The policy still decides about the certificate that matched.
+- **The server has to prove it holds the certificate's key, whatever the policy.** A certificate is public, so the
+  comparison alone would let a server that copied it through. `DangerAcceptAny` checks no handshake signature by itself;
+  under RDSTLS the signature is checked all the same.
+- **The password works once.** `RdstlsSignIn` has no `Clone` and the connect takes it by value. A host that
+  connects again starts from the first server, and tells such a connection by `RDSTLS` in `mcs.selected`. FreeRDP
+  goes back to the first server too: its source calls the password a one-time token whose second use is refused
+  with `SEC_E_INVALID_TOKEN` (`rdp_client_reconnect_via_broker`, `libfreerdp/core/connection.c`, 3.33.1). GNOME
+  refuses a second use (below).
+- **`SupportedVersions` is read as a set of bits.** The spec allows the value 1 alone; FreeRDP's server sends 3.
+  Version 1 is the one asked for, and a server without it is not sent the password
+  (`ConnectError::RdstlsVersionUnsupported`).
+- **A refusal reaches the host with the server's code** (`ConnectError::RdstlsRefused`), a code the spec does
+  not name included.
 
 What the implementation settled:
 
@@ -68,7 +101,7 @@ What the implementation settled:
 - **`LB_NOREDIRECT` leaves the connection as it is.** The packet is information then (2.2.13.1). It is
   decoded, so a malformed one is still an error, and logged; the host is not told.
 - **A password is one of three things** (`RedirectionPassword`). With `LB_PASSWORD_IS_PK_ENCRYPTED` it is
-  a blob that only RDSTLS can carry (`Rdstls`, #821). Without the mark it is `Text` when it is whole
+  a blob that only RDSTLS can carry (`Rdstls`). Without the mark it is `Text` when it is whole
   UTF-16 with a null at its end alone and no control character, and `Opaque` otherwise. The spec calls the
   field a clear text password or a cookie, and marks neither; the two dumps in 4.5 and 4.6 hold 120 bytes with
   lone surrogates. A wrong guess is no failure: `Opaque` keeps the bytes.
@@ -76,7 +109,9 @@ What the implementation settled:
   server's user name and domain, each where sent and not empty. A user name that brings its domain with it
   (`CORP\alice`, `alice@corp`) leaves no domain beside it, even where a `Domain` came too: `sspi` refuses
   `CORP\alice` together with a domain (`mixed username format`, measured in #820). No server has been seen
-  sending that pair.
+  sending that pair. The RDSTLS request does not pass through `sspi` and carries the pair as it came, which 2.2.17.2
+  asks for: FreeRDP's server refuses it with `LOGON_FAILURE` when its `Domain` is left out (2026-12-29, one run of the
+  fixture with the user `a\b` and the domain `CORP`).
 - **The order of the targets** (`targets`): `TargetNetAddress`, then `TargetNetAddresses` without
   repeats, then the FQDN, then the NetBIOS name. The host may take them in another order.
 - **A token together with an address goes to the address, and the original server is the last target.**
@@ -138,24 +173,32 @@ What the implementation settled:
   `RedirectionPassword`, `decode`, `decode_enhanced`, `has_enhanced_packet_flags`, `next_account`,
   `x509_element`, `is_clear_text`
 - `justrdp-pdu/src/redirection_packet.rs` — `packet`, `enhanced`: the packets three crates' tests build
-- `justrdp-pdu/src/nego.rs` — `encode_after_routing_token`
+- `justrdp-pdu/src/nego.rs` — `encode_after_routing_token`, `RDSTLS`
+- `justrdp-pdu/src/rdstls.rs` — `Capabilities`, `PasswordRequest`, `AuthenticationResponse`, `RdstlsResultCode`
 - `justrdp-pdu/src/gcc.rs` — `ClusterFlags`, `REDIRECTION_VERSION_MASK`
 - `justrdp/src/server_redirection.rs` — `RedirectionChain`, `next_config`, `RedirectionRefused`,
   `tsv_url_is_the_token`, `DEFAULT_REDIRECTION_LIMIT`, `targets`, `gateway_targets`, `listed`,
   `redirected`, `RedirectionTarget`, `RedirectionTargetSource`
-- `justrdp/src/connect.rs` — `Action::Redirected`, `routing_token`
+- `justrdp/src/connect.rs` — `Action::Redirected`, `routing_token`, `SendRdstlsRequest`, `RdstlsCapabilities`,
+  `RdstlsResponse`, `RdstlsNotSelected`, `RdstlsVersionUnsupported`, `RdstlsRefused`
 - `justrdp/src/session.rs` — `SessionOutput::Redirected`, `on_redirection`
 - `justrdp/src/disconnect.rs` — `DisconnectReason::Redirected`
-- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `check_routing_token`, `RoutingTokenEndsEarly`
+- `justrdp/src/advertise.rs` — `HONOURED_CLUSTER_FLAGS`, `check_routing_token`, `RoutingTokenEndsEarly`,
+  `check_rdstls`
 - `justrdp-tokio/src/server_redirection.rs` — `redirected`,
   `freerdp_redirects_to_its_second_server_under_tls`,
   `freerdp_redirects_to_its_second_server_under_standard_security`
+- `justrdp-tokio/src/rdstls.rs` — `redirected_rdstls`, `RdstlsSignIn`, `RdstlsUnavailable`, `SignIn`,
+  `freerdp_signs_a_redirected_client_in_with_rdstls`,
+  `gnome_remote_login_is_followed_from_the_first_connection_to_the_desktop`
+- `justrdp-tokio/src/trust.rs` — `RedirectedServerVerifier`, `NotTheRedirectedServer`
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure`, `SessionEvent`, `dial_address`,
   `a_redirection_to_the_real_vm_paints_its_desktop`,
   `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`
 - `justrdp-tokio/tests/fixtures/freerdp_redirector/redirector.c` — `redirect`, `on_capabilities`, `on_activate`: the
   server that sends the PDU
 - `fuzz/fuzz_targets/server_redirection.rs` — `decode`, `decode_enhanced`
+- `fuzz/fuzz_targets/rdstls.rs` — `Capabilities`, `AuthenticationResponse`
 
 ## Reference behaviour
 
@@ -187,6 +230,31 @@ were signed out. In the fifth the gateway lost the redirection ([RD Gateway](rd-
 
 The policy file holds one target, so the relay held the redirecting server's connection until the file named
 the VM. What the gateway answers for each kind of name is in [RD Gateway](rd-gateway.md), `## Reference behaviour`.
+
+**FreeRDP's server library signs justrdp in with RDSTLS** (2026-12-29, 3.33.1, the same fixture, eight runs of
+`freerdp_signs_a_redirected_client_in_with_rdstls`). A first server sent the blob, the GUID and the second one's
+certificate; the second selected RDSTLS, compared the GUID, the user name, the domain and the blob with its own, and the
+session became active. Another blob was refused with `LOGON_FAILURE` and another GUID with `ACCESS_DENIED`, each code
+reaching the host. A packet with another server's certificate ended in `NotTheRedirectedServer`, and the target
+reported no connection. This server does not hold a password to one use.
+
+**GNOME's remote login is two redirections, both signed in with RDSTLS** (2026-12-29, Ubuntu 26.04.1,
+gnome-remote-desktop 50.2 in system mode, FreeRDP 3.33.1; the same in all seven runs that got to the desktop,
+`gnome_remote_login_is_followed_from_the_first_connection_to_the_desktop`). All three connections go to the one
+address and port, and the token says where each leads:
+
+| Connection | Signed in with | What it reaches | How it ends |
+|---|---|---|---|
+| first | NLA, remote login's own account | the service: session-active and not one frame | redirected about 2 s later |
+| after hop 1 | RDSTLS | the greeter, where the user types the desktop account | redirected once that account is accepted |
+| after hop 2 | RDSTLS | that account's desktop | the user signs out |
+
+- Both redirections came in a session (`SessionEvent::Redirected`), none while connecting, with a user name, a
+  24-byte token, an encrypted password, a certificate and a GUID, and with no address and no domain.
+- The Client Info PDU carried no password on any of them, and nothing asked for one. IronRDP puts the blob there too.
+- A password used a second time was refused with `LOGON_FAILURE` (one run with a changed copy of the test, once after
+  each hop, on the token and the GUID it came with, while the session it had opened was still up).
+- The GNOME test needs the desktop's first-login wizard out of the way: it takes the keys that sign out.
 
 **No Windows server has been seen sending one.** That takes a farm with a connection broker, which this
 project has no lab for. What a farm sends, and whether it takes what justrdp answers, is unmeasured, so
@@ -222,9 +290,11 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
 - [What we advertise, we must implement](../invariant/what-we-advertise-we-must-implement.md) — the
   Cluster flag and its version invite this PDU, which is why they were refused until #820.
 - [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — eleven optional fields,
-  each behind a length from the wire, one a list of strings and one Base64. Two properties and a fuzz target.
+  each behind a length from the wire, one a list of strings and one Base64. Two properties and a fuzz target. The
+  server's two RDSTLS PDUs are of one size each, with a property and a target of their own.
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the packet can hold a
-  password, so the buffers it came through are zeroed on both legs, decoded or not.
+  password, so the buffers it came through are zeroed on both legs, decoded or not. The RDSTLS request is written
+  into one zeroing block of its final size.
 
 ## Blast radius
 
@@ -241,12 +311,15 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
 - [Logon & Save Session Info](logon-session-info.md) — the auto-reconnect cookie it hands out is taken out of
   the next configuration.
 - [TLS transport security & trust](tls-transport-security.md) — the name the target's certificate is
-  checked against is not the address dialed.
+  checked against is not the address dialed, and under RDSTLS a comparison comes before the trust policy.
 - [RD Gateway](rd-gateway.md) — the target's name in the next tunnel's channel create, and the check of it.
 
 ## Known holes / open
 
-- RDSTLS, the protocol that carries a `Rdstls` password, is not built (#821).
+- RDSTLS with the auto-reconnect cookie (2.2.17.3) is not built, nor is a smart card in a redirected sign-in. A
+  Windows server's RDSTLS is unmeasured, as its farm is.
+- Behind an RD Gateway, a redirection that needs RDSTLS cannot be followed: `connect_over_gateway` takes
+  `Credentials` only.
 - Behind an RD Gateway, a redirection from a server that closes right after it can be lost in the gateway, and the
   host then sees an I/O error (#822, [RD Gateway](rd-gateway.md)).
 - Behind an RD Gateway, native authorization policies are unmeasured: the lab judges targets with Microsoft's
