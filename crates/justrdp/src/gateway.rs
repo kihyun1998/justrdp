@@ -54,7 +54,8 @@ pub const STAGE_CHANNEL_OPEN: &str = "gateway-channel-open";
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
     /// The target server's name, as the gateway resolves it. [`GatewayStateMachine::new`] refuses
-    /// one holding U+0000.
+    /// one holding U+0000 or another control character. After a server redirection it is one of
+    /// [`crate::server_redirection::gateway_targets`].
     pub target_host: String,
     /// The target server's port.
     pub target_port: u16,
@@ -79,6 +80,12 @@ pub enum GatewayConfigError {
         /// The [`GatewayConfig`] field.
         field: &'static str,
     },
+    /// A server name in the [`GatewayConfig`] holds a control character other than U+0000. No
+    /// server's name does, and the name may come from a server ([`GatewayConfig::redirected`]).
+    ControlCharacter {
+        /// The [`GatewayConfig`] field.
+        field: &'static str,
+    },
 }
 
 impl core::fmt::Display for GatewayConfigError {
@@ -89,6 +96,9 @@ impl core::fmt::Display for GatewayConfigError {
                 f,
                 "the gateway config's {field} holds U+0000, which the gateway reads as the string's end"
             ),
+            Self::ControlCharacter { field } => {
+                write!(f, "the gateway config's {field} holds a control character")
+            }
         }
     }
 }
@@ -342,8 +352,9 @@ impl core::fmt::Debug for GatewayStateMachine {
 impl GatewayStateMachine {
     /// A machine for `config` that authenticates with a PAA cookie, asked of the host with
     /// [`GatewayAction::CookieRequested`]. An error says why `config` cannot be sent: a field
-    /// that does not fit its length prefix ([`GatewayConfigError::Encode`]), or a `target_host`
-    /// or `client_name` holding U+0000 ([`GatewayConfigError::Nul`]).
+    /// that does not fit its length prefix ([`GatewayConfigError::Encode`]), a `target_host`
+    /// or `client_name` holding U+0000 ([`GatewayConfigError::Nul`]), or a `target_host` holding
+    /// another control character ([`GatewayConfigError::ControlCharacter`]).
     pub fn new(config: GatewayConfig) -> Result<Self, GatewayConfigError> {
         Self::with_extended_auth(config, tsgu::HTTP_EXTENDED_AUTH_PAA)
     }
@@ -368,6 +379,11 @@ impl GatewayStateMachine {
             if value.contains('\0') {
                 return Err(GatewayConfigError::Nul { field });
             }
+        }
+        if config.target_host.contains(char::is_control) {
+            return Err(GatewayConfigError::ControlCharacter {
+                field: "target_host",
+            });
         }
         let tunnel_auth = Packet::TunnelAuth(TunnelAuth {
             client_name: UnicodeString::from_str_nul(&config.client_name)
@@ -868,6 +884,33 @@ mod tests {
             );
         }
         assert!(GatewayStateMachine::new(config()).is_ok());
+    }
+
+    #[test]
+    fn a_target_host_holding_a_control_character_is_refused() {
+        let new = |target_host: &str| {
+            GatewayStateMachine::new(GatewayConfig {
+                target_host: target_host.to_string(),
+                ..config()
+            })
+        };
+        for s in ["a\r\nb", "\n", "a\t", "\u{1B}a", "a\u{7F}", "a\u{85}b"] {
+            let error = new(s).unwrap_err();
+            assert_eq!(
+                error,
+                GatewayConfigError::ControlCharacter {
+                    field: "target_host"
+                },
+                "{s:?}"
+            );
+            assert_eq!(
+                error.to_string(),
+                "the gateway config's target_host holds a control character"
+            );
+        }
+        for s in ["host.example.test", "HOST", "10.0.0.1", "fe80::1", "서버"] {
+            assert!(new(s).is_ok(), "{s:?}");
+        }
     }
 
     /// The handshake request with the `extendedAuth` mstsc sends for PAA (#613).

@@ -207,7 +207,8 @@ screen that carries the orders. Traps, each measured once:
 **A server that redirects** (#820). No VM here sends a Server Redirection PDU, so
 `justrdp-tokio/tests/fixtures/freerdp_redirector/` holds a small server on FreeRDP's server library that does,
 and that reports what the redirected client then connects with. `run.sh` builds and serves it in WSL; its
-README has the ports, the commands and the variables (`JUSTRDP_REDIRECTOR`, `JUSTRDP_REDIRECTOR_LOG`). What it
+README has the ports, the commands and the variables (`JUSTRDP_REDIRECTOR`, `JUSTRDP_REDIRECTOR_LOG`, and
+`JUSTRDP_TEST_GATEWAY_REDIRECTOR` for the run through the RD Gateway, #822). What it
 proved is in [Server redirection](server-redirection.md).
 
 **What FreeRDP sends, not only what it receives** (#306). `/dump:record,file:<path>` writes every
@@ -290,8 +291,9 @@ point to compare it with.
   every session, so both clients see the same stream and need no input. The test takes the suite
   lock through `with_self_ending_vm_session`, which skips the teardown, since a tidying
   connection would log on and start the workload again. A probe that never passes CredSSP
-  (#682) uses it too: it opens no session to tidy; so does the real-gateway test (#774), which
-  signs its own session out, except with `JUSTRDP_TEST_GATEWAY_IDLE` (#818), or
+  (#682) uses it too: it opens no session to tidy; so do the test of a redirection
+  through the gateway (#822), which signs its own session out, and the real-gateway test (#774), which
+  does too, except with `JUSTRDP_TEST_GATEWAY_IDLE` (#818), or
   `JUSTRDP_TEST_GATEWAY_REAUTH` set to `refuse` or `ignore` (#819): the gateway ends that session, and
   the teardown signs it out. The CPU windows are cut
   where the median per-second series shows the animation start (`parse.py`'s `HEAVY_FROM_S`).

@@ -528,6 +528,11 @@ pub enum ConnectFailure {
     /// [`justrdp::server_redirection::targets`] for the addresses to try,
     /// [`ConnectOptions::dial_address`] to dial one of them under another name, and
     /// [`Credentials::redirected`] for the sign-in.
+    ///
+    /// After [`connect_over_gateway`] the next server is reached by a new tunnel through the same
+    /// gateway: [`justrdp::server_redirection::gateway_targets`] names what to ask it for, and
+    /// [`justrdp::gateway::GatewayConfig::redirected`] is the tunnel's configuration. The gateway's
+    /// cookie or password is asked of the host again for each tunnel.
     Redirected(Box<justrdp::ServerRedirection>),
     /// A connect stage exceeded its timeout; carries the stage name.
     Timeout {
@@ -835,6 +840,10 @@ pub async fn connect_with_options(
 /// the tunnel's [`justrdp::gateway::GatewayConfig`]. `options.trust` and
 /// `options.crypto_provider` are the target's: the gateway's own were applied when the tunnel was
 /// opened. The `tcp-connect` stage is still announced and completes at once.
+///
+/// A server that redirects the client ends the connect with [`ConnectFailure::Redirected`], as in
+/// [`connect`], and the tunnel with it. The next server takes a tunnel of its own, whose `server` here
+/// has the [`justrdp::RedirectionTarget`]'s `server_name`.
 pub async fn connect_over_gateway(
     tunnel: GatewayStream,
     server: impl Into<ServerAddr>,
@@ -5184,7 +5193,7 @@ mod tests {
     /// A stand-in RD Gateway on loopback, over TLS with a throwaway certificate. It grants the
     /// tunnel, dials the target the channel create names, and relays data packets both ways
     /// until either side ends.
-    async fn relay_gateway() -> SocketAddr {
+    pub(crate) async fn relay_gateway() -> SocketAddr {
         relay_gateway_with(None, None).await.0
     }
 
@@ -5393,11 +5402,22 @@ mod tests {
     }
 
     async fn open_tunnel(gateway: SocketAddr, target: SocketAddr) -> GatewayStream {
+        open_tunnel_to(gateway, gateway_config(target), gives("tok")).await
+    }
+
+    pub(crate) async fn open_tunnel_to(
+        gateway: SocketAddr,
+        config: justrdp::gateway::GatewayConfig,
+        sign_in: GatewaySignIn<
+            impl AsyncFnMut() -> Option<justrdp::gateway::PaaCookie>,
+            NeverAsked<Credentials>,
+        >,
+    ) -> GatewayStream {
         open_gateway(
             gateway,
-            gateway_config(target),
+            config,
             |_| {},
-            gives("tok"),
+            sign_in,
             async |_: &str| false,
             GatewayOptions {
                 trust: TrustPolicy::DangerAcceptAny,
@@ -5720,6 +5740,23 @@ mod tests {
         );
     }
 
+    fn endpoint(var: &str, default_port: u16) -> ServerAddr {
+        let value = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+        match value.rsplit_once(':') {
+            Some((host, port)) => ServerAddr::new(
+                host,
+                port.parse::<u16>()
+                    .unwrap_or_else(|_| panic!("{var} has a port that is not a number")),
+            ),
+            None => ServerAddr::new(value, default_port),
+        }
+    }
+
+    async fn accept_consent(message: &str) -> bool {
+        eprintln!("gateway consent message, accepted: {message:?}");
+        true
+    }
+
     /// The acceptance run of #613 against a real RD Gateway, which no CI lane has. It reads:
     ///
     /// - `JUSTRDP_TEST_GATEWAY`: the gateway, `host` or `host:port` (443 when omitted);
@@ -5741,27 +5778,10 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires a real RD Gateway and the JUSTRDP_TEST_GATEWAY* env vars"]
     async fn a_real_rd_gateway_reaches_the_target_server() {
-        fn endpoint(var: &str, default_port: u16) -> ServerAddr {
-            let value = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
-            match value.rsplit_once(':') {
-                Some((host, port)) => ServerAddr::new(
-                    host,
-                    port.parse::<u16>()
-                        .unwrap_or_else(|_| panic!("{var} has a port that is not a number")),
-                ),
-                None => ServerAddr::new(value, default_port),
-            }
-        }
         let gateway = endpoint("JUSTRDP_TEST_GATEWAY", 443);
         let target = endpoint("JUSTRDP_TEST_GATEWAY_TARGET", 3389);
         let cookie = std::env::var("JUSTRDP_TEST_GATEWAY_COOKIE").ok();
-        let credentials = Credentials {
-            username: std::env::var("JUSTRDP_TEST_USERNAME").expect("set JUSTRDP_TEST_USERNAME"),
-            password: std::env::var("JUSTRDP_TEST_PASSWORD")
-                .expect("set JUSTRDP_TEST_PASSWORD")
-                .into(),
-            domain: std::env::var("JUSTRDP_TEST_DOMAIN").ok(),
-        };
+        let credentials = vm::credentials();
         let hold = std::env::var("JUSTRDP_TEST_GATEWAY_HOLD").map_or(Duration::ZERO, |seconds| {
             Duration::from_secs(
                 seconds
@@ -5780,10 +5800,6 @@ mod tests {
             Some("ignore") => (false, true),
             Some(other) => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
         };
-        async fn accept_consent(message: &str) -> bool {
-            eprintln!("gateway consent message, accepted: {message:?}");
-            true
-        }
         let run = |_vm| async move {
             let sign_in = |cookie: Option<String>, credentials: Credentials| match cookie {
                 Some(cookie) => GatewaySignIn::Cookie(async move || {
@@ -5939,6 +5955,127 @@ mod tests {
         } else {
             vm::with_self_ending_vm_session(run).await
         }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires a real RD Gateway, the JUSTRDP_TEST_GATEWAY* env vars and \
+                tests/fixtures/freerdp_redirector, reached by the gateway at \
+                JUSTRDP_TEST_GATEWAY_REDIRECTOR"]
+    async fn a_redirection_through_a_real_rd_gateway_reaches_the_target_server() {
+        use crate::server_redirection::tests::accept_any;
+        use justrdp::gateway::{GatewayConfig, GatewayErrorKind, STAGE_CHANNEL_CREATE};
+
+        let gateway = endpoint("JUSTRDP_TEST_GATEWAY", 443);
+        let farm = endpoint("JUSTRDP_TEST_GATEWAY_REDIRECTOR", 3389);
+        let target_port = endpoint("JUSTRDP_TEST_GATEWAY_TARGET", 3389).port;
+        let cookie =
+            std::env::var("JUSTRDP_TEST_GATEWAY_COOKIE").expect("set JUSTRDP_TEST_GATEWAY_COOKIE");
+        let credentials = vm::credentials();
+        vm::with_self_ending_vm_session(|_vm| async move {
+            let tunnel_to = async |to: GatewayConfig| {
+                eprintln!(
+                    "asking the gateway for {}:{}",
+                    to.target_host, to.target_port
+                );
+                open_gateway(
+                    gateway.clone(),
+                    to,
+                    |stage| eprintln!("gateway stage: {stage}"),
+                    gives(&cookie),
+                    accept_consent,
+                    GatewayOptions {
+                        trust: TrustPolicy::DangerAcceptAny,
+                        ..GatewayOptions::default()
+                    },
+                )
+                .await
+            };
+            let first = GatewayConfig {
+                target_host: farm.host.clone(),
+                target_port: farm.port,
+                client_name: "justrdp".to_string(),
+                takes_reauthentication: false,
+            };
+            let config = test_config();
+            let tls_only = ConnectConfig {
+                requested: SecurityProtocol::SSL,
+                ..config.clone()
+            };
+            let tunnel = tunnel_to(first.clone())
+                .await
+                .expect("the tunnel to the redirecting server opens");
+            let failure = connect_over_gateway(
+                tunnel,
+                farm.clone(),
+                tls_only,
+                credentials.clone(),
+                |stage| eprintln!("connect stage: {stage}"),
+                accept_any(),
+            )
+            .await
+            .unwrap_err();
+            let ConnectFailure::Redirected(redirection) = failure else {
+                panic!("not redirected: {failure}");
+            };
+            let next = justrdp::RedirectionChain::new()
+                .next_config(config, &redirection)
+                .unwrap();
+
+            let targets =
+                justrdp::server_redirection::gateway_targets(&redirection, &farm.host, &farm.host);
+            let mut reached = None;
+            for target in targets {
+                let tunnel = tunnel_to(GatewayConfig {
+                    target_port,
+                    ..first.redirected(&target)
+                });
+                match tunnel.await {
+                    Ok(tunnel) => {
+                        reached = Some((tunnel, target));
+                        break;
+                    }
+                    Err(refused) => {
+                        eprintln!("{target:?}: {refused}");
+                        assert_eq!(refused.stage, STAGE_CHANNEL_CREATE);
+                        assert!(
+                            matches!(
+                                refused.kind,
+                                GatewayFailureKind::Protocol(GatewayErrorKind::Refused { .. })
+                            ),
+                            "{refused:?}"
+                        );
+                    }
+                }
+            }
+            let (tunnel, target) = reached.expect("the gateway opens a tunnel to a target");
+            eprintln!("reached {target:?}");
+
+            let session_capabilities = next.capabilities.clone();
+            let outcome = connect_over_gateway(
+                tunnel,
+                ServerAddr::new(target.server_name, target_port),
+                next,
+                credentials.redirected(&redirection, credentials.password.clone()),
+                |stage| eprintln!("connect stage: {stage}"),
+                accept_any(),
+            )
+            .await
+            .expect("the connect reaches session-active through the second tunnel");
+            eprintln!("desktop {:?}", outcome.activation.desktop_size);
+            let reason = vm::sign_out_session(
+                outcome,
+                session_capabilities,
+                vm::Target::Main.sign_out(),
+                Duration::ZERO,
+            )
+            .await;
+            assert_eq!(
+                reason.class(),
+                justrdp::DisconnectClass::UserLogoff,
+                "the session ended without signing out: {reason:?}"
+            );
+        })
+        .await;
     }
 
     /// A stand-in for the bound `subjectPublicKey`; both ends of an in-memory exchange use it.
@@ -15917,7 +16054,7 @@ mod tests {
         static SECOND_MAIN_VM_SESSION: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
         /// Credentials from the environment, so none is committed to the repo.
-        fn credentials() -> Credentials {
+        pub(super) fn credentials() -> Credentials {
             Credentials {
                 username: std::env::var("JUSTRDP_TEST_USERNAME")
                     .expect("set JUSTRDP_TEST_USERNAME"),

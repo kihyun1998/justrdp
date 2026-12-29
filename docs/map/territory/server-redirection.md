@@ -10,7 +10,8 @@ domain, a password and the target's certificate. The client ends the connection 
 justrdp decodes the PDU, ends the connection and tells the host. The host decides whether to follow it,
 and connects again itself (#820). What helps it is here too: the next connection's configuration, the
 list of targets, the count of redirections in a row, and an address to dial apart from the name to
-check.
+check. Behind an [RD Gateway](rd-gateway.md) the target is reached by a second tunnel, and the list and the
+tunnel's configuration are made for that (#822).
 
 ## Governing decisions
 
@@ -86,6 +87,33 @@ What the implementation settled:
   `ConnectOptions::dial_address` is dialed in place of `ServerAddr::host`, which stays the name in SNI, in the
   SPN and for the certificate. It is an option and not a part of `ServerAddr`, because an RD Gateway takes a
   `ServerAddr` as well and dials nothing itself. The packet names no port, so the first one stays.
+- **Behind an RD Gateway the names come before the addresses** (`gateway_targets`, #822): the FQDN, the
+  NetBIOS name, then the addresses in the server's order. There the gateway resolves what it is asked for
+  and holds it against its own policy, and the client does neither. The original server keeps the place the
+  rules above give it. That the order starts from the names is **the maintainer's judgement** (#822), and the
+  measurement on the lab gateway bears it out (`## Reference behaviour`): a target the policy does not list is
+  refused in milliseconds in either form, a name that does not resolve in at most 2.3 s, and an address where
+  nothing answers only after 21 s. So the names cost the least when they are wrong.
+- **One target is asked for at a time, though a channel create holds up to 50 names** (#822). One request with
+  all of them would save a sign-in for each target refused. But the lab's policy plug-in judged only the first
+  name, the gateway did not connect to an alternative name when the first one failed (`0x800759DD`), and the
+  answer does not say which name was reached.
+- **A target the gateway refuses or does not reach fails in `gateway-channel-create`**, and a host asks for the
+  next one after it. The refusal carries the gateway's code. Where the gateway takes longer to give up on an
+  address than `ConnectTimeouts::stage`, the host gets `GatewayFailureKind::Timeout` and no code; with the
+  default it does ([RD Gateway](rd-gateway.md), `## Reference behaviour`).
+- **Each target takes a tunnel of its own, with the gateway's sign-in asked of the host again** (#822).
+  `GatewayConfig::redirected` changes the target's name and nothing else; the configuration never held a
+  cookie or a password, so none is carried over. The first tunnel ends with the connection it carried.
+  `[MS-TSGU]` 1.3.2.1.2 lets a client close a channel and create another on the same tunnel, and says that
+  the creation can then fail by a race in the server, after which the client starts over. FreeRDP
+  3.33.1 opens a new one too. From 3.35.0 it keeps the gateway connection where the gateway and its settings
+  are the same (`gateway_redirect_matches`, read 2026-12-29).
+- **A target name with a control character is refused before the gateway is dialed**
+  (`GatewayConfigError::ControlCharacter`, #822). The redirecting server writes it. It goes into a
+  counted UTF-16 field of the channel create and into no HTTP header, so nothing was found it could inject;
+  FreeRDP put the address into an HTTP proxy's `CONNECT` request unfiltered (`CVE-2026-67289`, advisory
+  summary read). The check is on `GatewayConfig`, so it holds for a host that fills in the name itself.
 - **Session ID 0 names no session.** A session ID from an earlier hop is then taken out with its flag,
   while the host's own request for session 0, the
   [administrative session](mcs-gcc-channel-setup.md), stays.
@@ -113,8 +141,8 @@ What the implementation settled:
 - `justrdp-pdu/src/nego.rs` — `encode_after_routing_token`
 - `justrdp-pdu/src/gcc.rs` — `ClusterFlags`, `REDIRECTION_VERSION_MASK`
 - `justrdp/src/server_redirection.rs` — `RedirectionChain`, `next_config`, `RedirectionRefused`,
-  `tsv_url_is_the_token`, `DEFAULT_REDIRECTION_LIMIT`, `targets`, `RedirectionTarget`,
-  `RedirectionTargetSource`
+  `tsv_url_is_the_token`, `DEFAULT_REDIRECTION_LIMIT`, `targets`, `gateway_targets`, `listed`,
+  `redirected`, `RedirectionTarget`, `RedirectionTargetSource`
 - `justrdp/src/connect.rs` — `Action::Redirected`, `routing_token`
 - `justrdp/src/session.rs` — `SessionOutput::Redirected`, `on_redirection`
 - `justrdp/src/disconnect.rs` — `DisconnectReason::Redirected`
@@ -123,7 +151,8 @@ What the implementation settled:
   `freerdp_redirects_to_its_second_server_under_tls`,
   `freerdp_redirects_to_its_second_server_under_standard_security`
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure`, `SessionEvent`, `dial_address`,
-  `a_redirection_to_the_real_vm_paints_its_desktop`
+  `a_redirection_to_the_real_vm_paints_its_desktop`,
+  `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`
 - `justrdp-tokio/tests/fixtures/freerdp_redirector/redirector.c` — `redirect`, `on_capabilities`, `on_activate`: the
   server that sends the PDU
 - `fuzz/fuzz_targets/server_redirection.rs` — `decode`, `decode_enhanced`
@@ -145,6 +174,20 @@ first case, and right after the Font Map in the second.
 with NLA and painted the desktop. This shows that a Windows server accepts such a connection. The packet
 was FreeRDP's.
 
+**The same server behind the RD Gateway lab** (#822, 2026-12-29,
+`a_redirection_through_a_real_rd_gateway_reaches_the_target_server`). The gateway reached the redirecting
+server through a relay on this PC's network address. The packet named the WS2019 VM by address and FQDN. Two
+runs with each policy; 4 of the 5 started ended session-active at 1280×800 in the VM, through a second tunnel, and
+were signed out. In the fifth the gateway lost the redirection ([RD Gateway](rd-gateway.md)):
+
+| The gateway's policy allowed | The host |
+|---|---|
+| the name | reached the VM with the first target, the FQDN |
+| the address | got `0x800759DA` in `gateway-channel-create` for the FQDN, and reached the VM with the second target, the address |
+
+The policy file holds one target, so the relay held the redirecting server's connection until the file named
+the VM. What the gateway answers for each kind of name is in [RD Gateway](rd-gateway.md), `## Reference behaviour`.
+
 **No Windows server has been seen sending one.** That takes a farm with a connection broker, which this
 project has no lab for. What a farm sends, and whether it takes what justrdp answers, is unmeasured, so
 nothing here says that Windows farms are supported.
@@ -156,6 +199,8 @@ nothing here says that Windows farms are supported.
 | justrdp | addresses, FQDN, NetBIOS name | the address if one was sent, then the original server |
 | FreeRDP 3.33.1 | FQDN, address, NetBIOS name | the original server, even with an address |
 | IronRDP | addresses, then names | the target, with the token |
+
+Behind a gateway FreeRDP keeps its order, and takes a name without resolving it itself (3.33.1, `connection.c`).
 
 FreeRDP also reads a password without the mark as a cookie always, which it sends to the next server in the
 Client Info PDU, and puts the session ID in only when it is not 0. Its server API can send a token only as `Cookie: msts=…` with a CR LF.
@@ -197,11 +242,15 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
   the next configuration.
 - [TLS transport security & trust](tls-transport-security.md) — the name the target's certificate is
   checked against is not the address dialed.
+- [RD Gateway](rd-gateway.md) — the target's name in the next tunnel's channel create, and the check of it.
 
 ## Known holes / open
 
 - RDSTLS, the protocol that carries a `Rdstls` password, is not built (#821).
-- Redirection for a connection through an RD Gateway is not worked out (#822).
+- Behind an RD Gateway, a redirection from a server that closes right after it can be lost in the gateway, and the
+  host then sees an I/O error (#822, [RD Gateway](rd-gateway.md)).
+- Behind an RD Gateway, native authorization policies are unmeasured: the lab judges targets with Microsoft's
+  sample plug-in, which compares one name (#822).
 - The Server Status Info PDU, a broker's progress before it redirects, is refused at the advertisement
   (#823).
 - Nothing follows a redirection by itself; automatic reconnect is not built either.

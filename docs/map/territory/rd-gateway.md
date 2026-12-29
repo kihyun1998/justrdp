@@ -585,6 +585,9 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   `GatewayConfigError::Nul { field }` before it builds a packet; `PaaCookie::from_token` and
   `UnicodeString::from_str_nul` refuse one with `EncodeError::InvalidField`
   ([wire-framing](wire-framing.md)). `PaaCookie::from_bytes` takes a blob as given.
+- **A `target_host` holding any other control character is refused too** (#822), with
+  `GatewayConfigError::ControlCharacter`, since a server that redirects the client may have written it
+  ([Server redirection](server-redirection.md)).
 - **A failure names the stage the machine was in when it failed.** One read can carry several
   responses, so `run_sequence` asks the machine after each step, and announces every stage a step
   passed through before it reports the outcome.
@@ -608,6 +611,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   `GatewayChannel`, `GatewayError`, `GatewayErrorKind`, `ADVERTISED_CAPS`, `MAX_PACKET_LEN`,
   `MAX_DATA_LEN`, `without_cookie`, `keep_alive`, `supply_cookie`, `decline_cookie`, `accept_consent`, `decline_consent`,
   `takes_reauthentication`, `reauthenticating`
+- `justrdp/src/server_redirection.rs` — `gateway_targets`, `redirected`: the tunnel after a server
+  redirection (#822)
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`, `reauthenticate_gateway`,
   `reauthenticate_gateway_over`, `reauthenticated`, `dial`,
   `dialled`, `dial_in`, `prepared`, `over_transport`, `connection_to`, `open_over`, `signed_in`, `out_answer`, `run_sequence`,
@@ -630,7 +635,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
   `SessionTransport`, `write_host_frame`, `gateway_end`, `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
   `relay_gateway_closing_with_next_data`, `open_tunnel`, `gated_session_server`,
-  `a_real_rd_gateway_reaches_the_target_server`
+  `a_real_rd_gateway_reaches_the_target_server`,
+  `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`
 - `fuzz/fuzz_targets/tsgu.rs`, `fuzz/fuzz_targets/gateway.rs`, `fuzz/fuzz_targets/websocket.rs`
 - Stage strings: `gateway-tcp-connect`, `gateway-tls-handshake`, `gateway-websocket-upgrade`,
   `gateway-in-connection` (two connections only),
@@ -693,6 +699,7 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_IDLE` | optional: when set, the session is left alone, and the test passes only when the gateway's idle timeout ends it |
 | `JUSTRDP_TEST_GATEWAY_REAUTH` | optional, for a gateway whose session timeout is set to reauthenticate, with a `JUSTRDP_TEST_GATEWAY_HOLD` more than 3 minutes past it: `answer` signs in again at each request and passes when the session outlives them; `refuse` signs in again as an account that does not exist and `ignore` does not advertise the capability, and both pass when the gateway closes the channel |
 | `JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS` | optional: when set, the request leaves the WebSocket upgrade out, so a gateway that takes it answers 200, and the test passes only over two connections. The switch is a `cfg(test)` field, out of a host's reach |
+| `JUSTRDP_TEST_GATEWAY_REDIRECTOR` | only for `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`, which also needs the cookie: a server that redirects to the target ([its fixture](../../../crates/justrdp-tokio/tests/fixtures/freerdp_redirector/README.md)), `host` or `host:port` as the gateway reaches it |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
@@ -963,6 +970,43 @@ Then the real-gateway test with the upgrade left out:
 - A gateway that does not take the upgrade by itself was not measured: this one takes it when asked.
   Nor was a gateway behind a proxy, or one that sends its body in chunks.
 
+**Which target the same gateway takes, and what it answers for one it does not** (#822, 2026-12-29). A probe that
+is not this client opened a tunnel with a PAA cookie and sent one channel create, with the sample plug-in's
+policy file naming one target at a time. One run each, two where it says so:
+
+| The target asked for | The policy allowed | Channel response |
+|---|---|---|
+| the computer name, in capitals or small letters | that name | 0, in 7 and 14 ms |
+| the same server's address, or `localhost` | the name | `0x800759DA` in 2 ms |
+| the name | the address | `0x800759DA` in 2 ms |
+| the name, on another port | the name on 3389 | `0x800759DA` in 2 ms |
+| the address | the address | 0, in 7 ms |
+| the name, on a port nothing listens on | that | `0x800759DD` after 2.0 s |
+| `no-such-host.invalid` | that | `0x800759DD` in 41 ms |
+| a single-label name nobody has | that | `0x800759DD` after 2.3 s (2 runs) |
+| an address nobody has, on the gateway's own network | that | `0x800759DD` after 21.0 s |
+
+- `0x800759DA` is `E_PROXY_RAP_ACCESSDENIED`. `0x800759DD` is `E_PROXY_TS_CONNECTFAILED`, which `[MS-TSGU]`
+  3.2.6.1.4 writes as `HRESULT_CODE`, 0x000059DD; this gateway sent the whole `HRESULT`. The gateway reset the
+  connection after each.
+- **Several names in one request.** The plug-in compares the first resource name alone (its source, and the
+  runs: address then name was refused, name then address taken). With the first one allowed, a name that does
+  not resolve or an address nobody has, and the computer name second, the channel opened in 14 ms, so the
+  gateway did not wait for the first to fail. With the computer name as an *alternative* name instead, the gateway did not
+  connect to it: `0x800759DD`, in 2 ms and 21.1 s. The plug-in hands the gateway only the resource names, so what a gateway does with alternative
+  names its policy passes on is not known.
+- **This client gave up first.** With the default stage timeout of 15 s, the address nobody has ended as a
+  timeout in `gateway-channel-create`, not with the code (one run of the real-gateway test).
+- Native authorization policies were not measured.
+- **The gateway tries TLS on the target first**: it connected, sent a ClientHello, and after the FreeRDP server
+  closed on it connected again and passed the client's own bytes on (every run through a relay that logged them).
+- **What a target sends just before it closes can be lost in the gateway.** The redirecting server ends the TCP
+  connection right after its last PDU. Of 44 first tunnels to it, 6 failed: in 4 the gateway sent its close
+  with `0x800759D8` and never the redirection the target had sent (in the 2 with a capture of the gateway's
+  bytes, the relay had handed over as much as in a good run), and in 2 it reset the connection when the X.224
+  request went out. With a relay that passed the target's close on 1 s later, 0 of 30 failed. The host sees such a loss as an I/O
+  error of the connect, not as a redirection. Whether a Windows server closes that soon is not known.
+
 **A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
 measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on
 2026-11-10 and 2026-11-30). Without the header it resets the connection before the first
@@ -1059,6 +1103,8 @@ presents neither.
   `SessionCommand` has to be written with `write_host_frame` when it is something the host sends, or
   the gateway's idle timeout does not count it (#818).
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
+- [Server redirection](server-redirection.md) — a redirected connection's next tunnel: which names the gateway
+  is asked for, and in what order (#822).
 - [Verification harness](verification-harness.md) — the stand-in gateway (`StandIn`,
   `relay_gateway`) and the `JUSTRDP_TEST_GATEWAY*` variables.
 - [Supply chain and gates](supply-chain-and-gates.md) — the fuzz crate now depends on

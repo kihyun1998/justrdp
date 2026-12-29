@@ -2,15 +2,17 @@
 # Builds redirector.c and serves until it is stopped. Needs gcc, openssl, pkg-config and
 # freerdp3-dev. The servers listen on loopback only.
 #
-#   ./run.sh PORT DIR [ADDRESS]
+#   ./run.sh PORT DIR [ADDRESS [FQDN]]
 #
 # DIR takes the build, a throwaway certificate and target.log. PORT redirects while a client
 # connects, PORT+1 once its session is active, both to PORT+2, which appends what each client
-# connected with to target.log. With ADDRESS, PORT+3 redirects to it and sends nothing else.
+# connected with to target.log. With ADDRESS, PORT+3 redirects to it, with FQDN as the target's
+# name where one is given, and sends nothing else.
 set -eu
 port=$1
 dir=$2
 real=${3:-}
+fqdn=${4:-}
 here=$(cd "$(dirname "$0")" && pwd)
 
 mkdir -p "$dir"
@@ -39,7 +41,7 @@ for at in connect session; do
 done
 start "$port" --report "$dir/target.log"
 if [ -n "$real" ]; then
-    start $((port + 1)) --at connect --address "$real"
+    start $((port + 1)) --at connect --address "$real" ${fqdn:+--fqdn "$fqdn"}
 fi
 echo "serving from port $1"
 wait

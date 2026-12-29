@@ -188,7 +188,8 @@ hand-rolled here, but it decides the dependency, not the encoders.
   computer name (`DriveError::ComputerName`); each first. Nor the #708 ones: `advertise::check`
   refuses a channel name with a byte other than NUL after a NUL
   (`ConnectConfigError::Nul { field: "channels" }`), and `GatewayStateMachine::new` a
-  `client_name` or `target_host` holding U+0000 (`GatewayConfigError::Nul`), each first.
+  `client_name` or `target_host` holding U+0000 (`GatewayConfigError::Nul`), or a `target_host`
+  holding another control character (`GatewayConfigError::ControlCharacter`, #822), each first.
   `input::encode_fastpath_input` needs no check: 1–255 events of at most 7 bytes each make at
   most 1789 bytes, inside the 15-bit length.
   Nor do a Bitmap Codecs set's `codecPropertiesLength` and, in the audio output's Client Audio

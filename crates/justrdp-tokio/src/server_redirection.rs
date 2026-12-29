@@ -28,15 +28,17 @@ pub(crate) mod tests {
         LOAD_BALANCE_INFO, PASSWORD, USERNAME, enhanced, packet, utf16,
     };
     use crate::tests::{
-        clear_wire, confirm_frame, detecting_session, server_config, session_active_script,
-        session_config_from, test_config,
+        clear_wire, confirm_frame, detecting_session, open_tunnel_to, relay_gateway, server_config,
+        session_active_script, session_config_from, test_config,
     };
     use crate::{
-        CancellationToken, ConnectFailure, ConnectOptions, ConnectOutcome, ServerAddr,
-        SessionEvent, TrustPolicy, connect_with_options, generate_client_random, run_session,
+        CancellationToken, ConnectFailure, ConnectOptions, ConnectOutcome, GatewayFailureKind,
+        GatewayOptions, GatewaySignIn, ServerAddr, SessionEvent, TrustPolicy, connect_over_gateway,
+        connect_with_options, generate_client_random, open_gateway, run_session,
         run_session_with_commands,
     };
-    use justrdp::server_redirection::targets;
+    use justrdp::gateway::{GatewayConfig, GatewayConfigError, PaaCookie};
+    use justrdp::server_redirection::{gateway_targets, targets};
     use justrdp::{
         ConnectConfig, DisconnectReason, RedirectionChain, RedirectionPassword, SessionStateMachine,
     };
@@ -215,7 +217,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn accept_any() -> ConnectOptions {
+    pub(crate) fn accept_any() -> ConnectOptions {
         ConnectOptions {
             trust: TrustPolicy::DangerAcceptAny,
             ..ConnectOptions::default()
@@ -280,6 +282,138 @@ pub(crate) mod tests {
                 redirected_session_id: 7,
             })
         );
+    }
+
+    #[tokio::test]
+    async fn a_host_redirected_behind_a_gateway_reaches_the_target_by_a_second_tunnel() {
+        let sent = packet(
+            7,
+            0,
+            &[
+                (TARGET_NET_ADDRESS, utf16("192.0.2.1")),
+                (LOAD_BALANCE_INFO, TOKEN.to_vec()),
+                (TARGET_FQDN, utf16("localhost")),
+            ],
+        );
+        let config = tls_only_config();
+        let own = credentials("rdptest", None);
+        let cookies = std::cell::Cell::new(0);
+        let tunnel = async |to: GatewayConfig| {
+            let cookie = PaaCookie::from_token("tok").unwrap();
+            let sign_in = GatewaySignIn::with_cookie(async || {
+                cookies.set(cookies.get() + 1);
+                Some(cookie.clone())
+            });
+            open_tunnel_to(relay_gateway().await, to, sign_in).await
+        };
+
+        let (port, broker) = tls_only_server(Some(sent.clone())).await;
+        let first = GatewayConfig {
+            target_host: "127.0.0.1".to_string(),
+            target_port: port,
+            client_name: "pc".to_string(),
+            takes_reauthentication: false,
+        };
+        let failure = connect_over_gateway(
+            tunnel(first.clone()).await,
+            ServerAddr::new("farm.example.test", port),
+            config.clone(),
+            own.clone(),
+            |_| {},
+            accept_any(),
+        )
+        .await
+        .unwrap_err();
+        let ConnectFailure::Redirected(redirection) = failure else {
+            panic!("{failure:?}");
+        };
+        assert_eq!(*redirection, ServerRedirection::decode(&sent).unwrap());
+        let farm = broker.await.unwrap().server_name;
+        assert_eq!(farm.as_deref(), Some("farm.example.test"));
+
+        let (port, target) = tls_only_server(None).await;
+        let next = RedirectionChain::new()
+            .next_config(config, &redirection)
+            .unwrap();
+        let to = gateway_targets(&redirection, &first.target_host, "farm.example.test").remove(0);
+        let second = GatewayConfig {
+            target_port: port,
+            ..first.redirected(&to)
+        };
+        assert_eq!(second.target_host, "localhost");
+        let outcome = connect_over_gateway(
+            tunnel(second).await,
+            ServerAddr::new(to.server_name, port),
+            next,
+            own.redirected(&redirection, own.password.clone()),
+            |_| {},
+            accept_any(),
+        )
+        .await
+        .unwrap();
+        drop(outcome);
+        let target = target.await.unwrap();
+        assert_eq!(target.request[11..11 + TOKEN.len()], *TOKEN);
+        assert_eq!(target.server_name.as_deref(), Some("localhost"));
+        assert_eq!(cookies.get(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_session_behind_a_gateway_ends_at_a_redirection() {
+        let (mut stream, mut gateway) = crate::gateway::tests::opened().await;
+        let packet = crate::gateway::tests::data_packet(&redirection_frame());
+        gateway.send(&packet).await;
+        let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let mut machine = detecting_session();
+        let mut events = Vec::new();
+        let run = run_session_with_commands(
+            &mut stream,
+            &mut machine,
+            |_, _| {},
+            |_| {},
+            |event| events.push(event),
+            &mut commands,
+            &cancel,
+        );
+        let ended = tokio::time::timeout(std::time::Duration::from_secs(10), run).await;
+        assert!(
+            matches!(ended, Ok(Ok(DisconnectReason::Redirected))),
+            "{ended:?}"
+        );
+        let redirection = ServerRedirection::decode(&a_redirection()).unwrap();
+        assert_eq!(events, [SessionEvent::Redirected(Box::new(redirection))]);
+    }
+
+    #[tokio::test]
+    async fn a_target_name_holding_a_control_character_is_refused_before_the_gateway_is_dialed() {
+        let redirection = ServerRedirection {
+            target_fqdn: Some("host\r\nProxy-Authorization: x".to_string()),
+            ..ServerRedirection::default()
+        };
+        let to = gateway_targets(&redirection, "farm", "farm").remove(0);
+        let mut stages = Vec::new();
+        let failure = open_gateway(
+            ServerAddr::new("127.0.0.1", 9),
+            crate::gateway::tests::config().redirected(&to),
+            |stage| stages.push(stage.to_string()),
+            crate::gateway::tests::cookie_never_asked(),
+            async |_: &str| false,
+            GatewayOptions::default(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                failure.kind,
+                GatewayFailureKind::Config(GatewayConfigError::ControlCharacter {
+                    field: "target_host"
+                })
+            ),
+            "{failure:?}"
+        );
+        assert!(stages.is_empty(), "{stages:?}");
+        assert!(!failure.to_string().contains("Proxy"), "{failure}");
     }
 
     #[tokio::test]

@@ -84,8 +84,10 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 - The host is told when a server sends the client to another one, while connecting or in a session, with
   the target's addresses, names and certificate. The host reconnects:
   `justrdp::server_redirection` builds the next configuration, and `ConnectOptions::dial_address` dials an
-  address while the certificate is checked against a name
-- Tested against a server on FreeRDP's library. A Windows farm with a connection broker is untested
+  address while the certificate is checked against a name. Behind an RD Gateway,
+  `server_redirection::gateway_targets` and `GatewayConfig::redirected` name the next tunnel's target
+- Tested against a server on FreeRDP's library, directly and through a Windows Server 2019 RD Gateway. A
+  Windows farm with a connection broker is untested
 
 **Input and channels**
 - Keyboard (scancodes), mouse and lock-key sync, sent fast-path when the server supports it

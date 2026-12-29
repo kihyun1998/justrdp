@@ -3,6 +3,7 @@
 //! where and as whom to connect again is the host's.
 
 use crate::connect::ConnectConfig;
+use crate::gateway::GatewayConfig;
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::client_info::SEC_REDIRECTION_PKT;
 use justrdp_pdu::gcc::{ClientClusterData, ClusterFlags};
@@ -191,7 +192,8 @@ pub enum RedirectionTargetSource {
 /// One place a redirected client can connect to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RedirectionTarget {
-    /// The IP address or host name to dial. The packet names no port, so the port is the host's.
+    /// The IP address or host name to dial, or to ask an RD Gateway for. The packet names no port, so
+    /// the port is the host's.
     pub address: String,
     /// The name to check the server's certificate and the sign-in against: for a target the packet
     /// names, its `TargetFQDN`, else its `TargetNetBiosName`, else `address` itself.
@@ -214,23 +216,66 @@ pub fn targets(
     original_address: &str,
     original_server_name: &str,
 ) -> Vec<RedirectionTarget> {
-    let fqdn = sent(&redirection.target_fqdn);
-    let netbios_name = sent(&redirection.target_netbios_name);
-    let addresses = sent(&redirection.target_net_address)
+    let in_order = addresses(redirection).chain(names(redirection));
+    listed(
+        redirection,
+        in_order,
+        original_address,
+        original_server_name,
+    )
+}
+
+/// Every place an RD Gateway can be asked for after `redirection`, in the order to ask, never empty:
+/// the [`targets`], with the names before the addresses. `original_host` is the first tunnel's
+/// [`GatewayConfig::target_host`].
+///
+/// The gateway resolves the name and holds it against its own policy, not the client. Each target
+/// takes a tunnel of its own, with [`GatewayConfig::redirected`]. One the gateway refuses or cannot reach
+/// fails in [`crate::gateway::STAGE_CHANNEL_CREATE`]; ask for the next one then. Where nothing answers at
+/// a target, the gateway may take longer to say so than the host waits for that stage.
+pub fn gateway_targets(
+    redirection: &ServerRedirection,
+    original_host: &str,
+    original_server_name: &str,
+) -> Vec<RedirectionTarget> {
+    let in_order = names(redirection).chain(addresses(redirection));
+    listed(redirection, in_order, original_host, original_server_name)
+}
+
+fn addresses(
+    redirection: &ServerRedirection,
+) -> impl Iterator<Item = (&str, RedirectionTargetSource)> {
+    sent(&redirection.target_net_address)
         .into_iter()
         .chain(redirection.target_net_addresses.iter().map(String::as_str))
         .filter(|address| !address.is_empty())
-        .map(|address| (address, RedirectionTargetSource::NetAddress));
-    let names = [
+        .map(|address| (address, RedirectionTargetSource::NetAddress))
+}
+
+fn names(redirection: &ServerRedirection) -> impl Iterator<Item = (&str, RedirectionTargetSource)> {
+    let fqdn = sent(&redirection.target_fqdn);
+    let netbios_name = sent(&redirection.target_netbios_name);
+    [
         fqdn.map(|name| (name, RedirectionTargetSource::Fqdn)),
         netbios_name.map(|name| (name, RedirectionTargetSource::NetbiosName)),
-    ];
+    ]
+    .into_iter()
+    .flatten()
+}
+
+fn listed<'a>(
+    redirection: &ServerRedirection,
+    in_order: impl Iterator<Item = (&'a str, RedirectionTargetSource)>,
+    original_address: &str,
+    original_server_name: &str,
+) -> Vec<RedirectionTarget> {
+    let best_name = names(redirection).next().map(|(name, _)| name);
     let mut targets: Vec<RedirectionTarget> = Vec::new();
-    for (address, source) in addresses.chain(names.into_iter().flatten()) {
+    for (address, source) in in_order {
         if targets.iter().all(|listed| listed.address != address) {
             targets.push(RedirectionTarget {
                 address: address.to_string(),
-                server_name: fqdn.or(netbios_name).unwrap_or(address).to_string(),
+                server_name: best_name.unwrap_or(address).to_string(),
                 source,
             });
         }
@@ -244,15 +289,30 @@ pub fn targets(
         .load_balance_info
         .as_ref()
         .is_some_and(|token| !token.is_empty());
-    let names_an_address = targets
-        .first()
-        .is_some_and(|first| first.source == RedirectionTargetSource::NetAddress);
+    let names_an_address = addresses(redirection).next().is_some();
     if targets.is_empty() || (has_token && names_an_address) {
         targets.push(original);
     } else if has_token {
         targets.insert(0, original);
     }
     targets
+}
+
+impl GatewayConfig {
+    /// The configuration of the tunnel to `target`, one of [`gateway_targets`], from the one of the
+    /// tunnel the redirected connection used. Only [`GatewayConfig::target_host`] changes: the packet
+    /// names no port, so the port stays too.
+    ///
+    /// The name is the redirecting server's and goes in as it was sent. One that holds a control
+    /// character is refused when the tunnel is opened, before anything is dialed
+    /// ([`crate::gateway::GatewayConfigError`]). The configuration holds no cookie, account or password:
+    /// the gateway asks for them again.
+    pub fn redirected(&self, target: &RedirectionTarget) -> Self {
+        Self {
+            target_host: target.address.clone(),
+            ..self.clone()
+        }
+    }
 }
 
 pub(crate) fn read(
@@ -600,6 +660,108 @@ mod tests {
             [&[original][..], &named[3..]].concat(),
             "a token and no address: the original server first"
         );
+    }
+
+    #[test]
+    fn a_gateway_is_asked_for_the_names_before_the_addresses() {
+        use RedirectionTargetSource::{Fqdn, NetAddress, NetbiosName, Original};
+        let asked = |redirection: &ServerRedirection| -> Vec<_> {
+            gateway_targets(redirection, "farm", "farm.example.test")
+                .into_iter()
+                .map(|target| (target.address, target.server_name, target.source))
+                .collect()
+        };
+        let mut redirection = ServerRedirection {
+            target_net_address: Some("10.0.0.2".to_string()),
+            target_net_addresses: ["10.0.0.1", "10.0.0.2"].map(str::to_string).to_vec(),
+            target_fqdn: Some("host.example.test".to_string()),
+            target_netbios_name: Some("HOST".to_string()),
+            ..ServerRedirection::default()
+        };
+        let named = vec![
+            row("host.example.test", "host.example.test", Fqdn),
+            row("HOST", "host.example.test", NetbiosName),
+            row("10.0.0.2", "host.example.test", NetAddress),
+            row("10.0.0.1", "host.example.test", NetAddress),
+        ];
+        let original = row("farm", "farm.example.test", Original);
+        assert_eq!(asked(&redirection), named);
+
+        redirection.load_balance_info = Some(b"token".to_vec());
+        assert_eq!(
+            asked(&redirection),
+            [&named[..], std::slice::from_ref(&original)].concat(),
+            "a token and an address: the original server last"
+        );
+
+        redirection.target_net_address = None;
+        redirection.target_net_addresses = Vec::new();
+        assert_eq!(
+            asked(&redirection),
+            [std::slice::from_ref(&original), &named[..2]].concat(),
+            "a token and no address: the original server first"
+        );
+        assert_eq!(asked(&ServerRedirection::default()), [original]);
+    }
+
+    #[test]
+    fn a_name_sent_as_an_address_too_keeps_its_place_before_a_gateway() {
+        use RedirectionTargetSource::{Fqdn, NetAddress, NetbiosName, Original};
+        let host = "host.example.test";
+        let mut redirection = ServerRedirection {
+            target_net_address: Some(host.to_string()),
+            target_net_addresses: vec!["10.0.0.1".to_string()],
+            target_fqdn: Some(host.to_string()),
+            target_netbios_name: Some("HOST".to_string()),
+            load_balance_info: Some(b"token".to_vec()),
+            ..ServerRedirection::default()
+        };
+        let asked = |redirection: &ServerRedirection| -> Vec<_> {
+            gateway_targets(redirection, "farm", "farm")
+                .into_iter()
+                .map(|target| (target.address, target.server_name, target.source))
+                .collect()
+        };
+        let all = [
+            row(host, host, Fqdn),
+            row("HOST", host, NetbiosName),
+            row("10.0.0.1", host, NetAddress),
+            row("farm", "farm", Original),
+        ];
+        assert_eq!(asked(&redirection), all);
+
+        redirection.target_net_addresses = Vec::new();
+        assert_eq!(
+            asked(&redirection),
+            [&all[..2], &all[3..]].concat(),
+            "an address was sent, so the original server stays last"
+        );
+    }
+
+    #[test]
+    fn the_next_tunnel_asks_for_the_target_and_keeps_the_rest() {
+        let first = GatewayConfig {
+            target_host: "farm".to_string(),
+            target_port: 3390,
+            client_name: "pc".to_string(),
+            takes_reauthentication: true,
+        };
+        let redirection = ServerRedirection {
+            target_net_address: Some("10.0.0.2".to_string()),
+            target_fqdn: Some("host.example.test".to_string()),
+            ..ServerRedirection::default()
+        };
+        let target = &gateway_targets(&redirection, "farm", "farm")[0];
+        let GatewayConfig {
+            target_host,
+            target_port,
+            client_name,
+            takes_reauthentication,
+        } = first.redirected(target);
+        assert_eq!(target_host, "host.example.test");
+        assert_eq!(target_port, 3390);
+        assert_eq!(client_name, "pc");
+        assert!(takes_reauthentication);
     }
 
     #[test]
