@@ -244,8 +244,8 @@ on has never been written down for this territory.
 - **No governing record**, per the sentinel above: the strict/tolerant line for a
   *security* downgrade is stated in ADR-0009 only as the side it is not on.
 - Through an RD Gateway (#613) this exchange runs unchanged inside the tunnel: the machine is
-  handed a `GatewayStream` where it would have dialed ([RD Gateway](rd-gateway.md)). No real
-  gateway has carried it yet.
+  handed a `GatewayStream` where it would have dialed. A real gateway has carried it to a session
+  ([RD Gateway](rd-gateway.md)).
 - **Whether any real server sends an X.224 Disconnect Request is unmeasured** (#631). The tests
   build the bytes from X.224 13.5; no capture holds one.
 - **Where the echo check could refuse a server that is not hostile, unmeasured.** A TLS-capable
