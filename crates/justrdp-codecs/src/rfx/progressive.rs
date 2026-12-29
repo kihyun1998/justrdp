@@ -518,7 +518,7 @@ impl TileGrid {
         // non-local corruption `SrlError` is discarded for (#168), and `decode_first` had no
         // equivalent until #169's completeness pass reproduced it.
         let state = self.tiles.entry(z).or_insert_with(TileState::new);
-        let painted = (|| -> Result<(), ProgressiveError> {
+        let stored = (|| -> Result<(), ProgressiveError> {
             for c in 0..3 {
                 rlgr::decode(
                     justrdp_pdu::rfx::EntropyAlgorithm::Rlgr1,
@@ -531,31 +531,12 @@ impl TileGrid {
                 dequantize_first_pass(scratch.component.as_mut_slice(), &shift[c], extrapolate);
 
                 if coeff_diff {
-                    for (buf, cur) in scratch
-                        .component
-                        .iter_mut()
-                        .zip(state.current[c].iter_mut())
-                    {
-                        let sum = buf.saturating_add(*cur);
-                        *buf = sum;
-                        *cur = sum;
+                    for (cur, delta) in state.current[c].iter_mut().zip(scratch.component.iter()) {
+                        *cur = cur.saturating_add(*delta);
                     }
                 } else {
                     state.current[c].copy_from_slice(scratch.component.as_slice());
                 }
-
-                if extrapolate {
-                    dwt_extrapolate::decode(
-                        scratch.component.as_mut_slice(),
-                        scratch.temp.as_mut_slice(),
-                    );
-                } else {
-                    dwt::decode(
-                        scratch.component.as_mut_slice(),
-                        scratch.temp.as_mut_slice(),
-                    );
-                }
-                scratch.planes[c].copy_from_slice(scratch.component.as_slice());
             }
             state.bit_pos = bit_pos;
             state.extrapolate = extrapolate;
@@ -563,19 +544,11 @@ impl TileGrid {
             Ok(())
         })();
 
-        if let Err(e) = painted {
+        if let Err(e) = stored {
             self.tiles.remove(&z);
-            self.updated_in_frame.remove(&(tile.x_idx, tile.y_idx));
             return Err(e);
         }
-        self.updated_in_frame.insert((tile.x_idx, tile.y_idx));
-
-        color::rfx_ycbcr_to_rgba(
-            scratch.planes[0].as_slice(),
-            scratch.planes[1].as_slice(),
-            scratch.planes[2].as_slice(),
-            out,
-        );
+        state.paint(scratch, out);
         Ok(())
     }
 
@@ -667,28 +640,13 @@ impl TileGrid {
                 // prefix, so the store is discarded rather than kept (#168's handover). The
                 // next first pass for this tile re-seeds it.
                 self.tiles.remove(&z);
-                self.updated_in_frame.remove(&(tile.x_idx, tile.y_idx));
                 return Err(ProgressiveError::Srl(e));
             }
-            scratch
-                .component
-                .copy_from_slice(state.current[c].as_slice());
-            dwt_extrapolate::decode(
-                scratch.component.as_mut_slice(),
-                scratch.temp.as_mut_slice(),
-            );
-            scratch.planes[c].copy_from_slice(scratch.component.as_slice());
         }
 
         state.bit_pos = bit_pos;
         state.passes += 1;
-        self.updated_in_frame.insert((tile.x_idx, tile.y_idx));
-        color::rfx_ycbcr_to_rgba(
-            scratch.planes[0].as_slice(),
-            scratch.planes[1].as_slice(),
-            scratch.planes[2].as_slice(),
-            out,
-        );
+        state.paint(scratch, out);
         Ok(())
     }
 }
@@ -1102,8 +1060,8 @@ pub fn order_payload<'m, 'a>(messages: &'m [ProgressiveMessage<'a>]) -> PayloadO
 ///
 /// Which tiles the current EGFX frame has updated is a second sub-state with its own reset
 /// trigger: not one of the rows above but the frame changing, [`SurfaceStore::start_frame`]
-/// (FreeRDP's `frameId` and `updatedTileIndices`). A row that frees a store frees it too, and a
-/// tile the store drops leaves it.
+/// (FreeRDP's `frameId` and `updatedTileIndices`). A row that frees a store frees it too. A tile
+/// the store drops stays in the list, and no region repaints it while the store does not hold it.
 ///
 /// # The leak is closed by the key, not by a cap
 ///
@@ -1472,6 +1430,7 @@ impl Progressive {
                     continue;
                 }
                 outcome.tiles_decoded += 1;
+                grid.updated_in_frame.insert((x_idx, y_idx));
                 if present {
                     outcome.rects_painted += paint_tile(
                         clips(x_idx, y_idx, surface_width, surface_height, region),
@@ -2380,10 +2339,6 @@ mod tests {
             0,
             "the partially-refined store must be discarded, not retained"
         );
-        assert!(
-            grid.updated_in_frame.is_empty(),
-            "nor repainted by the frame"
-        );
     }
 
     #[test]
@@ -2625,10 +2580,6 @@ mod tests {
             grid.painted_tiles(),
             0,
             "the half-written store must be discarded, not left for an upgrade to refine"
-        );
-        assert!(
-            grid.updated_in_frame.is_empty(),
-            "nor repainted by the frame"
         );
 
         // And the same tile's first fallible step failing must not leave a 48 KiB phantom.
@@ -2900,16 +2851,30 @@ mod tests {
         rects: &[(u16, u16, u16, u16)],
         tiles: &[(u16, u16)],
     ) -> Vec<u8> {
+        region_payload_with_lens(flags, quant, rects, tiles, [64; 3])
+    }
+
+    fn region_payload_with_lens(
+        flags: u8,
+        quant: u8,
+        rects: &[(u16, u16, u16, u16)],
+        tiles: &[(u16, u16)],
+        component_lens: [u16; 3],
+    ) -> Vec<u8> {
         let component = MIXED_SIGNS.repeat(16);
-        let len = (component.len() as u16).to_le_bytes();
         let mut tile_blocks = Vec::new();
         for (x_idx, y_idx) in tiles {
             let mut body = vec![0; 3];
             body.extend_from_slice(&x_idx.to_le_bytes());
             body.extend_from_slice(&y_idx.to_le_bytes());
             body.push(0);
-            body.extend_from_slice(&[len, len, len, [0; 2]].concat());
-            body.extend_from_slice(&component.repeat(3));
+            for len in component_lens {
+                body.extend_from_slice(&len.to_le_bytes());
+            }
+            body.extend_from_slice(&[0; 2]);
+            for len in component_lens {
+                body.extend_from_slice(&component[..usize::from(len)]);
+            }
             push_block(&mut tile_blocks, 0xCCC5, &body);
         }
         let mut region = vec![64];
@@ -2985,6 +2950,31 @@ mod tests {
             "a zero bit position is refused"
         );
         assert_eq!(run(6, &[]), (0, 0, 1, 1));
+    }
+
+    #[test]
+    fn a_tile_the_store_dropped_is_not_repainted_by_a_later_region_of_the_frame() {
+        let whole = [(0, 0, 64, 64)];
+        let tile = [(0, 0)];
+        let naming = region_payload(0, 6, &whole, &[]);
+        let mut p = Progressive::new();
+        let mut run = |payload: &[u8]| {
+            let outcome = p.decode(1, 64, 64, payload, usize::MAX, |_| {}).unwrap();
+            (
+                outcome.tiles_decoded,
+                outcome.tiles_skipped,
+                outcome.tiles_recomputed,
+                outcome.rects_painted,
+            )
+        };
+        assert_eq!(run(&region_payload(0, 6, &whole, &tile)), (1, 0, 0, 1));
+        assert_eq!(run(&naming), (0, 0, 1, 1), "stored, so repainted");
+        assert_eq!(
+            run(&region_payload_with_lens(0, 6, &whole, &tile, [64, 0, 64])),
+            (0, 1, 0, 0),
+            "an empty component fails the pass after the luma is stored"
+        );
+        assert_eq!(run(&naming), (0, 0, 0, 0), "dropped, so not repainted");
     }
 
     /// Issue #216: a payload that is not presented repaints no earlier tile either.
