@@ -13725,6 +13725,63 @@ mod tests {
         framebuffer: justrdp::Framebuffer,
     }
 
+    impl KeyedSession {
+        const RECONNECT_GAP: Duration = Duration::from_secs(3);
+        const DESKTOP_COLOURS: usize = 400;
+
+        fn fills(&self) -> usize {
+            self.census.count("CacheBitmapRev2")
+        }
+
+        fn announcement(&self) -> Vec<justrdp::PersistentBitmap> {
+            let kept: std::collections::BTreeMap<(u8, u16), &justrdp::PersistentBitmap> = self
+                .persisted
+                .iter()
+                .map(|bitmap| ((bitmap.cache_id, bitmap.cache_index), bitmap))
+                .collect();
+            let mut next = [0u16; 5];
+            kept.into_values()
+                .cloned()
+                .map(|mut bitmap| {
+                    bitmap.cache_index = next[usize::from(bitmap.cache_id)];
+                    next[usize::from(bitmap.cache_id)] += 1;
+                    bitmap
+                })
+                .collect()
+        }
+
+        fn fills_among(&self, bitmaps: &[justrdp::PersistentBitmap]) -> usize {
+            let keys: std::collections::HashSet<u64> = bitmaps.iter().map(|b| b.key).collect();
+            self.persisted
+                .iter()
+                .filter(|b| keys.contains(&b.key))
+                .count()
+        }
+
+        fn shows_the_desktop(&self) -> bool {
+            colour_count(&self.framebuffer, Self::DESKTOP_COLOURS) == Self::DESKTOP_COLOURS
+        }
+
+        fn pixels_differing_above_the_taskbar(&self, other: &KeyedSession) -> usize {
+            let taskbar = usize::from(self.framebuffer.height() - TASKBAR_HEIGHT);
+            differing_pixels(&self.framebuffer, &other.framebuffer)
+                .into_iter()
+                .filter(|&(_, y)| y < taskbar)
+                .count()
+        }
+
+        fn report(&self, name: &str, round: usize) {
+            self.census.print(&format!("#571 {name}{round}"));
+            eprintln!(
+                "#571 {name}{round}: {} fills, {} bytes, desktop {}",
+                self.fills(),
+                self.bytes,
+                self.shows_the_desktop()
+            );
+            dump_ppm(&self.framebuffer, &format!("justrdp-571-{name}.ppm"));
+        }
+    }
+
     /// Connect to `vm` with persistent Revision 2 cells and, when `bitmaps` is not empty, a key
     /// list announcing them; read the session for 10 s.
     async fn keyed_session(vm: &vm::Vm, bitmaps: Vec<justrdp::PersistentBitmap>) -> KeyedSession {
@@ -13776,83 +13833,85 @@ mod tests {
                 Err(why) => panic!("the session stopped: {why:?}, {:?}", census.orders),
             }
         }
+        let framebuffer = session.machine.framebuffer().clone();
+        drop(session);
+        tokio::time::sleep(KeyedSession::RECONNECT_GAP).await;
         KeyedSession {
             census,
             persisted,
             announced,
             bytes,
-            framebuffer: session.machine.framebuffer().clone(),
+            framebuffer,
         }
     }
 
     /// Issue #571: the keyed bitmaps one session cached, announced by the next session's key
-    /// list, fill its caches, and the server sends fewer of them again than to a session that
-    /// announces none. Three sessions on one desktop: A collects, B announces, C is B without
-    /// the key list.
+    /// list, fill its caches: the server sends none of them again, and the desktop they paint is
+    /// the one a session that announces none paints (#768).
     #[tokio::test]
     #[traced_test]
     #[ignore = "requires the live RDP test VM at 192.168.136.136:3389 and JUSTRDP_TEST_* env vars"]
     async fn persistent_key_list_sessions_on_the_real_vm() {
+        const ROUNDS: usize = 10;
         with_vm_session(|vm| async move {
-            let mut first = keyed_session(&vm, Vec::new()).await;
-            // The host's renumbering: the last bitmap each entry held, each cache's entries
-            // 0..n in their old order.
-            let mut kept: std::collections::BTreeMap<(u8, u16), justrdp::PersistentBitmap> =
-                std::collections::BTreeMap::new();
-            for bitmap in std::mem::take(&mut first.persisted) {
-                kept.insert((bitmap.cache_id, bitmap.cache_index), bitmap);
+            let first = keyed_session(&vm, Vec::new()).await;
+            first.report("A", 0);
+            let mut announcing: Vec<(Vec<justrdp::PersistentBitmap>, KeyedSession)> = Vec::new();
+            let mut controls: Vec<KeyedSession> = Vec::new();
+            let mut proven = false;
+            for round in 0..ROUNDS {
+                let offered = controls.last().unwrap_or(&first).announcement();
+                assert!(!offered.is_empty(), "no keyed bitmap to announce");
+                let announced = keyed_session(&vm, offered.clone()).await;
+                announced.report("B", round);
+                assert_eq!(
+                    announced.announced,
+                    offered.len(),
+                    "the server took no key list"
+                );
+                assert_eq!(
+                    announced.fills(),
+                    announced.persisted.len(),
+                    "a fill reached B{round} without its key"
+                );
+                assert_eq!(
+                    announced.fills_among(&offered),
+                    0,
+                    "the server sent bitmaps again whose keys B{round} announced"
+                );
+                announcing.push((offered, announced));
+                let control = keyed_session(&vm, Vec::new()).await;
+                control.report("C", round);
+                controls.push(control);
+                let new_pairs = (0..round)
+                    .map(|b| (b, round))
+                    .chain((0..=round).map(|c| (round, c)));
+                for (b, c) in new_pairs {
+                    let (offered, announced) = &announcing[b];
+                    let control = &controls[c];
+                    let differing = announced.pixels_differing_above_the_taskbar(control);
+                    let spared = control.fills_among(offered);
+                    eprintln!(
+                        "#571: B{b} and C{c} differ in {differing} px; \
+                         B{b} announced {spared} of C{c}'s {} fills",
+                        control.fills()
+                    );
+                    proven |= differing == 0
+                        && control.shows_the_desktop()
+                        && 2 * spared >= control.fills();
+                }
+                if proven {
+                    break;
+                }
             }
-            let mut next = [0u16; 5];
-            let bitmaps: Vec<justrdp::PersistentBitmap> = kept
-                .into_values()
-                .map(|mut bitmap| {
-                    bitmap.cache_index = next[usize::from(bitmap.cache_id)];
-                    next[usize::from(bitmap.cache_id)] += 1;
-                    bitmap
-                })
-                .collect();
-            let offered = bitmaps.len();
-            let announced = keyed_session(&vm, bitmaps).await;
-            let control = keyed_session(&vm, Vec::new()).await;
-            let fills = |session: &KeyedSession| session.census.count("CacheBitmapRev2");
-            // Above the taskbar, whose clock may tick between B and C.
-            let width = usize::from(control.framebuffer.width());
-            let above_taskbar = (usize::from(control.framebuffer.height()) - 40) * width;
-            let differing = announced
-                .framebuffer
-                .pixels()
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .zip(control.framebuffer.pixels().as_chunks::<4>().0)
-                .take(above_taskbar)
-                .filter(|(a, b)| a != b)
-                .count();
-            eprintln!(
-                "#571: A {} fills, {} bytes; offered {offered}, announced {}; \
-                 B {} fills, {} bytes; C {} fills, {} bytes; B and C differ in {differing} px above the taskbar",
-                fills(&first),
-                first.bytes,
-                announced.announced,
-                fills(&announced),
-                announced.bytes,
-                fills(&control),
-                control.bytes
-            );
-            announced.census.print("#571 B");
-            control.census.print("#571 C");
-            dump_ppm(&announced.framebuffer, "justrdp-571-announced.ppm");
-            dump_ppm(&control.framebuffer, "justrdp-571-control.ppm");
-            assert!(offered > 0, "session A cached no keyed bitmap");
-            assert_eq!(announced.announced, offered, "the server took no key list");
             assert!(
-                fills(&announced) < fills(&control),
-                "the key list spared no fill"
+                !logs_contain("reason=CacheMiss"),
+                "a MemBlt missed the cache"
             );
-            assert!(!logs_contain("reason=CacheMiss"), "a MemBlt missed the cache");
-            assert_eq!(
-                differing, 0,
-                "B, painted from the announced bitmaps, differs from C above the taskbar"
+            assert!(
+                proven,
+                "in {ROUNDS} rounds no B equals the desktop of a C, above the taskbar, that \
+                 needed mostly bitmaps B had announced"
             );
         })
         .await
@@ -21634,7 +21693,7 @@ mod tests {
         );
         let differing = differing_pixels(&oracle.framebuffer, &ordered.framebuffer);
         eprintln!("{tag}: {} pixels differ", differing.len());
-        let colours = colour_count(&oracle.framebuffer);
+        let colours = colour_count(&oracle.framebuffer, 17);
         assert!(colours > 16, "near-monochrome: {colours} colours");
         assert_eq!(
             differing.get(..8.min(differing.len())),
@@ -21731,7 +21790,7 @@ mod tests {
                 desktop.census.orders
             );
             assert_eq!(desktop.selected, SecurityProtocol::HYBRID);
-            let colours = colour_count(&desktop.framebuffer);
+            let colours = colour_count(&desktop.framebuffer, 17);
             assert!(colours > 16, "near-monochrome: {colours} colours");
         })
         .await
@@ -22059,7 +22118,7 @@ mod tests {
             "no TLS and no NLA: {:?}",
             screen.stages
         );
-        let colours = colour_count(&screen.framebuffer);
+        let colours = colour_count(&screen.framebuffer, 17);
         assert!(colours > 16, "near-monochrome: {colours} colours");
     }
 
@@ -22103,7 +22162,7 @@ mod tests {
                 .unwrap();
             let desktop = settle(outcome, session_capabilities, Vec::new()).await;
             assert_eq!(desktop.selected, SecurityProtocol::HYBRID_EX, "with NLA");
-            let colours = colour_count(&desktop.framebuffer);
+            let colours = colour_count(&desktop.framebuffer, 17);
             eprintln!(
                 "{} frames, {colours} colours, dump {}",
                 desktop.frames.len(),
@@ -22154,7 +22213,7 @@ mod tests {
                     screen.census.orders
                 );
             }
-            let colours = colour_count(&first.framebuffer);
+            let colours = colour_count(&first.framebuffer, 17);
             assert!(colours > 16, "near-monochrome: {colours} colours");
             let differing = differing_pixels(&first.framebuffer, &second.framebuffer);
             eprintln!("#484: {} pixels differ between the two", differing.len());
@@ -22215,7 +22274,7 @@ mod tests {
                 0,
                 "an update was cut short"
             );
-            let colours = colour_count(&oracle.framebuffer);
+            let colours = colour_count(&oracle.framebuffer, 17);
             assert!(colours > 16, "near-monochrome: {colours} colours");
             let differing = differing_pixels(&oracle.framebuffer, &ordered.framebuffer);
             eprintln!("#484: {} pixels differ", differing.len());
@@ -22594,7 +22653,7 @@ mod tests {
     /// Server Manager's button on the GDI orders VM's taskbar, its x.
     const SERVER_MANAGER_ON_TASKBAR: u16 = 88;
 
-    /// The GDI orders VM's taskbar, its height at the desktop's bottom.
+    /// A test VM's taskbar, its height at the desktop's bottom.
     const TASKBAR_HEIGHT: u16 = 40;
 
     /// The taskbar's clock, how far its left edge is from the desktop's right.
@@ -22650,12 +22709,12 @@ mod tests {
         None
     }
 
-    /// How many distinct colours `fb` holds, up to 17.
-    fn colour_count(fb: &justrdp::Framebuffer) -> usize {
+    /// How many distinct colours `fb` holds, up to `limit`.
+    fn colour_count(fb: &justrdp::Framebuffer, limit: usize) -> usize {
         let mut distinct = std::collections::HashSet::new();
         for px in fb.pixels().as_chunks::<4>().0 {
             distinct.insert([px[0], px[1], px[2]]);
-            if distinct.len() > 16 {
+            if distinct.len() == limit {
                 break;
             }
         }

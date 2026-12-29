@@ -631,19 +631,24 @@ mutation); the top-down reading rests on FreeRDP and the unit tests.
     (2.2.1.17's condition; WS2019 does), the finalization sends their keys in Persistent Key List
     PDUs between Request Control and Font List, 169 a PDU, and `ActivationResult` hands the same
     list to `SessionConfig`, whose caches start with it.
-  - **A key's place in the list is its entry**, so the host renumbers each cache's entries
-    `0..n`. The spec does not say so; its 4.1.17 example labels the keys "Cache 2, Key 0..24",
-    rdesktop sends the key it stored at entry `i` `i`-th and pre-loads that bitmap there
-    (`pstcache.c`), and FreeRDP 3.32.1 lists keys flat from cache 0 (`activation.c`). Measured
+  - **A key's place in the list is its entry**, so the host keeps the last bitmap each entry held
+    and renumbers each cache's entries `0..n`, in their old order. The spec does not say so; its
+    4.1.17 example labels the keys "Cache 2, Key 0..24", rdesktop sends the key it stored at entry
+    `i` `i`-th and pre-loads that bitmap there (`pstcache.c`), and FreeRDP 3.32.1 lists keys flat
+    from cache 0 (`activation.c`). Measured
     rather than read: painted from the announced bitmaps, a session equals the control above the
     taskbar, 0 px in two runs; pre-loading each at the entry next to its own made 472,206 px
-    differ.
+    differ, and 32,063 to 523,046 px in the 172 pairs of three runs on 2026-12-29 (#768).
   - **WS2019 keys every bitmap it caches for a persistent cell.** With all three cells
     persistent, two sessions sent 163 and 176 Cache Bitmap (Revision 2) orders, all keyed;
     the 176 keys were distinct. With the flag set as well and no key list sent, 166, all
     keyed, and the session ran as usual.
-  - **The key list halves a reconnect's fills and bytes.** Three sessions on one desktop, ten
-    seconds each (`persistent_key_list_sessions_on_the_real_vm`): one collecting, one announcing
-    what it collected, one reconnecting without a list. Announcing 161 and 163 keys, the second
-    received 10 and 14 fills in 10,282 and 12,297 bytes; the third, 28 and 28 fills in 22,546 and
-    22,351 bytes.
+  - **The server sends no announced bitmap again.** In the 38 passing runs of 2026-12-29 that
+    counted it (#768, .136 and .131), none of the announced keys came back, while a session without
+    a list was sent up to 138 of them. That is what `persistent_key_list_sessions_on_the_real_vm`
+    asserts; how it pairs its sessions is in [Verification harness](verification-harness.md). The number of
+    fills does not show it reliably: it also counts what the server drew on the way to the desktop,
+    and an announcing session was sent more than the one without a list in 3 of 48 passing runs (35
+    against 30, 41 against 38, 789 against 191). In the two runs of 2026-11-02, ten seconds a
+    session, the list halved them: announcing 161 and 163 keys, a session received 10 and 14 fills
+    in 10,282 and 12,297 bytes, and one without, 28 and 28 fills in 22,546 and 22,351 bytes.

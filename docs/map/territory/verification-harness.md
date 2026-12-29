@@ -378,10 +378,10 @@ in-session query.
   .136 whatever the variable named. The four tests one full WS2019 run failed on 2026-12-07
   (audio without `drdynvc`, announcing while holding a server lock, both file copies) all
   passed, after #751 and #757. The one failure,
-  `persistent_key_list_sessions_on_the_real_vm`, is .131's desktop, which differs between
-  sessions: B and C differed in the *Activate Windows* watermark (2,974 px, B brighter in some
-  runs and darker in others), and once in the wallpaper, black in B and the default in C
-  (968,250 px). Run alone it failed 5 times in 6.
+  `persistent_key_list_sessions_on_the_real_vm`, compared two sessions the server had drawn
+  differently, in the *Activate Windows* watermark (2,974 px) or the wallpaper (968,250 px). Run
+  alone it failed 5 times in 6. .136 draws them differently too; since #768 the test repeats its
+  pair and passes on both (*A reattached WS2019 session is not drawn the same twice*, below).
 - **The two OS CredSSP memory tests pass on .131** (2026-12-21, run on their own with
   `ws2019-131`, 92.6 s). Their child now dials the address of the VM the parent holds. Before
   that change, the saved-credential test failed on .131: the child dialled .136, which has no
@@ -764,6 +764,45 @@ right (2026-11-09).
   so it cannot run a guest command (#774). Connecting again 3 minutes later found the session
   still black. The 2026-09-21 occurrence in memory `test_environment` has the same symptom and an
   unknown trigger.
+
+- **A reattached WS2019 session is not drawn the same twice** (#768, .136, 2026-12-29). A test
+  that compares the pixels of two sessions has to expect it. Measured with
+  `legacy_orders_config` (16 bpp, `performanceFlags` 0x7), one logon and then reconnects to it,
+  sampled every 100 ms:
+  - **The wallpaper comes back when the reconnect follows the drop at once.** 7 of 54 reattached
+    sessions with no pause showed the default wallpaper, faded in from the welcome screen, where
+    the others showed black: the server ignored `PERF_DISABLE_WALLPAPER` for that session. With
+    3 s between the drop and the next connect it was 0 of 40. `VALID_CONNECTION_TYPE` with
+    `CONNECTION_TYPE_LAN` does not prevent it (1 of 6). Why the server does it was not looked
+    into.
+  - **The *Activate Windows* text gets brighter each time the server draws it again**, because it
+    is translucent and drawn over itself without the background being erased first. The same 2,974
+    px step through the same few levels, and an erase takes them back to the first. How many
+    times it is drawn differs per session: of 36 reattached sessions with the 3 s pause, read for
+    6 s, 23 ended at the first level, 1 at the second, 2 at the third and 10 at a brighter one. It
+    does not settle on one level by waiting: a session held 30 s stayed at the first.
+  - **A reattach can take longer than 10 s to reach the desktop** (13.4 s once), showing the
+    welcome screen until then.
+  - `persistent_key_list_sessions_on_the_real_vm` therefore pauses 3 s after each session and
+    repeats its pair, up to 10 times, until a session that announced keys (B) equals one that did
+    not (C). Only the taskbar's 40 rows are left out, since its clock may tick between B and C; the
+    watermark is compared. B announces what the last session without a list was sent. A pair counts
+    only where:
+    - C shows a desktop: 400 colours or more on the whole screen, where the welcome screens had at
+      most 95 and the desktops 687 or more (.136 and .131). A B that painted nothing equals a C that
+      has drawn only its black first screen, which the test before #768 would have passed;
+    - at least half of the bitmaps C was sent were among those B announced. Equal pixels alone do
+      not say that the announced bitmaps painted them: on .131, with Server Manager in front, a pair
+      was equal with 7 of C's 191. The first session of that run had cached 142 bitmaps, where those
+      of the next two runs had 893 and 870. In the passing runs' other equal pairs the share was
+      44 % or more; one below half costs another round.
+
+    It passed 12 runs of 12 on .136 and 5 of 5 on .131, in 64 to 117 s: 9 needed one pair, 7 two
+    and 1 three. Server Manager was no longer in front on .131 in the last run's pictures.
+  - **What the repeat cannot see**: one right pair is enough, so a B painted wrong passes where a
+    later B is right. That hides a fault that comes and goes, and also a bitmap that is always wrong
+    but that only some sessions use; both show as a pair that differs. Entries off by one are wrong
+    in every session.
 
 - **The oracle roster is derived, never listed — and the obvious derivation is wrong.** This
   file's `## Code` section named seven files under `justrdp-codecs/tests/` when there were ten;
