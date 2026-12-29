@@ -39,8 +39,8 @@ weakened: rustls's `aws_lc_rs` feature turns on `aws-lc-rs/prebuilt-nasm`, and a
    Decision 1. The adapter uses the host's provider as given and does not filter or reorder its
    groups. A provider that shares no group, cipher suite or signature scheme with the server, or
    that has none, fails the handshake: `ConnectFailure::TlsHandshake` in `tls-handshake` for
-   the target, `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway. The
-   default guard covers both options' defaults.
+   the target, `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway, or in
+   `gateway-in-connection` for its second connection (#825). The default guard covers both options' defaults.
 3. **One provider per handshake, used throughout**: the same provider builds the `ClientConfig`
    and its signature schemes are the ones offered. `Tofu` and `Chain` verify the server's
    handshake signature with it (since #802 `Chain` through the adapter's own verifier, not
