@@ -357,8 +357,10 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     The answers to device requests go the same way. The option the maintainer chose said this of
     sound. Seen with the stand-in gateway in #818's review, not with a real server's sound.
   - This is **the maintainer's judgement** (#818), made with it known that a watched session ends and
-    that what `mstsc.exe` counts as activity is not known: nobody measured it. The options not taken
+    before anybody had measured what `mstsc.exe` counts as activity. The options not taken
     were every byte sent to the target, and input alone.
+  - **`mstsc.exe` differs on sound** (#827, `## Reference behaviour`): it ends a session that plays
+    sound, as it ends one whose screen keeps changing. Whether a copy keeps it up was not measured.
   - The ground against every byte is a measurement (`## Reference behaviour`): on an untouched Windows
     desktop the taskbar clock repaints once a minute and the client acknowledges that frame, so a
     timeout of 2 minutes or more would never pass. Every byte is what `[MS-TSGU]` 3.6.2.1.1 says for
@@ -806,8 +808,8 @@ made over WMI for these runs and deleted after them. The gateway sent `idleTimeo
 | left alone, the clock in view | ended 120.0 s after the channel opened, as `GatewayIdleTimeout { minutes: 2 }`; its last frame had come 81.3 s into the session |
 | given a pointer move every 20 s | still up after 200 s, then signed out by the test |
 
-One run of each. What the gateway does when a client does not end an idle session is not measured, and
-neither is what `mstsc.exe` counts as activity. After the switch to native
+One run of each. What the gateway does when a client does not end an idle session is not measured; what
+`mstsc.exe` counts as activity is below (#827). After the switch to native
 authentication the policies #744 had made were not there, so a run like this makes its own.
 
 **The session timeout set to reauthenticate, on the same gateway** (#819, 2026-12-28). In native
@@ -850,7 +852,57 @@ that many minutes (the sample's source). With `Timeout` 2:
 | 0 | signed in again with a cookie the plug-in refuses | `0x800759F8` in `gateway-tunnel-create`; the session went on to 445 s, when the test signed it out |
 
 What the gateway does there with a client that does not advertise the capability is not measured.
-What `mstsc.exe` does with a request is not measured either.
+What `mstsc.exe` does with a request is below (#827).
+
+**What `mstsc.exe` does through a gateway** (#827, 2026-12-29, the `mstsc.exe` of Windows 11, which names
+itself build 10.0.26100.10248). It refused both gateways' self-signed certificates with `0x80072F8F`
+and offered no way past, so each was put in the user's root store for the runs and taken out after.
+
+*With a stand-in gateway*, one run of each except where it says otherwise. The account was made up:
+
+| The gateway answered the upgrade request with | `mstsc.exe` |
+|---|---|
+| 200 and a 10-byte seed | opened a second connection, sent `RDG_IN_DATA` with no body, then again with `Transfer-Encoding: chunked`, and its handshake and tunnel create in the chunks, `capsFlags` 0x3f |
+| 404 | went to `RPC_IN_DATA` and `RPC_OUT_DATA` on `/rpc/rpcproxy.dll?localhost:3388`, 2 s later, with a cookie or a password |
+| 401 offering `Negotiate`, `NTLM` and `Basic` | `Negotiate`, a SPNEGO token that lists Kerberos, NTLM and NegoEx and carries an NTLM negotiate message (3 runs, `gatewaycredentialssource` 0, 3 and 4). With a PAA cookie the same, tried again every 2 s |
+| 401 offering `NTLM`, or `NTLM` and then `Basic` | `NTLM` |
+| 401 offering `Basic` alone | no answer, with and without a `realm`, with `gatewaycredentialssource` 0 and 3 (4 runs): it asks the user again |
+| 401 offering `Digest` alone | no answer, with and without a `realm` and a `nonce` |
+| 401 offering `Basic` and then `NTLM` | no answer |
+| 101 with no authentication asked for | `ExtendedAuth` 0 and a tunnel create without a cookie, so no `SSPI_NTLM` |
+
+Its first request never carries an `Authorization` header. No domain was there, so a Kerberos sign-in was
+not seen, only offered. Whether it answers `Basic` over RPC was not tried.
+
+*The idle timeout*, on the lab gateway in native authentication with `IdleTimeout` 2, after a restart of
+`TSGateway`. Times are from its connected event:
+
+| The session | `mstsc.exe` |
+|---|---|
+| left alone (2 runs) | ended it at 180 s |
+| given pointer moves every 20 s | was still up at 310 s |
+| played a sound throughout, about 18 KB a second arriving | ended it at 120 s |
+| printed a line every 0.1 s | ended it at 180 s |
+
+- It told the user that the session ended because nothing was done on the remote computer. So what the
+  target sends does not count, and neither do the client's automatic replies to it.
+- Why 120 s once and 180 s otherwise is not settled. An input in the first minute, such as the pointer
+  crossing the new window, was not excluded.
+- Keys, a file copy and the clipboard were not measured.
+
+*Reauthentication*, on the same gateway with `SessionTimeout` 2 and `SessionTimeoutAction` 1. **It never
+asked the user**, in any of the three:
+
+| The gateway password was | `mstsc.exe` |
+|---|---|
+| saved in Windows | signed in again at 120 s and 300 s with no window; the session went on |
+| typed at the connect and not saved | the same |
+| saved, and removed after the connect | could not read it, sent nothing, and the gateway closed the session at 180 s with `0x800759FA`; the user was told that the periodic authentication failed |
+
+- The gateway reset the second connection of the first two at its channel create, as it does with this
+  client, and logged event 310 one minute after the request. `mstsc.exe` took no notice of the reset.
+- A user name typed without its computer name (`rdptest`) sent nothing to the gateway and brought the
+  prompt up again, each time. With the computer name in front it signed in.
 
 **Keep-alives, the close and the user's name on the same gateway** (#623, 2026-12-22, native
 authentication). A probe that is not this client signed in over HTTP NTLM on the WebSocket
@@ -907,7 +959,7 @@ Then the real-gateway test with the upgrade left out:
   test gave up at 180 s, so it had nothing to close before.
 - The gateway's `TerminalServices-Gateway/Operational` log has event 312 for OUT and 313 for IN,
   more than once with a password, and names the transport `HTTP` for both forms.
-- **What `mstsc.exe` does with a 200 is not known.** Nobody has measured it.
+- `mstsc.exe` goes on over two connections after a 200 as well (#827, below).
 - A gateway that does not take the upgrade by itself was not measured: this one takes it when asked.
   Nor was a gateway behind a proxy, or one that sends its body in chunks.
 
