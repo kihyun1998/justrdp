@@ -341,39 +341,43 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     service message that does not decode is: `packetLength` still says where the next packet starts,
     and before #819 its body was not read at all. FreeRDP fails the connection there (`rdg.c`), and
     ignores a whole one, since it does not advertise the capability.
-- **The gateway's idle timeout ends a session on which the host sends nothing** (#818). The timer is
-  the client's: `[MS-TSGU]` 3.5.2.1 has the client end the protocol when it expires, and a product
-  note says idle timeout "is configured on the RDG server and is enforced on the RDG client". The
-  machine has no clock (ADR-0001), so it reports `idleTimeout` in `GatewayChannel` and
-  `GatewayStream` runs the timer, from the channel's opening. An `idleTimeout` of 0, or none, runs
-  no timer.
-  - **What the host sends restarts it, and nothing else does**: input, a message on a channel (the
-    clipboard, a file copy), a resize or another request. What the session sends by itself (a frame
-    acknowledgement, an answer to the server), what the target sends and keep-alives do not. So a
-    session that is only watched ends, and one with a copy in progress does not.
-  - **A message on a channel counts whatever it holds**, so a session that plays sound does not end:
-    the host sends each block's Wave Confirm with `SessionCommand::ChannelData` or
-    `DynamicChannelData` ([Audio output](audio-output.md)), and the runner cannot tell it from a copy.
-    The answers to device requests go the same way. The option the maintainer chose said this of
-    sound. Seen with the stand-in gateway in #818's review, not with a real server's sound.
-  - This is **the maintainer's judgement** (#818), made with it known that a watched session ends and
-    before anybody had measured what `mstsc.exe` counts as activity. The options not taken
-    were every byte sent to the target, and input alone.
-  - **`mstsc.exe` differs on sound** (#827, `## Reference behaviour`): it ends a session that plays
-    sound, as it ends one whose screen keeps changing. Whether a copy keeps it up was not measured.
+- **The gateway's idle timeout ends a session in which the host gives no input and makes no request**
+  (#818, narrowed by #828). The timer is the client's: `[MS-TSGU]` 3.5.2.1 has the client end the
+  protocol when it expires, and a product note says idle timeout "is configured on the RDG server and
+  is enforced on the RDG client". The machine has no clock (ADR-0001), so it reports `idleTimeout` in
+  `GatewayChannel` and `GatewayStream` runs the timer, from the channel's opening. An `idleTimeout` of
+  0, or none, runs no timer.
+  - **The host's input and requests restart it, and nothing else does.** The requests are a resize, a
+    refresh, suppressing or resuming the output, a shutdown request and closing a dynamic channel. What
+    the session sends by itself (a frame acknowledgement, an answer to the server), what the target
+    sends and keep-alives do not.
+  - **A message on a channel does not count, whatever it holds** (#828): the clipboard, a file copy, a
+    sound's Wave Confirm ([Audio output](audio-output.md)), the answers to device requests. The runner
+    cannot tell one from another, so they count together or not at all. So a session that is only
+    watched ends, one that only plays sound ends, and **a copy that takes longer than the timeout is cut
+    where the host sends nothing else**.
+  - That a message on a channel does not count is **the maintainer's judgement** (#828), made with that
+    last consequence known, on the measurement that `mstsc.exe` ends the session in the middle of every
+    kind of copy, and of a sound (`## Reference behaviour`). It replaces #818's, by which a message on a
+    channel counted: that one was made to keep a long copy up, before anybody had measured `mstsc.exe`.
+    The option of counting every byte sent to the target was refused in #818.
+  - **`mstsc.exe` was not measured on any of those requests.** They count as they did under #818, and
+    #828 left them alone. Of input, pointer moves were measured and keys were not.
+  - **Whether touch and pen input count is not settled** (#15). They travel only on a dynamic channel
+    (`Microsoft::Windows::RDS::Input`), so a host that sends them itself with `DynamicChannelData` gives
+    input that does not count. What `mstsc.exe` does with touch was not measured. Nothing here sends it yet.
   - The ground against every byte is a measurement (`## Reference behaviour`): on an untouched Windows
     desktop the taskbar clock repaints once a minute and the client acknowledges that frame, so a
     timeout of 2 minutes or more would never pass. Every byte is what `[MS-TSGU]` 3.6.2.1.1 says for
     the RPC transport, where the timer SHOULD restart whenever payload is sent; for HTTP the
-    specification gives no rule. The ground against input alone is a long copy, which it would cut.
-    Windows' own idle limit counts "without user input" (Microsoft's `ADMX_TerminalServer` policy
-    page).
+    specification gives no rule. Windows' own idle limit counts "without user input" (Microsoft's
+    `ADMX_TerminalServer` policy page).
   - **The stream has to be told, since it sees only the target's TLS records.**
     `SessionTransport::host_sends` says that the next write is the host's; the session runners call it
-    through `write_host_frame` for input and every command but `AcknowledgeFrame`. It is a method of
-    the trait the runners take, with no default body, so a host's own wrapper around the stream does
-    not compile without it. A host that drives the session without the runners calls it itself, and is
-    ended in use if it does not. The write half `tokio::io::split` gives cannot make the call, so
+    through `write_host_frame` (the doc of `run_session_with_commands` lists the commands it leaves
+    out). It is a method of the trait the runners take, with no default body, so a host's own wrapper
+    around the stream does not compile without it. A host that drives the session without the runners
+    calls it itself, and is ended in use if it does not. The write half `tokio::io::split` gives cannot make the call, so
     such a host keeps the stream itself within reach.
   - On expiry the stream sends the close packet, and a read fails with `ConnectionAborted` and a write
     with `BrokenPipe`, each carrying a `GatewayIdleTimeout`. The runners turn it into
@@ -696,7 +700,7 @@ none is committed:
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
 | `JUSTRDP_TEST_SERVER` | the VM whose harness lock the test holds, as for the real-VM tests; optional, but with `JUSTRDP_TEST_GATEWAY_IDLE`, or `JUSTRDP_TEST_GATEWAY_REAUTH` set to `refuse` or `ignore`, it has to name the target's VM, since the test then signs out the account's session there, on .136 when unset |
 | `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, its pointer moved every 20 s: for a system message set during it, or to pass the gateway's idle timeout in use |
-| `JUSTRDP_TEST_GATEWAY_IDLE` | optional: when set, the session is left alone, and the test passes only when the gateway's idle timeout ends it |
+| `JUSTRDP_TEST_GATEWAY_IDLE` | optional: `1` gives the session no input, and the test passes only when the gateway's idle timeout ends it. With `sound`, the client also takes sound and confirms each block, and one has to have arrived in the last 5 s before the end: start a sound in the session once it is active, that lasts past the timeout |
 | `JUSTRDP_TEST_GATEWAY_REAUTH` | optional, for a gateway whose session timeout is set to reauthenticate, with a `JUSTRDP_TEST_GATEWAY_HOLD` more than 3 minutes past it: `answer` signs in again at each request and passes when the session outlives them; `refuse` signs in again as an account that does not exist and `ignore` does not advertise the capability, and both pass when the gateway closes the channel |
 | `JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS` | optional: when set, the request leaves the WebSocket upgrade out, so a gateway that takes it answers 200, and the test passes only over two connections. The switch is a `cfg(test)` field, out of a host's reach |
 | `JUSTRDP_TEST_GATEWAY_REDIRECTOR` | only for `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`, which also needs the cookie: a server that redirects to the target ([its fixture](../../../crates/justrdp-tokio/tests/fixtures/freerdp_redirector/README.md)), `host` or `host:port` as the gateway reaches it |
@@ -816,7 +820,7 @@ made over WMI for these runs and deleted after them. The gateway sent `idleTimeo
 | given a pointer move every 20 s | still up after 200 s, then signed out by the test |
 
 One run of each. What the gateway does when a client does not end an idle session is not measured; what
-`mstsc.exe` counts as activity is below (#827). After the switch to native
+`mstsc.exe` counts as activity is below (#827, #828). After the switch to native
 authentication the policies #744 had made were not there, so a run like this makes its own.
 
 **The session timeout set to reauthenticate, on the same gateway** (#819, 2026-12-28). In native
@@ -893,9 +897,42 @@ not seen, only offered. Whether it answers `Basic` over RPC was not tried.
 
 - It told the user that the session ended because nothing was done on the remote computer. So what the
   target sends does not count, and neither do the client's automatic replies to it.
-- Why 120 s once and 180 s otherwise is not settled. An input in the first minute, such as the pointer
-  crossing the new window, was not excluded.
-- Keys, a file copy and the clipboard were not measured.
+- **It looks once a minute whether the timeout has passed since the last input.** That is a reading, not
+  something seen inside it: every end measured here and in #828 fell within about a second of a whole
+  minute, 120 s without an input and 180 s with one pointer move about 15 s after the connect. The 180 s above fit an input in the
+  first minute, such as the pointer crossing the new window, which was not excluded there.
+- Keys were not measured.
+
+*What a copy or a sound does to that timeout* (#828, 2026-12-29), the same `mstsc.exe` and gateway,
+`IdleTimeout` 2. UDP 3391 was blocked on the gateway, so everything went over HTTP, and `mstsc.exe` ran on
+a desktop of its own, where no pointer or key of the user's reaches it. The copies were started and
+throttled by scripts, about 64 KB every 0.1 s, to go on for longer than the timeout. One run of each except
+where it says otherwise; the end and the bytes are the gateway's, from its events 302 and 303:
+
+| The session | `mstsc.exe` ended it at | Moved by then |
+|---|---|---|
+| nothing copied (7 runs) | 120 s | |
+| one pointer move about 15 s after the connect | 180 s | |
+| a file read from the redirected drive, PC to server | 121 s | 26.0 MB, the last read 1 s before the end |
+| a file written to the redirected drive, server to PC | 120 s | 60.8 MB, still being written |
+| a file pasted from the clipboard, PC to server | 120 s | 21.9 MB |
+| a file pasted from the clipboard, server to PC | 120 s | 56.0 MB |
+| a sound playing throughout | 120 s | 2.3 MB received, 0.16 MB sent |
+
+- In six of the seven the copy meant for the run never started, and in one the pointer move was not sent;
+  nothing else reached the session, so they are the control.
+- **So no copy and no sound keeps it up**: the end came in the middle of each.
+- With UDP open and the window on the user's own desktop, a session with drives redirected ended at 181 s
+  without a copy and at 180 s in the middle of one from the PC. The copy went over UDP there (88.4 MB of it), and
+  the user's own input had reached the window in the first minute.
+
+*This client on the same gateway* (#828, 2026-12-29), `IdleTimeout` 2, given no input while a sound played
+in the session and each block was confirmed (`JUSTRDP_TEST_GATEWAY_IDLE=sound`):
+
+| A message on a channel | Result |
+|---|---|
+| does not count (2 runs) | ended as `GatewayIdleTimeout { minutes: 2 }`, 120 s by the gateway's event: 575 and 534 blocks confirmed, the last one within 0.1 s of the end |
+| counts, as under #818 (1 run) | still up after 240 s, when the test gave up: 1207 blocks confirmed |
 
 *Reauthentication*, on the same gateway with `SessionTimeout` 2 and `SessionTimeoutAction` 1. **It never
 asked the user**, in any of the three:
@@ -1100,8 +1137,9 @@ presents neither.
   (`OsCredSspStream::poll_channel`, #733).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
   `SessionStream`, and what goes out only while the stream is read stops with them. A new
-  `SessionCommand` has to be written with `write_host_frame` when it is something the host sends, or
-  the gateway's idle timeout does not count it (#818).
+  `SessionCommand` has to be written with `write_host_frame` when it is input or a request of the
+  host's, or the gateway's idle timeout does not count it, and with `write_frame` when it carries a
+  message on a channel (#818, #828).
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
 - [Server redirection](server-redirection.md) — a redirected connection's next tunnel: which names the gateway
   is asked for, and in what order (#822).

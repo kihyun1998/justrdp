@@ -36,8 +36,9 @@ pub enum DisconnectReason {
         /// The close packet's `statusCode`, an HRESULT, as the gateway sent it.
         status: u32,
     },
-    /// The host sent the server nothing for the RD Gateway's idle timeout, and the client ended the
-    /// connection, as `[MS-TSGU]` 3.5.2.1 has it do. The server attributed nothing before it.
+    /// The host gave no input and made no request for the RD Gateway's idle timeout, and the client
+    /// ended the connection, as `[MS-TSGU]` 3.5.2.1 has it do. What it sent on a channel meanwhile,
+    /// a file being copied included, does not count. The server attributed nothing before it.
     GatewayIdleTimeout {
         /// The timeout the gateway set, in minutes.
         minutes: u32,

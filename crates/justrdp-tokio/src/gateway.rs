@@ -320,13 +320,14 @@ enum Ended {
 /// [`GatewayOptions::keep_alive_interval`] says which keep-alives those are.
 ///
 /// A gateway may set an idle timeout ([`GatewayChannel::idle_timeout_minutes`]), which this client
-/// carries out (`[MS-TSGU]` 3.5.2.1): once the host has sent the target nothing for that long, the
-/// Gateway Channel is closed, and reads and writes fail with an error carrying a
+/// carries out (`[MS-TSGU]` 3.5.2.1): once the host has given no input and made no request for that
+/// long, the Gateway Channel is closed, and reads and writes fail with an error carrying a
 /// [`GatewayIdleTimeout`]. The time runs from the channel's opening, the connect included, and
 /// starts again with each [`SessionTransport::host_sends`], which the session runners call for
-/// what the host sends. A host that drives the session without them has to call it, or the
-/// timeout ends a session in use. A write alone does not count, since the session also answers the
-/// server by itself: an untouched desktop still has frames to acknowledge. The timeout is looked at
+/// the host's input and requests, and not for a message on a channel, so a session that only plays
+/// sound or copies a file ends too. A host that drives the session without them has to call it, or
+/// the timeout ends a session in use. A write alone does not count, since the session also answers
+/// the server by itself: an untouched desktop still has frames to acknowledge. The timeout is looked at
 /// while the stream is read or written.
 ///
 /// What the gateway tells the host itself, such as an administrator's message, arrives beside the
@@ -409,8 +410,8 @@ impl std::fmt::Display for GatewayClosed {
 
 impl std::error::Error for GatewayClosed {}
 
-/// The error inside a read or write error of a [`GatewayStream`] that ended because the host sent
-/// the target nothing for the gateway's idle timeout ([`SessionTransport::host_sends`]).
+/// The error inside a read or write error of a [`GatewayStream`] that ended because the host gave no
+/// input and made no request for the gateway's idle timeout ([`SessionTransport::host_sends`]).
 /// [`GatewayIdleTimeout::from_io_error`] recovers it, through any stream that hands the error on
 /// unchanged, as the target's TLS stream does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -434,7 +435,7 @@ impl std::fmt::Display for GatewayIdleTimeout {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "the host sent the target nothing for the RD Gateway's idle timeout of {} min",
+            "the host gave no input and made no request for the RD Gateway's idle timeout of {} min",
             self.minutes
         )
     }

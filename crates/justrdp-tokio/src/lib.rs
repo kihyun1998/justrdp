@@ -145,16 +145,16 @@ pub enum SessionStream {
 }
 
 /// The stream a session runner drives. Beside reading and writing, it is told which writes are the
-/// host's, for an RD Gateway whose idle timeout ends a session the host sends nothing on
+/// host's, for an RD Gateway whose idle timeout ends a session without the host's input or requests
 /// ([`GatewayStream`]). [`ConnectOutcome::stream`] is one.
 ///
 /// A type of the host's own that wraps such a stream passes [`SessionTransport::host_sends`] on to
 /// it. If it does not, the gateway's idle timeout ends a session in use.
 pub trait SessionTransport: AsyncRead + AsyncWrite + Unpin {
-    /// The next write carries something the host sends: input, a message on a channel, a resize or
-    /// another request. A message on a channel counts whatever it holds, a sound channel's
-    /// confirmations included. What the session sends by itself, such as a frame acknowledgement or
-    /// an answer to the server, is not that.
+    /// The next write carries the host's input or a request of its own, such as a resize. A message
+    /// on a channel is not that, whatever it holds: the clipboard, a file being copied, a sound
+    /// channel's confirmation. Neither is what the session sends by itself, such as a frame
+    /// acknowledgement or an answer to the server.
     ///
     /// The session runners call it. A host that drives the session without them calls it before
     /// each such write: through an RD Gateway that sets an idle timeout, a session it never calls
@@ -1561,8 +1561,7 @@ fn settle_session_end(
 /// the target's TLS stream hands on) ends it as [`DisconnectReason::GatewayClosed`] (issue #622).
 /// One that failed because the gateway's idle timeout passed (a [`GatewayIdleTimeout`]) ends it as
 /// [`DisconnectReason::GatewayIdleTimeout`]: the runner tells the stream which writes are the
-/// host's ([`SessionTransport::host_sends`]), its input and commands but not
-/// [`SessionCommand::AcknowledgeFrame`], and only those restart that timeout.
+/// host's ([`SessionTransport::host_sends`]), and only those restart that timeout.
 /// Any other failed read is [`DisconnectReason::UnexpectedDisconnect`], a gateway close with
 /// status 0 included, and any other failed write is [`SessionFailure::Io`]. A Server Redirection
 /// ends it at once as [`DisconnectReason::Redirected`], and where to is told only by
@@ -1966,6 +1965,11 @@ pub enum SessionEvent {
 /// [`SessionEvent::DynamicChannelClosed`], [`SessionEvent::GraphicsFrameEnded`]);
 /// `on_frame` and `on_cursor` keep the synchronous sink contracts of [`run_session`], and
 /// the end of the transport is attributed as there.
+///
+/// Every command that sends something restarts an RD Gateway's idle timeout
+/// ([`SessionTransport::host_sends`]), except [`SessionCommand::ChannelData`],
+/// [`SessionCommand::DynamicChannelData`] and [`SessionCommand::AcknowledgeFrame`]. So a copy that
+/// takes longer than the timeout is cut where the host sends nothing else, as `mstsc.exe` cuts it.
 pub async fn run_session_with_commands(
     stream: &mut impl SessionTransport,
     machine: &mut SessionStateMachine,
@@ -2173,7 +2177,7 @@ async fn drive_session_with_commands(
                         match machine.send_channel(channel, &data) {
                             Ok(frames) => {
                                 for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
+                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                                 }
                             }
                             // Not fatal: the session is unaffected.
@@ -2193,7 +2197,7 @@ async fn drive_session_with_commands(
                             Ok(frames) => {
                                 let frames: Vec<_> = frames.into_iter().map(SecretBytes::from).collect();
                                 for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
+                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
                                 }
                             }
                             // Not fatal: the session is unaffected.
@@ -5836,7 +5840,13 @@ mod tests {
             )
         });
 
-        let idle = std::env::var_os("JUSTRDP_TEST_GATEWAY_IDLE").is_some();
+        let idle = std::env::var("JUSTRDP_TEST_GATEWAY_IDLE").ok();
+        let (left_idle, with_sound) = match idle.as_deref() {
+            None => (false, false),
+            Some("1") => (true, false),
+            Some("sound") => (true, true),
+            Some(other) => panic!("JUSTRDP_TEST_GATEWAY_IDLE is {other:?}"),
+        };
         let without_upgrade = std::env::var_os("JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS").is_some();
         let reauth = std::env::var("JUSTRDP_TEST_GATEWAY_REAUTH").ok();
         let (takes_reauthentication, closed_by_gateway) = match reauth.as_deref() {
@@ -5928,7 +5938,14 @@ mod tests {
                 answers
             });
 
-            let config = test_config();
+            let mut config = test_config();
+            if with_sound {
+                config.channels = [justrdp_pdu::rdpsnd::CHANNEL_NAME, "rdpdr"]
+                    .map(|name| {
+                        gcc::ChannelDef::new(name, gcc::CHANNEL_OPTION_INITIALIZED).unwrap()
+                    })
+                    .to_vec();
+            }
             let session_capabilities = config.capabilities.clone();
             let outcome = connect_over_gateway(
                 tunnel,
@@ -5948,11 +5965,13 @@ mod tests {
                 "session active through the gateway: desktop {:?}",
                 outcome.activation.desktop_size
             );
-            if idle {
+            if left_idle {
                 let minutes = idle_timeout
                     .filter(|minutes| *minutes != 0)
                     .expect("the gateway sets an idle timeout");
-                let reason = vm::leave_session_idle(outcome, session_capabilities, minutes).await;
+                let reason =
+                    vm::leave_session_idle(outcome, session_capabilities, minutes, with_sound)
+                        .await;
                 host.await.expect("the events end with the stream");
                 assert_eq!(
                     reason,
@@ -5996,7 +6015,7 @@ mod tests {
             );
             eprintln!("signed out through the gateway");
         };
-        if idle || closed_by_gateway {
+        if left_idle || closed_by_gateway {
             vm::with_vm_session(run).await
         } else {
             vm::with_self_ending_vm_session(run).await
@@ -18194,31 +18213,89 @@ mod tests {
             outcome: ConnectOutcome,
             capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
             minutes: u32,
+            with_sound: bool,
         ) -> justrdp::DisconnectReason {
+            let rdpsnd = with_sound.then(|| {
+                outcome
+                    .mcs
+                    .static_channels
+                    .iter()
+                    .find(|c| c.name == justrdp_pdu::rdpsnd::CHANNEL_NAME)
+                    .expect("the server grants rdpsnd")
+                    .id
+            });
             let mut machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
                 outcome.activation.leftover,
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
             let mut stream = outcome.stream;
+            let mut output =
+                justrdp::rdpsnd::AudioOutput::new(justrdp::rdpsnd::AudioOutputConfig {
+                    format_tags: vec![justrdp_pdu::rdpsnd::WAVE_FORMAT_PCM],
+                    ..Default::default()
+                })
+                .expect("PCM is decodable");
+            let (answers, mut commands) = tokio::sync::mpsc::channel(256);
+            let cancel = CancellationToken::new();
             let started = tokio::time::Instant::now();
             let mut last_frame = Duration::ZERO;
+            let mut blocks = 0;
+            let mut last_block = Duration::ZERO;
             let idle_timeout = Duration::from_secs(60 * u64::from(minutes));
             let ended = tokio::time::timeout(
                 2 * idle_timeout,
-                run_session(
+                run_session_with_commands(
                     &mut stream,
                     &mut machine,
                     |_, _| last_frame = started.elapsed(),
                     |_| {},
+                    |event| {
+                        let SessionEvent::ChannelData { channel, data } = event else {
+                            return;
+                        };
+                        if Some(channel) != rdpsnd {
+                            return;
+                        }
+                        let events = output.process(&data).expect("the audio message decodes");
+                        for event in events {
+                            use justrdp::rdpsnd::AudioOutputEvent;
+                            let data = match event {
+                                AudioOutputEvent::Send(data) => data,
+                                AudioOutputEvent::Block(block) => {
+                                    blocks += 1;
+                                    last_block = started.elapsed();
+                                    output.confirm(block.confirm, 0)
+                                }
+                                AudioOutputEvent::Dropped { confirm, .. } => {
+                                    output.confirm(confirm, 0)
+                                }
+                                _ => continue,
+                            };
+                            answers
+                                .try_send(SessionCommand::ChannelData { channel, data })
+                                .expect("the command queue has room");
+                        }
+                    },
+                    &mut commands,
+                    &cancel,
                 ),
             )
             .await;
+            let took = started.elapsed();
             eprintln!(
-                "left idle for {:.1} s, the last frame at {:.1} s: {ended:?}",
-                started.elapsed().as_secs_f32(),
-                last_frame.as_secs_f32()
+                "left idle for {:.1} s, the last frame at {:.1} s, {blocks} blocks of sound \
+                 confirmed, the last at {:.1} s: {ended:?}",
+                took.as_secs_f32(),
+                last_frame.as_secs_f32(),
+                last_block.as_secs_f32()
             );
+            if with_sound {
+                assert!(
+                    blocks > 0 && took - last_block < Duration::from_secs(5),
+                    "no sound was playing when the session ended"
+                );
+            }
             ended
                 .expect("the session ends within two idle timeouts")
                 .expect("the session runs without a failure")
@@ -19910,6 +19987,32 @@ mod tests {
         );
     }
 
+    async fn both_until_idle<S: Future, H: Future>(session: S, host: H) -> (S::Output, H::Output) {
+        let both = async { tokio::join!(session, host) };
+        tokio::time::timeout(Duration::from_secs(86_400), both)
+            .await
+            .expect("the idle timeout ends the session")
+    }
+
+    #[track_caller]
+    fn assert_ended_idle(
+        ended: Result<justrdp::DisconnectReason, SessionFailure>,
+        last_counted: tokio::time::Instant,
+    ) {
+        assert_eq!(
+            ended.unwrap(),
+            justrdp::DisconnectReason::GatewayIdleTimeout {
+                minutes: crate::gateway::tests::IDLE_MINUTES
+            }
+        );
+        let took = last_counted.elapsed();
+        let idle_timeout = crate::gateway::tests::IDLE;
+        assert!(
+            took >= idle_timeout && took < idle_timeout + Duration::from_secs(1),
+            "{took:?}"
+        );
+    }
+
     #[tokio::test(start_paused = true)]
     async fn input_keeps_a_session_through_a_gateway_and_automatic_answers_do_not() {
         let idle_timeout = crate::gateway::tests::IDLE;
@@ -19938,21 +20041,49 @@ mod tests {
             gateway.read_packets().await;
             last_input
         };
-        let both = async { tokio::join!(session, host) };
-        let (ended, last_input) = tokio::time::timeout(Duration::from_secs(86_400), both)
-            .await
-            .expect("the idle timeout ends the session");
-        assert_eq!(
-            ended.unwrap(),
-            justrdp::DisconnectReason::GatewayIdleTimeout {
-                minutes: crate::gateway::tests::IDLE_MINUTES
+        let (ended, last_input) = both_until_idle(session, host).await;
+        assert_ended_idle(ended, last_input);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_session_that_only_confirms_sound_ends_at_the_gateways_idle_timeout() {
+        const SOUND_CHANNEL: u16 = 1005;
+        let idle_timeout = crate::gateway::tests::IDLE;
+        let (mut stream, mut gateway) = crate::gateway::tests::opened().await;
+        let opened = tokio::time::Instant::now();
+        let config = justrdp::SessionConfig {
+            static_channels: vec![justrdp::StaticChannel {
+                name: justrdp_pdu::rdpsnd::CHANNEL_NAME.to_string(),
+                id: SOUND_CHANNEL,
+                options: 0,
+            }],
+            ..scrblt_session_config()
+        };
+        let mut machine = SessionStateMachine::new(config, Vec::new()).unwrap();
+        let (tx, mut commands) = tokio::sync::mpsc::channel(1);
+        let cancel = CancellationToken::new();
+        let session = run_session_with_commands(
+            &mut stream,
+            &mut machine,
+            |_, _| {},
+            |_| {},
+            |_| {},
+            &mut commands,
+            &cancel,
+        );
+        let host = async {
+            for block in 0..7 {
+                tokio::time::sleep(idle_timeout / 8).await;
+                let confirm = SessionCommand::ChannelData {
+                    channel: SOUND_CHANNEL,
+                    data: justrdp_pdu::rdpsnd::encode_wave_confirm(0, block),
+                };
+                tx.send(confirm).await.unwrap();
+                gateway.read_packets().await;
             }
-        );
-        let took = last_input.elapsed();
-        assert!(
-            took >= idle_timeout && took < idle_timeout + Duration::from_secs(1),
-            "{took:?}"
-        );
+        };
+        let (ended, ()) = both_until_idle(session, host).await;
+        assert_ended_idle(ended, opened);
     }
 
     #[tokio::test(start_paused = true)]
@@ -20848,6 +20979,20 @@ mod tests {
 
             let channel = opened.lock().unwrap().expect("the server opened it");
             let data = vec![1, 2, 3];
+            let not_counted = [
+                SessionCommand::ChannelData {
+                    channel: STATIC_CHANNEL,
+                    data: data.clone(),
+                },
+                SessionCommand::DynamicChannelData { channel, data },
+                SessionCommand::AcknowledgeFrame { frame_id: 7 },
+            ];
+            for command in not_counted {
+                let name = format!("{command:?}");
+                tx.send(command).await.unwrap();
+                tokio::time::sleep(moment).await;
+                assert_eq!(take(), [Told::Write], "{name}");
+            }
             for command in [
                 SessionCommand::Input(mouse()),
                 SessionCommand::Resize(MonitorLayout::single(1024, 768)),
@@ -20860,11 +21005,6 @@ mod tests {
                 }]),
                 SessionCommand::SuppressOutput,
                 SessionCommand::ResumeOutput,
-                SessionCommand::ChannelData {
-                    channel: STATIC_CHANNEL,
-                    data: data.clone(),
-                },
-                SessionCommand::DynamicChannelData { channel, data },
                 SessionCommand::CloseDynamicChannel { channel },
             ] {
                 let name = format!("{command:?}");
@@ -20872,12 +21012,6 @@ mod tests {
                 tokio::time::sleep(moment).await;
                 assert_eq!(take(), [Told::HostSends, Told::Write], "{name}");
             }
-
-            tx.send(SessionCommand::AcknowledgeFrame { frame_id: 7 })
-                .await
-                .unwrap();
-            tokio::time::sleep(moment).await;
-            assert_eq!(take(), [Told::Write], "a frame acknowledgement");
 
             let unopened = SessionCommand::ChannelData {
                 channel: STATIC_CHANNEL + 1,

@@ -105,9 +105,10 @@ growing a third of its size.
   future* reintroduces it.
 - **The runners tell the stream which writes are the host's** (#818). They take a `SessionTransport`,
   which is `AsyncRead + AsyncWrite` and `host_sends`, and `write_host_frame` calls it before each
-  frame of input or of a command. A frame acknowledgement, the machine's own output and the answers
-  to a bandwidth measurement go out through `write_frame`, without it. Only a stream through an RD
-  Gateway acts on it, for the gateway's idle timeout ([RD Gateway](rd-gateway.md)).
+  frame of input or of a request, such as a resize. A message on a channel (#828), a frame
+  acknowledgement, the machine's own output and the answers to a bandwidth measurement go out through
+  `write_frame`, without it. Only a stream through an RD Gateway acts on it, for the gateway's idle
+  timeout ([RD Gateway](rd-gateway.md)).
 - **A frame left open is released after 1 s** (#470). `run_session_with_input` and
   `run_session_with_commands` (which `run_session` reaches through the first) look at the
   machine once per batch of outputs, which is once per socket read. `OpenFrameRelease` arms a
