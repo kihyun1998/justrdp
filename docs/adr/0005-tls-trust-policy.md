@@ -40,8 +40,9 @@ TLS handshakes: the client's with the gateway, and the client's with the target 
 tunnel. Each is checked under its own `TrustPolicy`, and the host chooses both:
 `GatewayOptions::trust` for the gateway and `ConnectOptions::trust` for the target. Both default
 to `Chain`. A gateway the policy refuses fails the `gateway-tls-handshake` stage before the
-upgrade request, so neither the PAA cookie nor an NTLM message made from a password (#744) is ever
-sent to it.
+upgrade request, or `gateway-in-connection` before the first request on the second connection to a
+gateway that does not take that upgrade (#825), so neither the PAA cookie nor an NTLM message made
+from a password (#744) is ever sent to it.
 
 What it did not cover: pin-store keys. `Tofu` keys a pin by host name, so one store shared by
 both policies holds one pin for a name the gateway and a target share.
@@ -70,10 +71,10 @@ of being rewritten by every host that wants to ask. The decider's time is under 
 and the library sets no timer on it; a host cancels by dropping the connect future.
 
 A refusal is `ConnectFailure::TlsHandshake` with `refused_by_host` set (`GatewayFailureKind::Tls`
-for the gateway, in `gateway-tls-handshake`), and `ServerCertificateRefused` under Standard RDP
-Security, so a host tells its own refusal from a chain or pin refusal. The interactive experience
-stays the host's, as Consequences says: what to show, how to word it, and where an accepted
-certificate is remembered.
+for the gateway, in `gateway-tls-handshake`, or in `gateway-in-connection` for its second
+connection), and `ServerCertificateRefused` under Standard RDP Security, so a host tells its own
+refusal from a chain or pin refusal. The interactive experience stays the host's, as Consequences
+says: what to show, how to word it, and where an accepted certificate is remembered.
 
 What it did not cover: the decider is not told which hop a certificate belongs to, so a host that
 judges the gateway and the target differently gives each its own decider; revocation (the
@@ -129,9 +130,9 @@ server that accepts and never answers held the thread that polls the connect for
 Under `Chain` and `Decider` the handshake now verifies the server's signatures and records what the
 server presented: its chain, its stapled OCSP response and the time. Once it has completed, and
 before anything else is sent, the platform verifier judges that on a thread of its own. One stage
-timeout bounds the handshake and the verdict together (`gateway-tls-handshake` for the gateway); the
-decider's own time stays unbounded. The OS CredSSP path gives the verdict what the package's TLS part
-left of its stage. `Tofu` still checks its pin inside the handshake.
+timeout bounds the handshake and the verdict together (`gateway-tls-handshake` for the gateway,
+`gateway-in-connection` for its second connection); the decider's own time stays unbounded. The OS
+CredSSP path gives the verdict what the package's TLS part left of its stage. `Tofu` still checks its pin inside the handshake.
 
 What the verdict decides, and how a refusal is reported, are unchanged, and credentials still never
 reach a peer the policy has not accepted. **Accepted consequence:** on the rustls path a server

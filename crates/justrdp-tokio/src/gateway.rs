@@ -247,7 +247,8 @@ pub enum GatewayTransport {
     WebSocket,
     /// Two connections, for a gateway that answers the upgrade with HTTP 200, as one behind a proxy
     /// that passes no WebSocket does: what the gateway sends comes on the first, and what the client
-    /// sends goes on the second, in the chunks of one HTTP request.
+    /// sends goes on the second, in the chunks of one HTTP request. HTTP cookies set on the first go
+    /// with the requests on the second.
     TwoConnections,
 }
 
@@ -1630,17 +1631,21 @@ where
             return Ok(SignedIn {
                 io: Box::new(out.io),
                 framing: Framing::WebSocket(FrameDecoder::new()),
-                received,
+                received: received.buf,
             });
         }
         OutAnswer::Body(body) => body,
     };
 
-    tracing::debug!("the RD Gateway did not take the upgrade: opening the IN connection");
+    let cookies = &received.cookies;
+    tracing::debug!(
+        ?cookies,
+        "the RD Gateway did not take the upgrade: opening the IN connection"
+    );
     on_stage(STAGE_IN_CONNECTION);
     let mut input = connect_in().await?;
     Exchange {
-        request: |auth: UpgradeAuth<'_>| request(RequestKind::InSignIn, auth),
+        request: |auth: UpgradeAuth<'_>| request(RequestKind::InSignIn { cookies }, auth),
         accepted: |buf: &[u8]| Ok(two_connections::parse_in_response(buf)?.map(|len| (len, ()))),
         stage: STAGE_IN_CONNECTION,
         timeout,
@@ -1659,9 +1664,10 @@ where
 
     let mut io = TwoConnections::new(out.io, input.io);
     in_stage(STAGE_IN_CONNECTION, timeout, async {
-        io.write_all(&request(RequestKind::InData, auth)).await?;
+        io.write_all(&request(RequestKind::InData { cookies }, auth))
+            .await?;
         io.flush().await?;
-        io.read_past_seed(&mut body, &received).await
+        io.read_past_seed(&mut body, &received.buf).await
     })
     .await?
     .map_err(|e| GatewayFailure {

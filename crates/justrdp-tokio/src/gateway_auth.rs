@@ -16,7 +16,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::Credentials;
 use crate::gateway::{GatewayFailure, GatewayFailureKind, in_stage};
-use crate::websocket::{self, Unauthorized, UpgradeAuth, UpgradeError};
+use crate::websocket::{self, HttpCookies, Unauthorized, UpgradeAuth, UpgradeError};
 
 /// How the host signs in to the RD Gateway, with the callback that gives what the gateway needs.
 /// Each callback is asked once at most, only after the TLS handshake with the gateway succeeded.
@@ -192,6 +192,12 @@ pub(crate) struct Exchange<R, A> {
     pub(crate) timeout: Duration,
 }
 
+#[derive(Default)]
+pub(crate) struct Received {
+    pub(crate) buf: Vec<u8>,
+    pub(crate) cookies: HttpCookies,
+}
+
 enum Answer<T> {
     Accepted(T),
     Unauthorized(Unauthorized),
@@ -207,27 +213,27 @@ where
         io: &mut S,
         channel_binding: Option<&[u8]>,
         account: Option<&mut Account<'_, P>>,
-    ) -> Result<(T, Vec<u8>), GatewayFailure>
+    ) -> Result<(T, Received), GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
         P: AsyncFnMut() -> Option<Credentials>,
     {
-        let mut buf = Vec::new();
+        let mut received = Received::default();
         let accepted = match account {
-            None => self.for_cookie(io, &mut buf).await?,
+            None => self.for_cookie(io, &mut received).await?,
             Some(account) => {
-                self.with_password(io, channel_binding, account, &mut buf)
+                self.with_password(io, channel_binding, account, &mut received)
                     .await?
             }
         };
-        Ok((accepted, buf))
+        Ok((accepted, received))
     }
 
-    async fn for_cookie<S>(&self, io: &mut S, buf: &mut Vec<u8>) -> Result<T, GatewayFailure>
+    async fn for_cookie<S>(&self, io: &mut S, received: &mut Received) -> Result<T, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        match self.send(io, UpgradeAuth::Paa, buf).await? {
+        match self.send(io, UpgradeAuth::Paa, received).await? {
             Answer::Accepted(accepted) => Ok(accepted),
             Answer::Unauthorized(_) => {
                 Err(self.failure(GatewayFailureKind::Upgrade(UpgradeError::Status(401))))
@@ -240,13 +246,16 @@ where
         io: &mut S,
         channel_binding: Option<&[u8]>,
         account: &mut Account<'_, P>,
-        buf: &mut Vec<u8>,
+        received: &mut Received,
     ) -> Result<T, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
         P: AsyncFnMut() -> Option<Credentials>,
     {
-        let unauthorized = match self.send(io, UpgradeAuth::Unauthenticated, buf).await? {
+        let unauthorized = match self
+            .send(io, UpgradeAuth::Unauthenticated, received)
+            .await?
+        {
             Answer::Accepted(accepted) => return Ok(accepted),
             Answer::Unauthorized(unauthorized) => unauthorized,
         };
@@ -254,7 +263,7 @@ where
             .into_iter()
             .find(|scheme| unauthorized.challenge(scheme).is_some())
             .ok_or_else(|| self.sign_in_failure(GatewaySignInError::NtlmNotOffered))?;
-        self.read_past(io, &unauthorized, buf).await?;
+        self.read_past(io, &unauthorized, received).await?;
 
         let ntlm = |kind| self.failure(kind);
         let credentials = account
@@ -268,10 +277,10 @@ where
                 .map_err(ntlm)?;
             let identity = sspi::Credentials::AuthIdentity(identity);
             let client = NtlmClient::new(package, &identity, channel_binding).map_err(ntlm)?;
-            self.converse(io, scheme, client, buf).await
+            self.converse(io, scheme, client, received).await
         } else {
             let client = NtlmClient::new(Ntlm::new(), &identity, channel_binding).map_err(ntlm)?;
-            self.converse(io, scheme, client, buf).await
+            self.converse(io, scheme, client, received).await
         }
     }
 
@@ -280,7 +289,7 @@ where
         io: &mut S,
         scheme: &str,
         mut client: NtlmClient<P>,
-        buf: &mut Vec<u8>,
+        received: &mut Received,
     ) -> Result<T, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -290,7 +299,7 @@ where
         let value = |token: &[u8]| format!("{scheme} {}", websocket::base64(token));
         let negotiate = value(&client.negotiate().map_err(ntlm)?);
         let unauthorized = match self
-            .send(io, UpgradeAuth::Authorization(&negotiate), buf)
+            .send(io, UpgradeAuth::Authorization(&negotiate), received)
             .await?
         {
             Answer::Accepted(accepted) => return Ok(accepted),
@@ -302,11 +311,11 @@ where
             .ok_or_else(|| ntlm(ntlm_failure("the gateway sent no challenge")))?;
         let challenge = websocket::base64_decode(challenge)
             .ok_or_else(|| ntlm(ntlm_failure("the gateway's challenge is not base64")))?;
-        self.read_past(io, &unauthorized, buf).await?;
+        self.read_past(io, &unauthorized, received).await?;
 
         let authenticate = value(&client.authenticate(challenge).map_err(ntlm)?);
         match self
-            .send(io, UpgradeAuth::Authorization(&authenticate), buf)
+            .send(io, UpgradeAuth::Authorization(&authenticate), received)
             .await?
         {
             Answer::Accepted(accepted) => Ok(accepted),
@@ -318,7 +327,7 @@ where
         &self,
         io: &mut S,
         auth: UpgradeAuth<'_>,
-        buf: &mut Vec<u8>,
+        received: &mut Received,
     ) -> Result<Answer<T>, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
@@ -328,15 +337,19 @@ where
             io.write_all(&request).await?;
             io.flush().await?;
             loop {
-                match (self.accepted)(buf) {
+                match (self.accepted)(&received.buf) {
                     Ok(Some((header_len, accepted))) => {
-                        buf.drain(..header_len);
+                        received.cookies.collect(&received.buf);
+                        received.buf.drain(..header_len);
                         return Ok(Ok(Answer::Accepted(accepted)));
                     }
-                    Ok(None) => read_more(io, buf).await?,
+                    Ok(None) => read_more(io, &mut received.buf).await?,
                     Err(e) => {
-                        return Ok(match websocket::parse_unauthorized(buf) {
-                            Some(unauthorized) => Ok(Answer::Unauthorized(unauthorized)),
+                        return Ok(match websocket::parse_unauthorized(&received.buf) {
+                            Some(unauthorized) => {
+                                received.cookies.collect(&received.buf);
+                                Ok(Answer::Unauthorized(unauthorized))
+                            }
                             None => Err(e),
                         });
                     }
@@ -351,7 +364,7 @@ where
         &self,
         io: &mut S,
         unauthorized: &Unauthorized,
-        buf: &mut Vec<u8>,
+        received: &mut Received,
     ) -> Result<(), GatewayFailure>
     where
         S: AsyncRead + Unpin,
@@ -361,13 +374,13 @@ where
             .ok_or_else(|| self.sign_in_failure(GatewaySignInError::ConnectionNotKept))?;
         let len = unauthorized.header_len + body_len;
         in_stage(self.stage, self.timeout, async {
-            while buf.len() < len {
-                read_more(io, buf).await?;
+            while received.buf.len() < len {
+                read_more(io, &mut received.buf).await?;
             }
             Ok(())
         })
         .await?;
-        buf.drain(..len);
+        received.buf.drain(..len);
         Ok(())
     }
 
@@ -554,6 +567,7 @@ pub(crate) mod tests {
         pub(crate) username: &'static str,
         pub(crate) password: &'static str,
         pub(crate) channel_binding: Vec<u8>,
+        pub(crate) headers_of_the_401s: [&'static str; 2],
     }
 
     impl NtlmGateway {
@@ -578,21 +592,25 @@ pub(crate) mod tests {
                 password: self.password.to_string().into(),
             };
             let first = gateway.read_request().await;
-            let offers = format!("WWW-Authenticate: {}\r\nContent-Length: 0", self.offers);
+            let offers = format!(
+                "{}WWW-Authenticate: {}\r\nContent-Length: 0",
+                self.headers_of_the_401s[0], self.offers
+            );
             unauthorized(gateway, &offers, b"").await;
             if self.offers.contains("Negotiate") {
                 let config = crate::ntlm_only_negotiate();
                 let package = Negotiate::new_server(config, vec![identity.clone()]).unwrap();
                 let identity = sspi::Credentials::AuthIdentity(identity);
                 let server = NtlmServer::new(package, identity, &self.channel_binding);
-                Self::converse(gateway, "Negotiate", server, first).await
+                self.converse(gateway, "Negotiate", server, first).await
             } else {
                 let server = NtlmServer::new(Ntlm::new(), identity, &self.channel_binding);
-                Self::converse(gateway, "NTLM", server, first).await
+                self.converse(gateway, "NTLM", server, first).await
             }
         }
 
         async fn converse<S, P>(
+            &self,
             gateway: &mut StandIn<S>,
             scheme: &str,
             mut server: NtlmServer<P>,
@@ -605,7 +623,10 @@ pub(crate) mod tests {
         {
             let second = gateway.read_request().await;
             let challenge = websocket::base64(&server.challenge(token(&second, scheme)));
-            let header = format!("WWW-Authenticate: {scheme} {challenge}\r\nContent-Length: 341");
+            let header = format!(
+                "{}WWW-Authenticate: {scheme} {challenge}\r\nContent-Length: 341",
+                self.headers_of_the_401s[1]
+            );
             unauthorized(gateway, &header, &[b'x'; 341]).await;
 
             let third = gateway.read_request().await;
@@ -654,6 +675,7 @@ pub(crate) mod tests {
             username: USER,
             password: PASSWORD,
             channel_binding,
+            headers_of_the_401s: ["", ""],
         }
     }
 

@@ -303,6 +303,7 @@ mod tests {
     use justrdp::gateway::PaaCookie;
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
     use tokio_rustls::TlsAcceptor;
+    use tracing_test::traced_test;
 
     use crate::gateway::tests::{
         CHANNEL_CREATE, GatewayEnd, HANDSHAKE_REQUEST, P256, StandIn, TUNNEL_AUTH, TUNNEL_CREATE,
@@ -592,21 +593,33 @@ mod tests {
     }
 
     async fn take_cookie_client(
-        mut out: GatewayEnd,
+        out: GatewayEnd,
         input: InEnd,
         chunked: bool,
     ) -> (
         TwoEnds<impl AsyncRead + AsyncWrite + Unpin + use<>>,
         [String; 3],
     ) {
-        let first = out.read_request().await;
-        let body = if chunked {
+        let answer = if chunked {
             let header = response(OK, &["Transfer-Encoding: chunked"]);
             [&header[..], b"A\r\n", &SEED, b"\r\n"].concat()
         } else {
             taken()
         };
-        write_flushed(&mut out, &body).await;
+        take_cookie_client_with(out, input, chunked, &answer).await
+    }
+
+    async fn take_cookie_client_with(
+        mut out: GatewayEnd,
+        input: InEnd,
+        chunked: bool,
+        answer: &[u8],
+    ) -> (
+        TwoEnds<impl AsyncRead + AsyncWrite + Unpin + use<>>,
+        [String; 3],
+    ) {
+        let first = out.read_request().await;
+        write_flushed(&mut out, answer).await;
         let (mut input, _) = input.accept().await;
         let sign_in = input.read_request().await;
         write_flushed(&mut input, &response(OK, &["Content-Length: 0"])).await;
@@ -711,6 +724,97 @@ mod tests {
         assert_eq!(&received, b"from-target");
     }
 
+    fn cookie_lines(request: &str) -> Vec<&str> {
+        let is_cookie = |line: &&str| line.to_ascii_lowercase().starts_with("cookie");
+        request.lines().filter(is_cookie).collect()
+    }
+
+    async fn requests_after(set: &[&str]) -> [String; 3] {
+        let answer = [&response(OK, set)[..], &SEED].concat();
+        let serve = async |out, _, input| {
+            let (mut ends, requests) = take_cookie_client_with(out, input, false, &answer).await;
+            ends.open_channel().await;
+            requests
+        };
+        let (opened, _, requests) =
+            open_on_two(gives("tok"), STAGE, async |near| Ok(near), serve).await;
+        opened.unwrap();
+        requests
+    }
+
+    /// RFC 6265 sections 5.2 and 5.4.
+    #[tokio::test]
+    #[traced_test]
+    async fn the_cookies_the_first_connection_is_given_go_with_the_requests_on_the_second() {
+        for (set, sent) in [
+            (
+                &["Set-Cookie: lb=gw-2; Path=/; HttpOnly"][..],
+                "Cookie: lb=gw-2",
+            ),
+            (&["Set-Cookie: a=1", "Set-Cookie: b=2"], "Cookie: a=1; b=2"),
+            (&["set-cookie:\t a =\t1 ;b=2"], "Cookie: a=1"),
+            (&["Set-Cookie: a=\"x y\"; Path=/"], "Cookie: a=\"x y\""),
+            (
+                &[
+                    "Set-Cookie: a=b=c",
+                    "Set-Cookie: e=",
+                    "Set-Cookie: a=f=g, d",
+                ],
+                "Cookie: a=f=g, d; e=",
+            ),
+            (&["Set-Cookie: a=\u{BC15}"], "Cookie: a=\u{BC15}"),
+        ] {
+            let [first, sign_in, data] = requests_after(set).await;
+            assert!(cookie_lines(&first).is_empty(), "{first}");
+            assert_eq!(cookie_lines(&sign_in), [sent]);
+            assert_eq!(cookie_lines(&data), [sent]);
+        }
+        assert!(logs_contain("cookies=HttpCookies(2)"));
+        assert!(!logs_contain("gw-2"));
+    }
+
+    /// RFC 6265 section 5.2, steps 2 and 5, and `draft-ietf-httpbis-rfc6265bis-20` section 5.6,
+    /// step 1, for a control character.
+    #[tokio::test]
+    async fn what_names_no_cookie_or_would_break_the_request_is_not_sent() {
+        for set in [
+            &[][..],
+            &["Set-Cookie"],
+            &["Set-Cookie:"],
+            &["Set-Cookie: a"],
+            &["Set-Cookie: a; b=1"],
+            &["Set-Cookie: =1"],
+            &["Set-Cookie: a=1\rRDG-User-Id: x"],
+            &["Set-Cookie: a=1\0"],
+            &["Set-Cookie: a\u{7F}=1"],
+            &["Set-Cookie: a=1; Path=\u{1}"],
+            &["Set-Cookie2: a=1"],
+        ] {
+            let [_, sign_in, data] = requests_after(set).await;
+            for request in [&sign_in, &data] {
+                assert!(cookie_lines(request).is_empty(), "{set:?}: {request}");
+                assert!(!request.contains("RDG-User-Id"), "{request}");
+            }
+        }
+    }
+
+    /// RFC 6265 section 6.1: 50 cookies, and 4096 bytes for one.
+    #[tokio::test]
+    async fn at_most_fifty_cookies_are_kept_and_none_over_4096_bytes() {
+        let mut set: Vec<String> = (0..52).map(|n| format!("Set-Cookie: c{n}={n}")).collect();
+        set.push("Set-Cookie: c0=again".to_string());
+        let set: Vec<&str> = set.iter().map(String::as_str).collect();
+        let [_, _, data] = requests_after(&set).await;
+        let rest: String = (1..50).map(|n| format!("; c{n}={n}")).collect();
+        assert_eq!(cookie_lines(&data), [format!("Cookie: c0=again{rest}")]);
+
+        let of = |len: usize| format!("{}={}", "n".repeat(100), "v".repeat(len - 100));
+        let set =
+            [of(4096), of(4097).to_ascii_uppercase()].map(|pair| format!("Set-Cookie: {pair}"));
+        let [_, _, data] = requests_after(&[&set[0], &set[1]]).await;
+        assert_eq!(cookie_lines(&data), [format!("Cookie: {}", of(4096))]);
+    }
+
     /// MS-TSGU 3.3.5.1 says 100 bytes, and Windows Server 2019 sends 10 (#825).
     #[tokio::test]
     async fn the_random_bytes_before_the_first_packet_are_skipped_however_many_they_are() {
@@ -777,6 +881,40 @@ mod tests {
             username: USER,
             password,
             channel_binding: sha_256_binding(certificate),
+            headers_of_the_401s: ["", ""],
+        }
+    }
+
+    /// RFC 6265 section 5.3, step 11: a cookie set again takes the place of the one before.
+    #[tokio::test]
+    async fn the_cookies_of_every_response_of_a_sign_in_go_and_a_later_one_replaces_an_earlier() {
+        let sign_in = GatewaySignIn::with_password(async || Some(credentials(PASSWORD)));
+        let serve = async |mut out: GatewayEnd, certificate: Vec<u8>, input: InEnd| {
+            let gateway = NtlmGateway {
+                headers_of_the_401s: [
+                    "Set-Cookie: lb=gw-1\r\nSet-Cookie: first=1\r\n",
+                    "Set-Cookie: second=2\r\n",
+                ],
+                ..ntlm(PASSWORD, &certificate)
+            };
+            let (first, _) = gateway.sign_in(&mut out).await;
+            let answer = response(OK, &["Set-Cookie: lb=gw-2", "Set-Cookie: LB=x"]);
+            write_flushed(&mut out, &[&answer[..], &SEED].concat()).await;
+            let (mut input, certificate) = input.accept().await;
+            let (mut second, _) = ntlm(PASSWORD, &certificate).sign_in(&mut input).await;
+            write_flushed(&mut input, &response(OK, &["Content-Length: 0"])).await;
+            second.push(input.read_request().await);
+            (first, second)
+        };
+        let (_, _, (first, second)) =
+            open_on_two(sign_in, STAGE, async |near| Ok(near), serve).await;
+        assert_eq!((first.len(), second.len()), (3, 4));
+        for request in &first {
+            assert!(cookie_lines(request).is_empty(), "{request}");
+        }
+        for request in &second {
+            let sent = "Cookie: lb=gw-2; first=1; second=2; LB=x";
+            assert_eq!(cookie_lines(request), [sent]);
         }
     }
 

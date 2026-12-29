@@ -40,6 +40,8 @@ array keeps it in a `Box`, and moving the type moves a pointer.
 - ZGFX's history (`justrdp-codecs`), which holds what the EGFX channel carries: graphics;
 - what a user types: input events and the PDUs made from them;
 - a static channel's messages (clipboard, drives);
+- the HTTP cookies an RD Gateway, or a proxy in front of it, sets on its first connection
+  (`HttpCookies`, #825);
 - the RD Gateway stream's buffers once the tunnel is open. They hold the target's TLS records, but on
   a target reached with Standard RDP Security at the low level, whose server does not encrypt, they
   hold a host channel's message in clear (read in the code, not run);

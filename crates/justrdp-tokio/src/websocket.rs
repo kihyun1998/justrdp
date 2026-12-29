@@ -1,7 +1,8 @@
 //! The WebSocket client the RD Gateway transport rides (RFC 6455): the upgrade request, the
 //! check of the server's 101 response, and the frame reader and writer. No extension and no
 //! subprotocol is offered. The requests of the gateway's other transport, over two connections, are
-//! built here too, with the same headers and no upgrade.
+//! built here too, with the same headers and no upgrade, and the cookies its first connection was
+//! given are kept here for them ([`HttpCookies`]).
 //!
 //! [`FrameDecoder`] reads the server's frames from bytes in any split. Payload of binary frames
 //! goes to the caller as it arrives, so a frame of any length is never held whole.
@@ -101,10 +102,10 @@ pub enum RequestKind<'a> {
     /// `RDG_OUT_DATA` that does not.
     #[cfg(test)]
     Out,
-    /// `RDG_IN_DATA` with an empty body, which signs the IN connection in.
-    InSignIn,
-    /// `RDG_IN_DATA` whose chunked body the client's packets are.
-    InData,
+    /// `RDG_IN_DATA` with an empty body, which signs the IN connection in, with `cookies`.
+    InSignIn { cookies: &'a HttpCookies },
+    /// `RDG_IN_DATA` whose chunked body the client's packets are, with `cookies`.
+    InData { cookies: &'a HttpCookies },
 }
 
 /// How a request to the RD Gateway authenticates (MS-TSGU 3.3.5.1).
@@ -122,7 +123,8 @@ pub enum UpgradeAuth<'a> {
 /// `*/*` and disallowing caching, with the one header `auth` adds.
 /// `host` is the `Host` header's value, and `connection_id` the GUID of `RDG-Connection-Id`, without braces. `correlation_id`, a GUID without braces, adds
 /// `RDG-Correlation-Id` (MS-TSGU 2.2.3.2.2) after `RDG-Connection-Id`, and `user_id`, a user's
-/// name, adds `RDG-User-Id` (MS-TSGU 2.2.3.2.3) after that.
+/// name, adds `RDG-User-Id` (MS-TSGU 2.2.3.2.3) after that. The cookies in `kind`, where there are
+/// any, add `Cookie` at the end.
 pub fn gateway_request(
     kind: RequestKind<'_>,
     host: &str,
@@ -145,7 +147,7 @@ pub fn gateway_request(
             format!("RDG-User-Id: {}\r\n", base64(&name))
         })
         .unwrap_or_default();
-    let (method, transport) = match kind {
+    let (method, transport, cookies) = match kind {
         RequestKind::Upgrade { key } => (
             "RDG_OUT_DATA",
             format!(
@@ -154,13 +156,22 @@ pub fn gateway_request(
                  Sec-WebSocket-Version: 13\r\n\
                  Sec-WebSocket-Key: {key}\r\n"
             ),
+            None,
         ),
         #[cfg(test)]
-        RequestKind::Out => ("RDG_OUT_DATA", String::new()),
-        RequestKind::InSignIn => ("RDG_IN_DATA", "Content-Length: 0\r\n".to_string()),
-        RequestKind::InData => ("RDG_IN_DATA", "Transfer-Encoding: chunked\r\n".to_string()),
+        RequestKind::Out => ("RDG_OUT_DATA", String::new(), None),
+        RequestKind::InSignIn { cookies } => (
+            "RDG_IN_DATA",
+            "Content-Length: 0\r\n".to_string(),
+            Some(cookies),
+        ),
+        RequestKind::InData { cookies } => (
+            "RDG_IN_DATA",
+            "Transfer-Encoding: chunked\r\n".to_string(),
+            Some(cookies),
+        ),
     };
-    format!(
+    let mut request = format!(
         "{method} /remoteDesktopGateway/ HTTP/1.1\r\n\
          Host: {host}\r\n\
          Accept: */*\r\n\
@@ -170,10 +181,82 @@ pub fn gateway_request(
          RDG-Connection-Id: {{{connection_id}}}\r\n\
          {correlation}\
          {user}\
-         {auth}\
-         \r\n"
+         {auth}"
     )
-    .into_bytes()
+    .into_bytes();
+    if let Some(cookies) = cookies {
+        cookies.write_header(&mut request);
+    }
+    request.extend_from_slice(b"\r\n");
+    request
+}
+
+/// The most cookies kept, and the most bytes in the name and value of one: what RFC 6265 section 6.1
+/// asks a client to have room for.
+const MAX_COOKIES: usize = 50;
+const MAX_COOKIE_LEN: usize = 4096;
+
+/// The cookies responses set (RFC 6265), for the requests on the gateway's other connection.
+#[derive(Default)]
+pub struct HttpCookies {
+    pairs: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+impl HttpCookies {
+    /// Keep the cookies of the response whose whole header is at the front of `buf`.
+    pub fn collect(&mut self, buf: &[u8]) {
+        let Ok(Some(header)) = ResponseHeader::read(buf) else {
+            return;
+        };
+        for (name, value) in header.fields() {
+            if name.eq_ignore_ascii_case(b"Set-Cookie") {
+                self.set(value);
+            }
+        }
+    }
+
+    fn set(&mut self, set_cookie: &[u8]) {
+        if set_cookie
+            .iter()
+            .any(|b| b.is_ascii_control() && *b != b'\t')
+        {
+            return;
+        }
+        let pair = set_cookie.split(|b| *b == b';').next().unwrap_or_default();
+        let Some(equals) = pair.iter().position(|b| *b == b'=') else {
+            return;
+        };
+        let (name, value) = (pair[..equals].trim_ascii(), pair[equals + 1..].trim_ascii());
+        if name.is_empty() || name.len() + value.len() > MAX_COOKIE_LEN {
+            return;
+        }
+        match self.pairs.iter().position(|(set, _)| set == name) {
+            Some(at) => self.pairs[at].1 = value.to_vec(),
+            None if self.pairs.len() < MAX_COOKIES => {
+                self.pairs.push((name.to_vec(), value.to_vec()));
+            }
+            None => {}
+        }
+    }
+
+    /// Append the `Cookie` header that returns them, and nothing where there are none.
+    pub fn write_header(&self, out: &mut Vec<u8>) {
+        for (at, (name, value)) in self.pairs.iter().enumerate() {
+            out.extend_from_slice(if at == 0 { b"Cookie: " } else { b"; " });
+            out.extend_from_slice(name);
+            out.push(b'=');
+            out.extend_from_slice(value);
+        }
+        if !self.pairs.is_empty() {
+            out.extend_from_slice(b"\r\n");
+        }
+    }
+}
+
+impl std::fmt::Debug for HttpCookies {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HttpCookies({})", self.pairs.len())
+    }
 }
 
 /// Why the RD Gateway's answer to an HTTP request is not the one that opens the transport.
@@ -791,9 +874,13 @@ mod tests {
     /// one whose body is the client's packets.
     #[test]
     fn the_in_requests_carry_the_same_headers_and_no_upgrade() {
+        let cookies = &HttpCookies::default();
         for (kind, transport) in [
-            (RequestKind::InSignIn, "Content-Length: 0"),
-            (RequestKind::InData, "Transfer-Encoding: chunked"),
+            (RequestKind::InSignIn { cookies }, "Content-Length: 0"),
+            (
+                RequestKind::InData { cookies },
+                "Transfer-Encoding: chunked",
+            ),
         ] {
             let correlation = Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6");
             let request = gateway_request(
@@ -1301,6 +1388,7 @@ mod tests {
             r#"WWW-Authenticate: Basic realm="(\\.|[a, ]){0,8}", NTLM"#,
             "Content-Length: [0-9]{0,24}",
             "[ -~]{0,40}",
+            "Set-Cookie: [a-c]{0,2}[ \t]?=?[ -~\t\r\u{0}]{0,12}",
         ];
         let status = prop_oneof![
             4 => Just(SWITCHING.to_string()),
@@ -1384,6 +1472,24 @@ mod tests {
                     let _ = base64_decode(token);
                 }
             }
+        }
+
+        #[test]
+        fn cookies_never_panic_and_stay_one_header(bytes in upgrade_response_bytes()) {
+            let mut cookies = HttpCookies::default();
+            cookies.collect(&bytes);
+            let mut header = Vec::new();
+            cookies.write_header(&mut header);
+            if let Some(line) = header.strip_suffix(b"\r\n") {
+                prop_assert!(line.starts_with(b"Cookie: "));
+                prop_assert!(!line.iter().any(|b| b.is_ascii_control() && *b != b'\t'));
+            } else {
+                prop_assert!(header.is_empty());
+            }
+            cookies.collect(&bytes);
+            let mut again = Vec::new();
+            cookies.write_header(&mut again);
+            prop_assert_eq!(again, header);
         }
 
         #[test]

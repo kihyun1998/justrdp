@@ -62,6 +62,23 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     is answered, then one with `Transfer-Encoding: chunked`, which is not. NTLM needs the first, since
     a request with a body cannot be sent again after a 401. The Windows gateway took a cookie without
     it (`## Reference behaviour`).
+  - **The HTTP cookies set on OUT go with both requests on IN**, so a proxy that picks the server by a
+    cookie sends IN where OUT went. That they are sent is **the maintainer's judgement** (#825); how
+    follows RFC 6265. `HttpCookies` keeps those of every response on OUT, the 401s of a sign-in and the
+    200, and a name set again takes the later value in the earlier one's place. Where none is set the
+    requests have no `Cookie` header, and the requests on OUT never have one, so a gateway that answers
+    101 sees no change.
+    - A value goes back as it came, its quotes and spaces included (5.2). FreeRDP takes the quotes off,
+      and ends a value without quotes at its first space (`http.c`). Neither reads the attributes, so a
+      cookie that has expired or is for another path is sent too.
+    - One that holds a control character is dropped whole (`draft-ietf-httpbis-rfc6265bis-20` 5.6): a
+      header line may hold a lone CR, which would go into the request.
+    - The peer chooses how many there are, so 50 are kept, each of at most 4096 bytes in its name and
+      value, the least 6.1 asks a client to have room for. A new name past that is ignored; FreeRDP
+      ignores one past 256.
+    - The log has their number, and no name or value. The buffers they pass through are not zeroed.
+    - What a response on IN sets is not kept. FreeRDP has one collection for both connections and sends
+      it with every later request on either (`rdg.c`, `rdg_establish_data_connection`).
   - **What the gateway sends on OUT before the client's first packet is skipped.** 3.3.5.1 puts "a
     random entity body of limited size (100 bytes)" there and the Windows gateway sent 10, so the length
     is not assumed: `read_past_seed` waits for 10 bytes and takes what has arrived with them. Nothing
@@ -606,7 +623,7 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   `encode_chunk`, `parse_out_response`, `parse_in_response`, and the stand-in gateway of two
   connections (`TwoEnds`)
 - `justrdp-tokio/src/websocket.rs` — `gateway_request`, `RequestKind`, `UpgradeAuth`, `parse_upgrade_response`,
-  `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
+  `HttpCookies`, `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
   `MAX_UPGRADE_RESPONSE_LEN`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
   `SessionTransport`, `write_host_frame`, `gateway_end`, `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
@@ -620,7 +637,7 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
 - Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.1.2.2, 3.3.3.1,
   3.3.5.1, 3.3.5.2, 3.3.5.3.2, 3.3.6.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
-  RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4; RFC 9112 6.3, 7.1
+  RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4; RFC 6265 5.2 to 5.4, 6.1; RFC 9112 6.3, 7.1
 
 ## Reference behaviour
 
@@ -882,6 +899,9 @@ Then the real-gateway test with the upgrade left out:
 | the password (native authentication, `EnforceChannelBinding` on) | 2 runs, both signed out; the host was asked once, and NTLM signed each connection in |
 | the password, with a session timeout of 2 minutes set to reauthenticate | the second of those runs: asked at 119.8 s, `reauthenticate_gateway` answered over two connections, event 310 one minute later, and the session went on to 222 s, when the test signed it out |
 
+- One more run with a PAA cookie, once the cookies set on OUT went with the requests on IN, was
+  session-active and signed out in 41 s. This gateway set none (`cookies=HttpCookies(0)` in the log), so
+  the requests on IN were those of the runs above.
 - In the run that did not end, the target logged `EvDisconnected 0xd0000001` for the logoff and never
   event 24, the disconnect every other run has. The gateway logged its own disconnect only when the
   test gave up at 180 s, so it had nothing to close before.
@@ -942,10 +962,10 @@ presents neither.
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the cookie, in clear and
   masked.
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — eight parsers
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — nine parsers
   read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
   `FrameDecoder::feed`, `parse_upgrade_response`, `parse_unauthorized`, and for two connections
-  `parse_out_response`, `parse_in_response` and `BodyDecoder::feed` (#825). Each has a property and a fuzz target.
+  `parse_out_response`, `parse_in_response`, `BodyDecoder::feed` and `HttpCookies::collect` (#825). Each has a property and a fuzz target.
   **`tsgu`'s undirected property reaches only the header** (#612): random bytes rarely form a
   `packetLength` that covers a body, so the bodies are reached by its corrupted-packet property,
   which overwrites and truncates valid packets. The properties here are built the same way, from
@@ -1000,9 +1020,10 @@ presents neither.
   first 10 or more were skipped is read as a packet, and `gateway-handshake` fails with `PacketTooLong`.
   They would have to come later than IN's dial, TLS handshake and sign-in take. The Windows gateway
   sends its 10 with the response; a gateway that sends the 100 of 3.3.5.1 was not measured.
-- **Cookies are not carried from OUT to IN** (#825). A `Set-Cookie` on OUT's 200 is not sent with the
-  `RDG_IN_DATA` requests, so a proxy that picks the server by a cookie may send IN to another gateway
-  than OUT. FreeRDP collects cookies and sends them (`http.c`). No such gateway was at hand.
+- **No proxy that picks the server by a cookie was at hand** (#825), so only the stand-in gateway has
+  set one. A reauthentication carries cookies between the two connections of its own pair, but its first
+  request has none of the session's, so such a proxy may send it to another gateway than the one that
+  holds the tunnel.
 - **The status of an answer to the chunked `RDG_IN_DATA` request is not read** (#825). A gateway that
   refuses that request and keeps the connection shows as a timeout of `gateway-handshake`, and one that
   closes it as an I/O failure there; the length of the answer is in the debug log.

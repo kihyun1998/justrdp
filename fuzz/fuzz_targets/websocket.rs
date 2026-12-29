@@ -10,10 +10,12 @@
 //! `FrameDecoder::feed` reads frame headers with 7-bit, 16-bit and 64-bit lengths and tracks fragmentation; whatever
 //! it reads from the input whole it must read from the same input in pieces. `BodyDecoder::feed` reads
 //! the body of the 200 a gateway without WebSocket answers with, held to the same rule.
+//! `HttpCookies::collect` reads the cookies a response sets, which go out in one `Cookie` header:
+//! sibling of `cookies_never_panic_and_stay_one_header` in `justrdp_tokio::websocket`.
 
 use justrdp_tokio::fuzzing::{
     base64_decode, parse_in_response, parse_out_response, parse_unauthorized,
-    parse_upgrade_response, ChunkError, Control, FrameDecoder, FrameError,
+    parse_upgrade_response, ChunkError, Control, FrameDecoder, FrameError, HttpCookies,
 };
 use libfuzzer_sys::fuzz_target;
 
@@ -50,7 +52,26 @@ fn body(input: &[u8], read_len: usize) -> Result<(Vec<u8>, bool), ChunkError> {
     Ok((data, ended))
 }
 
+fn cookies(data: &[u8]) {
+    let response = [b"HTTP/1.1 200 OK\r\nSet-Cookie: ", data, b"\r\n\r\n"].concat();
+    let mut cookies = HttpCookies::default();
+    cookies.collect(&response);
+    let mut header = Vec::new();
+    cookies.write_header(&mut header);
+    if let Some(line) = header.strip_suffix(b"\r\n") {
+        assert!(line.starts_with(b"Cookie: "));
+        assert!(!line.iter().any(|b| b.is_ascii_control() && *b != b'\t'));
+    } else {
+        assert!(header.is_empty());
+    }
+    cookies.collect(&response);
+    let mut again = Vec::new();
+    cookies.write_header(&mut again);
+    assert_eq!(again, header);
+}
+
 fuzz_target!(|data: &[u8]| {
+    cookies(data);
     if let Ok(Some(header_len)) = parse_upgrade_response(data, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
         assert!(header_len <= data.len());
     }

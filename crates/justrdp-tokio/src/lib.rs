@@ -75,7 +75,7 @@ pub mod fuzzing {
         BodyDecoder, ChunkError, parse_in_response, parse_out_response,
     };
     pub use crate::websocket::{
-        Control, FrameDecoder, FrameError, base64_decode, parse_unauthorized,
+        Control, FrameDecoder, FrameError, HttpCookies, base64_decode, parse_unauthorized,
         parse_upgrade_response,
     };
 }
@@ -5260,6 +5260,7 @@ mod tests {
                     username,
                     password,
                     channel_binding: sha_256_binding(certificate.der()),
+                    headers_of_the_401s: ["", ""],
                 };
                 assert!(ntlm.upgrade(&mut gateway).await.1);
             } else {
