@@ -75,6 +75,12 @@ deciding the exchange itself.
   bytes (#666), held to the same rule by `advertise::check_correlation_id`
   ([RD Gateway](rd-gateway.md)).
 
+- **A protocol the core does not speak is refused before the dial** (#821, ADR-0016 decision 3).
+  `advertise::HONOURED_PROTOCOLS` is `SSL`, `HYBRID`, `RDSTLS` and `HYBRID_EX`; any other bit of `requested`, such as
+  `PROTOCOL_RDSAAD` (0x10, 2.2.1.1.1), is `ConnectConfigError::RequestedProtocols` with the bits refused. The confirm is
+  held to what was requested, so without the check a server that selected such a bit would have been taken into
+  NLA after TLS. The check comes before the two on `RDSTLS` and Restricted Admin mode, so the error names the bit.
+
 - **A host that requests `RDSTLS` gets that or nothing** (#821). It goes with `SSL` alone
   (`ConnectConfigError::RdstlsBesideAnotherSignIn`), and a confirm that selects anything but exactly `RDSTLS`, `SSL`
   included, fails with `ConnectError::RdstlsNotSelected` before TLS: the password it would sign in with is of no use
@@ -158,7 +164,8 @@ deciding the exchange itself.
   `encode_neg_rsp`, `encode_neg_failure` (#668), `RESTRICTED_ADMIN_MODE_REQUIRED`,
   `RESTRICTED_ADMIN_MODE_SUPPORTED` (#798)
 - `justrdp/src/advertise.rs` — `ConnectConfigError::CorrelationId` (#441), `check_correlation_id`,
-  which the RD Gateway transport shares (#666), `ConnectConfigError::RestrictedAdminWithoutNla` (#798)
+  which the RD Gateway transport shares (#666), `ConnectConfigError::RestrictedAdminWithoutNla` (#798),
+  `HONOURED_PROTOCOLS`, `ConnectConfigError::RequestedProtocols` (#821)
 - `justrdp-pdu/src/x224.rs` — `encode_connection_request`,
   `decode_connection_confirm`, `encode_data`, `decode_data`, `DisconnectRequest` (#631),
   `decode_connection_request`, `encode_connection_confirm` (#668)

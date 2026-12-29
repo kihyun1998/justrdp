@@ -89,7 +89,7 @@ and NTLM, for NLA and for signing in to an RD Gateway, to
 - RDSTLS sign-in at the target with the encrypted password the server sent, only to the server whose certificate the
   redirection names
 - Tested against a server on FreeRDP's library, directly and through a Windows Server 2019 RD Gateway, and against
-  GNOME's remote login. A Windows farm with a connection broker is untested
+  GNOME's remote login. RDSTLS through a real RD Gateway and a Windows farm with a connection broker are untested
 
 **Input and channels**
 - Keyboard (scancodes), mouse and lock-key sync, sent fast-path when the server supports it

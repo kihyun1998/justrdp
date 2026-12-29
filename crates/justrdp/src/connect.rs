@@ -154,7 +154,8 @@ impl ClientCoreConfig {
 /// cannot honour is refused, not sent: see [`crate::advertise`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectConfig {
-    /// Protocols to advertise in the X.224 security negotiation.
+    /// Protocols to advertise in the X.224 security negotiation. One outside
+    /// [`crate::advertise::HONOURED_PROTOCOLS`] is refused by [`crate::advertise`].
     ///
     /// `RDSTLS` is for the target of a server redirection whose password is
     /// [`crate::RedirectionPassword::Rdstls`], beside `SSL` or alone

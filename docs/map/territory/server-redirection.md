@@ -49,7 +49,8 @@ The maintainer's decisions in #24, which #820 builds:
   chose. A server that finds no usable cookie signs in with the credentials (3.3.5.3.11).
 - **The certificate in the packet is information**, except under RDSTLS (below). The host may compare it in
   its own trust decision; nothing trusts it by itself.
-- **RDSTLS is asked for by the host, for a redirection that needs it** (#821, next).
+- **RDSTLS is asked for by the host, for a redirection that needs it** (#821, next), with an RD Gateway in front
+  of the target or without one.
 
 **RDSTLS** (2.2.17, 5.4.5.3) signs in at the target with a password the client cannot read:
 
@@ -71,6 +72,10 @@ The maintainer's decisions in #24, which #820 builds:
 - **The server has to prove it holds the certificate's key, whatever the policy.** A certificate is public, so the
   comparison alone would let a server that copied it through. `DangerAcceptAny` checks no handshake signature by itself;
   under RDSTLS the signature is checked all the same.
+- **Through an RD Gateway it is the same sign-in inside the tunnel.** `connect_over_gateway` takes an `RdstlsSignIn` as
+  `connect_with_options` does, and the certificate compared is the target's; the gateway's is judged when the tunnel is
+  opened, under its own policy. Two tests carry it to a mock target through the in-process stand-in gateway, one with
+  the redirection's certificate and one with another, whose server reads nothing after TLS.
 - **The password works once.** `RdstlsSignIn` has no `Clone` and the connect takes it by value. A host that
   connects again starts from the first server, and tells such a connection by `RDSTLS` in `mcs.selected`. FreeRDP
   goes back to the first server too: its source calls the password a one-time token whose second use is refused
@@ -105,6 +110,8 @@ What the implementation settled:
   UTF-16 with a null at its end alone and no control character, and `Opaque` otherwise. The spec calls the
   field a clear text password or a cookie, and marks neither; the two dumps in 4.5 and 4.6 hold 120 bytes with
   lone surrogates. A wrong guess is no failure: `Opaque` keeps the bytes.
+- **`ServerRedirection`'s `Debug` prints neither the password nor the GUID**, only whether each was sent: both go in the
+  RDSTLS request. The other fields are printed.
 - **One rule makes the next account** (`next_account`), for the Client Info PDU and for the NLA sign-in: the
   server's user name and domain, each where sent and not empty. A user name that brings its domain with it
   (`CORP\alice`, `alice@corp`) leaves no domain beside it, even where a `Domain` came too: `sspi` refuses
@@ -318,8 +325,7 @@ Client Info PDU, and puts the session ID in only when it is not 0. Its server AP
 
 - RDSTLS with the auto-reconnect cookie (2.2.17.3) is not built, nor is a smart card in a redirected sign-in. A
   Windows server's RDSTLS is unmeasured, as its farm is.
-- Behind an RD Gateway, a redirection that needs RDSTLS cannot be followed: `connect_over_gateway` takes
-  `Credentials` only.
+- RDSTLS through a real RD Gateway is unmeasured: only the in-process stand-in has carried it (#821).
 - Behind an RD Gateway, a redirection from a server that closes right after it can be lost in the gateway, and the
   host then sees an I/O error (#822, [RD Gateway](rd-gateway.md)).
 - Behind an RD Gateway, native authorization policies are unmeasured: the lab judges targets with Microsoft's

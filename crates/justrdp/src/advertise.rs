@@ -59,6 +59,14 @@ pub const HONOURED_SUPPORTED_COLOR_DEPTHS: u16 = gcc::SUPPORTED_COLOR_DEPTH_24BP
 /// The Bitmap set's `preferredBitsPerPixel` values the core renders.
 pub const HONOURED_BITS_PER_PIXEL: [u16; 5] = [8, 15, 16, 24, 32];
 
+/// The security protocols the core speaks, of those [`ConnectConfig::requested`] can name.
+pub const HONOURED_PROTOCOLS: SecurityProtocol = SecurityProtocol::from_bits(
+    SecurityProtocol::SSL.bits()
+        | SecurityProtocol::HYBRID.bits()
+        | SecurityProtocol::RDSTLS.bits()
+        | SecurityProtocol::HYBRID_EX.bits(),
+);
+
 /// The Client Info `flags` the core honours, `CompressionTypeMask` aside
 /// ([`HONOURED_COMPRESSION_TYPES`]).
 pub const HONOURED_CLIENT_INFO_FLAGS: ClientInfoFlags = ClientInfoFlags::from_bits(
@@ -196,6 +204,8 @@ pub enum ConnectConfigError {
         /// The `requested` refused.
         requested: SecurityProtocol,
     },
+    /// [`ConnectConfig::requested`] outside [`HONOURED_PROTOCOLS`]: the refused bits.
+    RequestedProtocols(SecurityProtocol),
     /// `earlyCapabilityFlags` outside [`HONOURED_EARLY_CAPABILITY_FLAGS`]: the refused bits.
     EarlyCapabilityFlags(ClientEarlyCapabilityFlags),
     /// Client Info `flags` outside [`HONOURED_CLIENT_INFO_FLAGS`]: the refused bits.
@@ -289,6 +299,11 @@ impl core::fmt::Display for ConnectConfigError {
                 "RDSTLS can be requested beside SSL alone, and `requested` is {:#x}",
                 requested.bits()
             ),
+            Self::RequestedProtocols(bits) => write!(
+                f,
+                "requested protocols {:#x} cannot be honoured",
+                bits.bits()
+            ),
             Self::EarlyCapabilityFlags(bits) => write!(
                 f,
                 "earlyCapabilityFlags {:#06x} cannot be honoured",
@@ -379,6 +394,16 @@ pub fn check_standard_security(config: &ConnectConfig) -> Result<(), ConnectConf
     }
     if config.security.ext_encryption_methods != 0 {
         return refuse("`ext_encryption_methods` is only for a French-locale legacy client");
+    }
+    Ok(())
+}
+
+fn check_protocols(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
+    let refused = config.requested.bits() & !HONOURED_PROTOCOLS.bits();
+    if refused != 0 {
+        return Err(ConnectConfigError::RequestedProtocols(
+            SecurityProtocol::from_bits(refused),
+        ));
     }
     Ok(())
 }
@@ -502,9 +527,11 @@ fn check_routing_token(config: &ConnectConfig) -> Result<(), ConnectConfigError>
 /// its end ([`ConnectConfigError::RoutingTokenEndsEarly`]); and
 /// [`ConnectConfig::restricted_admin`] with neither `HYBRID` nor `HYBRID_EX` in
 /// [`ConnectConfig::requested`] ([`ConnectConfigError::RestrictedAdminWithoutNla`]); and `RDSTLS` there
-/// beside a protocol other than `SSL` ([`ConnectConfigError::RdstlsBesideAnotherSignIn`]).
+/// beside a protocol other than `SSL` ([`ConnectConfigError::RdstlsBesideAnotherSignIn`]), or any
+/// protocol outside [`HONOURED_PROTOCOLS`] ([`ConnectConfigError::RequestedProtocols`]).
 pub fn check(config: &ConnectConfig) -> Result<(), ConnectConfigError> {
     check_standard_security(config)?;
+    check_protocols(config)?;
     check_restricted_admin(config)?;
     check_rdstls(config)?;
     if let Some(id) = config.correlation_id {
@@ -2638,7 +2665,7 @@ mod tests {
             config.requested = SecurityProtocol::from_bits(requested);
             check(&config)
         };
-        for without_nla in [0x01, 0x04, 0x05, 0x10] {
+        for without_nla in [0x01, 0x04, 0x05] {
             assert_eq!(
                 asking(true, without_nla),
                 Err(ConnectConfigError::RestrictedAdminWithoutNla {
@@ -2664,7 +2691,7 @@ mod tests {
         for alone in [0x04, 0x05] {
             assert_eq!(requesting(alone), Ok(()), "{alone:#x}");
         }
-        for beside in [0x06, 0x0C, 0x0F, 0x14, 0x15, 0x8000_0005] {
+        for beside in [0x06, 0x0C, 0x0F] {
             assert_eq!(
                 requesting(beside),
                 Err(ConnectConfigError::RdstlsBesideAnotherSignIn {
@@ -2672,6 +2699,39 @@ mod tests {
                 }),
                 "{beside:#x}"
             );
+        }
+    }
+
+    #[test]
+    fn a_protocol_the_core_does_not_speak_is_refused_by_its_bits() {
+        let requesting = |requested, restricted_admin| {
+            check(&ConnectConfig {
+                requested: SecurityProtocol::from_bits(requested),
+                restricted_admin,
+                ..config()
+            })
+        };
+        for spoken in [0x01, 0x02, 0x08, 0x0B, 0x05] {
+            assert_eq!(requesting(spoken, false), Ok(()), "{spoken:#x}");
+        }
+        for (requested, refused) in [
+            (0x10, 0x10),
+            (0x1B, 0x10),
+            (0x14, 0x10),
+            (0x15, 0x10),
+            (0x21, 0x20),
+            (0x8000_0005, 0x8000_0000),
+            (0xFFFF_FFFF, 0xFFFF_FFF0),
+        ] {
+            for restricted_admin in [false, true] {
+                assert_eq!(
+                    requesting(requested, restricted_admin),
+                    Err(ConnectConfigError::RequestedProtocols(
+                        SecurityProtocol::from_bits(refused)
+                    )),
+                    "{requested:#x}, restricted_admin: {restricted_admin}"
+                );
+            }
         }
     }
 

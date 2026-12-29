@@ -54,9 +54,9 @@ growing a third of its size.
   for it, because the package's stream boxes the wire ([NLA / CredSSP](nla-credssp.md)).
 
 - **A connect signs in with `Credentials` or with a redirection's RDSTLS sign-in** (#821): `connect_with_options`
-  takes either as a `SignIn`, and the other entry points take `Credentials`. `SignIn::check` holds it against
-  `requested` before the dial, and `Action::SendRdstlsRequest` writes what it holds
-  ([Server redirection](server-redirection.md)).
+  and `connect_over_gateway` take either as a `SignIn`, and the other entry points take `Credentials`.
+  `SignIn::check` holds it against `requested` before the dial, and `Action::SendRdstlsRequest` writes what it
+  holds ([Server redirection](server-redirection.md)).
 
 - **Policy is injected, never decided here either** — the host supplies credentials,
   the trust policy, the frame sink, the cursor sink, an RD Gateway's PAA cookie and the answer to

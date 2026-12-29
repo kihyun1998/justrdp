@@ -9,7 +9,8 @@ use justrdp_pdu::rdstls::PasswordRequest;
 use zeroize::Zeroizing;
 
 /// The RDSTLS sign-in at the target of a redirection, from [`Credentials::redirected_rdstls`]. A host
-/// passes it to [`connect_with_options`](crate::connect_with_options) in place of [`Credentials`], with
+/// passes it to [`connect_with_options`](crate::connect_with_options), or behind an RD Gateway to
+/// [`connect_over_gateway`](crate::connect_over_gateway), in place of [`Credentials`], with
 /// `SSL` and `RDSTLS` in `ConnectConfig::requested`.
 ///
 /// **It works once.** The target takes the password the server sent for one sign-in, so this value has
@@ -86,11 +87,16 @@ impl Credentials {
         let Some(RedirectionPassword::Rdstls(password)) = &redirection.password else {
             return Err(RdstlsUnavailable::NoPassword);
         };
-        let sent = |field: &Option<Vec<u8>>| field.clone().filter(|bytes| !bytes.is_empty());
-        let target_certificate =
-            sent(&redirection.target_certificate).ok_or(RdstlsUnavailable::NoTargetCertificate)?;
-        let redirection_guid =
-            sent(&redirection.redirection_guid).ok_or(RdstlsUnavailable::NoRedirectionGuid)?;
+        let target_certificate = redirection
+            .target_certificate
+            .as_deref()
+            .filter(|certificate| !certificate.is_empty())
+            .ok_or(RdstlsUnavailable::NoTargetCertificate)?;
+        let redirection_guid = redirection
+            .redirection_guid
+            .as_deref()
+            .filter(|guid| !guid.is_empty())
+            .ok_or(RdstlsUnavailable::NoRedirectionGuid)?;
         let (user_name, domain) = match (&redirection.user_name, &redirection.domain) {
             (Some(user_name), Some(domain)) if !user_name.is_empty() && !domain.is_empty() => {
                 (user_name.clone(), domain.clone())
@@ -100,7 +106,7 @@ impl Credentials {
             }
         };
         let request = PasswordRequest {
-            redirection_guid: &redirection_guid,
+            redirection_guid,
             user_name: &user_name,
             domain: &domain,
             password,
@@ -109,12 +115,13 @@ impl Credentials {
         .map_err(RdstlsUnavailable::Encode)?;
         Ok(RdstlsSignIn {
             request,
-            target_certificate,
+            target_certificate: target_certificate.to_vec(),
         })
     }
 }
 
-/// How [`connect_with_options`](crate::connect_with_options) signs in.
+/// How [`connect_with_options`](crate::connect_with_options) and
+/// [`connect_over_gateway`](crate::connect_over_gateway) sign in.
 #[derive(Debug)]
 pub enum SignIn {
     /// With NLA, or, where the server selects TLS alone, on its own login screen.
@@ -145,10 +152,10 @@ impl SignIn {
         }
     }
 
-    pub(crate) fn credentials(&self) -> Result<&Credentials, ConnectFailure> {
+    pub(crate) fn credentials(&self) -> Option<&Credentials> {
         match self {
-            Self::Credentials(credentials) => Ok(credentials),
-            Self::Rdstls(_) => Err(ConnectFailure::SignInMismatch),
+            Self::Credentials(credentials) => Some(credentials),
+            Self::Rdstls(_) => None,
         }
     }
 
@@ -159,10 +166,10 @@ impl SignIn {
         }
     }
 
-    pub(crate) fn rdstls(&self) -> Result<&RdstlsSignIn, ConnectFailure> {
+    pub(crate) fn rdstls(&self) -> Option<&RdstlsSignIn> {
         match self {
-            Self::Rdstls(sign_in) => Ok(sign_in),
-            Self::Credentials(_) => Err(ConnectFailure::SignInMismatch),
+            Self::Rdstls(sign_in) => Some(sign_in),
+            Self::Credentials(_) => None,
         }
     }
 }
@@ -174,13 +181,14 @@ mod tests {
     use crate::redirection_packet::utf16;
     use crate::server_redirection::tests::redirector;
     use crate::tests::{
-        clear_wire, colour_count, confirm_frame, dump_ppm, server_config, session_active_script,
-        session_config_from, test_config,
+        clear_wire, colour_count, confirm_frame, dump_ppm, open_tunnel, relay_gateway,
+        server_config, session_active_script, session_config_from, test_config,
     };
     use crate::{
         CancellationToken, ConnectOptions, ConnectOutcome, DecisionFuture, MemoryPinStore,
         PinStore, PresentedCertificate, ServerAddr, SessionCommand, SessionEvent, TrustDecider,
-        TrustDecision, TrustPolicy, connect_with_options, run_session_with_commands,
+        TrustDecision, TrustPolicy, connect_over_gateway, connect_with_options,
+        run_session_with_commands,
     };
     use justrdp::server_redirection::targets;
     use justrdp::{ConnectConfig, ConnectError, RdstlsResultCode, RedirectionChain};
@@ -317,6 +325,25 @@ mod tests {
         .await
     }
 
+    async fn sign_in_over_gateway(
+        port: u16,
+        sign_in: impl Into<SignIn>,
+    ) -> Result<ConnectOutcome, ConnectFailure> {
+        let target = ([127, 0, 0, 1], port).into();
+        connect_over_gateway(
+            open_tunnel(relay_gateway().await, target).await,
+            ServerAddr::new("localhost", port),
+            config(),
+            sign_in,
+            |_| {},
+            ConnectOptions {
+                trust: TrustPolicy::DangerAcceptAny,
+                ..ConnectOptions::default()
+            },
+        )
+        .await
+    }
+
     #[derive(Debug)]
     struct Decider(AtomicUsize, TrustDecision);
 
@@ -406,6 +433,41 @@ mod tests {
         }
         assert_eq!(store.lookup("localhost").unwrap(), None);
         assert_eq!(decider.0.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn a_redirected_client_signs_in_through_an_rd_gateway() {
+        let server = identity();
+        let redirection = redirection(&server.certificate);
+        let tls = server_config(server.certificate, server.key);
+        let (port, served) = target(tls, RdstlsResultCode::SUCCESS).await;
+        let made = own().redirected_rdstls(&redirection).unwrap();
+        let outcome = sign_in_over_gateway(port, made).await.unwrap();
+        assert_eq!(outcome.mcs.selected, SecurityProtocol::RDSTLS);
+        drop(outcome);
+        let request = expected_request();
+        assert_eq!(
+            served.await.unwrap().after_tls[..request.len()],
+            request,
+            "the target reads the server's blob"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_with_another_certificate_gets_nothing_through_an_rd_gateway() {
+        let server = identity();
+        let tls = server_config(server.certificate, server.key);
+        let (port, served) = target(tls, RdstlsResultCode::SUCCESS).await;
+        let another = identity().certificate;
+        let made = own().redirected_rdstls(&redirection(&another)).unwrap();
+        let failure = sign_in_over_gateway(port, made).await;
+        assert!(
+            matches!(failure, Err(ConnectFailure::NotTheRedirectedServer)),
+            "{failure:?}"
+        );
+        let seen = served.await.unwrap();
+        assert_ne!(seen.negotiation, [], "the target was reached");
+        assert_eq!(seen.after_tls, []);
     }
 
     #[tokio::test]

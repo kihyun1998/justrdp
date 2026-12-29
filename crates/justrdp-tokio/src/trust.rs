@@ -570,11 +570,11 @@ impl TlsFailure {
 }
 
 #[derive(Debug)]
-struct NotTheRedirectedServer;
+pub(crate) struct NotTheRedirectedServer;
 
 impl std::fmt::Display for NotTheRedirectedServer {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("the server's certificate is not the one the redirection names")
+        f.write_str("the server's certificate is not the one the redirection names as the target's")
     }
 }
 

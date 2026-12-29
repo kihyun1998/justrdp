@@ -589,9 +589,9 @@ impl std::fmt::Display for ConnectFailure {
                 "refused before connecting: RDSTLS is requested with an RdstlsSignIn, and with \
                  nothing else",
             ),
-            ConnectFailure::NotTheRedirectedServer => f.write_str(
-                "the server's certificate is not the one the redirection names as the target's",
-            ),
+            ConnectFailure::NotTheRedirectedServer => {
+                write!(f, "{}", trust::NotTheRedirectedServer)
+            }
             ConnectFailure::Redirected(_) => {
                 f.write_str("the server redirected the client to another server")
             }
@@ -859,6 +859,10 @@ pub async fn connect_with_options(
 /// `options.crypto_provider` are the target's: the gateway's own were applied when the tunnel was
 /// opened. The `tcp-connect` stage is still announced and completes at once.
 ///
+/// `sign_in` is [`Credentials`] or, at the target of a redirection, an [`RdstlsSignIn`], as in
+/// [`connect_with_options`]. Under RDSTLS it is the target's certificate, inside the tunnel, that has to
+/// be the redirection's.
+///
 /// A server that redirects the client ends the connect with [`ConnectFailure::Redirected`], as in
 /// [`connect`], and the tunnel with it. The next server takes a tunnel of its own, whose `server` here
 /// has the [`justrdp::RedirectionTarget`]'s `server_name`.
@@ -866,7 +870,7 @@ pub async fn connect_over_gateway(
     tunnel: GatewayStream,
     server: impl Into<ServerAddr>,
     config: ConnectConfig,
-    credentials: Credentials,
+    sign_in: impl Into<SignIn>,
     on_stage: impl FnMut(&str),
     options: ConnectOptions,
 ) -> Result<ConnectOutcome, ConnectFailure> {
@@ -875,8 +879,15 @@ pub async fn connect_over_gateway(
         return Err(ConnectFailure::OsCredSspOverGateway);
     }
     let dial = std::future::ready(Ok(tunnel));
-    let sign_in = credentials.into();
-    connect_inner(server.into(), dial, config, sign_in, on_stage, options).await
+    connect_inner(
+        server.into(),
+        dial,
+        config,
+        sign_in.into(),
+        on_stage,
+        options,
+    )
+    .await
 }
 
 /// The TCP dial to `server`, with the session socket options applied.
@@ -1003,7 +1014,7 @@ async fn connect_stages<W: ConnectWire>(
                             OsCredSspStream::handshake_tls(
                                 Box::new(stream),
                                 &server.host,
-                                sign_in.credentials()?,
+                                sign_in.credentials().ok_or_else(another_sign_in)?,
                                 credential,
                                 restricted_admin,
                             ),
@@ -1078,7 +1089,7 @@ async fn connect_stages<W: ConnectWire>(
                     drive_credssp(
                         stream,
                         server_public_key,
-                        sign_in.credentials()?,
+                        sign_in.credentials().ok_or_else(another_sign_in)?,
                         &server.host,
                         restricted_admin,
                         Some(timeouts.stage),
@@ -1089,7 +1100,8 @@ async fn connect_stages<W: ConnectWire>(
                     announce_stage(&mut sm, &mut announced, &mut on_stage);
                 }
                 Action::SendRdstlsRequest => {
-                    transport.write_all(sign_in.rdstls()?.request()).await?;
+                    let rdstls = sign_in.rdstls().ok_or_else(another_sign_in)?;
+                    transport.write_all(rdstls.request()).await?;
                     tracing::debug!("wrote the RDSTLS Authentication Request");
                 }
                 Action::AwaitEarlyUserAuth => {
@@ -1432,6 +1444,13 @@ impl BandwidthTimer {
         }
         Ok(())
     }
+}
+
+fn another_sign_in() -> ConnectFailure {
+    ConnectFailure::Io(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "the connect sequence asked for another sign-in than the one it was given",
+    ))
 }
 
 /// A failure of the server's TLS handshake, or of the trust policy on it, as the connect reports it.
@@ -5428,7 +5447,7 @@ mod tests {
         }
     }
 
-    async fn open_tunnel(gateway: SocketAddr, target: SocketAddr) -> GatewayStream {
+    pub(crate) async fn open_tunnel(gateway: SocketAddr, target: SocketAddr) -> GatewayStream {
         open_tunnel_to(gateway, gateway_config(target), gives("tok")).await
     }
 

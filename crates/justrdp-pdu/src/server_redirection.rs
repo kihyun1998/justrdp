@@ -95,7 +95,9 @@ impl core::fmt::Debug for RedirectionPassword {
 
 /// An `RDP_SERVER_REDIRECTION_PACKET` (`[MS-RDPBCGR]` 2.2.13.1). A field the server left out is
 /// `None`; one it sent empty is `Some` and empty.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+///
+/// Its `Debug` prints neither the password nor the `RedirectionGuid`, only whether each was sent.
+#[derive(Clone, PartialEq, Eq, Default)]
 pub struct ServerRedirection {
     /// `SessionID`: the session to reconnect to, for the Client Cluster Data's
     /// `RedirectedSessionID`.
@@ -131,6 +133,44 @@ pub struct ServerRedirection {
     /// `TargetNetAddresses`: every address of the target, in the server's order. Empty when the
     /// server left the field out.
     pub target_net_addresses: Vec<String>,
+}
+
+impl core::fmt::Debug for ServerRedirection {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let Self {
+            session_id,
+            flags,
+            target_net_address,
+            load_balance_info,
+            user_name,
+            domain,
+            password,
+            target_fqdn,
+            target_netbios_name,
+            tsv_url,
+            redirection_guid,
+            target_certificate,
+            target_net_addresses,
+        } = self;
+        let redirection_guid = redirection_guid
+            .as_ref()
+            .map(|_| format_args!("<redacted>"));
+        f.debug_struct("ServerRedirection")
+            .field("session_id", session_id)
+            .field("flags", flags)
+            .field("target_net_address", target_net_address)
+            .field("load_balance_info", load_balance_info)
+            .field("user_name", user_name)
+            .field("domain", domain)
+            .field("password", password)
+            .field("target_fqdn", target_fqdn)
+            .field("target_netbios_name", target_netbios_name)
+            .field("tsv_url", tsv_url)
+            .field("redirection_guid", &redirection_guid)
+            .field("target_certificate", target_certificate)
+            .field("target_net_addresses", target_net_addresses)
+            .finish()
+    }
 }
 
 impl ServerRedirection {
@@ -551,6 +591,27 @@ mod tests {
             password_of(PASSWORD_IS_PK_ENCRYPTED, bytes.clone()),
             RedirectionPassword::Rdstls(Zeroizing::new(bytes))
         );
+    }
+
+    #[test]
+    fn a_redirection_guid_is_printed_as_sent_or_not_and_never_as_its_bytes() {
+        let guid = utf16("AAECAwQFBgcICQoLDA0ODw==");
+        let digits = format!("{:?}", &guid[..8]);
+        let digits = digits.trim_matches(['[', ']']);
+        let with = ServerRedirection {
+            target_fqdn: Some("host.example.test".to_string()),
+            redirection_guid: Some(guid.clone()),
+            ..ServerRedirection::default()
+        };
+        let printed = format!("{with:?}");
+        assert!(
+            printed.contains("redirection_guid: Some(<redacted>)"),
+            "{printed}"
+        );
+        assert!(!printed.contains(digits), "{printed}");
+        assert!(printed.contains("host.example.test"), "{printed}");
+        let without = format!("{:?}", ServerRedirection::default());
+        assert!(without.contains("redirection_guid: None"), "{without}");
     }
 
     #[test]
