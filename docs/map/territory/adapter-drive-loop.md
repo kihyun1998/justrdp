@@ -107,8 +107,9 @@ growing a third of its size.
   which is `AsyncRead + AsyncWrite` and `host_sends`, and `write_host_frame` calls it before each
   frame of input or of a request, such as a resize. A message on a channel (#828), a frame
   acknowledgement, the machine's own output and the answers to a bandwidth measurement go out through
-  `write_frame`, without it. Only a stream through an RD Gateway acts on it, for the gateway's idle
-  timeout ([RD Gateway](rd-gateway.md)).
+  `write_frame`, without it. `restarts_idle_timeout` decides it for a `SessionCommand`, in a `match`
+  without a `_` arm, so a new command does not compile until it is on one side (#826). Only a stream
+  through an RD Gateway acts on it, for the gateway's idle timeout ([RD Gateway](rd-gateway.md)).
 - **A frame left open is released after 1 s** (#470). `run_session_with_input` and
   `run_session_with_commands` (which `run_session` reaches through the first) look at the
   machine once per batch of outputs, which is once per socket read. `OpenFrameRelease` arms a
@@ -206,7 +207,7 @@ growing a third of its size.
   `NlaPath`, `OsCredential`,
   `ConnectTimeouts`, `ConnectFailure`, `Credentials`, `ServerAddr`, `run_session`,
   `run_session_with_input`, `run_session_with_commands`, `drive_session_with_input`,
-  `drive_session_with_commands`, `SessionCommand`,
+  `drive_session_with_commands`, `command_frames`, `restarts_idle_timeout`, `SessionCommand`,
   `SessionEvent`, `SessionFailure`, `generate_license_entropy`, `write_frame`, `write_host_frame`,
   `OPEN_FRAME_RELEASE`, `OpenFrameRelease`, `BandwidthTimer` (#771)
 - `justrdp-tokio/src/trust.rs` — the injected policy (see

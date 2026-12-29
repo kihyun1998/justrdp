@@ -81,9 +81,9 @@ about what we owe; both start at the same bytes.
 - [RD Gateway](../territory/rd-gateway.md) — the tunnel create's `capsFlags` is the idle
   timeout, consent signing and service messages, where `mstsc.exe` sends all six capabilities: a
   consent message is handed to the host, and the sequence waits for its answer; a service message is
-  handed to the host and nothing waits (#817). The idle timeout was advertised while #613 was written
-  and taken out by its review, since the timer it promises is the client's and none ran; #818
-  advertises it with the timer. Reauthentication is advertised only where the host says it answers the
+  handed to the host and nothing waits (#817). The idle timeout promises a timer the client runs
+  (#818); that note's *Cross-cutting invariants* says how it was once advertised without one.
+  Reauthentication is advertised only where the host says it answers the
   requests (#819), since the second sign-in it promises is the host's.
 
 ## What a violation looks like

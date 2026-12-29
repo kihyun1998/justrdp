@@ -11,7 +11,7 @@
 //! it reads from the input whole it must read from the same input in pieces. `BodyDecoder::feed` reads
 //! the body of the 200 a gateway without WebSocket answers with, held to the same rule.
 //! `HttpCookies::collect` reads the cookies a response sets, which go out in one `Cookie` header:
-//! sibling of `cookies_never_panic_and_stay_one_header` in `justrdp_tokio::websocket`.
+//! sibling of `cookies_never_panic_and_stay_one_header` in `justrdp_tokio::gateway_http`.
 
 use justrdp_tokio::fuzzing::{
     base64_decode, parse_in_response, parse_out_response, parse_unauthorized,

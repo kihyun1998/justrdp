@@ -45,6 +45,7 @@ pub use tokio_util::sync::CancellationToken;
 
 mod gateway;
 mod gateway_auth;
+mod gateway_http;
 #[cfg(windows)]
 mod os_credssp;
 mod rdstls;
@@ -60,12 +61,13 @@ pub use gateway::{
     reauthenticate_gateway, reauthenticate_gateway_over,
 };
 pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
+pub use gateway_http::UpgradeError;
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
 pub use rdstls::{RdstlsSignIn, RdstlsUnavailable, SignIn};
 use secret_bytes::SecretBytes;
 pub use two_connections::ChunkError;
-pub use websocket::{FrameError, UpgradeError};
+pub use websocket::FrameError;
 
 /// The `fuzz/` lane's door into the parsers of an RD Gateway's HTTP and WebSocket bytes (#613,
 /// #825), not host API. Compiled only under the `fuzzing` feature, which only `fuzz/` and the lint
@@ -73,13 +75,11 @@ pub use websocket::{FrameError, UpgradeError};
 #[doc(hidden)]
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing {
+    pub use crate::gateway_http::{HttpCookies, base64_decode, parse_unauthorized};
     pub use crate::two_connections::{
         BodyDecoder, ChunkError, parse_in_response, parse_out_response,
     };
-    pub use crate::websocket::{
-        Control, FrameDecoder, FrameError, HttpCookies, base64_decode, parse_unauthorized,
-        parse_upgrade_response,
-    };
+    pub use crate::websocket::{Control, FrameDecoder, FrameError, parse_upgrade_response};
 }
 pub use trust::{
     CertificateKind, ChainVerdict, DecisionFuture, FilePinStore, MemoryPinStore, PinStore,
@@ -1986,6 +1986,121 @@ pub async fn run_session_with_commands(
     settle_session_end(machine, ended)
 }
 
+fn restarts_idle_timeout(command: &SessionCommand) -> bool {
+    match command {
+        SessionCommand::Input(_)
+        | SessionCommand::Resize(_)
+        | SessionCommand::Shutdown
+        | SessionCommand::RefreshRect(_)
+        | SessionCommand::SuppressOutput
+        | SessionCommand::ResumeOutput
+        | SessionCommand::CloseDynamicChannel { .. } => true,
+        SessionCommand::ChannelData { .. }
+        | SessionCommand::SetChannelMessageCap { .. }
+        | SessionCommand::DynamicChannelData { .. }
+        | SessionCommand::AcknowledgeFrame { .. } => false,
+    }
+}
+
+struct CommandFrames {
+    frames: Vec<Vec<u8>>,
+    hold_a_host_message: bool,
+}
+
+impl Drop for CommandFrames {
+    fn drop(&mut self) {
+        if self.hold_a_host_message {
+            self.frames.drain(..).map(SecretBytes::from).for_each(drop);
+        }
+    }
+}
+
+fn command_frames(machine: &mut SessionStateMachine, command: SessionCommand) -> CommandFrames {
+    let hold_a_host_message = matches!(command, SessionCommand::DynamicChannelData { .. });
+    let frames = match command {
+        SessionCommand::Input(events) => machine.encode_input(&events),
+        SessionCommand::Resize(layout) => machine
+            .request_resize(&layout)
+            .inspect(|_| tracing::info!(monitors = ?layout.monitors, "resize requested"))
+            .unwrap_or_else(|e| {
+                tracing::warn!(monitors = ?layout.monitors, error = %e, "resize refused");
+                Vec::new()
+            }),
+        SessionCommand::Shutdown => {
+            tracing::info!("shutdown requested");
+            machine.request_shutdown()
+        }
+        SessionCommand::RefreshRect(areas) => {
+            let count = areas.len();
+            machine
+                .request_refresh_rect(&areas)
+                .inspect(|_| tracing::info!(count, "refresh rect requested"))
+                .unwrap_or_else(|e| {
+                    tracing::warn!(count, error = %e, "refresh rect refused");
+                    Vec::new()
+                })
+        }
+        command @ (SessionCommand::SuppressOutput | SessionCommand::ResumeOutput) => {
+            let suppress = command == SessionCommand::SuppressOutput;
+            let requested = if suppress {
+                machine.request_suppress_output()
+            } else {
+                machine.request_resume_output()
+            };
+            match requested {
+                Ok(frames) => {
+                    if frames.is_empty() {
+                        tracing::debug!("output already suppressed, nothing sent");
+                    } else {
+                        tracing::info!(suppress, "suppress output requested");
+                    }
+                    frames
+                }
+                Err(e) => {
+                    tracing::warn!(suppress, error = %e, "suppress output refused");
+                    Vec::new()
+                }
+            }
+        }
+        SessionCommand::ChannelData { channel, data } => {
+            machine.send_channel(channel, &data).unwrap_or_else(|e| {
+                tracing::warn!(channel, error = %e, "channel send refused");
+                Vec::new()
+            })
+        }
+        SessionCommand::SetChannelMessageCap { channel, cap } => {
+            if let Err(e) = machine.set_channel_message_cap(channel, cap) {
+                tracing::warn!(channel, error = %e, "channel message cap refused");
+            }
+            Vec::new()
+        }
+        SessionCommand::DynamicChannelData { channel, data } => machine
+            .send_dynamic_channel(channel, &SecretBytes::from(data))
+            .unwrap_or_else(|e| {
+                let channel_id = channel.channel_id();
+                tracing::warn!(channel_id, error = %e, "dynamic channel send refused");
+                Vec::new()
+            }),
+        SessionCommand::CloseDynamicChannel { channel } => {
+            machine.close_dynamic_channel(channel).unwrap_or_else(|e| {
+                let channel_id = channel.channel_id();
+                tracing::warn!(channel_id, error = %e, "dynamic channel close refused");
+                Vec::new()
+            })
+        }
+        SessionCommand::AcknowledgeFrame { frame_id } => {
+            machine.acknowledge_frame(frame_id).unwrap_or_else(|e| {
+                tracing::warn!(frame_id, error = %e, "frame acknowledgement refused");
+                Vec::new()
+            })
+        }
+    };
+    CommandFrames {
+        frames,
+        hold_a_host_message,
+    }
+}
+
 async fn drive_session_with_commands(
     stream: &mut impl SessionTransport,
     machine: &mut SessionStateMachine,
@@ -2111,119 +2226,15 @@ async fn drive_session_with_commands(
             }
             command = commands.recv(), if commands_open => {
                 match command {
-                    Some(SessionCommand::Input(events)) => {
-                        for frame in machine.encode_input(&events) {
-                            write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                        }
-                    }
-                    Some(SessionCommand::Resize(layout)) => {
-                        match machine.request_resize(&layout) {
-                            Ok(frames) => {
-                                tracing::info!(monitors = ?layout.monitors, "resize requested");
-                                for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected, the host may retry
-                            // (e.g. after DisplayControlReady fires).
-                            Err(e) => {
-                                tracing::warn!(monitors = ?layout.monitors, error = %e, "resize refused");
-                            }
-                        }
-                    }
-                    Some(SessionCommand::Shutdown) => {
-                        tracing::info!("shutdown requested");
-                        for frame in machine.request_shutdown() {
-                            write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                        }
-                    }
-                    Some(SessionCommand::RefreshRect(areas)) => {
-                        let count = areas.len();
-                        match machine.request_refresh_rect(&areas) {
-                            Ok(frames) => {
-                                tracing::info!(count, "refresh rect requested");
-                                for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected.
-                            Err(e) => tracing::warn!(count, error = %e, "refresh rect refused"),
-                        }
-                    }
-                    Some(
-                        command @ (SessionCommand::SuppressOutput | SessionCommand::ResumeOutput),
-                    ) => {
-                        let suppress = command == SessionCommand::SuppressOutput;
-                        let requested = if suppress {
-                            machine.request_suppress_output()
-                        } else {
-                            machine.request_resume_output()
-                        };
-                        match requested {
-                            Ok(frames) if frames.is_empty() => {
-                                tracing::debug!("output already suppressed, nothing sent");
-                            }
-                            Ok(frames) => {
-                                tracing::info!(suppress, "suppress output requested");
-                                for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected.
-                            Err(e) => tracing::warn!(suppress, error = %e, "suppress output refused"),
-                        }
-                    }
-                    Some(SessionCommand::ChannelData { channel, data }) => {
-                        match machine.send_channel(channel, &data) {
-                            Ok(frames) => {
-                                for frame in frames {
-                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected.
-                            Err(e) => tracing::warn!(channel, error = %e, "channel send refused"),
-                        }
-                    }
-                    Some(SessionCommand::SetChannelMessageCap { channel, cap }) => {
-                        if let Err(e) = machine.set_channel_message_cap(channel, cap) {
-                            // Not fatal: the channel keeps its cap.
-                            tracing::warn!(channel, error = %e, "channel message cap refused");
-                        }
-                    }
-                    Some(SessionCommand::DynamicChannelData { channel, data }) => {
-                        let data = SecretBytes::from(data);
-                        let channel_id = channel.channel_id();
-                        match machine.send_dynamic_channel(channel, &data) {
-                            Ok(frames) => {
-                                let frames: Vec<_> = frames.into_iter().map(SecretBytes::from).collect();
-                                for frame in frames {
-                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected.
-                            Err(e) => tracing::warn!(channel_id, error = %e, "dynamic channel send refused"),
-                        }
-                    }
-                    Some(SessionCommand::CloseDynamicChannel { channel }) => {
-                        let channel_id = channel.channel_id();
-                        match machine.close_dynamic_channel(channel) {
-                            Ok(frames) => {
-                                for frame in frames {
-                                    write_host_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            // Not fatal: the session is unaffected.
-                            Err(e) => tracing::warn!(channel_id, error = %e, "dynamic channel close refused"),
-                        }
-                    }
-                    Some(SessionCommand::AcknowledgeFrame { frame_id }) => {
-                        match machine.acknowledge_frame(frame_id) {
-                            Ok(frames) => {
-                                for frame in frames {
-                                    write_frame(stream, &frame).await.map_err(SessionFailure::Io)?;
-                                }
-                            }
-                            Err(e) => tracing::warn!(frame_id, error = %e, "frame acknowledgement refused"),
+                    Some(command) => {
+                        let from_host = restarts_idle_timeout(&command);
+                        for frame in &command_frames(machine, command).frames {
+                            let written = if from_host {
+                                write_host_frame(stream, frame).await
+                            } else {
+                                write_frame(stream, frame).await
+                            };
+                            written.map_err(SessionFailure::Io)?;
                         }
                     }
                     // Sender dropped: stop polling, keep the session alive.
@@ -5807,6 +5818,58 @@ mod tests {
         true
     }
 
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum GatewayRun {
+        SignedOut { hold: Duration },
+        LeftIdle { with_sound: bool },
+        AnswersReauthentication { hold: Duration },
+        FailsReauthentication { hold: Duration },
+        IgnoresReauthentication { hold: Duration },
+    }
+
+    impl GatewayRun {
+        fn from_env() -> Self {
+            let [hold, idle, reauth] = ["HOLD", "IDLE", "REAUTH"]
+                .map(|name| std::env::var(format!("JUSTRDP_TEST_GATEWAY_{name}")).ok());
+            let hold = hold.map(|seconds| {
+                Duration::from_secs(
+                    seconds
+                        .parse()
+                        .expect("JUSTRDP_TEST_GATEWAY_HOLD is a number of seconds"),
+                )
+            });
+            let held =
+                || hold.expect("JUSTRDP_TEST_GATEWAY_REAUTH needs JUSTRDP_TEST_GATEWAY_HOLD");
+            match (idle.as_deref(), reauth.as_deref()) {
+                (None, None) => Self::SignedOut {
+                    hold: hold.unwrap_or_default(),
+                },
+                (None, Some("answer")) => Self::AnswersReauthentication { hold: held() },
+                (None, Some("refuse")) => Self::FailsReauthentication { hold: held() },
+                (None, Some("ignore")) => Self::IgnoresReauthentication { hold: held() },
+                (None, Some(other)) => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
+                (Some(_), Some(_)) => {
+                    panic!("JUSTRDP_TEST_GATEWAY_IDLE and JUSTRDP_TEST_GATEWAY_REAUTH are both set")
+                }
+                (Some(_), None) if hold.is_some() => {
+                    panic!("JUSTRDP_TEST_GATEWAY_IDLE and JUSTRDP_TEST_GATEWAY_HOLD are both set")
+                }
+                (Some("1"), None) => Self::LeftIdle { with_sound: false },
+                (Some("sound"), None) => Self::LeftIdle { with_sound: true },
+                (Some(other), None) => panic!("JUSTRDP_TEST_GATEWAY_IDLE is {other:?}"),
+            }
+        }
+
+        fn is_ended_by_gateway(self) -> bool {
+            match self {
+                Self::LeftIdle { .. }
+                | Self::FailsReauthentication { .. }
+                | Self::IgnoresReauthentication { .. } => true,
+                Self::SignedOut { .. } | Self::AnswersReauthentication { .. } => false,
+            }
+        }
+    }
+
     /// The acceptance run of #613 against a real RD Gateway, which no CI lane has. It reads:
     ///
     /// - `JUSTRDP_TEST_GATEWAY`: the gateway, `host` or `host:port` (443 when omitted);
@@ -5832,30 +5895,12 @@ mod tests {
         let target = endpoint("JUSTRDP_TEST_GATEWAY_TARGET", 3389);
         let cookie = std::env::var("JUSTRDP_TEST_GATEWAY_COOKIE").ok();
         let credentials = vm::credentials();
-        let hold = std::env::var("JUSTRDP_TEST_GATEWAY_HOLD").map_or(Duration::ZERO, |seconds| {
-            Duration::from_secs(
-                seconds
-                    .parse()
-                    .expect("JUSTRDP_TEST_GATEWAY_HOLD is a number of seconds"),
-            )
-        });
-
-        let idle = std::env::var("JUSTRDP_TEST_GATEWAY_IDLE").ok();
-        let (left_idle, with_sound) = match idle.as_deref() {
-            None => (false, false),
-            Some("1") => (true, false),
-            Some("sound") => (true, true),
-            Some(other) => panic!("JUSTRDP_TEST_GATEWAY_IDLE is {other:?}"),
-        };
+        let mode = GatewayRun::from_env();
         let without_upgrade = std::env::var_os("JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS").is_some();
-        let reauth = std::env::var("JUSTRDP_TEST_GATEWAY_REAUTH").ok();
-        let (takes_reauthentication, closed_by_gateway) = match reauth.as_deref() {
-            None => (false, false),
-            Some("answer") => (true, false),
-            Some("refuse") => (true, true),
-            Some("ignore") => (false, true),
-            Some(other) => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
-        };
+        let takes_reauthentication = matches!(
+            mode,
+            GatewayRun::AnswersReauthentication { .. } | GatewayRun::FailsReauthentication { .. }
+        );
         let run = |_vm| async move {
             let sign_in = |cookie: Option<String>, credentials: Credentials| match cookie {
                 Some(cookie) => GatewaySignIn::Cookie(async move || {
@@ -5901,14 +5946,15 @@ mod tests {
             let idle_timeout = tunnel.channel().idle_timeout_minutes;
             let opened = tokio::time::Instant::now();
             let mut events = tunnel.take_events().expect("nobody took the receiver");
-            let (second_cookie, second_credentials) = if closed_by_gateway {
-                let nobody = Credentials {
-                    username: "nobody".to_string(),
-                    ..credentials.clone()
-                };
-                (cookie.map(|_| "nobody".to_string()), nobody)
-            } else {
-                (cookie, credentials.clone())
+            let (second_cookie, second_credentials) = match mode {
+                GatewayRun::FailsReauthentication { .. } => {
+                    let nobody = Credentials {
+                        username: "nobody".to_string(),
+                        ..credentials.clone()
+                    };
+                    (cookie.map(|_| "nobody".to_string()), nobody)
+                }
+                _ => (cookie, credentials.clone()),
             };
             let host = tokio::spawn(async move {
                 let mut answers = Vec::new();
@@ -5939,7 +5985,7 @@ mod tests {
             });
 
             let mut config = test_config();
-            if with_sound {
+            if let GatewayRun::LeftIdle { with_sound: true } = mode {
                 config.channels = [justrdp_pdu::rdpsnd::CHANNEL_NAME, "rdpdr"]
                     .map(|name| {
                         gcc::ChannelDef::new(name, gcc::CHANNEL_OPTION_INITIALIZED).unwrap()
@@ -5965,20 +6011,26 @@ mod tests {
                 "session active through the gateway: desktop {:?}",
                 outcome.activation.desktop_size
             );
-            if left_idle {
-                let minutes = idle_timeout
-                    .filter(|minutes| *minutes != 0)
-                    .expect("the gateway sets an idle timeout");
-                let reason =
-                    vm::leave_session_idle(outcome, session_capabilities, minutes, with_sound)
-                        .await;
-                host.await.expect("the events end with the stream");
-                assert_eq!(
-                    reason,
-                    justrdp::DisconnectReason::GatewayIdleTimeout { minutes }
-                );
-                return;
-            }
+            let hold = match mode {
+                GatewayRun::LeftIdle { with_sound } => {
+                    let minutes = idle_timeout
+                        .filter(|minutes| *minutes != 0)
+                        .expect("the gateway sets an idle timeout");
+                    let reason =
+                        vm::leave_session_idle(outcome, session_capabilities, minutes, with_sound)
+                            .await;
+                    host.await.expect("the events end with the stream");
+                    assert_eq!(
+                        reason,
+                        justrdp::DisconnectReason::GatewayIdleTimeout { minutes }
+                    );
+                    return;
+                }
+                GatewayRun::SignedOut { hold }
+                | GatewayRun::AnswersReauthentication { hold }
+                | GatewayRun::FailsReauthentication { hold }
+                | GatewayRun::IgnoresReauthentication { hold } => hold,
+            };
             let reason = vm::sign_out_session(
                 outcome,
                 session_capabilities,
@@ -5989,7 +6041,7 @@ mod tests {
             let ended = opened.elapsed().as_secs_f32();
             eprintln!("the session ended at {ended:.1} s: {reason:?}");
             let answers = host.await.expect("the events end with the stream");
-            if closed_by_gateway {
+            if mode.is_ended_by_gateway() {
                 assert!(
                     matches!(reason, justrdp::DisconnectReason::GatewayClosed { .. }),
                     "the gateway did not end the session: {reason:?}"
@@ -6015,7 +6067,7 @@ mod tests {
             );
             eprintln!("signed out through the gateway");
         };
-        if left_idle || closed_by_gateway {
+        if mode.is_ended_by_gateway() {
             vm::with_vm_session(run).await
         } else {
             vm::with_self_ending_vm_session(run).await
@@ -6798,13 +6850,7 @@ mod tests {
                 .collect();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let rdpsnd = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "rdpsnd")
-                .expect("the VM grants rdpsnd")
-                .id;
+            let rdpsnd = vm::channel_id(&outcome, "rdpsnd");
             let mut session_config = session_config_from(&outcome, session_capabilities);
             session_config.dynamic_channels =
                 vec![ECHO.to_string(), AUDIO_PLAYBACK_DVC.to_string()];
@@ -6975,13 +7021,7 @@ mod tests {
             }
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let rdpsnd = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "rdpsnd")
-                .expect("the VM grants rdpsnd")
-                .id;
+            let rdpsnd = vm::channel_id(&outcome, "rdpsnd");
             let mut session_config = session_config_from(&outcome, session_capabilities);
             if let AudioTransport::Dynamic = transport {
                 session_config.dynamic_channels = vec![DVC_CHANNEL_NAME.to_string()];
@@ -7582,13 +7622,7 @@ mod tests {
             }
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let drive_channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "rdpdr")
-                .expect("the VM grants rdpdr")
-                .id;
+            let drive_channel = vm::channel_id(&outcome, "rdpdr");
             let mut session_config = session_config_from(&outcome, session_capabilities);
             session_config.dynamic_channels = vec![CHANNEL_NAME.to_string()];
             let desktop = session_config.desktop_size;
@@ -8335,16 +8369,8 @@ mod tests {
                 .collect();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let granted = |name: &str| {
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .find(|c| c.name == name)
-                    .unwrap_or_else(|| panic!("the VM grants {name}"))
-                    .id
-            };
-            let (cliprdr, rdpdr) = (granted("cliprdr"), granted("rdpdr"));
+            let cliprdr = vm::channel_id(&outcome, "cliprdr");
+            let rdpdr = vm::channel_id(&outcome, "rdpdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
@@ -8449,13 +8475,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
@@ -8548,13 +8568,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             assert!(
                 session_config.server.input_flags & justrdp_pdu::capability::INPUT_FLAG_UNICODE
@@ -8987,13 +9001,7 @@ mod tests {
                     _ => None,
                 })
                 .expect("the Demand Active carries a Bitmap set");
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -9329,13 +9337,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -9591,13 +9593,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -9930,13 +9926,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -10274,13 +10264,7 @@ mod tests {
             let config = legacy_graphics_config();
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let desktop = session_config.desktop_size;
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
@@ -10691,16 +10675,8 @@ mod tests {
             ];
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let granted = |name: &str| {
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .find(|c| c.name == name)
-                    .unwrap_or_else(|| panic!("the VM grants {name}"))
-                    .id
-            };
-            let (channel, rdpsnd) = (granted("rdpdr"), granted("rdpsnd"));
+            let channel = vm::channel_id(&outcome, "rdpdr");
+            let rdpsnd = vm::channel_id(&outcome, "rdpsnd");
             let session_config = session_config_from(&outcome, session_capabilities);
             let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
                 .expect("the test desktop size is within MAX_DESKTOP_DIM");
@@ -15496,12 +15472,7 @@ mod tests {
             server: justrdp::ServerAnnouncement::from_capabilities(
                 &outcome.activation.server_capabilities,
             ),
-            drdynvc_channel_id: outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "drdynvc")
-                .map(|c| c.id),
+            drdynvc_channel_id: vm::find_channel(outcome, "drdynvc"),
             message_channel_id: outcome.mcs.message_channel_id,
             bandwidth_measuring: outcome.activation.bandwidth_measuring,
             static_channels: outcome.mcs.static_channels.clone(),
@@ -17217,14 +17188,13 @@ mod tests {
             Ok(())
         }
 
+        pub(super) fn find_channel(outcome: &ConnectOutcome, name: &str) -> Option<u16> {
+            let mut granted = outcome.mcs.static_channels.iter();
+            Some(granted.find(|channel| channel.name == name)?.id)
+        }
+
         pub(super) fn channel_id(outcome: &ConnectOutcome, name: &str) -> u16 {
-            outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == name)
-                .unwrap_or_else(|| panic!("the VM grants {name}"))
-                .id
+            find_channel(outcome, name).unwrap_or_else(|| panic!("the VM grants {name}"))
         }
 
         pub(super) fn forward_input(
@@ -17867,13 +17837,7 @@ mod tests {
             };
             use std::sync::Mutex;
 
-            let channel = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .expect("the VM grants cliprdr")
-                .id;
+            let channel = channel_id(&outcome, "cliprdr");
             let mut session_config = session_config_from(&outcome, capabilities);
             if let Some(host) = &host {
                 session_config.dynamic_channels = vec![host.name().to_string()];
@@ -18215,15 +18179,8 @@ mod tests {
             minutes: u32,
             with_sound: bool,
         ) -> justrdp::DisconnectReason {
-            let rdpsnd = with_sound.then(|| {
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .find(|c| c.name == justrdp_pdu::rdpsnd::CHANNEL_NAME)
-                    .expect("the server grants rdpsnd")
-                    .id
-            });
+            let rdpsnd =
+                with_sound.then(|| channel_id(&outcome, justrdp_pdu::rdpsnd::CHANNEL_NAME));
             let mut machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
                 outcome.activation.leftover,
@@ -25161,11 +25118,7 @@ mod tests {
             let capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             assert!(
-                outcome
-                    .mcs
-                    .static_channels
-                    .iter()
-                    .all(|c| c.name != "drdynvc"),
+                vm::find_channel(&outcome, "drdynvc").is_none(),
                 "no Display Control channel can exist"
             );
             let dpi = vm::probe_session(outcome, capabilities, None, None, vm::DPI_PROBE)
@@ -25366,12 +25319,7 @@ mod tests {
             let outcome = vm.connect(config).await;
             // The cliprdr channel `legacy_graphics_config` asks for: Windows 11 and WS2008 R2
             // send their Clipboard Capabilities on it during the resize (#525).
-            let cliprdr = outcome
-                .mcs
-                .static_channels
-                .iter()
-                .find(|c| c.name == "cliprdr")
-                .map(|c| c.id);
+            let cliprdr = vm::find_channel(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
             let connect_input_flags = session_config.server.input_flags;
             assert!(

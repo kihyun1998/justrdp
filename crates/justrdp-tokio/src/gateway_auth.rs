@@ -16,7 +16,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::Credentials;
 use crate::gateway::{GatewayFailure, GatewayFailureKind, in_stage};
-use crate::websocket::{self, HttpCookies, Unauthorized, UpgradeAuth, UpgradeError};
+use crate::gateway_http::{self, HttpCookies, Unauthorized, UpgradeAuth, UpgradeError};
 
 /// How the host signs in to the RD Gateway, with the callback that gives what the gateway needs.
 /// Each callback is asked once at most, only after the TLS handshake with the gateway succeeded.
@@ -122,12 +122,6 @@ impl std::fmt::Display for GatewaySignInError {
 }
 
 impl std::error::Error for GatewaySignInError {}
-
-fn ntlm_failure(reason: impl std::fmt::Display) -> GatewayFailureKind {
-    GatewayFailureKind::SignIn(GatewaySignInError::Ntlm {
-        reason: reason.to_string(),
-    })
-}
 
 /// The `tls-server-end-point` channel binding of the gateway's certificate (RFC 5929 section 4):
 /// the application data of the binding NTLM hashes. `None` where RFC 5929 defines none.
@@ -265,21 +259,21 @@ where
             .ok_or_else(|| self.sign_in_failure(GatewaySignInError::NtlmNotOffered))?;
         self.read_past(io, &unauthorized, received).await?;
 
-        let ntlm = |kind| self.failure(kind);
         let credentials = account
             .get()
             .await
             .ok_or_else(|| self.sign_in_failure(GatewaySignInError::Declined))?;
-        let identity = credentials.identity().map_err(ntlm_failure).map_err(ntlm)?;
+        let identity = credentials.identity().map_err(|e| self.ntlm_failure(e))?;
         if scheme == "Negotiate" {
             let package = Negotiate::new_client(crate::ntlm_only_negotiate())
-                .map_err(ntlm_failure)
-                .map_err(ntlm)?;
+                .map_err(|e| self.ntlm_failure(e))?;
             let identity = sspi::Credentials::AuthIdentity(identity);
-            let client = NtlmClient::new(package, &identity, channel_binding).map_err(ntlm)?;
+            let client = NtlmClient::new(package, &identity, channel_binding)
+                .map_err(|e| self.ntlm_failure(e))?;
             self.converse(io, scheme, client, received).await
         } else {
-            let client = NtlmClient::new(Ntlm::new(), &identity, channel_binding).map_err(ntlm)?;
+            let client = NtlmClient::new(Ntlm::new(), &identity, channel_binding)
+                .map_err(|e| self.ntlm_failure(e))?;
             self.converse(io, scheme, client, received).await
         }
     }
@@ -295,9 +289,8 @@ where
         S: AsyncRead + AsyncWrite + Unpin,
         P: Sspi + SspiImpl,
     {
-        let ntlm = |kind| self.failure(kind);
-        let value = |token: &[u8]| format!("{scheme} {}", websocket::base64(token));
-        let negotiate = value(&client.negotiate().map_err(ntlm)?);
+        let value = |token: &[u8]| format!("{scheme} {}", gateway_http::base64(token));
+        let negotiate = value(&client.negotiate().map_err(|e| self.ntlm_failure(e))?);
         let unauthorized = match self
             .send(io, UpgradeAuth::Authorization(&negotiate), received)
             .await?
@@ -308,12 +301,16 @@ where
         let challenge = unauthorized
             .challenge(scheme)
             .filter(|token| !token.is_empty())
-            .ok_or_else(|| ntlm(ntlm_failure("the gateway sent no challenge")))?;
-        let challenge = websocket::base64_decode(challenge)
-            .ok_or_else(|| ntlm(ntlm_failure("the gateway's challenge is not base64")))?;
+            .ok_or_else(|| self.ntlm_failure("the gateway sent no challenge"))?;
+        let challenge = gateway_http::base64_decode(challenge)
+            .ok_or_else(|| self.ntlm_failure("the gateway's challenge is not base64"))?;
         self.read_past(io, &unauthorized, received).await?;
 
-        let authenticate = value(&client.authenticate(challenge).map_err(ntlm)?);
+        let authenticate = value(
+            &client
+                .authenticate(challenge)
+                .map_err(|e| self.ntlm_failure(e))?,
+        );
         match self
             .send(io, UpgradeAuth::Authorization(&authenticate), received)
             .await?
@@ -345,7 +342,7 @@ where
                     }
                     Ok(None) => read_more(io, &mut received.buf).await?,
                     Err(e) => {
-                        return Ok(match websocket::parse_unauthorized(&received.buf) {
+                        return Ok(match gateway_http::parse_unauthorized(&received.buf) {
                             Some(unauthorized) => {
                                 received.cookies.collect(&received.buf);
                                 Ok(Answer::Unauthorized(unauthorized))
@@ -394,6 +391,12 @@ where
     fn sign_in_failure(&self, error: GatewaySignInError) -> GatewayFailure {
         self.failure(GatewayFailureKind::SignIn(error))
     }
+
+    fn ntlm_failure(&self, reason: impl std::fmt::Display) -> GatewayFailure {
+        self.sign_in_failure(GatewaySignInError::Ntlm {
+            reason: reason.to_string(),
+        })
+    }
 }
 
 async fn read_more(io: &mut (impl AsyncRead + Unpin), buf: &mut Vec<u8>) -> io::Result<()> {
@@ -420,13 +423,12 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
         mut package: P,
         identity: &P::AuthenticationData,
         channel_binding: Option<&[u8]>,
-    ) -> Result<Self, GatewayFailureKind> {
+    ) -> sspi::Result<Self> {
         let credentials = package
             .acquire_credentials_handle()
             .with_credential_use(CredentialUse::Outbound)
             .with_auth_data(identity)
-            .execute(&mut package)
-            .map_err(ntlm_failure)?
+            .execute(&mut package)?
             .credentials_handle;
         Ok(Self {
             package,
@@ -435,15 +437,15 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
         })
     }
 
-    fn negotiate(&mut self) -> Result<Vec<u8>, GatewayFailureKind> {
+    fn negotiate(&mut self) -> sspi::Result<Vec<u8>> {
         self.step(Vec::new())
     }
 
-    fn authenticate(&mut self, challenge: Vec<u8>) -> Result<Vec<u8>, GatewayFailureKind> {
+    fn authenticate(&mut self, challenge: Vec<u8>) -> sspi::Result<Vec<u8>> {
         self.step(challenge)
     }
 
-    fn step(&mut self, token: Vec<u8>) -> Result<Vec<u8>, GatewayFailureKind> {
+    fn step(&mut self, token: Vec<u8>) -> sspi::Result<Vec<u8>> {
         let mut input = vec![SecurityBuffer::new(token, BufferType::Token)];
         if let Some(binding) = &self.channel_binding {
             input.push(SecurityBuffer::new(
@@ -461,10 +463,8 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
             .with_input(&mut input)
             .with_output(&mut output);
         self.package
-            .initialize_security_context_impl(&mut builder)
-            .map_err(ntlm_failure)?
-            .resolve_to_result()
-            .map_err(ntlm_failure)?;
+            .initialize_security_context_impl(&mut builder)?
+            .resolve_to_result()?;
         let [token] = output;
         Ok(token.buffer)
     }
@@ -622,7 +622,7 @@ pub(crate) mod tests {
             P::AuthenticationData: Clone,
         {
             let second = gateway.read_request().await;
-            let challenge = websocket::base64(&server.challenge(token(&second, scheme)));
+            let challenge = gateway_http::base64(&server.challenge(token(&second, scheme)));
             let header = format!(
                 "{}WWW-Authenticate: {scheme} {challenge}\r\nContent-Length: 341",
                 self.headers_of_the_401s[1]
@@ -656,7 +656,7 @@ pub(crate) mod tests {
             .lines()
             .find_map(|line| line.strip_prefix(&format!("Authorization: {scheme} ")))
             .unwrap_or_else(|| panic!("no {scheme} token in {request}"));
-        websocket::base64_decode(token).unwrap()
+        gateway_http::base64_decode(token).unwrap()
     }
 
     /// RFC 5929 section 4 for a certificate signed over SHA-256.

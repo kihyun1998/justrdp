@@ -178,7 +178,9 @@ sends an X.509 chain. Its `README.md` says so and that the capture's origin is u
 by [ADR-0002's amendment](0002-dependency-boundary.md) of the same day. The frame reader and the
 upgrade response check in `websocket.rs` do no I/O; the fuzz crate reaches them through
 `justrdp-tokio`'s `fuzzing` feature. The MS-TSGU sequence is `crates/justrdp/src/gateway.rs`. Since
-#825 the same row holds `two_connections.rs`, the HTTP body reader of the transport's other form.
+#825 the same row holds `two_connections.rs`, the HTTP body reader of the transport's other form, and
+since #826 `gateway_http.rs`, the requests, response header, 401 reader and cookies that
+`websocket.rs` held until then.
 
 **Note (2026-12-23, #658): the `justrdp-pdu` and `justrdp-security` rows allow `zeroize`.** They
 said "zero external dependencies" and "`justrdp-pdu` and nothing else" until

@@ -172,7 +172,7 @@ What the implementation settled:
   null, and a stated `Length` may be longer than the packet by no more than that pad. An odd string
   length, a field cut short and Base64 that is none are errors. A certificate container without an X.509
   element in DER gives no certificate. The certificate's Base64 may be broken into lines and lack its
-  padding, since the references read such text too (below); the stricter decoder in `websocket.rs` refuses it.
+  padding, since the references read such text too (below); the stricter decoder in `gateway_http.rs` refuses it.
 
 ## Code
 

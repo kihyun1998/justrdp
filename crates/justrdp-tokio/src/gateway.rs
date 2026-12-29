@@ -12,6 +12,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker, ready};
 use std::time::Duration;
 
@@ -30,12 +31,12 @@ use tokio::time::{Instant, Interval, Sleep};
 use tokio_rustls::client::TlsStream;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::gateway_auth::{self, Account, Exchange, GatewaySignIn, GatewaySignInError};
+use crate::gateway_auth::{self, Account, Exchange, GatewaySignIn, GatewaySignInError, Received};
+use crate::gateway_http::{self, RequestKind, UpgradeAuth, UpgradeError};
 use crate::trust::{TlsFailure, tls_handshake};
 use crate::two_connections::{self, BodyDecoder, ChunkError, TwoConnections};
 use crate::websocket::{
-    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, RequestKind,
-    UpgradeAuth, UpgradeError,
+    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG,
 };
 use crate::{ConnectTimeouts, Credentials, ServerAddr, SessionTransport, TrustPolicy};
 
@@ -53,16 +54,29 @@ pub const STAGE_IN_CONNECTION: &str = "gateway-in-connection";
 const MAX_PENDING_OUT: usize = 256 * 1024;
 
 const MAX_HELD_EVENTS: usize = 16;
-const MAX_HELD_MESSAGES: usize = MAX_HELD_EVENTS - 1;
+const KEPT_FOR_REAUTHENTICATION: usize = 1;
 
 /// How many bytes one read from the gateway takes.
 const READ_CHUNK: usize = 16 * 1024;
 
 const DEFAULT_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15 * 60);
 
-/// The env var naming a file that every MS-TSGU byte the gateway sends is appended to, as
-/// `JUSTRDP_CONNECT_CAPTURE_FILE` does for the connect sequence. An empty value counts as unset.
 const GATEWAY_CAPTURE_FILE: &str = "JUSTRDP_GATEWAY_CAPTURE_FILE";
+
+static CONNECTIONS_OPENED: AtomicUsize = AtomicUsize::new(0);
+
+fn next_capture_file() -> Option<String> {
+    let connection = CONNECTIONS_OPENED.fetch_add(1, Ordering::Relaxed) + 1;
+    capture_file(&std::env::var(GATEWAY_CAPTURE_FILE).ok()?, connection)
+}
+
+fn capture_file(named: &str, connection: usize) -> Option<String> {
+    match (named, connection) {
+        ("", _) => None,
+        (_, 1) => Some(named.to_string()),
+        _ => Some(format!("{named}.{connection}")),
+    }
+}
 
 /// The WebSocket status code of a normal closure (RFC 6455 section 7.4.1).
 const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
@@ -371,6 +385,7 @@ pub struct GatewayStream {
     close_waker: Option<Waker>,
     events: mpsc::Sender<GatewayEvent>,
     untaken_events: Option<mpsc::Receiver<GatewayEvent>>,
+    capture_file: Option<String>,
 }
 
 impl std::fmt::Debug for GatewayStream {
@@ -505,6 +520,7 @@ impl GatewayStream {
             close_waker: None,
             events,
             untaken_events: Some(untaken_events),
+            capture_file: next_capture_file(),
         }
     }
 
@@ -610,7 +626,9 @@ impl GatewayStream {
                 .map(|ended| self.io_ended |= ended)
                 .map_err(GatewayFailureKind::Chunk),
         };
-        crate::append_capture(GATEWAY_CAPTURE_FILE, data);
+        if let Some(file) = &self.capture_file {
+            crate::append_to(file, data);
+        }
         for control in control {
             match control {
                 Control::Ping(payload) => self.queue_frame(OPCODE_PONG, &payload)?,
@@ -641,7 +659,7 @@ impl GatewayStream {
                 GatewayAction::ServiceMessage { message } => {
                     let len = message.len();
                     let event = GatewayEvent::ServiceMessage { message };
-                    let has_room = self.events.capacity() > MAX_HELD_EVENTS - MAX_HELD_MESSAGES;
+                    let has_room = self.events.capacity() > KEPT_FOR_REAUTHENTICATION;
                     let held = has_room && self.events.try_send(event).is_ok();
                     tracing::debug!(len, held, "the RD Gateway sent a service message");
                 }
@@ -1373,11 +1391,7 @@ where
     };
     let context = RequestContext {
         host: &host_header(gateway),
-        correlation_id: options.correlation_id,
-        user_id: options.user_id.as_deref(),
-        #[cfg(test)]
-        without_upgrade: options.without_upgrade,
-        stage_timeout: options.timeouts.stage,
+        options: &options,
     };
     let mut stream = open_over(
         out, connect_in, context, machine, on_stage, sign_in, on_consent,
@@ -1513,12 +1527,26 @@ fn guid_text(bytes: [u8; 16]) -> String {
 
 struct RequestContext<'a> {
     host: &'a str,
-    correlation_id: Option<[u8; 16]>,
-    user_id: Option<&'a str>,
-    #[cfg(test)]
-    without_upgrade: bool,
-    /// Bounds each stage on its own, and not the host's answer to a question.
-    stage_timeout: Duration,
+    options: &'a GatewayOptions,
+}
+
+struct Requests<'a> {
+    context: &'a RequestContext<'a>,
+    connection_id: String,
+    correlation_id: Option<String>,
+}
+
+impl Requests<'_> {
+    fn build(&self, kind: RequestKind<'_>, auth: UpgradeAuth<'_>) -> Vec<u8> {
+        gateway_http::gateway_request(
+            kind,
+            self.context.host,
+            &self.connection_id,
+            self.correlation_id.as_deref(),
+            self.context.options.user_id.as_deref(),
+            auth,
+        )
+    }
 }
 
 async fn open_over<S>(
@@ -1547,7 +1575,7 @@ where
         on_stage,
         sign_in,
         on_consent,
-        context.stage_timeout,
+        context.options.timeouts.stage,
     )
     .await
 }
@@ -1581,7 +1609,7 @@ where
     P: AsyncFnMut() -> Option<Credentials>,
 {
     on_stage(STAGE_WEBSOCKET_UPGRADE);
-    let timeout = context.stage_timeout;
+    let options = context.options;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 16];
     let mut connection_id = [0u8; 16];
@@ -1593,33 +1621,26 @@ where
                 "OS RNG failed generating the WebSocket key",
             )),
         })?;
-    let connection_id = guid_text(connection_id);
-    let correlation_id = context.correlation_id.map(guid_text);
-    let request = |kind: RequestKind<'_>, auth: UpgradeAuth<'_>| {
-        websocket::gateway_request(
-            kind,
-            context.host,
-            &connection_id,
-            correlation_id.as_deref(),
-            context.user_id,
-            auth,
-        )
+    let requests = Requests {
+        context,
+        connection_id: guid_text(connection_id),
+        correlation_id: options.correlation_id.map(guid_text),
     };
 
-    let key = websocket::base64(&nonce);
+    let key = gateway_http::base64(&nonce);
     let expected_accept = websocket::accept_for(&key);
     let kind = RequestKind::Upgrade { key: &key };
     #[cfg(test)]
-    let kind = if context.without_upgrade {
+    let kind = if options.without_upgrade {
         RequestKind::Out
     } else {
         kind
     };
     let (answer, received) = Exchange {
-        request: |auth: UpgradeAuth<'_>| request(kind, auth),
+        request: |auth: UpgradeAuth<'_>| requests.build(kind, auth),
         accepted: |buf: &[u8]| out_answer(buf, &expected_accept),
         stage: STAGE_WEBSOCKET_UPGRADE,
-        timeout,
+        timeout: options.timeouts.stage,
     }
     .sign_in(
         &mut out.io,
@@ -1627,18 +1648,38 @@ where
         account.as_mut(),
     )
     .await?;
-    let mut body = match answer {
+    match answer {
         OutAnswer::WebSocket => {
             tracing::debug!("the RD Gateway upgraded the connection to WebSocket");
-            return Ok(SignedIn {
+            Ok(SignedIn {
                 io: Box::new(out.io),
                 framing: Framing::WebSocket(FrameDecoder::new()),
                 received: received.buf,
-            });
+            })
         }
-        OutAnswer::Body(body) => body,
-    };
+        OutAnswer::Body(body) => {
+            over_two_connections(
+                out.io, body, received, connect_in, &requests, on_stage, account,
+            )
+            .await
+        }
+    }
+}
 
+async fn over_two_connections<S, P>(
+    out: S,
+    mut body: BodyDecoder,
+    received: Received,
+    connect_in: impl AsyncFnOnce() -> Result<Connection<S>, GatewayFailure>,
+    requests: &Requests<'_>,
+    on_stage: &mut impl FnMut(&str),
+    mut account: Option<Account<'_, P>>,
+) -> Result<SignedIn, GatewayFailure>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    P: AsyncFnMut() -> Option<Credentials>,
+{
+    let timeout = requests.context.options.timeouts.stage;
     let cookies = &received.cookies;
     tracing::debug!(
         ?cookies,
@@ -1647,7 +1688,7 @@ where
     on_stage(STAGE_IN_CONNECTION);
     let mut input = connect_in().await?;
     Exchange {
-        request: |auth: UpgradeAuth<'_>| request(RequestKind::InSignIn { cookies }, auth),
+        request: |auth: UpgradeAuth<'_>| requests.build(RequestKind::InSignIn { cookies }, auth),
         accepted: |buf: &[u8]| Ok(two_connections::parse_in_response(buf)?.map(|len| (len, ()))),
         stage: STAGE_IN_CONNECTION,
         timeout,
@@ -1664,9 +1705,9 @@ where
     };
     drop(account);
 
-    let mut io = TwoConnections::new(out.io, input.io);
+    let mut io = TwoConnections::new(out, input.io);
     in_stage(STAGE_IN_CONNECTION, timeout, async {
-        io.write_all(&request(RequestKind::InData { cookies }, auth))
+        io.write_all(&requests.build(RequestKind::InData { cookies }, auth))
             .await?;
         io.flush().await?;
         io.read_past_seed(&mut body, &received.buf).await
@@ -2003,17 +2044,9 @@ pub(crate) mod tests {
         GatewaySignIn::with_cookie(|| panic!("the host was asked for the cookie"))
     }
 
-    const UPGRADE: RequestContext<'static> = RequestContext {
-        host: "gw.example",
-        correlation_id: None,
-        user_id: None,
-        without_upgrade: false,
-        stage_timeout: TIMEOUT,
-    };
-
     async fn open_over<S>(
         io: S,
-        context: RequestContext<'_>,
+        mut options: GatewayOptions,
         machine: GatewayStateMachine,
         on_stage: impl FnMut(&str),
         sign_in: GatewaySignIn<
@@ -2026,9 +2059,10 @@ pub(crate) mod tests {
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     {
+        options.timeouts.stage = stage_timeout;
         let context = RequestContext {
-            stage_timeout,
-            ..context
+            host: "gw.example",
+            options: &options,
         };
         let out = Connection {
             io,
@@ -2294,7 +2328,7 @@ pub(crate) mod tests {
         });
         let stream = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             gives("tok"),
@@ -2356,7 +2390,7 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         let mut stream = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| stages.push(stage.to_string()),
             gives("tok"),
@@ -2473,9 +2507,9 @@ pub(crate) mod tests {
             });
             open_over(
                 client,
-                RequestContext {
+                GatewayOptions {
                     correlation_id,
-                    ..UPGRADE
+                    ..GatewayOptions::default()
                 },
                 machine(),
                 |_| {},
@@ -2598,7 +2632,7 @@ pub(crate) mod tests {
         });
         open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             gives("tok"),
@@ -2694,7 +2728,7 @@ pub(crate) mod tests {
         });
         let mut stream = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             gives("tok"),
@@ -2708,6 +2742,24 @@ pub(crate) mod tests {
         assert_eq!(events.try_recv(), Ok(told("early")));
         assert_eq!(events.try_recv(), Ok(told("later")));
         assert_eq!(events.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    }
+
+    #[test]
+    fn each_gateway_connection_is_captured_in_a_file_of_its_own() {
+        let files = [1, 2, 3, 12].map(|connection| capture_file("cap.bin", connection));
+        assert_eq!(
+            files.each_ref().map(Option::as_deref),
+            [
+                Some("cap.bin"),
+                Some("cap.bin.2"),
+                Some("cap.bin.3"),
+                Some("cap.bin.12")
+            ]
+        );
+        assert_eq!(
+            [1, 2].map(|connection| capture_file("", connection)),
+            [None, None]
+        );
     }
 
     #[tokio::test]
@@ -2734,6 +2786,8 @@ pub(crate) mod tests {
         gateway.send(&flood()).await;
         assert_eq!(within(stream.read_u8()).await.unwrap(), b'x');
     }
+
+    const MAX_HELD_MESSAGES: usize = MAX_HELD_EVENTS - KEPT_FOR_REAUTHENTICATION;
 
     const CONTEXT: u64 = 0x0102_0304_0506_0708;
 
@@ -4192,7 +4246,7 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| stages.push(stage.to_string()),
             gives("tok"),
@@ -4248,7 +4302,7 @@ pub(crate) mod tests {
         let mut answer_rx = Some(answer_rx);
         open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| events.borrow_mut().push(stage.to_string()),
             GatewaySignIn::with_cookie(async || {
@@ -4299,7 +4353,7 @@ pub(crate) mod tests {
             let mut asked = 0;
             let failure = open_over(
                 client,
-                UPGRADE,
+                GatewayOptions::default(),
                 machine(),
                 |_| {},
                 GatewaySignIn::with_cookie(async || {
@@ -4337,12 +4391,7 @@ pub(crate) mod tests {
             (TrustPolicy::Tofu(Arc::new(store)), false),
             (TrustPolicy::Decider(Arc::new(Refuser)), true),
         ] {
-            let certified =
-                rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
-            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(crate::tests::server_config(
-                certified.cert.der().clone(),
-                certified.signing_key.serialize_der(),
-            )));
+            let (acceptor, _) = tls_acceptor(P256);
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
             let read = tokio::spawn(async move {
@@ -4493,7 +4542,7 @@ pub(crate) mod tests {
         let mut answer_rx = Some(answer_rx);
         let stream = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| stages.push(stage.to_string()),
             gives("tok"),
@@ -4547,7 +4596,7 @@ pub(crate) mod tests {
         let mut asked = 0;
         let failure = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| stages.push(stage.to_string()),
             gives("tok"),
@@ -4644,7 +4693,7 @@ pub(crate) mod tests {
         let mut seen_rx = Some(seen_rx);
         let failure = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             GatewaySignIn::with_cookie(async || {
@@ -4780,7 +4829,7 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         let failure = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |stage| stages.push(stage.to_string()),
             gives("tok"),
@@ -4863,7 +4912,7 @@ pub(crate) mod tests {
         };
         let failure = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             GatewaySignIn::with_cookie(async || {
@@ -5001,7 +5050,7 @@ pub(crate) mod tests {
         });
         let failure = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             cookie_never_asked(),
@@ -5178,7 +5227,7 @@ pub(crate) mod tests {
         });
         let mut stream = open_over(
             client,
-            UPGRADE,
+            GatewayOptions::default(),
             machine(),
             |_| {},
             gives(COOKIE),

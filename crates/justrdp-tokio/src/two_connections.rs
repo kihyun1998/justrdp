@@ -10,7 +10,7 @@ use std::task::{Context, Poll, ready};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
-use crate::websocket::{ResponseHeader, UpgradeError};
+use crate::gateway_http::{ResponseHeader, UpgradeError};
 
 /// The bytes a gateway puts at the front of the OUT response's body at least. MS-TSGU 3.3.5.1 says
 /// 100; Windows Server 2019 sends 10 (#825).

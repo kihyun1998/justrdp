@@ -55,7 +55,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   - **The password is asked for once** and signs both connections in, each with the binding of its own
     certificate. `Account` holds it from the question until IN is signed in or the attempt fails, and
     dropping it wipes it. Also **the maintainer's judgement** (#825). That it is gone by then follows
-    from the scope of `signed_in`; no test looks into the memory.
+    from `over_two_connections`, which takes the account by value and drops it there; no test looks into
+    the memory.
   - IN's own TLS handshake runs under `GatewayOptions::trust` again, so a `TrustDecider` is asked
     twice. The certificate does not have to be the first one's.
   - **IN takes two requests**, as FreeRDP sends them: one with `Content-Length: 0`, which signs in and
@@ -286,8 +287,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     of UTF-8 in an allocation of 131,072 (measured, #817), so at most about 2 MiB is held.
   - `GatewayEvent` is `#[non_exhaustive]`, and a reauthentication request (#819) is its second
     variant. The newest event is the one dropped when the channel is full, and losing that request
-    loses the session, so service messages take at most `MAX_HELD_MESSAGES`, 15 of the 16 places,
-    and the last is kept for a request. One place is enough: the gateway asks again only after the
+    loses the session, so service messages take at most 15 of the 16 places, and the last
+    (`KEPT_FOR_REAUTHENTICATION`) is kept for a request. One place is enough: the gateway asks again only after the
     session timeout has run once more, and a second request unread beside the first names the same
     tunnel.
   - It is accepted in every stage. A gateway that sends one before the channel is open does not
@@ -374,8 +375,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     `ADMX_TerminalServer` policy page).
   - **The stream has to be told, since it sees only the target's TLS records.**
     `SessionTransport::host_sends` says that the next write is the host's; the session runners call it
-    through `write_host_frame` (the doc of `run_session_with_commands` lists the commands it leaves
-    out). It is a method of the trait the runners take, with no default body, so a host's own wrapper
+    through `write_host_frame` (`restarts_idle_timeout` says for each `SessionCommand` whether it
+    counts). It is a method of the trait the runners take, with no default body, so a host's own wrapper
     around the stream does not compile without it. A host that drives the session without the runners
     calls it itself, and is ended in use if it does not. The write half `tokio::io::split` gives cannot make the call, so
     such a host keeps the stream itself within reach.
@@ -619,25 +620,28 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   redirection (#822)
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`, `reauthenticate_gateway`,
   `reauthenticate_gateway_over`, `reauthenticated`, `dial`,
-  `dialled`, `dial_in`, `prepared`, `over_transport`, `connection_to`, `open_over`, `signed_in`, `out_answer`, `run_sequence`,
+  `dialled`, `dial_in`, `prepared`, `over_transport`, `connection_to`, `open_over`, `signed_in`,
+  `over_two_connections`, `Requests`, `out_answer`, `run_sequence`,
   `GatewayTransport`, `Framing`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `take_events`,
-  `GatewayEvent`, `MAX_HELD_EVENTS`, `MAX_HELD_MESSAGES`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
+  `GatewayEvent`, `MAX_HELD_EVENTS`, `KEPT_FOR_REAUTHENTICATION`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
   `GatewayFailureKind`, `MAX_PENDING_OUT`, `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`,
   `GatewayIdleTimeout`, `IdleTimer`, `idle_out`, `send_close`,
   `poll_close_response`, `poll_close`, `poll_shutdown_through_tls`, `waking_all`,
-  `GATEWAY_CAPTURE_FILE`
+  `GATEWAY_CAPTURE_FILE`, `capture_file`
 - `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
   `channel_binding`, `Account`, `Exchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
 - `justrdp/src/tls.rs` — `end_point_hash`, `EndPointHash`
 - `justrdp-tokio/src/two_connections.rs` — `TwoConnections`, `read_past_seed`, `BodyDecoder`, `ChunkError`,
   `encode_chunk`, `parse_out_response`, `parse_in_response`, and the stand-in gateway of two
   connections (`TwoEnds`)
-- `justrdp-tokio/src/websocket.rs` — `gateway_request`, `RequestKind`, `UpgradeAuth`, `parse_upgrade_response`,
-  `HttpCookies`, `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
-  `MAX_UPGRADE_RESPONSE_LEN`
+- `justrdp-tokio/src/gateway_http.rs` — the HTTP of both transports: `gateway_request`, `RequestKind`,
+  `UpgradeAuth`, `HttpCookies`, `ResponseHeader`, `parse_unauthorized`, `Unauthorized`, `UpgradeError`,
+  `base64`, `base64_decode`, `MAX_UPGRADE_RESPONSE_LEN`
+- `justrdp-tokio/src/websocket.rs` — `parse_upgrade_response`, `accept_for`, `encode_frame`, `FrameDecoder`,
+  `FrameError`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
-  `SessionTransport`, `write_host_frame`, `gateway_end`, `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
+  `SessionTransport`, `write_host_frame`, `restarts_idle_timeout`, `gateway_end`, `ended_by`, `settle_session_end`, `relay_gateway`, `relay_gateway_closing`,
   `relay_gateway_closing_with_next_data`, `open_tunnel`, `gated_session_server`,
   `a_real_rd_gateway_reaches_the_target_server`,
   `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`
@@ -700,11 +704,11 @@ none is committed:
 | `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN` | the target's logon |
 | `JUSTRDP_TEST_SERVER` | the VM whose harness lock the test holds, as for the real-VM tests; optional, but with `JUSTRDP_TEST_GATEWAY_IDLE`, or `JUSTRDP_TEST_GATEWAY_REAUTH` set to `refuse` or `ignore`, it has to name the target's VM, since the test then signs out the account's session there, on .136 when unset |
 | `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, its pointer moved every 20 s: for a system message set during it, or to pass the gateway's idle timeout in use |
-| `JUSTRDP_TEST_GATEWAY_IDLE` | optional: `1` gives the session no input, and the test passes only when the gateway's idle timeout ends it. With `sound`, the client also takes sound and confirms each block, and one has to have arrived in the last 5 s before the end: start a sound in the session once it is active, that lasts past the timeout |
+| `JUSTRDP_TEST_GATEWAY_IDLE` | optional: `1` gives the session no input, and the test passes only when the gateway's idle timeout ends it. With `sound`, the client also takes sound and confirms each block, and one has to have arrived in the last 5 s before the end: start a sound in the session once it is active, that lasts past the timeout. Set with `JUSTRDP_TEST_GATEWAY_HOLD` or `JUSTRDP_TEST_GATEWAY_REAUTH`, it stops the test before anything is dialled |
 | `JUSTRDP_TEST_GATEWAY_REAUTH` | optional, for a gateway whose session timeout is set to reauthenticate, with a `JUSTRDP_TEST_GATEWAY_HOLD` more than 3 minutes past it: `answer` signs in again at each request and passes when the session outlives them; `refuse` signs in again as an account that does not exist and `ignore` does not advertise the capability, and both pass when the gateway closes the channel |
 | `JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS` | optional: when set, the request leaves the WebSocket upgrade out, so a gateway that takes it answers 200, and the test passes only over two connections. The switch is a `cfg(test)` field, out of a host's reach |
 | `JUSTRDP_TEST_GATEWAY_REDIRECTOR` | only for `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`, which also needs the cookie: a server that redirects to the target ([its fixture](../../../crates/justrdp-tokio/tests/fixtures/freerdp_redirector/README.md)), `host` or `host:port` as the gateway reaches it |
-| `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
+| `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to, one for each gateway connection opened in the process (#826): the first writes the file named, the next ones that name with `.2`, `.3` and so on after it. A transport of two connections counts as one, since only OUT carries the gateway's packets. An empty value counts as unset |
 
 ```sh
 cargo test -p justrdp-tokio --lib a_real_rd_gateway_reaches_the_target_server -- --ignored --nocapture
@@ -1095,10 +1099,10 @@ presents neither.
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the cookie, in clear and
   masked.
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — nine parsers
-  read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
-  `FrameDecoder::feed`, `parse_upgrade_response`, `parse_unauthorized`, and for two connections
-  `parse_out_response`, `parse_in_response`, `BodyDecoder::feed` and `HttpCookies::collect` (#825). Each has a property and a fuzz target.
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — the parsers
+  that read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
+  `FrameDecoder::feed`, `parse_upgrade_response`, `parse_unauthorized`, whose challenge `base64_decode`
+  reads (#744), and for two connections `parse_out_response`, `parse_in_response`, `BodyDecoder::feed` and `HttpCookies::collect` (#825). Each has a property and a fuzz target.
   **`tsgu`'s undirected property reaches only the header** (#612): random bytes rarely form a
   `packetLength` that covers a body, so the bodies are reached by its corrupted-packet property,
   which overwrites and truncates valid packets. The properties here are built the same way, from
@@ -1136,10 +1140,9 @@ presents neither.
   bump or a change to either moves both (#744). `waking_all` also serves the OS CredSSP stream
   (`OsCredSspStream::poll_channel`, #733).
 - [Session loop & PDU dispatch](session-loop-dispatch.md) — the session runners read and write a
-  `SessionStream`, and what goes out only while the stream is read stops with them. A new
-  `SessionCommand` has to be written with `write_host_frame` when it is input or a request of the
-  host's, or the gateway's idle timeout does not count it, and with `write_frame` when it carries a
-  message on a channel (#818, #828).
+  `SessionStream`, and what goes out only while the stream is read stops with them. Which
+  commands of the host restart the gateway's idle timeout is theirs to say
+  ([Adapter drive loop](adapter-drive-loop.md), #818, #828).
 - [Wire framing primitives](wire-framing.md) — `tsgu` reads through `ReadCursor`.
 - [Server redirection](server-redirection.md) — a redirected connection's next tunnel: which names the gateway
   is asked for, and in what order (#822).
@@ -1196,5 +1199,7 @@ presents neither.
 - **No test closes a real gateway's tunnel from the client's side.** The real-gateway test signs the
   session out, and the gateway then closes first (#774). The close response was measured before that
   (`## Reference behaviour`); the loopback tests cover the order.
-- **`JUSTRDP_GATEWAY_CAPTURE_FILE` has no test of its own**: it calls the same `append_capture`
-  the connect and session captures use.
+- **No test covers that a stream writes to the capture file of its own**, only how the files are named
+  (`each_gateway_connection_is_captured_in_a_file_of_its_own`). Measured with the variable
+  set (2026-12-30, #826): `cargo test -p justrdp-tokio --lib reauthenticat` ran 8 tests and wrote 13
+  files, each opening with a handshake response.
