@@ -2,19 +2,20 @@
 
 ## What it is
 
-Reaching a server that only an RD Gateway can reach (`[MS-TSGU]`, HTTP transport over
-WebSocket). The client opens TLS to the gateway, upgrades an HTTP request to WebSocket, and runs
-four request/response pairs: handshake, tunnel create, tunnel authorize, channel create. A
-gateway may put a consent message in its tunnel response, which the host accepts or declines
+Reaching a server that only an RD Gateway can reach (`[MS-TSGU]`, HTTP transport). The client opens
+TLS to the gateway, asks to upgrade an HTTP request to WebSocket, or opens a second connection where
+the gateway does not take the upgrade, and runs four request/response pairs: handshake, tunnel
+create, tunnel authorize, channel create. A gateway may put a consent message in its tunnel response, which the host accepts or declines
 before the tunnel is authorized, and it may send its administrator's system message at any time,
 which goes to the host as text. It may also ask the client to authenticate again while the session
 runs, which the host answers over a second connection. Once the channel is open
 the gateway relays opaque bytes, and the whole RDP connection (X.224, the target's own TLS,
 CredSSP) runs end to end with the target inside data packets.
 
-The WebSocket transport is built, with two ways to sign in to the gateway: a PAA cookie, which the
-host gives when it is asked, right before the tunnel create, or an account and password over HTTP
-NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the rest.
+Both forms of the HTTP transport are built, the WebSocket and the two connections (#825), with two
+ways to sign in to the gateway: a PAA cookie, which the host gives when it is asked, right before the
+tunnel create, or an account and password over HTTP NTLM on each connection (#744). See
+`## Known holes / open` for the rest.
 
 ## Governing decisions
 
@@ -36,9 +37,56 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
 
 - **Three layers, and each owns one framing.** `justrdp_pdu::tsgu` is bytes to packets.
   `justrdp::gateway::GatewayStateMachine` is the sequence, and it frames the gateway's bytes
-  into packets by `packetLength`. `justrdp_tokio::GatewayStream` is TLS, the WebSocket and the
-  stream a connect runs over.
-- **WebSocket frames carry a byte stream, not messages.** The payload of every binary frame is
+  into packets by `packetLength`. `justrdp_tokio::GatewayStream` is TLS, the WebSocket or the two
+  HTTP bodies (`Framing`), and the stream a connect runs over.
+- **A gateway that answers the upgrade with HTTP 200 is used over two connections** (#825,
+  `[MS-TSGU]` 3.3.5.1 and 3.3.5.2). The connection that asked becomes OUT: the body of its response is
+  the gateway's packets. A second one, IN, sends `RDG_IN_DATA` under the same `RDG-Connection-Id`, and
+  the body of that request is the client's packets, in chunks. `TwoConnections` reads from the one and
+  writes to the other, and the state machine and everything above the framing are the same.
+  - **The gateway's answer chooses the transport, and the host is told which**
+    (`GatewayStream::transport`). There is no option to force one. A gateway that answers 101 gets the
+    same bytes as before #825. That is **the maintainer's judgement** (#825).
+  - **`open_gateway_over` asks the host for the second connection**, and only once the 200 is there,
+    so the host can check its far end as it did the first's. `open_gateway` dials it to the address the
+    first one reached, as FreeRDP does (`rdg.c`, `rdg_connect`): the name may stand for several
+    gateways, and the two have to meet at one. The two `reauthenticate_gateway` functions do the same.
+    All three are **the maintainer's judgement** (#825).
+  - **The password is asked for once** and signs both connections in, each with the binding of its own
+    certificate. `Account` holds it from the question until IN is signed in or the attempt fails, and
+    dropping it wipes it. Also **the maintainer's judgement** (#825). That it is gone by then follows
+    from the scope of `signed_in`; no test looks into the memory.
+  - IN's own TLS handshake runs under `GatewayOptions::trust` again, so a `TrustDecider` is asked
+    twice. The certificate does not have to be the first one's.
+  - **IN takes two requests**, as FreeRDP sends them: one with `Content-Length: 0`, which signs in and
+    is answered, then one with `Transfer-Encoding: chunked`, which is not. NTLM needs the first, since
+    a request with a body cannot be sent again after a 401. The Windows gateway took a cookie without
+    it (`## Reference behaviour`).
+  - **What the gateway sends on OUT before the client's first packet is skipped.** 3.3.5.1 puts "a
+    random entity body of limited size (100 bytes)" there and the Windows gateway sent 10, so the length
+    is not assumed: `read_past_seed` waits for 10 bytes and takes what has arrived with them. Nothing
+    else can be there, since the gateway only answers. Bytes that come later than that are read as
+    packets (`## Known holes / open`). FreeRDP skips 10 (`rdg_skip_seed_payload`).
+  - A body without a length runs to the end of the connection, which is what the Windows gateway sends,
+    and one in chunks is read as chunks. A 200 with a `Content-Length`, or with another transfer
+    coding, cannot carry a session and fails `gateway-websocket-upgrade` with its status, as every 200
+    did before. FreeRDP does not refuse a length: it reads that much of the body for four content types
+    (`http.c`, `http_response_recv`) and goes on.
+  - **`gateway-in-connection` is a stage of its own**, from the 200 to the first packet: the dial, TLS,
+    the sign-in, the chunked request and the skipped bytes. The dial has the TCP timeout and each wait
+    for the gateway the stage timeout; the host's own dial has none, like its other answers.
+  - **The end of either connection ends the stream.** OUT is read first, so a close packet that has
+    arrived by the time IN ends is still read, unless something waits to be written: a read writes
+    that first, as over a WebSocket, and its failure on IN is then the end. A close packet that comes
+    after IN's end is not read. Bytes on IN are its HTTP response: they are logged by length and
+    dropped. FreeRDP does not watch IN.
+  - Shutting down sends the close packet, waits for the response as over a WebSocket, and shuts both
+    connections, also where the close packet could not be written because IN is gone or takes no
+    bytes; the shutdown then fails with that error, and OUT is closed all the same. No last chunk is
+    sent, as FreeRDP sends none; the Windows gateway answers it with the reset it answers the end of
+    IN with. An error that says the gateway has already dropped a
+    connection counts as shut, since it drops the one when the other ends.
+- **WebSocket frames carry a byte stream, not messages**, and so do the chunks. The payload of every binary frame is
   appended to one stream and split by `packetLength`, as FreeRDP does for every packet but a
   data packet (`rdg.c`, `rdg_read_all`/`rdg_process_packet`; its data path reads `cbDataLen`
   bytes instead, below). A packet may span frames and a frame may hold several
@@ -145,9 +193,10 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   sends `ExtendedAuth` 0 (`HTTP_EXTENDED_AUTH_NONE`, 2.2.5.3.2), reads nothing into the response's
   `ExtendedAuth`, since what authenticated was the HTTP request, and sends the tunnel create with
   `fieldsPresent` 0 without asking. The cookie sequence's bytes are unchanged.
-- **HTTP NTLM is three requests on one connection** (#744, `UpgradeExchange`): one that
+- **HTTP NTLM is three requests on one connection** (#744, `Exchange`): one that
   authenticates nothing, one with the negotiate message, one with the authenticate message, each
-  the whole upgrade request with the same key and `RDG-Connection-Id`, and no `RDG-Auth-Scheme`.
+  the whole upgrade request with the same key and `RDG-Connection-Id`, and no `RDG-Auth-Scheme`. On IN
+  each is the `RDG_IN_DATA` request with no body (#825).
   - 3.3.5.1 has the client preselect `Negotiate` in its first request, as FreeRDP does (`rdg.c`).
     This client's first request carries no token, so the host is asked only by a gateway that wants
     a password. It costs one round trip.
@@ -155,7 +204,7 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     configuration NLA has (`ntlm_only_negotiate`). Basic and Digest are not used.
   - The answer is final: a 401 to the authenticate message is `GatewaySignInError::Refused`, and
     the exchange is not started again.
-  - NTLM authenticates a connection, and `open_gateway_over` cannot dial another, so a 401 after
+  - NTLM authenticates a connection, and the exchange is not moved to another, so a 401 after
     which no request can follow (`Connection: close`, HTTP/1.0, no `Content-Length`) is
     `ConnectionNotKept`. A chunked body counts as one: no gateway has been seen to send it. The
     body of any other 401 is read past, up to 64 KiB.
@@ -201,8 +250,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
     handed over: the field's presence is what the spec keys on. IronRDP treats an empty one as
     absent. What a Windows gateway with no message configured sends is not measured.
   - A tunnel response with a non-zero `statusCode` asks for no consent, whatever its fields.
-  - The stage stays `gateway-tunnel-create` while the answer is awaited; there is no ninth
-    stage.
+  - The stage stays `gateway-tunnel-create` while the answer is awaited; consent has no stage of
+    its own.
 - **A service message goes to the host as text, and nothing waits for it** (#817). The gateway sends
   its administrator's system message as `HTTP_SERVICE_MESSAGE` (`[MS-TSGU]` 2.2.10.13). The core
   emits `GatewayAction::ServiceMessage`; the adapter puts a `GatewayEvent::ServiceMessage` in a
@@ -248,7 +297,9 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   (3.1.2.2). The core emits `GatewayAction::ReauthenticationRequested` with the tunnel context, the
   adapter a `GatewayEvent` of the same name, and the host calls `reauthenticate_gateway`. That
   dials the gateway, signs in, puts the context in the tunnel create's `reauthTunnelContext`, goes
-  through the channel create and closes. The session never leaves the first connection.
+  through the channel create and closes. The session never leaves the connection, or the two, it was
+  opened on. "Second connection" below is the reauthentication's, which over the two-connection
+  transport is a pair itself (#825).
   - **The host signs in anew.** The library keeps no cookie, account or password from the first
     sign-in, so it cannot answer the request by itself, and it hands the request out where IronRDP
     answers it in the background with a connection factory it holds (`ironrdp-mstsgu`, `lib.rs`).
@@ -503,7 +554,8 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `Zeroizing`. `poll_leave_stage` zeroes the write buffer each time it has drained while the tunnel
   opens, so an open tunnel's writes, one frame for each of the session's, zero nothing. The masked
   frame counts as a copy: the mask is sent in front of it. The buffer never moves with the cookie in
-  it, since nothing else is queued until it has drained.
+  it, since nothing else is queued until it has drained. A chunk is written into the same buffer, grown
+  once before it (#825).
 - **The `authnCookie` a channel response carries is zeroed too** (#658; the maintainer's call at its
   review, 2026-12-23): the decoded field, the machine's `inbox`, and the stream's read buffer and
   unmasked bytes. The machine and the stream zero those buffers only in a call that began before the
@@ -539,17 +591,21 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `takes_reauthentication`, `reauthenticating`
 - `justrdp-tokio/src/gateway.rs` — `open_gateway`, `open_gateway_over`, `reauthenticate_gateway`,
   `reauthenticate_gateway_over`, `reauthenticated`, `dial`,
-  `prepared`, `over_transport`, `open_over`, `upgrade_to_websocket`, `run_sequence`, `Question`, `act`, `host_header`, `guid_text`,
+  `dialled`, `dial_in`, `prepared`, `over_transport`, `connection_to`, `open_over`, `signed_in`, `out_answer`, `run_sequence`,
+  `GatewayTransport`, `Framing`, `Question`, `act`, `host_header`, `guid_text`,
   `announce_up_to`, `GatewayStream`, `close_status`, `tls_key_exchange_group`, `take_events`,
   `GatewayEvent`, `MAX_HELD_EVENTS`, `MAX_HELD_MESSAGES`, `GatewayClosed`, `GatewayOptions`, `GatewayFailure`,
   `GatewayFailureKind`, `MAX_PENDING_OUT`, `DEFAULT_KEEP_ALIVE_INTERVAL`, `keep_alive_timer`,
   `GatewayIdleTimeout`, `IdleTimer`, `idle_out`, `send_close`,
-  `poll_close_response`, `poll_close_websocket`, `poll_shutdown_through_tls`, `waking_all`,
+  `poll_close_response`, `poll_close`, `poll_shutdown_through_tls`, `waking_all`,
   `GATEWAY_CAPTURE_FILE`
 - `justrdp-tokio/src/gateway_auth.rs` — `GatewaySignIn`, `NeverAsked`, `GatewaySignInError`,
-  `channel_binding`, `UpgradeExchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
+  `channel_binding`, `Account`, `Exchange`, `NtlmClient`, `NtlmGateway` (the tests' gateway)
 - `justrdp/src/tls.rs` — `end_point_hash`, `EndPointHash`
-- `justrdp-tokio/src/websocket.rs` — `upgrade_request`, `UpgradeAuth`, `parse_upgrade_response`,
+- `justrdp-tokio/src/two_connections.rs` — `TwoConnections`, `read_past_seed`, `BodyDecoder`, `ChunkError`,
+  `encode_chunk`, `parse_out_response`, `parse_in_response`, and the stand-in gateway of two
+  connections (`TwoEnds`)
+- `justrdp-tokio/src/websocket.rs` — `gateway_request`, `RequestKind`, `UpgradeAuth`, `parse_upgrade_response`,
   `parse_unauthorized`, `Unauthorized`, `accept_for`, `base64`, `base64_decode`, `encode_frame`, `FrameDecoder`, `FrameError`, `UpgradeError`,
   `MAX_UPGRADE_RESPONSE_LEN`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,
@@ -558,12 +614,13 @@ NTLM during the WebSocket upgrade (#744). See `## Known holes / open` for the re
   `a_real_rd_gateway_reaches_the_target_server`
 - `fuzz/fuzz_targets/tsgu.rs`, `fuzz/fuzz_targets/gateway.rs`, `fuzz/fuzz_targets/websocket.rs`
 - Stage strings: `gateway-tcp-connect`, `gateway-tls-handshake`, `gateway-websocket-upgrade`,
+  `gateway-in-connection` (two connections only),
   `gateway-handshake`, `gateway-tunnel-create`, `gateway-tunnel-auth`, `gateway-channel-create`,
   `gateway-channel-open`
 - `justrdp/src/advertise.rs` — `check_correlation_id`, shared with the Connection Request (#666)
 - Spec sections cited inline: `[MS-TSGU]` 2.2.3.2.2, 2.2.3.2.3, 2.2.5.3, 2.2.6, 2.2.10, 3.1.2.2, 3.3.3.1,
-  3.3.5.1, 3.3.5.3.2, 3.3.6.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
-  RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4
+  3.3.5.1, 3.3.5.2, 3.3.5.3.2, 3.3.6.2, 3.3.6.4, 3.5.2.1, 3.7.3, 3.7.5.2 to 3.7.5.4; `[MS-RDPBCGR]` 2.2.1.1.2; `[MS-RDPEUDP]` 2.2.2.8;
+  RFC 6455 1.3, 4.1, 5.1 to 5.5; RFC 5929 4; RFC 9112 6.3, 7.1
 
 ## Reference behaviour
 
@@ -616,6 +673,7 @@ none is committed:
 | `JUSTRDP_TEST_GATEWAY_HOLD` | optional: how many seconds the session stays up before the test signs it out, its pointer moved every 20 s: for a system message set during it, or to pass the gateway's idle timeout in use |
 | `JUSTRDP_TEST_GATEWAY_IDLE` | optional: when set, the session is left alone, and the test passes only when the gateway's idle timeout ends it |
 | `JUSTRDP_TEST_GATEWAY_REAUTH` | optional, for a gateway whose session timeout is set to reauthenticate, with a `JUSTRDP_TEST_GATEWAY_HOLD` more than 3 minutes past it: `answer` signs in again at each request and passes when the session outlives them; `refuse` signs in again as an account that does not exist and `ignore` does not advertise the capability, and both pass when the gateway closes the channel |
+| `JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS` | optional: when set, the request leaves the WebSocket upgrade out, so a gateway that takes it answers 200, and the test passes only over two connections. The switch is a `cfg(test)` field, out of a host's reach |
 | `JUSTRDP_GATEWAY_CAPTURE_FILE` | optional: a file every MS-TSGU byte the gateway sends is appended to |
 
 ```sh
@@ -624,7 +682,7 @@ cargo test -p justrdp-tokio --lib a_real_rd_gateway_reaches_the_target_server --
 
 The test accepts a consent message and prints it, and prints each service message with the seconds
 since the tunnel opened. The capture is server-to-client, after the
-WebSocket frames are read, so the cookie is not in it. A consent message would be, a channel
+WebSocket frames or HTTP chunks are read, so the cookie is not in it. A consent message would be, a channel
 response's `authnCookie` would be, and so are the target's bytes (TLS records). Read it before
 committing it.
 
@@ -802,6 +860,37 @@ the shutdown got the close response with status 0 in under 1 ms, and in 18 ms in
 keep-alives on an open channel is not measured, since the probe's idle target ends at 90 s. No other
 gateway was measured.
 
+**The two-connection transport on the same gateway** (#825, 2026-12-29). A probe that is not this
+client, in plugin authentication with a PAA cookie:
+
+| Sent | Answer |
+|---|---|
+| `RDG_OUT_DATA` with no upgrade headers | `200 OK` with no length, then a body of 10 bytes, `AB CD` five times; the connection stays open, and the packets follow as they are, in no chunks |
+| `RDG_IN_DATA` with `Content-Length: 0` | `200 OK`, `Content-Length: 0` |
+| `RDG_IN_DATA` with `Transfer-Encoding: chunked`, then one packet in each chunk | nothing on IN; each packet's answer on OUT |
+| the chunked request with no empty one before it | the same (1 run) |
+| a close channel packet | the close response on OUT, status 0; both connections stay open |
+| the last chunk, after that or on an open channel | both connections are reset within 0.1 s (4 runs) |
+| the end of IN on an open channel | OUT is reset within 2 ms |
+| the end of OUT on an open channel | nothing on IN in 3 s |
+
+Then the real-gateway test with the upgrade left out:
+
+| Signed in with | Result |
+|---|---|
+| a PAA cookie (plugin authentication) | 16 runs, each session-active at 1280×800. 15 were signed out, the gateway closing with `0x800759D8` 5 s after the logoff as over a WebSocket; one did not end (below) |
+| the password (native authentication, `EnforceChannelBinding` on) | 2 runs, both signed out; the host was asked once, and NTLM signed each connection in |
+| the password, with a session timeout of 2 minutes set to reauthenticate | the second of those runs: asked at 119.8 s, `reauthenticate_gateway` answered over two connections, event 310 one minute later, and the session went on to 222 s, when the test signed it out |
+
+- In the run that did not end, the target logged `EvDisconnected 0xd0000001` for the logoff and never
+  event 24, the disconnect every other run has. The gateway logged its own disconnect only when the
+  test gave up at 180 s, so it had nothing to close before.
+- The gateway's `TerminalServices-Gateway/Operational` log has event 312 for OUT and 313 for IN,
+  more than once with a password, and names the transport `HTTP` for both forms.
+- **What `mstsc.exe` does with a 200 is not known.** Nobody has measured it.
+- A gateway that does not take the upgrade by itself was not measured: this one takes it when asked.
+  Nor was a gateway behind a proxy, or one that sends its body in chunks.
+
 **A third-party gateway that authenticates PAA cookies needs `RDG-Correlation-Id`** (#666,
 measured by the maintainer with a relay host on `ironrdp-mstsgu`, not with justrdp, on
 2026-11-10 and 2026-11-30). Without the header it resets the connection before the first
@@ -853,9 +942,10 @@ presents neither.
 
 - [Freed memory holds no secret](../invariant/freed-memory-holds-no-secret.md) — the cookie, in clear and
   masked.
-- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — five parsers
+- [Untrusted decode never panics](../invariant/untrusted-decode-never-panics.md) — eight parsers
   read the gateway's bytes: `tsgu::Packet::decode`, `GatewayStateMachine::receive`,
-  `FrameDecoder::feed`, `parse_upgrade_response` and `parse_unauthorized`. Each has a property and a fuzz target.
+  `FrameDecoder::feed`, `parse_upgrade_response`, `parse_unauthorized`, and for two connections
+  `parse_out_response`, `parse_in_response` and `BodyDecoder::feed` (#825). Each has a property and a fuzz target.
   **`tsgu`'s undirected property reaches only the header** (#612): random bytes rarely form a
   `packetLength` that covers a body, so the bodies are reached by its corrupted-packet property,
   which overwrites and truncates valid packets. The properties here are built the same way, from
@@ -905,7 +995,17 @@ presents neither.
 ## Known holes / open
 
 - **Not built**: Kerberos to the gateway (#45), Basic and Digest HTTP authentication, `SSPI_NTLM`
-  extended authentication, the legacy dual-channel HTTP transport and the RPC transport, UDP, and HTTP proxies.
+  extended authentication, the RPC transport, UDP, and HTTP proxies.
+- **Random bytes on OUT that come in two parts can fail the tunnel** (#825). What arrives after the
+  first 10 or more were skipped is read as a packet, and `gateway-handshake` fails with `PacketTooLong`.
+  They would have to come later than IN's dial, TLS handshake and sign-in take. The Windows gateway
+  sends its 10 with the response; a gateway that sends the 100 of 3.3.5.1 was not measured.
+- **Cookies are not carried from OUT to IN** (#825). A `Set-Cookie` on OUT's 200 is not sent with the
+  `RDG_IN_DATA` requests, so a proxy that picks the server by a cookie may send IN to another gateway
+  than OUT. FreeRDP collects cookies and sends them (`http.c`). No such gateway was at hand.
+- **The status of an answer to the chunked `RDG_IN_DATA` request is not read** (#825). A gateway that
+  refuses that request and keeps the connection shows as a timeout of `gateway-handshake`, and one that
+  closes it as an I/O failure there; the length of the answer is in the debug log.
 - **`Ok` from `reauthenticate_gateway` is not the gateway's verdict** (#819), which reaches the client
   only on the session's own connection (`## Design model`).
 - **What still waits in the socket when the idle timeout passes is not read** (#818). A host that had

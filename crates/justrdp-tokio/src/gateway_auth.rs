@@ -15,7 +15,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio_rustls::client::TlsStream;
 
 use crate::Credentials;
-use crate::gateway::{GatewayFailure, GatewayFailureKind, STAGE_WEBSOCKET_UPGRADE, in_stage};
+use crate::gateway::{GatewayFailure, GatewayFailureKind, in_stage};
 use crate::websocket::{self, Unauthorized, UpgradeAuth, UpgradeError};
 
 /// How the host signs in to the RD Gateway, with the callback that gives what the gateway needs.
@@ -29,7 +29,8 @@ pub enum GatewaySignIn<C, P> {
     /// Pluggable authentication (PAA): the gateway checks a cookie it or its portal issued.
     ///
     /// The callback is asked in [`justrdp::gateway::STAGE_TUNNEL_CREATE`], right before the
-    /// tunnel create that carries the cookie, once the gateway upgraded the connection and its
+    /// tunnel create that carries the cookie, once the gateway took the connection, or both of
+    /// [`GatewayTransport::TwoConnections`](crate::GatewayTransport::TwoConnections), and its
     /// handshake response offered PAA. The cookie is written to the gateway and to nothing else.
     /// `None` gives no cookie: the tunnel create is not sent, the connection is closed and the
     /// failure is [`justrdp::gateway::GatewayErrorKind::CookieDeclined`] in that stage. A cookie
@@ -38,10 +39,16 @@ pub enum GatewaySignIn<C, P> {
     /// An account name and password, checked by the gateway itself over HTTP NTLM. The password
     /// does not leave the process: the gateway gets an NTLM response made with it.
     ///
-    /// The callback is asked in [`STAGE_WEBSOCKET_UPGRADE`],
+    /// The callback is asked in [`STAGE_WEBSOCKET_UPGRADE`](crate::STAGE_WEBSOCKET_UPGRADE),
     /// when the gateway answered HTTP 401 with a scheme that carries NTLM: `Negotiate`, or
     /// `NTLM` where that is not offered. A gateway that upgrades the connection without
     /// authentication never asks. Failures are [`GatewayFailureKind::SignIn`] in that stage.
+    ///
+    /// NTLM signs one connection in, so with
+    /// [`GatewayTransport::TwoConnections`](crate::GatewayTransport::TwoConnections) the second is
+    /// signed in the same way in [`STAGE_IN_CONNECTION`](crate::STAGE_IN_CONNECTION), without
+    /// another question. Where the gateway wants the account on the second alone, the callback is asked in that stage. The password is kept in memory for that, and wiped once it is signed in or
+    /// the attempt has failed.
     ///
     /// The response is bound to the gateway's certificate (RFC 5929 `tls-server-end-point`), so
     /// a gateway that checks the binding refuses it where something between the two ends TLS. It
@@ -116,19 +123,8 @@ impl std::fmt::Display for GatewaySignInError {
 
 impl std::error::Error for GatewaySignInError {}
 
-fn failure(kind: GatewayFailureKind) -> GatewayFailure {
-    GatewayFailure {
-        stage: STAGE_WEBSOCKET_UPGRADE,
-        kind,
-    }
-}
-
-fn sign_in_failure(error: GatewaySignInError) -> GatewayFailure {
-    failure(GatewayFailureKind::SignIn(error))
-}
-
-fn ntlm_failure(reason: impl std::fmt::Display) -> GatewayFailure {
-    sign_in_failure(GatewaySignInError::Ntlm {
+fn ntlm_failure(reason: impl std::fmt::Display) -> GatewayFailureKind {
+    GatewayFailureKind::SignIn(GatewaySignInError::Ntlm {
         reason: reason.to_string(),
     })
 }
@@ -167,67 +163,114 @@ fn sec_channel_bindings(application_data: &[u8]) -> Vec<u8> {
     out
 }
 
-pub(crate) struct UpgradeExchange<F> {
-    pub(crate) request: F,
-    pub(crate) expected_accept: String,
-    pub(crate) timeout: Duration,
+pub(crate) struct Account<'a, P> {
+    on_password: &'a mut P,
+    given: Option<Credentials>,
 }
 
-enum Answer {
-    Upgraded,
-    Unauthorized(Unauthorized),
-}
-
-impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
-    pub(crate) async fn upgrade_for_cookie<S>(&self, io: &mut S) -> Result<Vec<u8>, GatewayFailure>
-    where
-        S: AsyncRead + AsyncWrite + Unpin,
-    {
-        let mut buf = Vec::new();
-        match self.send(io, UpgradeAuth::Paa, &mut buf).await? {
-            Answer::Upgraded => Ok(buf),
-            Answer::Unauthorized(_) => Err(failure(GatewayFailureKind::Upgrade(
-                UpgradeError::Status(401),
-            ))),
+impl<'a, P: AsyncFnMut() -> Option<Credentials>> Account<'a, P> {
+    pub(crate) fn new(on_password: &'a mut P) -> Self {
+        Self {
+            on_password,
+            given: None,
         }
     }
 
-    pub(crate) async fn upgrade_with_password<S>(
+    async fn get(&mut self) -> Option<&Credentials> {
+        if self.given.is_none() {
+            tracing::debug!("asking the host for the RD Gateway credentials");
+            self.given = (self.on_password)().await;
+        }
+        self.given.as_ref()
+    }
+}
+
+pub(crate) struct Exchange<R, A> {
+    pub(crate) request: R,
+    pub(crate) accepted: A,
+    pub(crate) stage: &'static str,
+    pub(crate) timeout: Duration,
+}
+
+enum Answer<T> {
+    Accepted(T),
+    Unauthorized(Unauthorized),
+}
+
+impl<R, A, T> Exchange<R, A>
+where
+    R: Fn(UpgradeAuth<'_>) -> Vec<u8>,
+    A: Fn(&[u8]) -> Result<Option<(usize, T)>, UpgradeError>,
+{
+    pub(crate) async fn sign_in<S, P>(
         &self,
         io: &mut S,
         channel_binding: Option<&[u8]>,
-        on_password: &mut impl AsyncFnMut() -> Option<Credentials>,
-    ) -> Result<Vec<u8>, GatewayFailure>
+        account: Option<&mut Account<'_, P>>,
+    ) -> Result<(T, Vec<u8>), GatewayFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        P: AsyncFnMut() -> Option<Credentials>,
+    {
+        let mut buf = Vec::new();
+        let accepted = match account {
+            None => self.for_cookie(io, &mut buf).await?,
+            Some(account) => {
+                self.with_password(io, channel_binding, account, &mut buf)
+                    .await?
+            }
+        };
+        Ok((accepted, buf))
+    }
+
+    async fn for_cookie<S>(&self, io: &mut S, buf: &mut Vec<u8>) -> Result<T, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        let mut buf = Vec::new();
-        let unauthorized = match self
-            .send(io, UpgradeAuth::Unauthenticated, &mut buf)
-            .await?
-        {
-            Answer::Upgraded => return Ok(buf),
+        match self.send(io, UpgradeAuth::Paa, buf).await? {
+            Answer::Accepted(accepted) => Ok(accepted),
+            Answer::Unauthorized(_) => {
+                Err(self.failure(GatewayFailureKind::Upgrade(UpgradeError::Status(401))))
+            }
+        }
+    }
+
+    async fn with_password<S, P>(
+        &self,
+        io: &mut S,
+        channel_binding: Option<&[u8]>,
+        account: &mut Account<'_, P>,
+        buf: &mut Vec<u8>,
+    ) -> Result<T, GatewayFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin,
+        P: AsyncFnMut() -> Option<Credentials>,
+    {
+        let unauthorized = match self.send(io, UpgradeAuth::Unauthenticated, buf).await? {
+            Answer::Accepted(accepted) => return Ok(accepted),
             Answer::Unauthorized(unauthorized) => unauthorized,
         };
         let scheme = ["Negotiate", "NTLM"]
             .into_iter()
             .find(|scheme| unauthorized.challenge(scheme).is_some())
-            .ok_or_else(|| sign_in_failure(GatewaySignInError::NtlmNotOffered))?;
-        self.read_past(io, &unauthorized, &mut buf).await?;
+            .ok_or_else(|| self.sign_in_failure(GatewaySignInError::NtlmNotOffered))?;
+        self.read_past(io, &unauthorized, buf).await?;
 
-        tracing::debug!(scheme, "asking the host for the RD Gateway credentials");
-        let credentials = on_password()
+        let ntlm = |kind| self.failure(kind);
+        let credentials = account
+            .get()
             .await
-            .ok_or_else(|| sign_in_failure(GatewaySignInError::Declined))?;
-        let identity = credentials.identity().map_err(ntlm_failure)?;
+            .ok_or_else(|| self.sign_in_failure(GatewaySignInError::Declined))?;
+        let identity = credentials.identity().map_err(ntlm_failure).map_err(ntlm)?;
         if scheme == "Negotiate" {
-            let package =
-                Negotiate::new_client(crate::ntlm_only_negotiate()).map_err(ntlm_failure)?;
+            let package = Negotiate::new_client(crate::ntlm_only_negotiate())
+                .map_err(ntlm_failure)
+                .map_err(ntlm)?;
             let identity = sspi::Credentials::AuthIdentity(identity);
-            let client = NtlmClient::new(package, &identity, channel_binding)?;
+            let client = NtlmClient::new(package, &identity, channel_binding).map_err(ntlm)?;
             self.converse(io, scheme, client, buf).await
         } else {
-            let client = NtlmClient::new(Ntlm::new(), &identity, channel_binding)?;
+            let client = NtlmClient::new(Ntlm::new(), &identity, channel_binding).map_err(ntlm)?;
             self.converse(io, scheme, client, buf).await
         }
     }
@@ -237,36 +280,37 @@ impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
         io: &mut S,
         scheme: &str,
         mut client: NtlmClient<P>,
-        mut buf: Vec<u8>,
-    ) -> Result<Vec<u8>, GatewayFailure>
+        buf: &mut Vec<u8>,
+    ) -> Result<T, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
         P: Sspi + SspiImpl,
     {
+        let ntlm = |kind| self.failure(kind);
         let value = |token: &[u8]| format!("{scheme} {}", websocket::base64(token));
-        let negotiate = value(&client.negotiate()?);
+        let negotiate = value(&client.negotiate().map_err(ntlm)?);
         let unauthorized = match self
-            .send(io, UpgradeAuth::Authorization(&negotiate), &mut buf)
+            .send(io, UpgradeAuth::Authorization(&negotiate), buf)
             .await?
         {
-            Answer::Upgraded => return Ok(buf),
+            Answer::Accepted(accepted) => return Ok(accepted),
             Answer::Unauthorized(unauthorized) => unauthorized,
         };
         let challenge = unauthorized
             .challenge(scheme)
             .filter(|token| !token.is_empty())
-            .ok_or_else(|| ntlm_failure("the gateway sent no challenge"))?;
+            .ok_or_else(|| ntlm(ntlm_failure("the gateway sent no challenge")))?;
         let challenge = websocket::base64_decode(challenge)
-            .ok_or_else(|| ntlm_failure("the gateway's challenge is not base64"))?;
-        self.read_past(io, &unauthorized, &mut buf).await?;
+            .ok_or_else(|| ntlm(ntlm_failure("the gateway's challenge is not base64")))?;
+        self.read_past(io, &unauthorized, buf).await?;
 
-        let authenticate = value(&client.authenticate(challenge)?);
+        let authenticate = value(&client.authenticate(challenge).map_err(ntlm)?);
         match self
-            .send(io, UpgradeAuth::Authorization(&authenticate), &mut buf)
+            .send(io, UpgradeAuth::Authorization(&authenticate), buf)
             .await?
         {
-            Answer::Upgraded => Ok(buf),
-            Answer::Unauthorized(_) => Err(sign_in_failure(GatewaySignInError::Refused)),
+            Answer::Accepted(accepted) => Ok(accepted),
+            Answer::Unauthorized(_) => Err(self.sign_in_failure(GatewaySignInError::Refused)),
         }
     }
 
@@ -275,19 +319,19 @@ impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
         io: &mut S,
         auth: UpgradeAuth<'_>,
         buf: &mut Vec<u8>,
-    ) -> Result<Answer, GatewayFailure>
+    ) -> Result<Answer<T>, GatewayFailure>
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
         let request = (self.request)(auth);
-        in_stage(STAGE_WEBSOCKET_UPGRADE, self.timeout, async {
+        in_stage(self.stage, self.timeout, async {
             io.write_all(&request).await?;
             io.flush().await?;
             loop {
-                match websocket::parse_upgrade_response(buf, &self.expected_accept) {
-                    Ok(Some(header_len)) => {
+                match (self.accepted)(buf) {
+                    Ok(Some((header_len, accepted))) => {
                         buf.drain(..header_len);
-                        return Ok(Ok(Answer::Upgraded));
+                        return Ok(Ok(Answer::Accepted(accepted)));
                     }
                     Ok(None) => read_more(io, buf).await?,
                     Err(e) => {
@@ -300,7 +344,7 @@ impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
             }
         })
         .await?
-        .map_err(|e| failure(GatewayFailureKind::Upgrade(e)))
+        .map_err(|e| self.failure(GatewayFailureKind::Upgrade(e)))
     }
 
     async fn read_past<S>(
@@ -314,9 +358,9 @@ impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
     {
         let body_len = unauthorized
             .body_len
-            .ok_or_else(|| sign_in_failure(GatewaySignInError::ConnectionNotKept))?;
+            .ok_or_else(|| self.sign_in_failure(GatewaySignInError::ConnectionNotKept))?;
         let len = unauthorized.header_len + body_len;
-        in_stage(STAGE_WEBSOCKET_UPGRADE, self.timeout, async {
+        in_stage(self.stage, self.timeout, async {
             while buf.len() < len {
                 read_more(io, buf).await?;
             }
@@ -325,6 +369,17 @@ impl<F: Fn(UpgradeAuth<'_>) -> Vec<u8>> UpgradeExchange<F> {
         .await?;
         buf.drain(..len);
         Ok(())
+    }
+
+    fn failure(&self, kind: GatewayFailureKind) -> GatewayFailure {
+        GatewayFailure {
+            stage: self.stage,
+            kind,
+        }
+    }
+
+    fn sign_in_failure(&self, error: GatewaySignInError) -> GatewayFailure {
+        self.failure(GatewayFailureKind::SignIn(error))
     }
 }
 
@@ -352,7 +407,7 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
         mut package: P,
         identity: &P::AuthenticationData,
         channel_binding: Option<&[u8]>,
-    ) -> Result<Self, GatewayFailure> {
+    ) -> Result<Self, GatewayFailureKind> {
         let credentials = package
             .acquire_credentials_handle()
             .with_credential_use(CredentialUse::Outbound)
@@ -367,15 +422,15 @@ impl<P: Sspi + SspiImpl> NtlmClient<P> {
         })
     }
 
-    fn negotiate(&mut self) -> Result<Vec<u8>, GatewayFailure> {
+    fn negotiate(&mut self) -> Result<Vec<u8>, GatewayFailureKind> {
         self.step(Vec::new())
     }
 
-    fn authenticate(&mut self, challenge: Vec<u8>) -> Result<Vec<u8>, GatewayFailure> {
+    fn authenticate(&mut self, challenge: Vec<u8>) -> Result<Vec<u8>, GatewayFailureKind> {
         self.step(challenge)
     }
 
-    fn step(&mut self, token: Vec<u8>) -> Result<Vec<u8>, GatewayFailure> {
+    fn step(&mut self, token: Vec<u8>) -> Result<Vec<u8>, GatewayFailureKind> {
         let mut input = vec![SecurityBuffer::new(token, BufferType::Token)];
         if let Some(binding) = &self.channel_binding {
             input.push(SecurityBuffer::new(
@@ -408,6 +463,7 @@ pub(crate) mod tests {
     use sspi::{AuthIdentity, SecurityStatus, ServerRequestFlags, SspiEx, Username};
 
     use super::*;
+    use crate::STAGE_WEBSOCKET_UPGRADE;
     use crate::gateway::tests::{GatewayEnd, P256, StandIn, gives, open_with, within};
     use crate::{GatewayOptions, GatewayStream};
 
@@ -505,6 +561,18 @@ pub(crate) mod tests {
         where
             S: AsyncRead + AsyncWrite + Unpin,
         {
+            let (requests, admitted) = self.sign_in(gateway).await;
+            if admitted {
+                gateway.accept_upgrade(&requests[2]).await;
+            }
+            (requests, admitted)
+        }
+
+        /// The exchange without the answer to its last request, where that is not a refusal.
+        pub(crate) async fn sign_in<S>(&self, gateway: &mut StandIn<S>) -> (Vec<String>, bool)
+        where
+            S: AsyncRead + AsyncWrite + Unpin,
+        {
             let identity = AuthIdentity {
                 username: Username::new(self.username, None).unwrap(),
                 password: self.password.to_string().into(),
@@ -544,10 +612,7 @@ pub(crate) mod tests {
             let outcome = server.authenticates(token(&third, scheme));
             let requests = vec![first, second, third];
             match outcome {
-                Ok(()) => {
-                    gateway.accept_upgrade(&requests[2]).await;
-                    return (requests, true);
-                }
+                Ok(()) => return (requests, true),
                 Err(e) if e.error_type == sspi::ErrorKind::BadBindings => {}
                 Err(_) => unauthorized(gateway, "Content-Length: 0", b"").await,
             }

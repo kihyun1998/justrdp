@@ -91,7 +91,7 @@ pub enum TrustPolicy {
     /// cookie, the gateway's account or a consent answer. A refusal fails the
     /// `tls-handshake` stage with `ConnectFailure::TlsHandshake` whose `refused_by_host` is
     /// `true` (`gateway-tls-handshake` with `GatewayFailureKind::Tls` for an RD Gateway's own
-    /// certificate), or, under Standard RDP Security,
+    /// certificate, or `gateway-in-connection` for its second connection's), or, under Standard RDP Security,
     /// [`ConnectFailure::ServerCertificateRefused`](crate::ConnectFailure::ServerCertificateRefused).
     Decider(Arc<dyn TrustDecider>),
 }

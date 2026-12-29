@@ -1,5 +1,5 @@
-//! The RD Gateway transport: TLS to the gateway, the WebSocket upgrade, and the stream that
-//! carries the target's bytes inside MS-TSGU data packets (`docs/map/territory/rd-gateway.md`).
+//! The RD Gateway transport: TLS to the gateway, the WebSocket upgrade or the second connection a
+//! gateway without it needs, and the stream that carries the target's bytes inside MS-TSGU data packets (`docs/map/territory/rd-gateway.md`).
 //!
 //! [`open_gateway`] drives [`justrdp::gateway::GatewayStateMachine`] to an open Gateway Channel
 //! and returns a [`GatewayStream`], which [`crate::connect_over_gateway`] runs the connection
@@ -9,6 +9,7 @@
 
 use std::future::poll_fn;
 use std::io;
+use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, Wake, Waker, ready};
@@ -29,11 +30,12 @@ use tokio::time::{Instant, Interval, Sleep};
 use tokio_rustls::client::TlsStream;
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::gateway_auth::{self, GatewaySignIn, GatewaySignInError, UpgradeExchange};
+use crate::gateway_auth::{self, Account, Exchange, GatewaySignIn, GatewaySignInError};
 use crate::trust::{TlsFailure, tls_handshake};
+use crate::two_connections::{self, BodyDecoder, ChunkError, TwoConnections};
 use crate::websocket::{
-    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, UpgradeAuth,
-    UpgradeError,
+    self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG, RequestKind,
+    UpgradeAuth, UpgradeError,
 };
 use crate::{ConnectTimeouts, Credentials, ServerAddr, SessionTransport, TrustPolicy};
 
@@ -43,6 +45,9 @@ pub const STAGE_TCP_CONNECT: &str = "gateway-tcp-connect";
 pub const STAGE_TLS_HANDSHAKE: &str = "gateway-tls-handshake";
 /// The stage label of the WebSocket upgrade.
 pub const STAGE_WEBSOCKET_UPGRADE: &str = "gateway-websocket-upgrade";
+/// The stage label of the second connection, where the gateway does not take the WebSocket upgrade
+/// ([`GatewayTransport::TwoConnections`]): its dial, its TLS handshake and its sign-in.
+pub const STAGE_IN_CONNECTION: &str = "gateway-in-connection";
 
 /// The most reply bytes held unsent before reading from the gateway pauses.
 const MAX_PENDING_OUT: usize = 256 * 1024;
@@ -73,7 +78,8 @@ const CLOSE_NORMAL: [u8; 2] = 1000u16.to_be_bytes();
 pub struct GatewayOptions {
     /// The TCP dial timeout, and the timeout of each stage after it. Under
     /// [`GatewaySignIn::Password`] the WebSocket upgrade takes several requests, and the timeout
-    /// bounds each wait for the gateway instead of their sum. The host's PAA cookie or account, its
+    /// bounds each wait for the gateway instead of their sum. So it does in
+    /// [`STAGE_IN_CONNECTION`], whose dial has the TCP timeout. The host's PAA cookie or account, its
     /// answer to a consent message, and a [`TrustPolicy::Decider`] answer on the gateway's
     /// certificate are under neither. The stage timeout also bounds shutting down the
     /// [`GatewayStream`].
@@ -109,8 +115,8 @@ pub struct GatewayOptions {
     ///
     /// It is the host's to give: the account [`GatewaySignIn::Password`] signs in with is never put
     /// here for it. The header holds the base64 of the name's UTF-16LE bytes, and it is on every
-    /// request of the upgrade, the first included, which goes out before the gateway has
-    /// authenticated anyone.
+    /// HTTP request, the second connection's among them and the first included, which goes out before
+    /// the gateway has authenticated anyone.
     pub user_id: Option<String>,
     /// How often the client sends the gateway a keep-alive while the Gateway Channel is open, the
     /// timer of `[MS-TSGU]` 3.3.3.1. The default is its 15 minutes. `None`, or a zero
@@ -124,6 +130,8 @@ pub struct GatewayOptions {
     /// the [`GatewayStream`] is read: one that came due while nothing read it is sent once, with
     /// the next read, and the next interval starts there.
     pub keep_alive_interval: Option<Duration>,
+    #[cfg(test)]
+    pub(crate) without_upgrade: bool,
 }
 
 impl Default for GatewayOptions {
@@ -135,6 +143,8 @@ impl Default for GatewayOptions {
             correlation_id: None,
             user_id: None,
             keep_alive_interval: Some(DEFAULT_KEEP_ALIVE_INTERVAL),
+            #[cfg(test)]
+            without_upgrade: false,
         }
     }
 }
@@ -143,7 +153,8 @@ impl Default for GatewayOptions {
 #[derive(Debug)]
 pub struct GatewayFailure {
     /// The stage label: [`STAGE_TCP_CONNECT`], [`STAGE_TLS_HANDSHAKE`],
-    /// [`STAGE_WEBSOCKET_UPGRADE`], or one of [`justrdp::gateway`]'s `STAGE_*` labels.
+    /// [`STAGE_WEBSOCKET_UPGRADE`], [`STAGE_IN_CONNECTION`], or one of [`justrdp::gateway`]'s
+    /// `STAGE_*` labels.
     pub stage: &'static str,
     /// What went wrong.
     pub kind: GatewayFailureKind,
@@ -171,12 +182,16 @@ pub enum GatewayFailureKind {
         /// included.
         refused_by_host: bool,
     },
-    /// The gateway did not answer the upgrade request with a WebSocket upgrade.
+    /// The gateway did not take an HTTP request: the one that asks for the WebSocket upgrade, or the
+    /// one of [`STAGE_IN_CONNECTION`].
     Upgrade(UpgradeError),
     /// Signing in with [`GatewaySignIn::Password`] failed.
     SignIn(GatewaySignInError),
     /// The gateway sent a WebSocket frame RFC 6455 does not admit.
     WebSocket(FrameError),
+    /// The gateway sent an HTTP chunk RFC 9112 does not admit, over
+    /// [`GatewayTransport::TwoConnections`].
+    Chunk(ChunkError),
     /// The MS-TSGU sequence failed.
     Protocol(GatewayErrorKind),
     /// The gateway closed the WebSocket or the Gateway Channel.
@@ -205,6 +220,7 @@ impl std::fmt::Display for GatewayFailureKind {
             GatewayFailureKind::Upgrade(e) => write!(f, "{e}"),
             GatewayFailureKind::SignIn(e) => write!(f, "{e}"),
             GatewayFailureKind::WebSocket(e) => write!(f, "{e}"),
+            GatewayFailureKind::Chunk(e) => write!(f, "{e}"),
             GatewayFailureKind::Protocol(kind) => write!(f, "{kind}"),
             GatewayFailureKind::Closed {
                 status_code: Some(code),
@@ -218,9 +234,33 @@ impl std::fmt::Display for GatewayFailureKind {
 
 impl std::error::Error for GatewayFailure {}
 
-/// What a [`GatewayStream`] rides: the TLS stream to the gateway.
+/// What a [`GatewayStream`] rides: the TLS stream to the gateway, or the two of them.
 trait GatewayIo: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> GatewayIo for T {}
+
+/// The HTTP transport a [`GatewayStream`] uses (`[MS-TSGU]` 3.3.5.1). The gateway's answer to the
+/// WebSocket upgrade decides it. [`GatewayStream::transport`] tells which it was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GatewayTransport {
+    /// One connection, upgraded to a WebSocket.
+    WebSocket,
+    /// Two connections, for a gateway that answers the upgrade with HTTP 200, as one behind a proxy
+    /// that passes no WebSocket does: what the gateway sends comes on the first, and what the client
+    /// sends goes on the second, in the chunks of one HTTP request.
+    TwoConnections,
+}
+
+enum Framing {
+    WebSocket(FrameDecoder),
+    Http(BodyDecoder),
+}
+
+struct SignedIn {
+    io: Box<dyn GatewayIo>,
+    framing: Framing,
+    received: Vec<u8>,
+}
 
 enum Question {
     Cookie,
@@ -266,8 +306,10 @@ enum Ended {
 /// The byte stream to the target server through an RD Gateway: what is written goes out in
 /// MS-TSGU data packets, and reads yield what the target sent. Flushing sends everything written.
 ///
-/// Shutting down closes the Gateway Channel and the WebSocket (`[MS-TSGU]` 3.7.5.4): it waits for
-/// the gateway's response to the close and discards the data that arrives before it.
+/// Shutting down closes the Gateway Channel and the WebSocket, or both connections of
+/// [`GatewayTransport::TwoConnections`] (`[MS-TSGU]` 3.7.5.4): it waits for the gateway's response
+/// to the close and discards the data that arrives before it. The end of either of the two
+/// connections ends the stream.
 /// The `stage` timeout of [`GatewayOptions::timeouts`] bounds the shutdown, and that of a
 /// [`SessionStream`](crate::SessionStream) over this stream. When it runs out, a gateway that did
 /// not answer is no failure, and one that does not take the bytes is `TimedOut`.
@@ -290,14 +332,14 @@ enum Ended {
 /// stream: [`GatewayStream::take_events`].
 pub struct GatewayStream {
     io: Box<dyn GatewayIo>,
-    frames: FrameDecoder,
+    framing: Framing,
     machine: GatewayStateMachine,
     rng: SystemRandom,
     channel: GatewayChannel,
     /// Bytes the target sent, not yet read; `readable[read_pos..]` is what remains.
     readable: Vec<u8>,
     read_pos: usize,
-    /// WebSocket frames not yet written; `out[out_pos..]` is what remains.
+    /// WebSocket frames or HTTP chunks not yet written; `out[out_pos..]` is what remains.
     out: Zeroizing<Vec<u8>>,
     out_pos: usize,
     /// The read buffer, kept between reads.
@@ -305,7 +347,7 @@ pub struct GatewayStream {
     question: Option<Question>,
     /// The `statusCode` of the gateway's close packet.
     closed: Option<u32>,
-    /// The gateway sent a WebSocket close frame, or the connection ended.
+    /// The gateway sent a WebSocket close frame, or its HTTP body or a connection ended.
     io_ended: bool,
     ended: Option<Ended>,
     close_sent: bool,
@@ -322,6 +364,7 @@ pub struct GatewayStream {
     close_timeout: Duration,
     close_deadline: Option<Pin<Box<Sleep>>>,
     awaits_close_response: bool,
+    close_failure: Option<io::Error>,
     fill_waker: Option<Waker>,
     close_waker: Option<Waker>,
     events: mpsc::Sender<GatewayEvent>,
@@ -423,14 +466,15 @@ impl IdleTimer {
 
 impl GatewayStream {
     fn new(
-        io: impl GatewayIo + 'static,
+        io: Box<dyn GatewayIo>,
+        framing: Framing,
         machine: GatewayStateMachine,
         close_timeout: Duration,
     ) -> Self {
         let (events, untaken_events) = mpsc::channel(MAX_HELD_EVENTS);
         Self {
-            io: Box::new(io),
-            frames: FrameDecoder::new(),
+            io,
+            framing,
             machine,
             rng: SystemRandom::new(),
             channel: GatewayChannel::default(),
@@ -454,6 +498,7 @@ impl GatewayStream {
             close_timeout,
             close_deadline: None,
             awaits_close_response: false,
+            close_failure: None,
             fill_waker: None,
             close_waker: None,
             events,
@@ -474,10 +519,20 @@ impl GatewayStream {
         self.closed
     }
 
+    /// The HTTP transport the gateway's answer to the upgrade request chose.
+    pub fn transport(&self) -> GatewayTransport {
+        match self.framing {
+            Framing::WebSocket(_) => GatewayTransport::WebSocket,
+            Framing::Http(_) => GatewayTransport::TwoConnections,
+        }
+    }
+
     /// The key-exchange group the TLS handshake with the RD Gateway negotiated, such as
     /// `X25519MLKEM768` for a hybrid post-quantum exchange. It is never `None` on a stream
     /// [`open_gateway`] or [`open_gateway_over`] returned: that handshake ran in full, on a
-    /// client configuration of its own, so it was not resumed. This hop only: the target's
+    /// client configuration of its own, so it was not resumed. Under
+    /// [`GatewayTransport::TwoConnections`] it is the first connection's; the second ran its own full
+    /// handshake with the same [`GatewayOptions::crypto_provider`]. This hop only: the target's
     /// handshake inside the tunnel is
     /// [`ConnectOutcome::tls_key_exchange_group`](crate::ConnectOutcome::tls_key_exchange_group).
     pub fn tls_key_exchange_group(&self) -> Option<rustls::NamedGroup> {
@@ -513,6 +568,14 @@ impl GatewayStream {
         self.closed.is_some() || self.io_ended
     }
 
+    fn queue_packets(&mut self, packets: &[u8]) -> Result<(), GatewayFailureKind> {
+        match self.framing {
+            Framing::WebSocket(_) => self.queue_frame(OPCODE_BINARY, packets)?,
+            Framing::Http(_) => two_connections::encode_chunk(packets, &mut self.out),
+        }
+        Ok(())
+    }
+
     /// Queue one masked frame.
     fn queue_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<(), GatewayFailureKind> {
         let mut mask = [0u8; 4];
@@ -536,7 +599,15 @@ impl GatewayStream {
 
     fn ingest_into(&mut self, data: &mut Vec<u8>, bytes: &[u8]) -> Result<(), GatewayFailureKind> {
         let mut control = Vec::new();
-        let fed = self.frames.feed(bytes, data, &mut control);
+        let fed = match &mut self.framing {
+            Framing::WebSocket(frames) => frames
+                .feed(bytes, data, &mut control)
+                .map_err(GatewayFailureKind::WebSocket),
+            Framing::Http(body) => body
+                .feed(bytes, data)
+                .map(|ended| self.io_ended |= ended)
+                .map_err(GatewayFailureKind::Chunk),
+        };
         crate::append_capture(GATEWAY_CAPTURE_FILE, data);
         for control in control {
             match control {
@@ -552,14 +623,14 @@ impl GatewayStream {
         }
         let actions = self.machine.receive(data);
         self.act(actions)?;
-        fed.map_err(GatewayFailureKind::WebSocket)
+        fed
     }
 
     /// Carry out what the machine asked for.
     fn act(&mut self, actions: Vec<GatewayAction>) -> Result<(), GatewayFailureKind> {
         for action in actions {
             match action {
-                GatewayAction::WriteBytes(packets) => self.queue_frame(OPCODE_BINARY, &packets)?,
+                GatewayAction::WriteBytes(packets) => self.queue_packets(&packets)?,
                 GatewayAction::CookieRequested => self.question = Some(Question::Cookie),
                 GatewayAction::ConsentRequested { message } => {
                     self.question = Some(Question::Consent(message));
@@ -697,6 +768,27 @@ impl GatewayStream {
             .poll(cx)
     }
 
+    fn poll_close(&mut self, cx: &mut Context<'_>, expired: bool) -> Poll<io::Result<()>> {
+        if expired {
+            if self.awaits_close_response {
+                tracing::debug!("the RD Gateway did not answer the close");
+            }
+            self.ended.get_or_insert(Ended::Eof);
+            self.wake_readers();
+        } else if self.awaits_close_response {
+            ready!(self.poll_close_response(cx))?;
+        }
+        self.awaits_close_response = false;
+        if !self.close_sent {
+            self.close_sent = true;
+            if let Framing::WebSocket(_) = self.framing {
+                self.queue_frame(OPCODE_CLOSE, &CLOSE_NORMAL)
+                    .map_err(queue_error)?;
+            }
+        }
+        self.poll_drain_as_writer(cx)
+    }
+
     fn poll_close_response(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         while self.ended.is_none() {
             if self.poll_drain_as_writer(cx)?.is_pending() && self.pending_out() > MAX_PENDING_OUT {
@@ -706,16 +798,6 @@ impl GatewayStream {
             ready!(self.poll_receive(cx, self.fill_waker.clone()));
         }
         Poll::Ready(Ok(()))
-    }
-
-    fn poll_close_websocket(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        if !self.close_sent {
-            self.close_sent = true;
-            self.queue_frame(OPCODE_CLOSE, &CLOSE_NORMAL)
-                .map_err(queue_error)?;
-        }
-        ready!(self.poll_drain_as_writer(cx))?;
-        Pin::new(&mut self.io).poll_shutdown(cx)
     }
 
     /// Drive the sequence until it leaves `stage`, or until a question awaits the host with every
@@ -900,8 +982,7 @@ impl AsyncWrite for GatewayStream {
             .machine
             .send(&buf[..n])
             .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))?;
-        this.queue_frame(OPCODE_BINARY, &packet)
-            .map_err(queue_error)?;
+        this.queue_packets(&packet).map_err(queue_error)?;
         if let Poll::Ready(Err(e)) = this.poll_drain(cx) {
             return Poll::Ready(Err(e));
         }
@@ -920,23 +1001,18 @@ impl AsyncWrite for GatewayStream {
             this.send_close().map_err(queue_error)?;
         }
         let expired = this.poll_close_deadline(cx).is_ready();
-        if expired {
-            if this.awaits_close_response {
-                tracing::debug!("the RD Gateway did not answer the close");
-            }
-            this.ended.get_or_insert(Ended::Eof);
-            this.wake_readers();
-        } else if this.awaits_close_response {
-            ready!(this.poll_close_response(cx))?;
-        }
-        this.awaits_close_response = false;
-        match this.poll_close_websocket(cx) {
+        let or_timed_out = |step: Poll<io::Result<()>>| match step {
             Poll::Pending if expired => Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the RD Gateway did not take the close",
             ))),
-            closed => closed,
+            step => step,
+        };
+        if this.close_failure.is_none() {
+            this.close_failure = ready!(or_timed_out(this.poll_close(cx, expired))).err();
         }
+        let shut = ready!(or_timed_out(Pin::new(&mut this.io).poll_shutdown(cx)));
+        Poll::Ready(this.close_failure.take().map_or(shut, Err))
     }
 }
 
@@ -982,6 +1058,11 @@ impl Wake for BothWakers {
 /// `sign_in` says: TCP, TLS on `options.crypto_provider` under `options.trust`, the WebSocket
 /// upgrade, then the MS-TSGU handshake, tunnel create, tunnel authorize and channel create.
 ///
+/// A gateway that answers the upgrade with HTTP 200 is used over two connections instead, and
+/// [`GatewayStream::transport`] tells the host so. The second one is dialled to the address the first
+/// one reached, since the two have to end at one gateway. TLS runs on it as on the first, so
+/// `options.trust` decides on its certificate again and a [`TrustPolicy::Decider`] is asked twice.
+///
 /// `on_stage` is called with each stage label as it is entered, ending with
 /// [`justrdp::gateway::STAGE_CHANNEL_OPEN`]. A failure carries the stage it happened in.
 ///
@@ -1002,7 +1083,7 @@ impl Wake for BothWakers {
 pub async fn open_gateway(
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
-    mut on_stage: impl FnMut(&str),
+    on_stage: impl FnMut(&str),
     sign_in: GatewaySignIn<
         impl AsyncFnMut() -> Option<PaaCookie>,
         impl AsyncFnMut() -> Option<Credentials>,
@@ -1012,16 +1093,18 @@ pub async fn open_gateway(
 ) -> Result<GatewayStream, GatewayFailure> {
     let gateway = gateway.into();
     let machine = prepared(config, &sign_in, &options)?;
-    let tcp = dial(&gateway, &mut on_stage, options.timeouts.tcp_connect).await?;
-    over_transport(
-        tcp, &gateway, machine, on_stage, sign_in, on_consent, options,
-    )
-    .await
+    dialled(&gateway, machine, on_stage, sign_in, on_consent, options).await
 }
 
 /// [`open_gateway`] over `transport`, a connection to the RD Gateway at `gateway` that the host
 /// made itself: everything after the TCP dial, from the TLS handshake on. `gateway` gives the name
 /// the certificate is checked for and the `Host` header.
+///
+/// `second_connection` is asked for another connection to the same gateway, in
+/// [`STAGE_IN_CONNECTION`], when this one's WebSocket upgrade is answered with HTTP 200, and not
+/// otherwise. It has to end at the gateway `transport` ends at, not at another one behind the same
+/// name, so a host that checked where `transport` ended checks this one the same way. No timeout
+/// bounds it, and an error it returns is a [`GatewayFailureKind::Io`] in that stage.
 ///
 /// `options.timeouts.tcp_connect` is not used, and `on_stage` is called from
 /// [`STAGE_TLS_HANDSHAKE`] on. A config or a correlation id that is refused fails under
@@ -1029,8 +1112,13 @@ pub async fn open_gateway(
 ///
 /// A host that hands over a TCP socket sets `TCP_NODELAY` on it first, as [`open_gateway`] does on
 /// its own: without it the operating system may hold small writes, such as input, back.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open_gateway's arguments and the two connections"
+)]
 pub async fn open_gateway_over<T>(
     transport: T,
+    second_connection: impl AsyncFnOnce() -> io::Result<T>,
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     on_stage: impl FnMut(&str),
@@ -1047,7 +1135,14 @@ where
     let gateway = gateway.into();
     let machine = prepared(config, &sign_in, &options)?;
     over_transport(
-        transport, &gateway, machine, on_stage, sign_in, on_consent, options,
+        transport,
+        async || second_connection().await.map_err(in_failure),
+        &gateway,
+        machine,
+        on_stage,
+        sign_in,
+        on_consent,
+        options,
     )
     .await
 }
@@ -1077,7 +1172,7 @@ pub async fn reauthenticate_gateway(
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     tunnel_context: u64,
-    mut on_stage: impl FnMut(&str),
+    on_stage: impl FnMut(&str),
     sign_in: GatewaySignIn<
         impl AsyncFnMut() -> Option<PaaCookie>,
         impl AsyncFnMut() -> Option<Credentials>,
@@ -1087,22 +1182,21 @@ pub async fn reauthenticate_gateway(
 ) -> Result<(), GatewayFailure> {
     let gateway = gateway.into();
     let machine = prepared(config, &sign_in, &options)?.reauthenticating(tunnel_context);
-    let tcp = dial(&gateway, &mut on_stage, options.timeouts.tcp_connect).await?;
-    let second = over_transport(
-        tcp, &gateway, machine, on_stage, sign_in, on_consent, options,
-    )
-    .await;
+    let second = dialled(&gateway, machine, on_stage, sign_in, on_consent, options).await;
     reauthenticated(second).await
 }
 
 /// [`reauthenticate_gateway`] over `transport`, a second connection to the RD Gateway that the host
-/// made itself, as [`open_gateway_over`] is to [`open_gateway`].
+/// made itself, as [`open_gateway_over`] is to [`open_gateway`]. `second_connection` is that
+/// function's too: the one that goes with `transport` where the gateway answers its WebSocket upgrade
+/// with HTTP 200.
 #[expect(
     clippy::too_many_arguments,
     reason = "open_gateway_over's arguments and the tunnel context"
 )]
 pub async fn reauthenticate_gateway_over<T>(
     transport: T,
+    second_connection: impl AsyncFnOnce() -> io::Result<T>,
     gateway: impl Into<ServerAddr>,
     config: GatewayConfig,
     tunnel_context: u64,
@@ -1120,7 +1214,14 @@ where
     let gateway = gateway.into();
     let machine = prepared(config, &sign_in, &options)?.reauthenticating(tunnel_context);
     let second = over_transport(
-        transport, &gateway, machine, on_stage, sign_in, on_consent, options,
+        transport,
+        async || second_connection().await.map_err(in_failure),
+        &gateway,
+        machine,
+        on_stage,
+        sign_in,
+        on_consent,
+        options,
     )
     .await;
     reauthenticated(second).await
@@ -1149,6 +1250,33 @@ async fn reauthenticated(
     Ok(())
 }
 
+async fn dialled(
+    gateway: &ServerAddr,
+    machine: GatewayStateMachine,
+    mut on_stage: impl FnMut(&str),
+    sign_in: GatewaySignIn<
+        impl AsyncFnMut() -> Option<PaaCookie>,
+        impl AsyncFnMut() -> Option<Credentials>,
+    >,
+    on_consent: impl AsyncFnMut(&str) -> bool,
+    options: GatewayOptions,
+) -> Result<GatewayStream, GatewayFailure> {
+    let timeout = options.timeouts.tcp_connect;
+    let tcp = dial(gateway, &mut on_stage, timeout).await?;
+    let reached = tcp.peer_addr();
+    over_transport(
+        tcp,
+        async || dial_in(reached, timeout).await,
+        gateway,
+        machine,
+        on_stage,
+        sign_in,
+        on_consent,
+        options,
+    )
+    .await
+}
+
 async fn dial(
     gateway: &ServerAddr,
     on_stage: &mut impl FnMut(&str),
@@ -1156,12 +1284,31 @@ async fn dial(
 ) -> Result<TcpStream, GatewayFailure> {
     on_stage(STAGE_TCP_CONNECT);
     tracing::debug!(host = %gateway.host, port = gateway.port, "dialing the RD Gateway");
-    in_stage(STAGE_TCP_CONNECT, timeout, async {
-        let tcp = TcpStream::connect((gateway.host.as_str(), gateway.port)).await?;
-        tcp.set_nodelay(true)?;
-        Ok(tcp)
+    let address = (gateway.host.as_str(), gateway.port);
+    in_stage(STAGE_TCP_CONNECT, timeout, connect_tcp(address)).await
+}
+
+async fn dial_in(
+    reached: io::Result<SocketAddr>,
+    timeout: Duration,
+) -> Result<TcpStream, GatewayFailure> {
+    in_stage(STAGE_IN_CONNECTION, timeout, async {
+        connect_tcp(reached?).await
     })
     .await
+}
+
+async fn connect_tcp(address: impl tokio::net::ToSocketAddrs) -> io::Result<TcpStream> {
+    let tcp = TcpStream::connect(address).await?;
+    tcp.set_nodelay(true)?;
+    Ok(tcp)
+}
+
+fn in_failure(error: io::Error) -> GatewayFailure {
+    GatewayFailure {
+        stage: STAGE_IN_CONNECTION,
+        kind: GatewayFailureKind::Io(error),
+    }
 }
 
 fn prepared<C, P>(
@@ -1186,8 +1333,13 @@ fn prepared<C, P>(
     Ok(machine)
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "open_gateway_over's arguments, with the config made a state machine"
+)]
 async fn over_transport<T>(
     transport: T,
+    second_connection: impl AsyncFnOnce() -> Result<T, GatewayFailure>,
     gateway: &ServerAddr,
     machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
@@ -1201,8 +1353,55 @@ async fn over_transport<T>(
 where
     T: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
+    let with_password = matches!(sign_in, GatewaySignIn::Password(_));
     on_stage(STAGE_TLS_HANDSHAKE);
-    let tls = tls_handshake(
+    let out = connection_to(
+        gateway,
+        transport,
+        with_password,
+        &options,
+        STAGE_TLS_HANDSHAKE,
+    )
+    .await?;
+    let group = crate::tls_key_exchange_group(&out.io);
+    let connect_in = async || {
+        let transport = second_connection().await?;
+        let stage = STAGE_IN_CONNECTION;
+        connection_to(gateway, transport, with_password, &options, stage).await
+    };
+    let context = RequestContext {
+        host: &host_header(gateway),
+        correlation_id: options.correlation_id,
+        user_id: options.user_id.as_deref(),
+        #[cfg(test)]
+        without_upgrade: options.without_upgrade,
+        stage_timeout: options.timeouts.stage,
+    };
+    let mut stream = open_over(
+        out, connect_in, context, machine, on_stage, sign_in, on_consent,
+    )
+    .await?;
+    stream.tls_key_exchange_group = group;
+    stream.keep_alive = keep_alive_timer(options.keep_alive_interval);
+    Ok(stream)
+}
+
+struct Connection<S> {
+    io: S,
+    channel_binding: Option<Vec<u8>>,
+}
+
+async fn connection_to<T>(
+    gateway: &ServerAddr,
+    transport: T,
+    with_password: bool,
+    options: &GatewayOptions,
+    stage: &'static str,
+) -> Result<Connection<TlsStream<T>>, GatewayFailure>
+where
+    T: AsyncRead + AsyncWrite + Unpin,
+{
+    let io = tls_handshake(
         &options.trust,
         gateway,
         &options.crypto_provider,
@@ -1211,7 +1410,7 @@ where
     )
     .await
     .map_err(|failure| GatewayFailure {
-        stage: STAGE_TLS_HANDSHAKE,
+        stage,
         kind: match failure {
             TlsFailure::Timeout => GatewayFailureKind::Timeout,
             failure => GatewayFailureKind::Tls {
@@ -1220,30 +1419,13 @@ where
             },
         },
     })?;
-
-    let group = crate::tls_key_exchange_group(&tls);
-    let channel_binding = match sign_in {
-        GatewaySignIn::Password(_) => gateway_auth::channel_binding(&tls),
-        GatewaySignIn::Cookie(_) => None,
-    };
-    let mut stream = open_over(
-        tls,
-        UpgradeContext {
-            host: &host_header(gateway),
-            correlation_id: options.correlation_id,
-            user_id: options.user_id.as_deref(),
-            channel_binding: channel_binding.as_deref(),
-        },
-        machine,
-        on_stage,
-        sign_in,
-        on_consent,
-        options.timeouts.stage,
-    )
-    .await?;
-    stream.tls_key_exchange_group = group;
-    stream.keep_alive = keep_alive_timer(options.keep_alive_interval);
-    Ok(stream)
+    let channel_binding = with_password
+        .then(|| gateway_auth::channel_binding(&io))
+        .flatten();
+    Ok(Connection {
+        io,
+        channel_binding,
+    })
 }
 
 fn keep_alive_timer(interval: Option<Duration>) -> Option<Interval> {
@@ -1326,18 +1508,20 @@ fn guid_text(bytes: [u8; 16]) -> String {
     )
 }
 
-struct UpgradeContext<'a> {
+struct RequestContext<'a> {
     host: &'a str,
     correlation_id: Option<[u8; 16]>,
     user_id: Option<&'a str>,
-    channel_binding: Option<&'a [u8]>,
+    #[cfg(test)]
+    without_upgrade: bool,
+    /// Bounds each stage on its own, and not the host's answer to a question.
+    stage_timeout: Duration,
 }
 
-/// The WebSocket upgrade and the MS-TSGU sequence over `io`, which already reaches the gateway.
-/// `stage_timeout` bounds each stage on its own, and not the host's answer to a question.
 async fn open_over<S>(
-    mut io: S,
-    context: UpgradeContext<'_>,
+    out: Connection<S>,
+    connect_in: impl AsyncFnOnce() -> Result<Connection<S>, GatewayFailure>,
+    context: RequestContext<'_>,
     machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
     mut sign_in: GatewaySignIn<
@@ -1345,37 +1529,56 @@ async fn open_over<S>(
         impl AsyncFnMut() -> Option<Credentials>,
     >,
     on_consent: impl AsyncFnMut(&str) -> bool,
-    stage_timeout: Duration,
 ) -> Result<GatewayStream, GatewayFailure>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    on_stage(STAGE_WEBSOCKET_UPGRADE);
-    let after_upgrade = upgrade_to_websocket(&mut io, context, &mut sign_in, stage_timeout).await?;
+    let account = match &mut sign_in {
+        GatewaySignIn::Cookie(_) => None,
+        GatewaySignIn::Password(on_password) => Some(Account::new(on_password)),
+    };
+    let signed_in = signed_in(out, connect_in, &context, &mut on_stage, account).await?;
     run_sequence(
-        io,
-        &after_upgrade,
+        signed_in,
         machine,
         on_stage,
         sign_in,
         on_consent,
-        stage_timeout,
+        context.stage_timeout,
     )
     .await
 }
 
-async fn upgrade_to_websocket<S>(
-    io: &mut S,
-    context: UpgradeContext<'_>,
-    sign_in: &mut GatewaySignIn<
-        impl AsyncFnMut() -> Option<PaaCookie>,
-        impl AsyncFnMut() -> Option<Credentials>,
-    >,
-    stage_timeout: Duration,
-) -> Result<Vec<u8>, GatewayFailure>
+enum OutAnswer {
+    WebSocket,
+    Body(BodyDecoder),
+}
+
+fn out_answer(
+    buf: &[u8],
+    expected_accept: &str,
+) -> Result<Option<(usize, OutAnswer)>, UpgradeError> {
+    match websocket::parse_upgrade_response(buf, expected_accept) {
+        Ok(header_len) => Ok(header_len.map(|len| (len, OutAnswer::WebSocket))),
+        Err(refused) => two_connections::parse_out_response(buf)
+            .map(|(len, body)| Some((len, OutAnswer::Body(body))))
+            .ok_or(refused),
+    }
+}
+
+async fn signed_in<S, P>(
+    mut out: Connection<S>,
+    connect_in: impl AsyncFnOnce() -> Result<Connection<S>, GatewayFailure>,
+    context: &RequestContext<'_>,
+    on_stage: &mut impl FnMut(&str),
+    mut account: Option<Account<'_, P>>,
+) -> Result<SignedIn, GatewayFailure>
 where
-    S: AsyncRead + AsyncWrite + Unpin,
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    P: AsyncFnMut() -> Option<Credentials>,
 {
+    on_stage(STAGE_WEBSOCKET_UPGRADE);
+    let timeout = context.stage_timeout;
     let rng = SystemRandom::new();
     let mut nonce = [0u8; 16];
     let mut connection_id = [0u8; 16];
@@ -1387,38 +1590,93 @@ where
                 "OS RNG failed generating the WebSocket key",
             )),
         })?;
-    let key = websocket::base64(&nonce);
     let connection_id = guid_text(connection_id);
     let correlation_id = context.correlation_id.map(guid_text);
-    let exchange = UpgradeExchange {
-        request: |auth: UpgradeAuth<'_>| {
-            websocket::upgrade_request(
-                context.host,
-                &key,
-                &connection_id,
-                correlation_id.as_deref(),
-                context.user_id,
-                auth,
-            )
-        },
-        expected_accept: websocket::accept_for(&key),
-        timeout: stage_timeout,
+    let request = |kind: RequestKind<'_>, auth: UpgradeAuth<'_>| {
+        websocket::gateway_request(
+            kind,
+            context.host,
+            &connection_id,
+            correlation_id.as_deref(),
+            context.user_id,
+            auth,
+        )
     };
-    let after_upgrade = match sign_in {
-        GatewaySignIn::Cookie(_) => exchange.upgrade_for_cookie(io).await?,
-        GatewaySignIn::Password(on_password) => {
-            exchange
-                .upgrade_with_password(io, context.channel_binding, on_password)
-                .await?
+
+    let key = websocket::base64(&nonce);
+    let expected_accept = websocket::accept_for(&key);
+    let kind = RequestKind::Upgrade { key: &key };
+    #[cfg(test)]
+    let kind = if context.without_upgrade {
+        RequestKind::Out
+    } else {
+        kind
+    };
+    let (answer, received) = Exchange {
+        request: |auth: UpgradeAuth<'_>| request(kind, auth),
+        accepted: |buf: &[u8]| out_answer(buf, &expected_accept),
+        stage: STAGE_WEBSOCKET_UPGRADE,
+        timeout,
+    }
+    .sign_in(
+        &mut out.io,
+        out.channel_binding.as_deref(),
+        account.as_mut(),
+    )
+    .await?;
+    let mut body = match answer {
+        OutAnswer::WebSocket => {
+            tracing::debug!("the RD Gateway upgraded the connection to WebSocket");
+            return Ok(SignedIn {
+                io: Box::new(out.io),
+                framing: Framing::WebSocket(FrameDecoder::new()),
+                received,
+            });
         }
+        OutAnswer::Body(body) => body,
     };
-    tracing::debug!("the RD Gateway upgraded the connection to WebSocket");
-    Ok(after_upgrade)
+
+    tracing::debug!("the RD Gateway did not take the upgrade: opening the IN connection");
+    on_stage(STAGE_IN_CONNECTION);
+    let mut input = connect_in().await?;
+    Exchange {
+        request: |auth: UpgradeAuth<'_>| request(RequestKind::InSignIn, auth),
+        accepted: |buf: &[u8]| Ok(two_connections::parse_in_response(buf)?.map(|len| (len, ()))),
+        stage: STAGE_IN_CONNECTION,
+        timeout,
+    }
+    .sign_in(
+        &mut input.io,
+        input.channel_binding.as_deref(),
+        account.as_mut(),
+    )
+    .await?;
+    let auth = match account {
+        None => UpgradeAuth::Paa,
+        Some(_) => UpgradeAuth::Unauthenticated,
+    };
+    drop(account);
+
+    let mut io = TwoConnections::new(out.io, input.io);
+    in_stage(STAGE_IN_CONNECTION, timeout, async {
+        io.write_all(&request(RequestKind::InData, auth)).await?;
+        io.flush().await?;
+        io.read_past_seed(&mut body, &received).await
+    })
+    .await?
+    .map_err(|e| GatewayFailure {
+        stage: STAGE_IN_CONNECTION,
+        kind: GatewayFailureKind::Chunk(e),
+    })?;
+    Ok(SignedIn {
+        io: Box::new(io),
+        framing: Framing::Http(body),
+        received: Vec::new(),
+    })
 }
 
-async fn run_sequence<S>(
-    io: S,
-    after_upgrade: &[u8],
+async fn run_sequence(
+    signed_in: SignedIn,
     mut machine: GatewayStateMachine,
     mut on_stage: impl FnMut(&str),
     mut sign_in: GatewaySignIn<
@@ -1427,18 +1685,20 @@ async fn run_sequence<S>(
     >,
     mut on_consent: impl AsyncFnMut(&str) -> bool,
     stage_timeout: Duration,
-) -> Result<GatewayStream, GatewayFailure>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
-{
+) -> Result<GatewayStream, GatewayFailure> {
+    let SignedIn {
+        io,
+        framing,
+        received,
+    } = signed_in;
     let start = machine.start();
-    let mut stream = GatewayStream::new(io, machine, stage_timeout);
+    let mut stream = GatewayStream::new(io, framing, machine, stage_timeout);
     on_stage(SEQUENCE[0]);
     let mut announced = 0;
     for action in start {
         if let GatewayAction::WriteBytes(packet) = action {
             stream
-                .queue_frame(OPCODE_BINARY, &packet)
+                .queue_packets(&packet)
                 .map_err(|kind| GatewayFailure {
                     stage: SEQUENCE[0],
                     kind,
@@ -1447,7 +1707,7 @@ where
     }
     // One read can carry several responses, so the stage a step ends in is asked of the
     // machine afterwards, and the stages it passed through are announced before the outcome.
-    let mut step = stream.ingest(after_upgrade);
+    let mut step = stream.ingest(&received);
     loop {
         let stage = stream.machine.stage();
         announce_up_to(stage, &mut announced, &mut on_stage);
@@ -1489,7 +1749,6 @@ where
         };
         step = stream.act(answer);
         if step.is_err() {
-            // The WebSocket close frame, then the connection's shutdown.
             let _ = tokio::time::timeout(stage_timeout, stream.shutdown()).await;
         }
     }
@@ -1657,7 +1916,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn tunnel_response() -> Vec<u8> {
+    pub(crate) fn tunnel_response() -> Vec<u8> {
         tunnel_response_with_caps(tsgu::HTTP_CAPABILITY_IDLE_TIMEOUT)
     }
 
@@ -1689,11 +1948,11 @@ pub(crate) mod tests {
     }
 
     /// The host's answer for a test whose gateway sends no consent message.
-    async fn consent_never_asked(_: &str) -> bool {
+    pub(crate) async fn consent_never_asked(_: &str) -> bool {
         panic!("the gateway sent no consent message");
     }
 
-    fn tunnel_auth_response() -> Vec<u8> {
+    pub(crate) fn tunnel_auth_response() -> Vec<u8> {
         tunnel_auth_response_with_idle_timeout(Some(IDLE_MINUTES))
     }
 
@@ -1708,7 +1967,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn channel_response() -> Vec<u8> {
+    pub(crate) fn channel_response() -> Vec<u8> {
         Packet::ChannelResponse(ChannelResponse {
             error_code: 0,
             channel_id: Some(9),
@@ -1719,7 +1978,7 @@ pub(crate) mod tests {
         .unwrap()
     }
 
-    fn data_packet(data: &[u8]) -> Vec<u8> {
+    pub(crate) fn data_packet(data: &[u8]) -> Vec<u8> {
         Packet::Data(data).encode().unwrap()
     }
 
@@ -1736,14 +1995,54 @@ pub(crate) mod tests {
         GatewaySignIn::with_cookie(|| panic!("the host was asked for the cookie"))
     }
 
-    const UPGRADE: UpgradeContext<'static> = UpgradeContext {
+    const UPGRADE: RequestContext<'static> = RequestContext {
         host: "gw.example",
         correlation_id: None,
         user_id: None,
-        channel_binding: None,
+        without_upgrade: false,
+        stage_timeout: TIMEOUT,
     };
 
-    fn config() -> GatewayConfig {
+    async fn open_over<S>(
+        io: S,
+        context: RequestContext<'_>,
+        machine: GatewayStateMachine,
+        on_stage: impl FnMut(&str),
+        sign_in: GatewaySignIn<
+            impl AsyncFnMut() -> Option<PaaCookie>,
+            impl AsyncFnMut() -> Option<Credentials>,
+        >,
+        on_consent: impl AsyncFnMut(&str) -> bool,
+        stage_timeout: Duration,
+    ) -> Result<GatewayStream, GatewayFailure>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+    {
+        let context = RequestContext {
+            stage_timeout,
+            ..context
+        };
+        let out = Connection {
+            io,
+            channel_binding: None,
+        };
+        let never = async || panic!("a second connection was asked for");
+        super::open_over(out, never, context, machine, on_stage, sign_in, on_consent).await
+    }
+
+    fn upgraded(io: impl GatewayIo + 'static) -> SignedIn {
+        SignedIn {
+            io: Box::new(io),
+            framing: Framing::WebSocket(FrameDecoder::new()),
+            received: Vec::new(),
+        }
+    }
+
+    pub(crate) async fn no_second_connection<T>() -> io::Result<T> {
+        panic!("a second connection was asked for");
+    }
+
+    pub(crate) fn config() -> GatewayConfig {
         GatewayConfig {
             target_host: "srv".to_string(),
             target_port: 3389,
@@ -1769,15 +2068,15 @@ pub(crate) mod tests {
     }
 
     impl Scripted {
-        fn new(accepts: usize) -> Self {
-            Self::ending_with(server_frame(0x82, &channel_response()), accepts)
-        }
-
-        fn ending_with(channel_response: Vec<u8>, accepts: usize) -> Self {
+        fn answering(
+            framed: impl Fn(Vec<u8>) -> Vec<u8>,
+            channel_response: Vec<u8>,
+            accepts: usize,
+        ) -> Self {
             let responses = [
-                server_frame(0x82, &handshake_response(0)),
-                server_frame(0x82, &tunnel_response()),
-                server_frame(0x82, &tunnel_auth_response()),
+                framed(handshake_response(0)),
+                framed(tunnel_response()),
+                framed(tunnel_auth_response()),
                 channel_response,
             ]
             .map(|wire| &*wire.leak());
@@ -1834,12 +2133,19 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let open = |accepts, stage_timeout| {
+        let open = |(framing, framed): Framed, accepts, stage_timeout| {
+            let signed_in = SignedIn {
+                framing: framing(),
+                ..upgraded(Scripted::answering(
+                    framed,
+                    framed(channel_response()),
+                    accepts,
+                ))
+            };
             let mut opened = None;
             let freed = freed_holding(&needles, || {
                 opened = Some(runtime.block_on(run_sequence(
-                    Scripted::new(accepts),
-                    &[],
+                    signed_in,
                     machine(),
                     |_| {},
                     gives(TOKEN),
@@ -1850,26 +2156,54 @@ pub(crate) mod tests {
             (opened.unwrap(), freed)
         };
 
-        let (opened, freed) = open(usize::MAX, TIMEOUT);
-        let mut stream = opened.unwrap();
-        assert_eq!(freed, 0, "while the tunnel opened");
-        let out: Vec<u8> = std::mem::take(&mut *stream.out);
-        assert!(
-            out.capacity() >= wire.len(),
-            "the buffer the cookie went through"
-        );
-        let freed = freed_holding(&needles, || drop(out));
-        assert_eq!(freed, 0, "the write buffer an open tunnel keeps");
+        for framed in FRAMED {
+            let (opened, freed) = open(framed, usize::MAX, TIMEOUT);
+            let mut stream = opened.unwrap();
+            assert_eq!(freed, 0, "while the tunnel opened");
+            let out: Vec<u8> = std::mem::take(&mut *stream.out);
+            assert!(
+                out.capacity() >= wire.len(),
+                "the buffer the cookie went through"
+            );
+            let freed = freed_holding(&needles, || drop(out));
+            assert_eq!(freed, 0, "the write buffer an open tunnel keeps");
 
-        let (refused, freed) = open(40, Duration::from_millis(50));
-        assert!(matches!(
-            refused.err().unwrap().kind,
-            GatewayFailureKind::Timeout
-        ));
-        assert_eq!(
-            freed, 0,
-            "a gateway that stopped reading before the cookie was sent"
-        );
+            let (refused, freed) = open(framed, 40, Duration::from_millis(50));
+            assert!(matches!(
+                refused.err().unwrap().kind,
+                GatewayFailureKind::Timeout
+            ));
+            assert_eq!(
+                freed, 0,
+                "a gateway that stopped reading before the cookie was sent"
+            );
+        }
+    }
+
+    type Framed = (fn() -> Framing, fn(Vec<u8>) -> Vec<u8>);
+
+    const FRAMED: [Framed; 3] = [
+        (
+            || Framing::WebSocket(FrameDecoder::new()),
+            |packet| server_frame(0x82, &packet),
+        ),
+        (|| http_framing(""), |packet| packet),
+        (
+            || http_framing("Transfer-Encoding: chunked\r\n"),
+            |packet| http_chunk(&packet),
+        ),
+    ];
+
+    pub(crate) fn http_chunk(payload: &[u8]) -> Vec<u8> {
+        let mut chunk = Vec::new();
+        two_connections::encode_chunk(payload, &mut chunk);
+        chunk
+    }
+
+    fn http_framing(headers: &str) -> Framing {
+        let response = format!("HTTP/1.1 200 OK\r\n{headers}\r\n");
+        let (_, body) = two_connections::parse_out_response(response.as_bytes()).unwrap();
+        Framing::Http(body)
     }
 
     #[test]
@@ -1890,22 +2224,32 @@ pub(crate) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let mut opened = None;
-        let freed = freed_holding(&needles, || {
-            opened = Some(runtime.block_on(run_sequence(
-                Scripted::ending_with(fragmented, usize::MAX),
-                &[],
-                machine(),
-                |_| {},
-                gives("tok"),
-                consent_never_asked,
-                TIMEOUT,
-            )));
-        });
-        assert_eq!(freed, 0, "while the tunnel opened");
-        let stream = opened.unwrap().unwrap();
-        let freed = freed_holding(&needles, || drop(stream));
-        assert_eq!(freed, 0, "the buffers an open tunnel keeps");
+        let endings = [
+            fragmented,
+            response.clone(),
+            [FRAMED[2].1(first.to_vec()), FRAMED[2].1(rest.to_vec())].concat(),
+        ];
+        for ((framing, framed), ending) in FRAMED.into_iter().zip(endings) {
+            let signed_in = SignedIn {
+                framing: framing(),
+                ..upgraded(Scripted::answering(framed, ending, usize::MAX))
+            };
+            let mut opened = None;
+            let freed = freed_holding(&needles, || {
+                opened = Some(runtime.block_on(run_sequence(
+                    signed_in,
+                    machine(),
+                    |_| {},
+                    gives("tok"),
+                    consent_never_asked,
+                    TIMEOUT,
+                )));
+            });
+            assert_eq!(freed, 0, "while the tunnel opened");
+            let stream = opened.unwrap().unwrap();
+            let freed = freed_holding(&needles, || drop(stream));
+            assert_eq!(freed, 0, "the buffers an open tunnel keeps");
+        }
     }
 
     /// Await `fut`, failing the test when it takes longer than any step here does.
@@ -1960,7 +2304,7 @@ pub(crate) mod tests {
     }
 
     /// The handshake request with the `extendedAuth` mstsc sends for PAA (#613).
-    const HANDSHAKE_REQUEST: [u8; 14] = [
+    pub(crate) const HANDSHAKE_REQUEST: [u8; 14] = [
         0x01, 0x00, 0x00, 0x00, 0x0E, 0x00, 0x00, 0x00, // header, packetLength 14
         0x01, 0x00, 0x00, 0x00, // version 1.0, clientVersion 0
         0x02, 0x00, // ExtendedAuth HTTP_EXTENDED_AUTH_PAA
@@ -1969,7 +2313,7 @@ pub(crate) mod tests {
     /// The tunnel create for the cookie "tok": what mstsc sends (#613) except `capsFlags`, which
     /// is [`justrdp::gateway::ADVERTISED_CAPS`] where mstsc sends 0x3f. `fieldsPresent` 0x1,
     /// the cookie as UTF-16LE with a NUL.
-    const TUNNEL_CREATE: [u8; 26] = [
+    pub(crate) const TUNNEL_CREATE: [u8; 26] = [
         0x04, 0x00, 0x00, 0x00, 0x1A, 0x00, 0x00, 0x00, // header, packetLength 26
         0x0E, 0x00, 0x00,
         0x00, // capsFlags IDLE_TIMEOUT | MESSAGING_CONSENT_SIGN | _SERVICE_MSG
@@ -1978,14 +2322,14 @@ pub(crate) mod tests {
     ];
 
     /// MS-TSGU 2.2.10.14 for the client name "pc".
-    const TUNNEL_AUTH: [u8; 18] = [
+    pub(crate) const TUNNEL_AUTH: [u8; 18] = [
         0x06, 0x00, 0x00, 0x00, 0x12, 0x00, 0x00, 0x00, // header, packetLength 18
         0x00, 0x00, // fieldsPresent
         0x06, 0x00, b'p', 0x00, b'c', 0x00, 0x00, 0x00, // "pc\0"
     ];
 
     /// MS-TSGU 2.2.10.2 for the target "srv" on port 3389.
-    const CHANNEL_CREATE: [u8; 24] = [
+    pub(crate) const CHANNEL_CREATE: [u8; 24] = [
         0x08, 0x00, 0x00, 0x00, 0x18, 0x00, 0x00, 0x00, // header, packetLength 24
         0x01, 0x00, // one resource, no alternates
         0x3D, 0x0D, 0x03, 0x00, // port 3389, protocol 3
@@ -2121,7 +2465,7 @@ pub(crate) mod tests {
             });
             open_over(
                 client,
-                UpgradeContext {
+                RequestContext {
                     correlation_id,
                     ..UPGRADE
                 },
@@ -2435,6 +2779,7 @@ pub(crate) mod tests {
         let answer = |client| {
             reauthenticate_gateway_over(
                 client,
+                no_second_connection,
                 ServerAddr::new("localhost", 443),
                 config(),
                 CONTEXT,
@@ -2776,11 +3121,11 @@ pub(crate) mod tests {
         );
     }
 
-    fn close_packet() -> Vec<u8> {
+    pub(crate) fn close_packet() -> Vec<u8> {
         Packet::CloseChannel { status_code: 0 }.encode().unwrap()
     }
 
-    fn close_response() -> Vec<u8> {
+    pub(crate) fn close_response() -> Vec<u8> {
         Packet::CloseChannelResponse { status_code: 0 }
             .encode()
             .unwrap()
@@ -2803,7 +3148,9 @@ pub(crate) mod tests {
 
     pub(crate) const P256: &rcgen::SignatureAlgorithm = &rcgen::PKCS_ECDSA_P256_SHA256;
 
-    fn tls_acceptor(algorithm: &'static rcgen::SignatureAlgorithm) -> (TlsAcceptor, Vec<u8>) {
+    pub(crate) fn tls_acceptor(
+        algorithm: &'static rcgen::SignatureAlgorithm,
+    ) -> (TlsAcceptor, Vec<u8>) {
         let key = rcgen::KeyPair::generate_for(algorithm).unwrap();
         let certificate = rcgen::CertificateParams::new(vec!["localhost".to_string()])
             .unwrap()
@@ -2835,6 +3182,7 @@ pub(crate) mod tests {
         let open = |client| {
             open_gateway_over(
                 client,
+                no_second_connection,
                 crate::ServerAddr::new("localhost", 443),
                 config(),
                 |_| {},
@@ -4052,6 +4400,7 @@ pub(crate) mod tests {
         .unwrap_err();
         let handed_over = open_gateway_over(
             TcpStream::connect(addr).await.unwrap(),
+            no_second_connection,
             addr,
             config(),
             |_| {},
@@ -4079,6 +4428,7 @@ pub(crate) mod tests {
         let mut stages = Vec::new();
         let failure = open_gateway_over(
             client,
+            no_second_connection,
             ServerAddr::new("gw.example", 443),
             config(),
             |stage| stages.push(stage.to_string()),

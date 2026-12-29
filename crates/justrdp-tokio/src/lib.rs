@@ -50,23 +50,30 @@ mod os_credssp;
 mod secret_bytes;
 mod server_redirection;
 mod trust;
+mod two_connections;
 mod websocket;
 pub use gateway::{
     GatewayClosed, GatewayEvent, GatewayFailure, GatewayFailureKind, GatewayIdleTimeout,
-    GatewayOptions, GatewayStream, STAGE_TCP_CONNECT, STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE,
-    open_gateway, open_gateway_over, reauthenticate_gateway, reauthenticate_gateway_over,
+    GatewayOptions, GatewayStream, GatewayTransport, STAGE_IN_CONNECTION, STAGE_TCP_CONNECT,
+    STAGE_TLS_HANDSHAKE, STAGE_WEBSOCKET_UPGRADE, open_gateway, open_gateway_over,
+    reauthenticate_gateway, reauthenticate_gateway_over,
 };
 pub use gateway_auth::{GatewaySignIn, GatewaySignInError, NeverAsked};
 #[cfg(windows)]
 pub use os_credssp::OsCredSspStream;
 use secret_bytes::SecretBytes;
+pub use two_connections::ChunkError;
 pub use websocket::{FrameError, UpgradeError};
 
-/// The `fuzz/` lane's door into the WebSocket client's parsers (#613), not host API. Compiled
-/// only under the `fuzzing` feature, which only `fuzz/` and the lint and doc gates enable.
+/// The `fuzz/` lane's door into the parsers of an RD Gateway's HTTP and WebSocket bytes (#613,
+/// #825), not host API. Compiled only under the `fuzzing` feature, which only `fuzz/` and the lint
+/// and doc gates enable.
 #[doc(hidden)]
 #[cfg(feature = "fuzzing")]
 pub mod fuzzing {
+    pub use crate::two_connections::{
+        BodyDecoder, ChunkError, parse_in_response, parse_out_response,
+    };
     pub use crate::websocket::{
         Control, FrameDecoder, FrameError, base64_decode, parse_unauthorized,
         parse_upgrade_response,
@@ -2473,7 +2480,7 @@ mod redirection_packet;
 mod tests {
     use super::*;
     use crate::freed_blocks::freed_holding;
-    use crate::gateway::tests::{cookie_never_asked, gives};
+    use crate::gateway::tests::{cookie_never_asked, gives, no_second_connection};
     use crate::logon_extended_body::{RANDOM_BITS, extended_body};
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
     use sspi::credssp::CredentialsProxy;
@@ -5530,6 +5537,7 @@ mod tests {
         let mut stages = Vec::new();
         let tunnel = open_gateway_over(
             TcpStream::connect(gateway).await.unwrap(),
+            no_second_connection,
             gateway,
             gateway_config(target),
             |s| stages.push(s.to_string()),
@@ -5721,6 +5729,9 @@ mod tests {
     /// - `JUSTRDP_TEST_USERNAME`, `JUSTRDP_TEST_PASSWORD`, `JUSTRDP_TEST_DOMAIN`: the target's
     ///   logon, as for the real-VM tests.
     ///
+    /// `JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS`, when set, leaves the WebSocket upgrade out of the
+    /// request, so a gateway that takes it answers as one that does not.
+    ///
     /// Both certificates are accepted unchecked, as a lab's are self-signed. A consent message
     /// the gateway sends is printed and accepted. The client sends a keep-alive every 10 ms.
     ///
@@ -5759,6 +5770,7 @@ mod tests {
         });
 
         let idle = std::env::var_os("JUSTRDP_TEST_GATEWAY_IDLE").is_some();
+        let without_upgrade = std::env::var_os("JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS").is_some();
         let reauth = std::env::var("JUSTRDP_TEST_GATEWAY_REAUTH").ok();
         let (takes_reauthentication, closed_by_gateway) = match reauth.as_deref() {
             None => (false, false),
@@ -5795,6 +5807,7 @@ mod tests {
                 trust: TrustPolicy::DangerAcceptAny,
                 user_id: Some("justrdp".to_string()),
                 keep_alive_interval: Some(Duration::from_millis(10)),
+                without_upgrade,
                 ..GatewayOptions::default()
             };
             let mut tunnel = open_gateway(
@@ -5808,6 +5821,10 @@ mod tests {
             .await
             .expect("the tunnel opens");
             eprintln!("gateway channel: {:?}", tunnel.channel());
+            eprintln!("gateway transport: {:?}", tunnel.transport());
+            if without_upgrade {
+                assert_eq!(tunnel.transport(), GatewayTransport::TwoConnections);
+            }
             let idle_timeout = tunnel.channel().idle_timeout_minutes;
             let opened = tokio::time::Instant::now();
             let mut events = tunnel.take_events().expect("nobody took the receiver");

@@ -65,10 +65,12 @@ growing a third of its size.
   time, and would not match what `ConnectTimeouts` promises. Writes in those stages are not
   bounded. The TLS handshake and each gateway-opening stage are bounded as a whole, their writes
   included, except a gateway upgrade that signs in with a password, which is bounded per request
-  (#744). No bound covers the whole connect; a host that wants one wraps the `connect` future. Opening an
-  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. Three
-  waits are under no timeout: the host's PAA cookie or account for a gateway and its answer to the
-  gateway's consent message ([RD Gateway](rd-gateway.md)), and a `TrustDecider`'s decision on a certificate
+  (#744), and `gateway-in-connection`, whose dial, TLS handshake and requests are each bounded
+  (#825). No bound covers the whole connect; a host that wants one wraps the `connect` future. Opening an
+  RD Gateway tunnel has its own, `in_stage`, because its failure is a `GatewayFailure`. Four
+  waits are under no timeout: the host's PAA cookie or account for a gateway, its answer to the
+  gateway's consent message, the second connection it dials for `open_gateway_over`
+  ([RD Gateway](rd-gateway.md)), and a `TrustDecider`'s decision on a certificate
   ([TLS transport security](tls-transport-security.md), #682).
 - **Three entry points, increasing in capability**: `connect`,
   `connect_with_timeouts`, `connect_with_options`; `open_gateway` (or

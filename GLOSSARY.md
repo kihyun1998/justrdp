@@ -27,10 +27,12 @@ are seven, entered in order:
 
 **Gateway Stage**:
 A labelled step of opening a Gateway Channel, announced like a Connect Stage and named in a
-failure. There are eight, entered in order: **gateway-tcp-connect**, **gateway-tls-handshake**,
-**gateway-websocket-upgrade**, **gateway-handshake**, **gateway-tunnel-create**,
-**gateway-tunnel-auth**, **gateway-channel-create**, and **gateway-channel-open**, after which
-the Connect Stages run inside the tunnel.
+failure. There are nine, entered in order: **gateway-tcp-connect**, **gateway-tls-handshake**,
+**gateway-websocket-upgrade**, **gateway-in-connection**, **gateway-handshake**,
+**gateway-tunnel-create**, **gateway-tunnel-auth**, **gateway-channel-create**, and
+**gateway-channel-open**, after which the Connect Stages run inside the tunnel.
+**gateway-in-connection** is entered only where the gateway does not take the WebSocket upgrade and
+is used over two connections.
 _Avoid_: counting these among the Connect Stages
 
 **Session**:

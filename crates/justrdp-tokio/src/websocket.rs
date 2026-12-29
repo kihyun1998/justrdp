@@ -1,6 +1,7 @@
 //! The WebSocket client the RD Gateway transport rides (RFC 6455): the upgrade request, the
 //! check of the server's 101 response, and the frame reader and writer. No extension and no
-//! subprotocol is offered.
+//! subprotocol is offered. The requests of the gateway's other transport, over two connections, are
+//! built here too, with the same headers and no upgrade.
 //!
 //! [`FrameDecoder`] reads the server's frames from bytes in any split. Payload of binary frames
 //! goes to the caller as it arrives, so a frame of any length is never held whole.
@@ -92,7 +93,21 @@ pub fn accept_for(key: &str) -> String {
     base64(context.finish().as_ref())
 }
 
-/// How the upgrade request authenticates (MS-TSGU 3.3.5.1).
+/// A request to the RD Gateway (MS-TSGU 3.3.5.1), and the headers it is told apart by.
+#[derive(Debug, Clone, Copy)]
+pub enum RequestKind<'a> {
+    /// `RDG_OUT_DATA` that asks for a WebSocket, with this `Sec-WebSocket-Key`.
+    Upgrade { key: &'a str },
+    /// `RDG_OUT_DATA` that does not.
+    #[cfg(test)]
+    Out,
+    /// `RDG_IN_DATA` with an empty body, which signs the IN connection in.
+    InSignIn,
+    /// `RDG_IN_DATA` whose chunked body the client's packets are.
+    InData,
+}
+
+/// How a request to the RD Gateway authenticates (MS-TSGU 3.3.5.1).
 #[derive(Debug, Clone, Copy)]
 pub enum UpgradeAuth<'a> {
     /// With a PAA cookie later, in the tunnel create: `RDG-Auth-Scheme: PAA`.
@@ -103,16 +118,14 @@ pub enum UpgradeAuth<'a> {
     Authorization(&'a str),
 }
 
-/// The RD Gateway's WebSocket upgrade request (MS-TSGU 3.3.5.1): the `RDG_OUT_DATA` method on
-/// `/remoteDesktopGateway/`, accepting `*/*` and disallowing caching, with the one header
-/// `auth` adds.
-/// `host` is the `Host` header's value, `key` the `Sec-WebSocket-Key`, and `connection_id` the
-/// GUID of `RDG-Connection-Id`, without braces. `correlation_id`, a GUID without braces, adds
+/// The request `kind` names (MS-TSGU 3.3.5.1): its method on `/remoteDesktopGateway/`, accepting
+/// `*/*` and disallowing caching, with the one header `auth` adds.
+/// `host` is the `Host` header's value, and `connection_id` the GUID of `RDG-Connection-Id`, without braces. `correlation_id`, a GUID without braces, adds
 /// `RDG-Correlation-Id` (MS-TSGU 2.2.3.2.2) after `RDG-Connection-Id`, and `user_id`, a user's
 /// name, adds `RDG-User-Id` (MS-TSGU 2.2.3.2.3) after that.
-pub fn upgrade_request(
+pub fn gateway_request(
+    kind: RequestKind<'_>,
     host: &str,
-    key: &str,
     connection_id: &str,
     correlation_id: Option<&str>,
     user_id: Option<&str>,
@@ -132,16 +145,28 @@ pub fn upgrade_request(
             format!("RDG-User-Id: {}\r\n", base64(&name))
         })
         .unwrap_or_default();
+    let (method, transport) = match kind {
+        RequestKind::Upgrade { key } => (
+            "RDG_OUT_DATA",
+            format!(
+                "Connection: Upgrade\r\n\
+                 Upgrade: websocket\r\n\
+                 Sec-WebSocket-Version: 13\r\n\
+                 Sec-WebSocket-Key: {key}\r\n"
+            ),
+        ),
+        #[cfg(test)]
+        RequestKind::Out => ("RDG_OUT_DATA", String::new()),
+        RequestKind::InSignIn => ("RDG_IN_DATA", "Content-Length: 0\r\n".to_string()),
+        RequestKind::InData => ("RDG_IN_DATA", "Transfer-Encoding: chunked\r\n".to_string()),
+    };
     format!(
-        "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
+        "{method} /remoteDesktopGateway/ HTTP/1.1\r\n\
          Host: {host}\r\n\
          Accept: */*\r\n\
          Cache-Control: no-cache\r\n\
          Pragma: no-cache\r\n\
-         Connection: Upgrade\r\n\
-         Upgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\n\
-         Sec-WebSocket-Key: {key}\r\n\
+         {transport}\
          RDG-Connection-Id: {{{connection_id}}}\r\n\
          {correlation}\
          {user}\
@@ -151,14 +176,16 @@ pub fn upgrade_request(
     .into_bytes()
 }
 
-/// Why a server's answer to the upgrade request is not a WebSocket upgrade.
+/// Why the RD Gateway's answer to an HTTP request is not the one that opens the transport.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradeError {
     /// No end of header within the first 16 KiB.
     TooLong,
     /// The bytes do not start with an HTTP/1.x status line.
     NotHttp,
-    /// The server answered with a status other than 101.
+    /// The server answered with another status than the request needs: 101, or 200 with a body the
+    /// gateway's packets can follow in, to the first request, and 200 to the one on the second
+    /// connection.
     Status(u16),
     /// A 101 response that RFC 6455 section 4.1 does not admit.
     NotWebSocket(&'static str),
@@ -234,14 +261,14 @@ pub fn parse_upgrade_response(
     Ok(Some(header.len))
 }
 
-struct ResponseHeader<'a> {
-    status: u16,
-    len: usize,
+pub(crate) struct ResponseHeader<'a> {
+    pub(crate) status: u16,
+    pub(crate) len: usize,
     lines: &'a [u8],
 }
 
 impl<'a> ResponseHeader<'a> {
-    fn read(buf: &'a [u8]) -> Result<Option<Self>, UpgradeError> {
+    pub(crate) fn read(buf: &'a [u8]) -> Result<Option<Self>, UpgradeError> {
         let window = &buf[..buf.len().min(MAX_UPGRADE_RESPONSE_LEN)];
         let Some(end) = window.windows(4).position(|w| w == b"\r\n\r\n") else {
             return if buf.len() >= MAX_UPGRADE_RESPONSE_LEN {
@@ -269,7 +296,7 @@ impl<'a> ResponseHeader<'a> {
             .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
     }
 
-    fn fields(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + use<'a> {
+    pub(crate) fn fields(&self) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + use<'a> {
         self.lines().skip(1).filter_map(|line| {
             let colon = line.iter().position(|b| *b == b':')?;
             Some((&line[..colon], line[colon + 1..].trim_ascii()))
@@ -672,9 +699,11 @@ mod tests {
     /// accept type and the two headers that disallow caching.
     #[test]
     fn the_upgrade_request_is_rdg_out_data_with_the_paa_scheme() {
-        let request = upgrade_request(
+        let request = gateway_request(
+            RequestKind::Upgrade {
+                key: "dGhlIHNhbXBsZSBub25jZQ==",
+            },
             "gw.example",
-            "dGhlIHNhbXBsZSBub25jZQ==",
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             None,
             None,
@@ -701,9 +730,11 @@ mod tests {
     /// changes nothing else.
     #[test]
     fn a_correlation_id_adds_its_header_after_the_connection_id() {
-        let request = upgrade_request(
+        let request = gateway_request(
+            RequestKind::Upgrade {
+                key: "dGhlIHNhbXBsZSBub25jZQ==",
+            },
             "gw.example",
-            "dGhlIHNhbXBsZSBub25jZQ==",
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"),
             None,
@@ -732,7 +763,8 @@ mod tests {
     #[test]
     fn a_request_that_signs_in_carries_authorization_and_no_paa_scheme() {
         let request = |auth| {
-            let bytes = upgrade_request("gw.example", "a2V5", "id", None, None, auth);
+            let kind = RequestKind::Upgrade { key: "a2V5" };
+            let bytes = gateway_request(kind, "gw.example", "id", None, None, auth);
             String::from_utf8(bytes).unwrap()
         };
         let common = "RDG_OUT_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
@@ -753,6 +785,42 @@ mod tests {
             request(UpgradeAuth::Authorization("NTLM TlRMTQ==")),
             format!("{common}Authorization: NTLM TlRMTQ==\r\n\r\n")
         );
+    }
+
+    /// MS-TSGU 3.3.5.1 and 3.3.5.2: the second connection's requests, the one that signs in and the
+    /// one whose body is the client's packets.
+    #[test]
+    fn the_in_requests_carry_the_same_headers_and_no_upgrade() {
+        for (kind, transport) in [
+            (RequestKind::InSignIn, "Content-Length: 0"),
+            (RequestKind::InData, "Transfer-Encoding: chunked"),
+        ] {
+            let correlation = Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6");
+            let request = gateway_request(
+                kind,
+                "gw.example",
+                "id",
+                correlation,
+                Some("me"),
+                UpgradeAuth::Paa,
+            );
+            assert_eq!(
+                String::from_utf8(request).unwrap(),
+                format!(
+                    "RDG_IN_DATA /remoteDesktopGateway/ HTTP/1.1\r\n\
+                     Host: gw.example\r\n\
+                     Accept: */*\r\n\
+                     Cache-Control: no-cache\r\n\
+                     Pragma: no-cache\r\n\
+                     {transport}\r\n\
+                     RDG-Connection-Id: {{id}}\r\n\
+                     RDG-Correlation-Id: {{f81d4fae-7dec-11d0-a765-00a0c91e6bf6}}\r\n\
+                     RDG-User-Id: bQBlAA==\r\n\
+                     RDG-Auth-Scheme: PAA\r\n\
+                     \r\n"
+                )
+            );
+        }
     }
 
     /// RFC 4648 section 10's vectors, and texts that are not canonical base64.

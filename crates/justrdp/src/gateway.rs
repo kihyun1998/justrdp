@@ -6,7 +6,7 @@
 //!
 //! [`GatewayStateMachine::receive`] takes the bytes the gateway sent, in any split, and frames
 //! them into packets by `packetLength`. [`GatewayStateMachine::send`] wraps bytes for the target.
-//! The transport under it (TLS, the WebSocket upgrade and framing) is the adapter's.
+//! The transport under it (TLS, the HTTP requests and framing) is the adapter's.
 
 use justrdp_pdu::error::{DecodeError, EncodeError};
 use justrdp_pdu::tsgu::{

@@ -58,7 +58,8 @@ collecting an iterator, none of which a type at the other end can see.
   buffers the OS CredSSP stream decrypts the session in, which a Save Session Info's random passes
   through, and the one it seals a write in, where the seal fails (#792).
 - [RD Gateway](../territory/rd-gateway.md): the cookie, from `PaaCookie::from_token` to the masked
-  WebSocket frame, and the `authnCookie`, from the read buffer to the decoded field.
+  WebSocket frame or the HTTP chunk, the password kept until the second connection has signed in
+  (#825), and the `authnCookie`, from the read buffer to the decoded field.
 - [Logon & Save Session Info](../territory/logon-session-info.md): the reconnect random in, the
   verifier out.
 - [Server redirection](../territory/server-redirection.md): the packet's password, from the read buffer to

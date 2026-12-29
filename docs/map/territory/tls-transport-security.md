@@ -121,7 +121,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   with no cipher suite for TLS 1.2 or 1.3, fails while the config is built (rustls refuses it in
   `with_protocol_versions`); one that shares no group or signature scheme with the server fails in
   the handshake. Both surface as `ConnectFailure::TlsHandshake` in `tls-handshake` for the target,
-  and as `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway. The loopback tests
+  and as `GatewayFailureKind::Tls` in `gateway-tls-handshake` for the gateway, or in
+  `gateway-in-connection` for its second connection (#825). The loopback tests
   prove each case: a provider that does not offer ECDSA fails under every policy before a
   certificate is judged, and one that offers ECDSA but refuses every ECDSA signature fails `Tofu`
   with `BadSignature` on TLS 1.3 and 1.2. Under `Chain` and `Decider` a server that does not hold the
@@ -163,7 +164,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   target's, inside the tunnel. `tls_handshake` runs both. Each reports the key-exchange group
   its own handshake negotiated (#679): `GatewayStream::tls_key_exchange_group` the gateway's,
   `ConnectOutcome::tls_key_exchange_group` the target's, which is `None` under Standard RDP
-  Security. Against the WS2019 VM the target's is `secp384r1`, on TLS 1.2 with
+  Security. A gateway used over two connections has a handshake on each, both under `GatewayOptions`,
+  so a `TrustDecider` is asked twice; the group reported is the first one's (#825). Against the WS2019 VM the target's is `secp384r1`, on TLS 1.2 with
   `TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384` under `HYBRID_EX` (measured 2026-12-07, #679): the
   server picked by its own order, not the client's, which then offered `X25519` before it (rustls
   0.23.46; from 0.23.48 the client offers `secp384r1` first among the classical groups).
