@@ -24547,8 +24547,8 @@ mod tests {
             // (see the doc comment: LAN sends zero upgrade passes), and the server reads the
             // connection type as an experience setting and strips the wallpaper — measured three
             // ways in one probe, same account, same session: MODEM + `performanceFlags = 0` →
-            // 10 322 lit; **LAN + 0 → 1 023 477**; MODEM + 0x7 → 11 574. The flags are ignored;
-            // the connection type decides. So `performance_flags = 0` above does *not* turn the
+            // 10 322 lit; **LAN + 0 → 1 023 477**; MODEM + 0x7 → 11 574. On MODEM the flags
+            // are ignored. So `performance_flags = 0` above does *not* turn the
             // wallpaper on, whatever it used to claim, and an eighth of the screen was
             // unreachable by construction.
             //
