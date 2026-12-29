@@ -24370,7 +24370,8 @@ mod tests {
                 }
                 let (cw, ch) = (canvas_w, canvas_h);
 
-                let outcome = decoder.decode(SURFACE_ID, w, h, &bytes, |rect| {
+                decoder.start_frame();
+                let outcome = decoder.decode(SURFACE_ID, w, h, &bytes, usize::MAX, |rect| {
                     rects_painted += 1;
                     painted_px += u64::from(rect.width) * u64::from(rect.height);
                     if rect.width != 64 || rect.height != 64 {

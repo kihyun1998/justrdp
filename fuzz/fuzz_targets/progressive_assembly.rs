@@ -19,6 +19,8 @@
 //! - **the store across payloads.** A sequence against one decoder is what reaches an upgrade
 //!   applied to a store an earlier payload seeded, the budget refusal, and the grid-replacement
 //!   branch when the surface dimensions change under a live store.
+//! - **the tiles a frame's payloads share** (#216): a region naming a tile only an earlier payload
+//!   carried, the frame boundary that ends it, and the limit on recomputing.
 //!
 //! The sink asserts its own contract, so a rectangle escaping either the tile buffer or the
 //! surface is a crash rather than a silent out-of-bounds hand-off to a host that trusts it.
@@ -39,8 +41,10 @@
 //! ```text
 //! 0..2   u16 LE   width          ->  clamped up to 1 (0 is not a legal surface)
 //! 2..4   u16 LE   height         ->  clamped up to 1
-//! 4      u8       flags         ->  bit0 = alternate surface ids, bit1 = resize mid-sequence
-//! 5..            payloads       ->  each: u32 LE length, then that many bytes; a truncated
+//! 4      u8       flags         ->  bit0 = alternate surface ids, bit1 = resize mid-sequence,
+//!                                  bit2 = recompute at most one tile per payload
+//! 5..            payloads       ->  each: u32 LE length, then that many bytes; the length's top
+//!                                  bit = a frame starts before this payload; a truncated
 //!                                  final length or body takes whatever remains
 //! ```
 //!
@@ -51,8 +55,15 @@ use libfuzzer_sys::fuzz_target;
 
 use justrdp_codecs::rfx::progressive::{Progressive, TILE_RGBA_LEN, TILE_STATE_BYTES};
 
+const FRAME_START: u32 = 1 << 31;
+
+struct Payload<'a> {
+    starts_frame: bool,
+    data: &'a [u8],
+}
+
 /// Read the header, then split the rest into length-prefixed payloads.
-fn parse(data: &[u8]) -> (u16, u16, u8, Vec<&[u8]>) {
+fn parse(data: &[u8]) -> (u16, u16, u8, Vec<Payload<'_>>) {
     let u16_at = |i: usize| match (data.get(i), data.get(i + 1)) {
         (Some(&a), Some(&b)) => u16::from_le_bytes([a, b]),
         _ => 0,
@@ -72,17 +83,25 @@ fn parse(data: &[u8]) -> (u16, u16, u8, Vec<&[u8]>) {
     // state (a live store several passes deep) is reached well inside this.
     while pos < data.len() && payloads.len() < 8 {
         let len = match data.get(pos..pos + 4) {
-            Some(n) => u32::from_le_bytes([n[0], n[1], n[2], n[3]]) as usize,
+            Some(n) => u32::from_le_bytes([n[0], n[1], n[2], n[3]]),
             // A truncated length: hand the remainder over rather than dropping it, so a
             // minimised crash keeps its last payload.
             None => {
-                payloads.push(&data[pos..]);
+                payloads.push(Payload {
+                    starts_frame: false,
+                    data: &data[pos..],
+                });
                 break;
             }
         };
         pos += 4;
-        let end = pos.saturating_add(len).min(data.len());
-        payloads.push(&data[pos..end]);
+        let end = pos
+            .saturating_add((len & !FRAME_START) as usize)
+            .min(data.len());
+        payloads.push(Payload {
+            starts_frame: len & FRAME_START != 0,
+            data: &data[pos..end],
+        });
         pos = end;
     }
     (width, height, flags, payloads)
@@ -92,11 +111,16 @@ fuzz_target!(|data: &[u8]| {
     let (width, height, flags, payloads) = parse(data);
     // Tuned against the committed seeds rather than picked: the real session paints 260 tiles,
     // so 64 keeps the budget refusal reachable while still admitting enough of a frame for the
-    // clip arithmetic to run. Measured over the 95 seeds, a budget of 8 decodes 672 tiles and 64
+    // clip arithmetic to run. Measured over #171's 95 seeds, a budget of 8 decodes 672 tiles and 64
     // decodes 4787 -- a seven-fold difference in what the guidance ever sees, for 3 MiB of store.
     let mut decoder = Progressive::with_store_budget(64 * TILE_STATE_BYTES);
 
+    let recompute_limit = if flags & 4 != 0 { 1 } else { 256 };
+
     for (i, payload) in payloads.iter().enumerate() {
+        if payload.starts_frame {
+            decoder.start_frame();
+        }
         let surface_id = if flags & 1 != 0 { (i % 2) as u16 } else { 0 };
         // The grid-replacement branch: a surface whose dimensions change under a live store.
         let (w, h) = if flags & 2 != 0 && i % 2 == 1 {
@@ -104,12 +128,13 @@ fuzz_target!(|data: &[u8]| {
         } else {
             (width, height)
         };
-        let _ = decoder.decode(surface_id, w, h, payload, |rect| {
+        let decoded = decoder.decode(surface_id, w, h, payload.data, recompute_limit, |rect| {
             assert_eq!(rect.tile.len(), TILE_RGBA_LEN);
             assert!(usize::from(rect.src_x) + usize::from(rect.width) <= 64);
             assert!(usize::from(rect.src_y) + usize::from(rect.height) <= 64);
             assert!(u32::from(rect.x) + u32::from(rect.width) <= u32::from(w));
             assert!(u32::from(rect.y) + u32::from(rect.height) <= u32::from(h));
         });
+        assert!(decoded.map_or(0, |o| o.tiles_recomputed) <= recompute_limit);
     }
 });

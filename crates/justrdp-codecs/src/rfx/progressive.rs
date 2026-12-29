@@ -64,7 +64,7 @@
 //! so it is a FreeRDP-derived hypothesis rather than a measured behaviour — which is precisely
 //! why guessing what such a server meant would be worse than refusing it.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use justrdp_pdu::rfx::TILE_DIM;
 // `ProgressiveTile` is aliased on the way in: in the *bootstrap* module that name is a decoded
@@ -330,6 +330,23 @@ impl TileState {
         self.current.get(component).map(|c| c.as_slice())
     }
 
+    fn paint(&self, scratch: &mut Scratch, out: &mut [u8]) {
+        for (plane, current) in scratch.planes.iter_mut().zip(&self.current) {
+            plane.copy_from_slice(current);
+            if self.extrapolate {
+                dwt_extrapolate::decode(plane.as_mut_slice(), scratch.temp.as_mut_slice());
+            } else {
+                dwt::decode(plane.as_mut_slice(), scratch.temp.as_mut_slice());
+            }
+        }
+        color::rfx_ycbcr_to_rgba(
+            scratch.planes[0].as_slice(),
+            scratch.planes[1].as_slice(),
+            scratch.planes[2].as_slice(),
+            out,
+        );
+    }
+
     /// One component's sign store — the tri-state array the upgrade entropy layer routes by,
     /// holding the coefficients exactly as the entropy decoder produced them.
     pub fn signs(&self, component: usize) -> Option<&[i16]> {
@@ -404,6 +421,7 @@ pub struct TileGrid {
     grid_width: usize,
     grid_height: usize,
     tiles: HashMap<u32, Box<TileState>>,
+    updated_in_frame: BTreeSet<(u16, u16)>,
 }
 
 impl TileGrid {
@@ -416,6 +434,7 @@ impl TileGrid {
             grid_width,
             grid_height,
             tiles: HashMap::new(),
+            updated_in_frame: BTreeSet::new(),
         }
     }
 
@@ -546,8 +565,10 @@ impl TileGrid {
 
         if let Err(e) = painted {
             self.tiles.remove(&z);
+            self.updated_in_frame.remove(&(tile.x_idx, tile.y_idx));
             return Err(e);
         }
+        self.updated_in_frame.insert((tile.x_idx, tile.y_idx));
 
         color::rfx_ycbcr_to_rgba(
             scratch.planes[0].as_slice(),
@@ -646,6 +667,7 @@ impl TileGrid {
                 // prefix, so the store is discarded rather than kept (#168's handover). The
                 // next first pass for this tile re-seeds it.
                 self.tiles.remove(&z);
+                self.updated_in_frame.remove(&(tile.x_idx, tile.y_idx));
                 return Err(ProgressiveError::Srl(e));
             }
             scratch
@@ -660,6 +682,7 @@ impl TileGrid {
 
         state.bit_pos = bit_pos;
         state.passes += 1;
+        self.updated_in_frame.insert((tile.x_idx, tile.y_idx));
         color::rfx_ycbcr_to_rgba(
             scratch.planes[0].as_slice(),
             scratch.planes[1].as_slice(),
@@ -1077,16 +1100,10 @@ pub fn order_payload<'m, 'a>(messages: &'m [ProgressiveMessage<'a>]) -> PayloadO
 ///
 /// # What this table does *not* cover
 ///
-/// FreeRDP's per-surface context holds a second sub-state with its own reset trigger:
-/// `frameId`, `numUpdatedTiles`, `updatedTileIndices` and a per-tile `dirty` flag
-/// (`progressive.h:190-201`), cleared not by any of the rows above but by the frame id
-/// changing (`progressive.c:2437-2441`). It decides *what gets blitted* — `update_tiles` walks
-/// every tile dirtied so far in the current frame, not just this payload's (`:2346`) — which
-/// is why FreeRDP persists decoded pixels per tile at all. [`TileGrid`] keeps coefficients and
-/// writes pixels into a caller's buffer, so it models none of this. Deferred-blit behaviour is
-/// therefore not merely unimplemented but unreachable from the current shape; it is the
-/// assembly layer's (#171), recorded here so that slice does not inherit a table that reads
-/// complete.
+/// Which tiles the current EGFX frame has updated is a second sub-state with its own reset
+/// trigger: not one of the rows above but the frame changing, [`SurfaceStore::start_frame`]
+/// (FreeRDP's `frameId` and `updatedTileIndices`). A row that frees a store frees it too, and a
+/// tile the store drops leaves it.
 ///
 /// # The leak is closed by the key, not by a cap
 ///
@@ -1186,6 +1203,14 @@ impl SurfaceStore {
     /// store holds. See the type doc for why the id is not an identity on the real wire.
     pub fn delete_context(&mut self, _codec_context_id: u32) {}
 
+    /// Forget which tiles the frame has updated, on every surface. See
+    /// [`Progressive::start_frame`].
+    pub fn start_frame(&mut self) {
+        for grid in self.grids.values_mut() {
+            grid.updated_in_frame.clear();
+        }
+    }
+
     /// How many surfaces currently hold a tile store. The observable #170's lifecycle tests
     /// assert against, and the count #171 needs to charge tile state to the surface budget.
     pub fn live_surfaces(&self) -> usize {
@@ -1263,9 +1288,14 @@ pub struct PayloadOutcome {
     /// Tiles skipped — a per-tile [`ProgressiveError`], or the store budget. The payload's
     /// other tiles are unaffected.
     pub tiles_skipped: usize,
+    /// Tiles recomputed because a region named part of them without carrying them. At most the
+    /// call's `recompute_limit`.
+    pub tiles_recomputed: usize,
     /// Rectangles handed to the sink. A clipped tile can meet more than one region rect, so
     /// this is not a tile count.
     pub rects_painted: usize,
+    /// Rectangles not handed to the sink because the call's `recompute_limit` was reached.
+    pub rects_skipped: usize,
     /// Tolerated block-ordering violations, in the order the blocks tripped them
     /// ([`order_payload`]). FreeRDP logs these; a sans-IO core has no logger, so they come
     /// back for the host adapter to log.
@@ -1319,31 +1349,18 @@ pub struct PayloadOutcome {
 ///   with a later region's rects. Measured: **52 of 52 payloads carry exactly one region**, so
 ///   the two agree on every byte this server has sent.
 ///
-/// # What is deliberately not modelled: the deferred re-blit
+/// # A region repaints what earlier regions of the frame carried
 ///
-/// FreeRDP keeps per-surface frame state — `frameId`, `numUpdatedTiles`, `updatedTileIndices`
-/// and a per-tile `dirty` flag (`progressive.h:190-201`), cleared when the frame id changes
-/// (`progressive.c:2437-2441`) — so that *every* tile touched so far in the current frame is
-/// re-blitted on every payload of that frame, clipped to that payload's rects. Reproducing it
-/// needs the decoded **pixels** of every tile retained, not just its coefficients: +16 KiB per
-/// tile on top of the 48 KiB of [`TileState`], a third more memory.
+/// The regions of one EGFX frame share their tiles: a region's rects may name part of a tile that
+/// only an earlier region carried, in the same payload or an earlier one, and the server does not
+/// send the tile again (`[MS-RDPEGFX]` 2.2.4.2.1.5). So [`Self::decode`] paints, for each region,
+/// the tiles it carries and then every tile updated since [`Self::start_frame`] that one of its
+/// rects meets, each clipped to the region's rects. A tile of a payload that was not presented
+/// ([`PayloadOutcome::fatal`]) counts as updated, and so is painted by the next region of the
+/// frame that names it.
 ///
-/// It is skipped, and **the condition under which that is safe is measured rather than
-/// assumed**, because the obvious guess was wrong. The mechanism matters only when one EGFX
-/// frame spans more than one `WireToSurface2` payload — which the corpus cannot answer, since
-/// the frame bracket lives a layer up in `justrdp::egfx` and `replay.bin` does not record it.
-/// Instrumented against the live VM on 2026-08-19 (a throwaway probe on the `StartFrame` /
-/// `EndFrame` / WireToSurface2 handlers, removed again):
-///
-/// - **4 of 65 frames carried two payloads**, so the mechanism is *reachable*, not inert by
-///   absence — the comfortable answer this probe was expected to give;
-/// - and replaying that capture both ways, FreeRDP's carried-over dirty set contributed
-///   **0 extra rectangles and 0 extra pixels**, leaving the two surfaces **byte-identical**.
-///
-/// So the omission is inert on measured traffic **as long as a frame's successive regions do
-/// not overlap each other's tiles** — which is what a server splitting one frame's damage into
-/// two payloads by region produces. That is the validity condition; a capture that breaks it is
-/// what would make this worth building.
+/// The caller announces every `RDPGFX_CMDID_STARTFRAME` through [`Self::start_frame`]. Without it
+/// all payloads count as one frame, and a region repaints tiles of frames long ended.
 #[derive(Debug)]
 pub struct Progressive {
     store: SurfaceStore,
@@ -1378,7 +1395,13 @@ impl Progressive {
     }
 
     /// Decode one `WireToSurface2` block stream into `surface_id`'s store, calling `paint` once
-    /// per clipped rectangle of every tile the payload updated.
+    /// per clipped rectangle of every tile the payload updated, and of every tile updated since
+    /// [`Self::start_frame`] that one of its regions names without carrying it.
+    ///
+    /// A tile of the second kind is recomputed from the store, a whole tile's work
+    /// ([`TILE_RGBA_LEN`] bytes) however thin the rectangle. `recompute_limit` is how many this
+    /// call may recompute; the rectangles of the rest are counted in
+    /// [`PayloadOutcome::rects_skipped`].
     ///
     /// `surface_width`/`surface_height` come from the surface's `CREATESURFACE`, not from the
     /// block stream — the grid a tile index resolves against is a property of the surface, so
@@ -1394,6 +1417,7 @@ impl Progressive {
         surface_width: u16,
         surface_height: u16,
         data: &[u8],
+        recompute_limit: usize,
         mut paint: impl FnMut(PaintedRect<'_>),
     ) -> Result<PayloadOutcome, ProgressiveError> {
         let messages = justrdp_pdu::rfx::progressive::decode_all(data)?;
@@ -1450,18 +1474,41 @@ impl Progressive {
                 outcome.tiles_decoded += 1;
                 if present {
                     outcome.rects_painted += paint_tile(
-                        x_idx,
-                        y_idx,
-                        surface_width,
-                        surface_height,
-                        region,
+                        clips(x_idx, y_idx, surface_width, surface_height, region),
                         &self.tile[..],
                         &mut paint,
                     );
                 }
             }
+            if !present {
+                continue;
+            }
+            let carried: BTreeSet<_> = region.tiles.iter().map(tile_indices).collect();
+            for &(x_idx, y_idx) in grid.updated_in_frame.difference(&carried) {
+                let mut rects =
+                    clips(x_idx, y_idx, surface_width, surface_height, region).peekable();
+                if rects.peek().is_none() {
+                    continue;
+                }
+                let Some(state) = grid.tile(x_idx, y_idx) else {
+                    continue;
+                };
+                if outcome.tiles_recomputed >= recompute_limit {
+                    outcome.rects_skipped += rects.count();
+                    continue;
+                }
+                state.paint(&mut self.scratch, &mut self.tile[..]);
+                outcome.tiles_recomputed += 1;
+                outcome.rects_painted += paint_tile(rects, &self.tile[..], &mut paint);
+            }
         }
         Ok(outcome)
+    }
+
+    /// `RDPGFX_CMDID_STARTFRAME`: tiles updated before this call are no longer repainted by a region
+    /// that does not carry them. Every tile stays in the store.
+    pub fn start_frame(&mut self) {
+        self.store.start_frame();
     }
 
     /// Free one surface's tile store: `RDPGFX_CMDID_DELETESURFACE`, or a `CREATESURFACE` that
@@ -1507,52 +1554,60 @@ fn tile_indices(tile: &ProgressiveTileBlock<'_>) -> (u16, u16) {
     }
 }
 
-/// Emit one [`PaintedRect`] per intersection of this tile with the region's clip rectangles,
-/// bounded by the surface. Returns how many were emitted.
+/// The intersections of one tile with the region's clip rectangles, as `(x, y, width, height)` in
+/// surface coordinates, bounded by the surface.
 ///
 /// The surface bound is applied to the *tile* before the rects are met, which is what makes a
 /// partial bottom row free: the corpus' 1280 × 800 surface is 20 × 13 tiles and its last row
 /// covers 32 of 64 lines. FreeRDP reaches the same place from the other end, checking
 /// `rect->left + width > surface->width` after the intersection (`progressive.c:2387-2390`).
-fn paint_tile(
+fn clips(
     x_idx: u16,
     y_idx: u16,
     surface_width: u16,
     surface_height: u16,
     region: &ProgressiveRegion<'_>,
-    tile: &[u8],
-    paint: &mut impl FnMut(PaintedRect<'_>),
-) -> usize {
+) -> impl Iterator<Item = (u16, u16, u16, u16)> {
     let dim = u32::from(TILE_DIM);
     let (tile_left, tile_top) = (u32::from(x_idx) * dim, u32::from(y_idx) * dim);
     let tile_right = (tile_left + dim).min(u32::from(surface_width));
     let tile_bottom = (tile_top + dim).min(u32::from(surface_height));
-    if tile_left >= tile_right || tile_top >= tile_bottom {
-        // Wholly off-surface. `TileGrid::z_index` already refuses an index outside the grid, so
-        // this is only reachable for the trailing partial tile of a zero-height axis.
-        return 0;
-    }
-
-    let mut emitted = 0;
-    for rect in &region.rects {
+    region.rects.iter().filter_map(move |rect| {
         let left = tile_left.max(u32::from(rect.x));
         let top = tile_top.max(u32::from(rect.y));
         let right = tile_right.min(u32::from(rect.x) + u32::from(rect.width));
         let bottom = tile_bottom.min(u32::from(rect.y) + u32::from(rect.height));
-        if left >= right || top >= bottom {
-            continue;
-        }
         // Every value is bounded by a `u16` surface dimension or by a `u16` rect edge, so the
         // casts below cannot truncate (`docs/map/invariant/decoder-dimension-overflow-32bit.md`
         // — the arithmetic is done in `u32` from `u16` inputs precisely so 32-bit targets carry
         // no separate case).
+        (left < right && top < bottom).then(|| {
+            (
+                left as u16,
+                top as u16,
+                (right - left) as u16,
+                (bottom - top) as u16,
+            )
+        })
+    })
+}
+
+/// Emit one [`PaintedRect`] per intersection of this tile with the region's clip rectangles
+/// ([`clips`]). Returns how many were emitted.
+fn paint_tile(
+    rects: impl Iterator<Item = (u16, u16, u16, u16)>,
+    tile: &[u8],
+    paint: &mut impl FnMut(PaintedRect<'_>),
+) -> usize {
+    let mut emitted = 0;
+    for (x, y, width, height) in rects {
         paint(PaintedRect {
-            x: left as u16,
-            y: top as u16,
-            width: (right - left) as u16,
-            height: (bottom - top) as u16,
-            src_x: (left - tile_left) as u16,
-            src_y: (top - tile_top) as u16,
+            x,
+            y,
+            width,
+            height,
+            src_x: x % TILE_DIM,
+            src_y: y % TILE_DIM,
             tile,
         });
         emitted += 1;
@@ -2325,6 +2380,10 @@ mod tests {
             0,
             "the partially-refined store must be discarded, not retained"
         );
+        assert!(
+            grid.updated_in_frame.is_empty(),
+            "nor repainted by the frame"
+        );
     }
 
     #[test]
@@ -2567,6 +2626,10 @@ mod tests {
             0,
             "the half-written store must be discarded, not left for an upgrade to refine"
         );
+        assert!(
+            grid.updated_in_frame.is_empty(),
+            "nor repainted by the frame"
+        );
 
         // And the same tile's first fallible step failing must not leave a 48 KiB phantom.
         let mut none = first(MIXED_SIGNS, Some(0), 0);
@@ -2732,11 +2795,7 @@ mod tests {
         let tile = [0u8; TILE_RGBA_LEN];
         let mut out = Vec::new();
         let emitted = paint_tile(
-            x_idx,
-            y_idx,
-            surface.0,
-            surface.1,
-            &region,
+            clips(x_idx, y_idx, surface.0, surface.1, &region),
             &tile,
             &mut |r: PaintedRect<'_>| {
                 out.push((r.x, r.y, r.width, r.height, r.src_x, r.src_y));
@@ -2835,13 +2894,123 @@ mod tests {
         b
     }
 
+    fn region_payload(
+        flags: u8,
+        quant: u8,
+        rects: &[(u16, u16, u16, u16)],
+        tiles: &[(u16, u16)],
+    ) -> Vec<u8> {
+        let component = MIXED_SIGNS.repeat(16);
+        let len = (component.len() as u16).to_le_bytes();
+        let mut tile_blocks = Vec::new();
+        for (x_idx, y_idx) in tiles {
+            let mut body = vec![0; 3];
+            body.extend_from_slice(&x_idx.to_le_bytes());
+            body.extend_from_slice(&y_idx.to_le_bytes());
+            body.push(0);
+            body.extend_from_slice(&[len, len, len, [0; 2]].concat());
+            body.extend_from_slice(&component.repeat(3));
+            push_block(&mut tile_blocks, 0xCCC5, &body);
+        }
+        let mut region = vec![64];
+        region.extend_from_slice(&(rects.len() as u16).to_le_bytes());
+        region.extend_from_slice(&[1, 0, flags]);
+        region.extend_from_slice(&(tiles.len() as u16).to_le_bytes());
+        region.extend_from_slice(&(tile_blocks.len() as u32).to_le_bytes());
+        for (x, y, width, height) in rects {
+            for v in [x, y, width, height] {
+                region.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        region.extend_from_slice(&[quant * 0x11; 5]);
+        region.extend_from_slice(&tile_blocks);
+
+        let mut out = Vec::new();
+        push_block(&mut out, 0xCCC1, &frame_begin_body());
+        push_block(&mut out, 0xCCC4, &region);
+        push_block(&mut out, 0xCCC2, &[]);
+        out
+    }
+
+    /// Issue #216: a recomputed tile takes the layout it was stored at, not the flags of the region
+    /// that names it. The corpus holds only one of the two layouts.
+    #[test]
+    fn a_tile_is_recomputed_at_the_layout_it_was_stored_at() {
+        let whole = [(0, 0, 64, 64)];
+        let mut painted = Vec::new();
+        for (stored, naming) in [
+            (0, REGION_FLAG_DWT_REDUCE_EXTRAPOLATE),
+            (REGION_FLAG_DWT_REDUCE_EXTRAPOLATE, 0),
+        ] {
+            let mut p = Progressive::new();
+            for payload in [
+                region_payload(stored, 6, &whole, &[(0, 0)]),
+                region_payload(naming, 6, &whole, &[]),
+            ] {
+                p.decode(1, 64, 64, &payload, usize::MAX, |rect| {
+                    painted.push(rect.tile.to_vec());
+                })
+                .unwrap();
+            }
+        }
+        assert_eq!(painted.len(), 4);
+        assert!(painted[0] == painted[1], "stored without extrapolation");
+        assert!(painted[2] == painted[3], "stored with extrapolation");
+        assert!(
+            painted[0] != painted[2],
+            "the two layouts paint differently"
+        );
+    }
+
+    /// Issue #216: a tile the region carries is painted by its own pass or not at all; refused, it
+    /// is still there for a later region of the frame that does not carry it.
+    #[test]
+    fn a_refused_tile_is_not_repainted_by_the_region_that_carries_it() {
+        let whole = [(0, 0, 64, 64)];
+        let mut p = Progressive::new();
+        let mut run = |quant, tiles: &[(u16, u16)]| {
+            let payload = region_payload(0, quant, &whole, tiles);
+            let outcome = p.decode(1, 64, 64, &payload, usize::MAX, |_| {}).unwrap();
+            (
+                outcome.tiles_decoded,
+                outcome.tiles_skipped,
+                outcome.tiles_recomputed,
+                outcome.rects_painted,
+            )
+        };
+        assert_eq!(run(6, &[(0, 0)]), (1, 0, 0, 1));
+        assert_eq!(
+            run(0, &[(0, 0)]),
+            (0, 1, 0, 0),
+            "a zero bit position is refused"
+        );
+        assert_eq!(run(6, &[]), (0, 0, 1, 1));
+    }
+
+    /// Issue #216: a payload that is not presented repaints no earlier tile either.
+    #[test]
+    fn a_fatal_ordering_violation_repaints_no_earlier_tile() {
+        let whole = [(0, 0, 64, 64)];
+        let mut p = Progressive::new();
+        let tile = region_payload(0, 6, &whole, &[(0, 0)]);
+        p.decode(1, 64, 64, &tile, usize::MAX, |_| {}).unwrap();
+
+        let mut fatal = region_payload(0, 6, &whole, &[]);
+        push_block(&mut fatal, 0xCCC1, &frame_begin_body());
+        let outcome = p
+            .decode(1, 64, 64, &fatal, usize::MAX, |_| unreachable!())
+            .unwrap();
+        assert!(outcome.fatal.is_some());
+        assert_eq!((outcome.tiles_recomputed, outcome.rects_skipped), (0, 0));
+    }
+
     /// A malformed block stream is the **only** thing that fails the whole call — everything
     /// else the payload can get wrong is per tile and lands in [`PayloadOutcome`].
     #[test]
     fn a_malformed_block_stream_is_the_only_err() {
         let mut p = Progressive::new();
         assert!(matches!(
-            p.decode(1, 128, 128, &[0xFF; 16], |_| unreachable!()),
+            p.decode(1, 128, 128, &[0xFF; 16], usize::MAX, |_| unreachable!()),
             Err(ProgressiveError::Parse(_))
         ));
     }
@@ -2851,7 +3020,9 @@ mod tests {
     #[test]
     fn an_empty_payload_is_a_no_op() {
         let mut p = Progressive::new();
-        let outcome = p.decode(1, 128, 128, &[], |_| unreachable!()).unwrap();
+        let outcome = p
+            .decode(1, 128, 128, &[], usize::MAX, |_| unreachable!())
+            .unwrap();
         assert_eq!(outcome, PayloadOutcome::default());
         assert_eq!(p.live_surfaces(), 1, "the surface's store is still created");
     }
@@ -2864,7 +3035,9 @@ mod tests {
         push_block(&mut stream, 0xCCC1, &frame_begin_body());
         push_block(&mut stream, 0xCCC1, &frame_begin_body());
         let mut p = Progressive::new();
-        let outcome = p.decode(1, 128, 128, &stream, |_| unreachable!()).unwrap();
+        let outcome = p
+            .decode(1, 128, 128, &stream, usize::MAX, |_| unreachable!())
+            .unwrap();
         assert_eq!(outcome.fatal, Some(ProgressiveError::DuplicateFrameBegin));
         assert_eq!(outcome.rects_painted, 0);
     }
@@ -2883,7 +3056,9 @@ mod tests {
         push_block(&mut stream, 0xCCC2, &[]); // FRAME_END with no FRAME_BEGIN
         push_block(&mut stream, 0xCCC2, &[]); // and then a duplicate, still with none
         let mut p = Progressive::new();
-        let outcome = p.decode(1, 128, 128, &stream, |_| unreachable!()).unwrap();
+        let outcome = p
+            .decode(1, 128, 128, &stream, usize::MAX, |_| unreachable!())
+            .unwrap();
         assert_eq!(
             outcome.anomalies,
             vec![
@@ -2905,7 +3080,8 @@ mod tests {
         assert_eq!(p.painted_tiles(), 0);
         let mut stream = Vec::new();
         push_block(&mut stream, 0xCCC1, &frame_begin_body());
-        p.decode(1, 128, 128, &stream, |_| unreachable!()).unwrap();
+        p.decode(1, 128, 128, &stream, usize::MAX, |_| unreachable!())
+            .unwrap();
         assert_eq!(p.painted_tiles(), 0);
     }
 
@@ -2997,11 +3173,14 @@ mod tests {
             height in 1u16..=512,
             surface_id in any::<u16>(),
             payloads in proptest::collection::vec(
-                proptest::collection::vec(any::<u8>(), 0..=384), 1..=3),
+                (any::<bool>(), proptest::collection::vec(any::<u8>(), 0..=384)), 1..=3),
         ) {
             let mut decoder = Progressive::with_store_budget(64 * TILE_STATE_BYTES);
-            for payload in &payloads {
-                let _ = decoder.decode(surface_id, width, height, payload, |rect| {
+            for (new_frame, payload) in &payloads {
+                if *new_frame {
+                    decoder.start_frame();
+                }
+                let _ = decoder.decode(surface_id, width, height, payload, usize::MAX, |rect| {
                     // The sink's contract is what a host relies on, so assert it here rather
                     // than trusting it: the named sub-rectangle must be inside the tile buffer
                     // and inside the surface. `assert!` rather than `prop_assert!` because the
@@ -3012,6 +3191,63 @@ mod tests {
                     assert!(u32::from(rect.x) + u32::from(rect.width) <= u32::from(width));
                     assert!(u32::from(rect.y) + u32::from(rect.height) <= u32::from(height));
                 });
+            }
+        }
+    }
+
+    proptest! {
+        // Issue #216.
+        #![proptest_config(ProptestConfig::with_cases(64))]
+        #[test]
+        fn a_region_paints_what_its_rects_name_of_every_tile_of_the_frame(
+            payloads in proptest::collection::vec(
+                (
+                    proptest::bool::weighted(0.25),
+                    proptest::collection::vec((0u16..3, 0u16..3), 0..=3),
+                    proptest::collection::vec((0u16..=170, 0u16..=170, 0u16..=100, 0u16..=100), 1..=3),
+                ),
+                1..=5,
+            ),
+        ) {
+            let (width, height) = (170u16, 150u16);
+            let mut decoder = Progressive::new();
+            let mut frame = std::collections::HashSet::new();
+            for (new_frame, tiles, rects) in &payloads {
+                if *new_frame {
+                    decoder.start_frame();
+                    frame.clear();
+                }
+                frame.extend(tiles.iter().copied());
+                let mut painted = vec![false; usize::from(width) * usize::from(height)];
+                let payload = region_payload(REGION_FLAG_DWT_REDUCE_EXTRAPOLATE, 6, rects, tiles);
+                let outcome = decoder
+                    .decode(1, width, height, &payload, usize::MAX, |rect| {
+                        for y in rect.y..rect.y + rect.height {
+                            for x in rect.x..rect.x + rect.width {
+                                painted[usize::from(y) * usize::from(width) + usize::from(x)] = true;
+                            }
+                        }
+                    })
+                    .unwrap();
+                prop_assert_eq!(outcome.tiles_decoded, tiles.len());
+                let mut only_named = std::collections::HashSet::new();
+                for y in 0..height {
+                    for x in 0..width {
+                        let named = rects.iter().any(|&(left, top, w, h)| {
+                            (left..left + w).contains(&x) && (top..top + h).contains(&y)
+                        });
+                        let tile = (x / 64, y / 64);
+                        prop_assert_eq!(
+                            painted[usize::from(y) * usize::from(width) + usize::from(x)],
+                            named && frame.contains(&tile),
+                            "({}, {})", x, y
+                        );
+                        if named && frame.contains(&tile) && !tiles.contains(&tile) {
+                            only_named.insert(tile);
+                        }
+                    }
+                }
+                prop_assert_eq!(outcome.tiles_recomputed, only_named.len());
             }
         }
     }

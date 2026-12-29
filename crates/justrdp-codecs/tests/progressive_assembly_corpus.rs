@@ -139,12 +139,14 @@ fn replay_assembled(entries: &[Entry], canvas: &mut Canvas) -> Assembled {
             std::collections::HashMap::new();
         let mut seen: Vec<(u16, u16)> = Vec::new();
 
+        decoder.start_frame();
         let outcome: PayloadOutcome = decoder
             .decode(
                 CORPUS_SURFACE_ID,
                 entry.width,
                 entry.height,
                 &entry.data,
+                usize::MAX,
                 |rect| {
                     let origin = (rect.x - rect.src_x, rect.y - rect.src_y);
                     let key = (origin.0 / 64, origin.1 / 64);
@@ -372,6 +374,7 @@ fn a_fatal_ordering_violation_still_seeds_the_store_but_paints_nothing() {
             entries[0].width,
             entries[0].height,
             &stream,
+            usize::MAX,
             |_| panic!("a payload whose ordering is fatal must never reach the sink"),
         )
         .expect("the stream still parses — the violation is in the ordering, not the bytes");
@@ -390,6 +393,82 @@ fn a_fatal_ordering_violation_still_seeds_the_store_but_paints_nothing() {
         outcome.tiles_decoded,
         "and every one of those tiles is now refinable by the next payload"
     );
+
+    let mut painted = 0;
+    let next = decoder
+        .decode(
+            CORPUS_SURFACE_ID,
+            entries[0].width,
+            entries[0].height,
+            &whole_surface_region_without_tiles(&entries[0]),
+            usize::MAX,
+            |_| painted += 1,
+        )
+        .expect("the stream parses");
+    assert_eq!(
+        (next.tiles_recomputed, painted),
+        (outcome.tiles_decoded, outcome.tiles_decoded),
+        "the next payload of the frame presents them"
+    );
+}
+
+fn whole_surface_region_without_tiles(entry: &Entry) -> Vec<u8> {
+    let mut region = vec![64, 1, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    region.extend_from_slice(&entry.width.to_le_bytes());
+    region.extend_from_slice(&entry.height.to_le_bytes());
+    region.extend_from_slice(&[0x66; 5]);
+
+    let mut out = Vec::new();
+    for (block_type, body) in [
+        (progressive::BLOCK_FRAME_BEGIN, &[0u8, 0, 0, 0, 1, 0][..]),
+        (progressive::BLOCK_REGION, &region),
+        (progressive::BLOCK_FRAME_END, &[]),
+    ] {
+        out.extend_from_slice(&block_type.to_le_bytes());
+        out.extend_from_slice(&(6 + body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+    out
+}
+
+/// Issue #216: a tile recomputed from the store is the tile its last pass painted, over every
+/// tile of the session, first passes, difference tiles and upgrades alike.
+#[test]
+fn a_recomputed_tile_is_the_tile_its_last_pass_painted() {
+    let entries = load_replay();
+    let mut decoder = Progressive::new();
+    let mut compared = 0;
+    for (i, entry) in entries.iter().enumerate() {
+        let mut tiles = |payload: &[u8]| {
+            let mut tiles = std::collections::BTreeMap::new();
+            let outcome = decoder
+                .decode(
+                    CORPUS_SURFACE_ID,
+                    entry.width,
+                    entry.height,
+                    payload,
+                    usize::MAX,
+                    |rect| {
+                        let origin = (rect.x - rect.src_x, rect.y - rect.src_y);
+                        tiles.insert(origin, rect.tile.to_vec());
+                    },
+                )
+                .expect("the payload parses");
+            (outcome, tiles)
+        };
+        let (carried, decoded) = tiles(&entry.data);
+        assert_eq!(carried.tiles_recomputed, 0, "payload {i}");
+        let (again, recomputed) = tiles(&whole_surface_region_without_tiles(entry));
+        assert_eq!(
+            (again.tiles_decoded, again.tiles_recomputed),
+            (0, decoded.len()),
+            "payload {i}"
+        );
+        assert!(recomputed == decoded, "payload {i}: the pixels differ");
+        compared += decoded.len();
+        decoder.start_frame();
+    }
+    assert_eq!(compared, 6193, "every tile the session carries");
 }
 
 /// Replaying the same bytes twice must produce the same pixels — and the same pixels as
@@ -433,12 +512,14 @@ fn the_store_stays_one_surface_and_its_cost_is_accounted() {
     let entries = load_replay();
     let mut decoder = Progressive::new();
     for entry in &entries {
+        decoder.start_frame();
         decoder
             .decode(
                 CORPUS_SURFACE_ID,
                 entry.width,
                 entry.height,
                 &entry.data,
+                usize::MAX,
                 |_| {},
             )
             .expect("payload decodes");
@@ -466,12 +547,14 @@ fn a_full_store_skips_new_tiles_and_keeps_refining_the_ones_it_has() {
     let mut painted = 0u64;
 
     for entry in &entries {
+        decoder.start_frame();
         let outcome = decoder
             .decode(
                 CORPUS_SURFACE_ID,
                 entry.width,
                 entry.height,
                 &entry.data,
+                usize::MAX,
                 |rect| painted += u64::from(rect.width) * u64::from(rect.height),
             )
             .expect("a full store is not a payload failure");

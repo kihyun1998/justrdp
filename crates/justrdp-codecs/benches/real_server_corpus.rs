@@ -171,7 +171,8 @@ fn graphics(c: &mut Criterion) {
         &progressive_records(),
         Progressive::new,
         |d, r| {
-            d.decode(0, r.a, r.b, &r.payload, |rect| {
+            d.start_frame();
+            d.decode(0, r.a, r.b, &r.payload, usize::MAX, |rect| {
                 black_box(rect);
             })
             .unwrap();

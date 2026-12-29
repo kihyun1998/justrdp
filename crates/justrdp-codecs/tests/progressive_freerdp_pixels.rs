@@ -88,8 +88,9 @@ fn every_tile_of_the_progressive_surface_matches_freerdps_after_every_payload() 
             "payload {i}: the digests were made for another surface"
         );
         at += 4;
+        decoder.start_frame();
         decoder
-            .decode(0, width, height, payload, |rect| {
+            .decode(0, width, height, payload, usize::MAX, |rect| {
                 let (x, y) = (usize::from(rect.x), usize::from(rect.y));
                 let (sx, sy) = (usize::from(rect.src_x), usize::from(rect.src_y));
                 let len = usize::from(rect.width) * 4;

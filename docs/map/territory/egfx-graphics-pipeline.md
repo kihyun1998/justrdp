@@ -283,6 +283,11 @@ acknowledge frames. It is server→client only, and it is reachable only if
   region rect rather than the decode. Its tile decode stays uncharged on a measurement: the
   real-server corpus decodes ~42 µs per tile from ~67 wire bytes, so the work is paid for in bytes.
   That corpus paints at most one surface per payload.
+  **A Progressive tile recomputed for a later region is charged a whole tile besides its painting**
+  (#216, [Codecs](bitmap-codecs.md)): 16 KiB, however thin the rect. A payload may recompute as many
+  tiles as the frame's remaining budget holds; the rects of the rest are skipped and counted in
+  the same `note_budget` record. From an empty frame that is 16,384 tiles, measured at 0.37 s
+  `--release`, and the charge to the session's call stops the message after that PDU.
 
   Three properties of the budget are load-bearing and none is obvious from the constant.
   **It is charged on *clipped* bytes**, which is why `Surface::blit` and `Surface::fill` now

@@ -28,7 +28,7 @@ use justrdp_codecs::zgfx::Zgfx;
 // **surface**, which is what retires the `codecContextId` bookkeeping this module used to carry.
 use justrdp_codecs::planar;
 use justrdp_codecs::rfx::RemoteFx;
-use justrdp_codecs::rfx::progressive::Progressive;
+use justrdp_codecs::rfx::progressive::{Progressive, TILE_RGBA_LEN};
 use justrdp_pdu::DecodeError;
 use justrdp_pdu::egfx::{self, EgfxPdu, Rect16};
 
@@ -456,7 +456,7 @@ pub struct GraphicsProcessor {
     /// How many open frames an `EndFrame` closed or a channel close dropped, across every binding
     /// of the channel.
     frames_ended: u64,
-    /// RGBA bytes painted by the list-bearing commands since this frame opened (#268). The
+    /// RGBA bytes painted, and Progressive tiles recomputed, since this frame opened (#268). The
     /// ceiling is [`MAX_TOTAL_SURFACE_BYTES`], **derived rather than picked**: the most a frame
     /// can legitimately paint is every surface that could exist, once — and past that it is
     /// repainting pixels it already painted. Measured against a real WS2019 server, the busiest
@@ -470,7 +470,8 @@ pub struct GraphicsProcessor {
     reset_spent: bool,
     /// What the session's current call may still paint, in decoded bytes.
     allowance: usize,
-    /// RGBA bytes painted, and bytes decompression added, since the session's call began.
+    /// RGBA bytes painted, whole Progressive tiles recomputed, and bytes decompression added, since
+    /// the session's call began.
     call_spent: usize,
     /// The byte offset in [`Self::zgfx_blob`] of the next PDU of a message stopped at the
     /// call's allowance.
@@ -785,6 +786,7 @@ impl GraphicsProcessor {
                 tracing::trace!(target: "rdp_egfx", frame_id, "StartFrame");
                 self.in_frame = true;
                 self.frame_paint = 0;
+                self.progressive.start_frame();
             }
             EgfxPdu::EndFrame { frame_id } => {
                 tracing::trace!(target: "rdp_egfx", frame_id, "EndFrame");
@@ -959,38 +961,46 @@ impl GraphicsProcessor {
                 // list-bearing commands: `paint_tile` meets every tile with every region rect.
                 let budget = MAX_TOTAL_SURFACE_BYTES.saturating_sub(self.frame_paint);
                 let (mut spent, mut painted, mut over) = (0usize, 0usize, 0usize);
-                let decoded = self.progressive.decode(surface_id, sw, sh, data, |rect| {
-                    if spent >= budget {
-                        over += 1;
-                        return;
-                    }
-                    // The source offset rides the *slice*, not a parameter: `blit`'s slice start
-                    // and `src_stride_px` are independent, so row `r` of the copy lands on tile
-                    // pixel `(src_x, src_y + r)` at a stride of `TILE_DIM`. #158 recorded that
-                    // `Surface::blit` "cannot express a source offset" and that this issue would
-                    // have to widen it — measured false, see
-                    // `blit_expresses_a_source_offset_by_slicing_the_tile`.
-                    let stride = usize::from(justrdp_pdu::rfx::TILE_DIM);
-                    let off = (usize::from(rect.src_y) * stride + usize::from(rect.src_x)) * 4;
-                    // `get`, not an index. `src_x`/`src_y` are inside the tile by the decoder's
-                    // contract — asserted on every input the `progressive_assembly` fuzz target
-                    // sees — but that contract is held by arithmetic, not by a type, and this is
-                    // the core panicking on a value a *server* ultimately drove
-                    // (`docs/map/invariant/untrusted-decode-never-panics.md`). A skipped
-                    // rectangle costs one tile of one frame; a panic costs the session.
-                    let Some(src) = rect.tile.get(off..) else {
-                        return;
-                    };
-                    spent += surface.blit(
-                        i32::from(rect.x),
-                        i32::from(rect.y),
-                        rect.width,
-                        rect.height,
-                        src,
-                        stride,
-                    );
-                    painted += 1;
-                });
+                let recompute_limit = budget / TILE_RGBA_LEN;
+                let decoded =
+                    self.progressive
+                        .decode(surface_id, sw, sh, data, recompute_limit, |rect| {
+                            if spent >= budget {
+                                over += 1;
+                                return;
+                            }
+                            // The source offset rides the *slice*, not a parameter: `blit`'s slice start
+                            // and `src_stride_px` are independent, so row `r` of the copy lands on tile
+                            // pixel `(src_x, src_y + r)` at a stride of `TILE_DIM`. #158 recorded that
+                            // `Surface::blit` "cannot express a source offset" and that this issue would
+                            // have to widen it — measured false, see
+                            // `blit_expresses_a_source_offset_by_slicing_the_tile`.
+                            let stride = usize::from(justrdp_pdu::rfx::TILE_DIM);
+                            let off =
+                                (usize::from(rect.src_y) * stride + usize::from(rect.src_x)) * 4;
+                            // `get`, not an index. `src_x`/`src_y` are inside the tile by the decoder's
+                            // contract — asserted on every input the `progressive_assembly` fuzz target
+                            // sees — but that contract is held by arithmetic, not by a type, and this is
+                            // the core panicking on a value a *server* ultimately drove
+                            // (`docs/map/invariant/untrusted-decode-never-panics.md`). A skipped
+                            // rectangle costs one tile of one frame; a panic costs the session.
+                            let Some(src) = rect.tile.get(off..) else {
+                                return;
+                            };
+                            spent += surface.blit(
+                                i32::from(rect.x),
+                                i32::from(rect.y),
+                                rect.width,
+                                rect.height,
+                                src,
+                                stride,
+                            );
+                            painted += 1;
+                        });
+                if let Ok(outcome) = &decoded {
+                    spent += outcome.tiles_recomputed * TILE_RGBA_LEN;
+                    over += outcome.rects_skipped;
+                }
                 self.frame_paint += spent;
                 self.call_spent += spent;
                 note_budget("RDPGFX_WIRE_TO_SURFACE_PDU_2", painted + over, painted);
@@ -4413,12 +4423,6 @@ mod tests {
     fn progressive_one_tile_payload(clip: (u16, u16, u16, u16)) -> Vec<u8> {
         use justrdp_pdu::rfx::progressive as prog;
 
-        fn block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) {
-            out.extend_from_slice(&block_type.to_le_bytes());
-            out.extend_from_slice(&((6 + body.len()) as u32).to_le_bytes());
-            out.extend_from_slice(body);
-        }
-
         // WBT_TILE_SIMPLE: quantIdx x3, xIdx, yIdx, flags, then four zero lengths.
         let mut tile_body = vec![0u8, 0, 0];
         tile_body.extend_from_slice(&0u16.to_le_bytes()); // xIdx
@@ -4429,30 +4433,53 @@ mod tests {
         }
         tile_body.extend_from_slice(&0u16.to_le_bytes()); // tailLen
         tile_body.extend_from_slice(&[0x00, 0x00, 0x00]); // one RLGR byte per component
-        let mut tiles = Vec::new();
-        block(&mut tiles, prog::BLOCK_TILE_SIMPLE, &tile_body);
+        let mut tile = Vec::new();
+        push_block(&mut tile, prog::BLOCK_TILE_SIMPLE, &tile_body);
+        progressive_payload(&[(&[clip], &[tile])])
+    }
 
-        let mut region = vec![64u8]; // tileSize, the only value CT_TILE_64x64 permits
-        region.extend_from_slice(&1u16.to_le_bytes()); // numRects
-        region.push(1); // numQuant
-        region.push(0); // numProgQuant
-        region.push(prog::REGION_FLAG_DWT_REDUCE_EXTRAPOLATE); // 52 of 52 real regions set it
-        region.extend_from_slice(&1u16.to_le_bytes()); // numTiles
-        region.extend_from_slice(&(tiles.len() as u32).to_le_bytes()); // tileDataSize
-        for v in [clip.0, clip.1, clip.2, clip.3] {
-            region.extend_from_slice(&v.to_le_bytes()); // the region's one clip rect
-        }
-        // One quant table, every band at 6 — the corpus minimum, and the floor below which
-        // FreeRDP would reject the region (we decode it, see the divergence table).
-        region.extend_from_slice(&[0x66; 5]);
-        region.extend_from_slice(&tiles);
+    fn progressive_no_tile_payload(regions: &[&[(u16, u16, u16, u16)]]) -> Vec<u8> {
+        let regions: Vec<ProgressiveRegionParts<'_>> =
+            regions.iter().map(|&rects| (rects, &[][..])).collect();
+        progressive_payload(&regions)
+    }
+
+    type ProgressiveRegionParts<'a> = (&'a [(u16, u16, u16, u16)], &'a [Vec<u8>]);
+
+    fn push_block(out: &mut Vec<u8>, block_type: u16, body: &[u8]) {
+        out.extend_from_slice(&block_type.to_le_bytes());
+        out.extend_from_slice(&((6 + body.len()) as u32).to_le_bytes());
+        out.extend_from_slice(body);
+    }
+
+    fn progressive_payload(regions: &[ProgressiveRegionParts<'_>]) -> Vec<u8> {
+        use justrdp_pdu::rfx::progressive as prog;
 
         let mut out = Vec::new();
         let mut frame_begin = 0u32.to_le_bytes().to_vec();
-        frame_begin.extend_from_slice(&1u16.to_le_bytes()); // regionCount
-        block(&mut out, prog::BLOCK_FRAME_BEGIN, &frame_begin);
-        block(&mut out, prog::BLOCK_REGION, &region);
-        block(&mut out, prog::BLOCK_FRAME_END, &[]);
+        frame_begin.extend_from_slice(&(regions.len() as u16).to_le_bytes()); // regionCount
+        push_block(&mut out, prog::BLOCK_FRAME_BEGIN, &frame_begin);
+        for (rects, tiles) in regions {
+            let tile_data = tiles.concat();
+            let mut region = vec![64u8]; // tileSize, the only value CT_TILE_64x64 permits
+            region.extend_from_slice(&(rects.len() as u16).to_le_bytes()); // numRects
+            region.push(1); // numQuant
+            region.push(0); // numProgQuant
+            region.push(prog::REGION_FLAG_DWT_REDUCE_EXTRAPOLATE); // 52 of 52 real regions set it
+            region.extend_from_slice(&(tiles.len() as u16).to_le_bytes()); // numTiles
+            region.extend_from_slice(&(tile_data.len() as u32).to_le_bytes()); // tileDataSize
+            for rect in *rects {
+                for v in [rect.0, rect.1, rect.2, rect.3] {
+                    region.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            // One quant table, every band at 6 — the corpus minimum, and the floor below which
+            // FreeRDP would reject the region (we decode it, see the divergence table).
+            region.extend_from_slice(&[0x66; 5]);
+            region.extend_from_slice(&tile_data);
+            push_block(&mut out, prog::BLOCK_REGION, &region);
+        }
+        push_block(&mut out, prog::BLOCK_FRAME_END, &[]);
         out
     }
 
@@ -4488,6 +4515,98 @@ mod tests {
         assert_eq!(p.surfaces[0].dirty, vec![(0, 0, 64, 64)]);
     }
 
+    fn start_frame(p: &mut GraphicsProcessor) {
+        feed(p, egfx::CMDID_START_FRAME, &[0; 8]);
+    }
+
+    fn progressive(p: &mut GraphicsProcessor, payload: &[u8]) {
+        wts2(p, 1, egfx::CODECID_CAPROGRESSIVE, 4, payload);
+    }
+
+    fn reds_of_first_column(p: &GraphicsProcessor) -> Vec<u8> {
+        let surface = p.surface(1).unwrap();
+        surface
+            .rgba
+            .iter()
+            .step_by(usize::from(surface.width) * 4)
+            .copied()
+            .collect()
+    }
+
+    /// Issue #216: a region of a later payload may name part of a tile an earlier payload of the
+    /// same frame carried.
+    #[test]
+    fn a_later_region_of_a_frame_repaints_a_tile_an_earlier_payload_carried() {
+        let mut p = GraphicsProcessor::default();
+        create_surface(&mut p, 1, 64, 64);
+        start_frame(&mut p);
+        progressive(&mut p, &progressive_one_tile_payload((0, 0, 64, 40)));
+        progressive(&mut p, &progressive_no_tile_payload(&[&[(0, 43, 64, 10)]]));
+
+        let mut expected = vec![128; 40];
+        expected.extend([0; 3]);
+        expected.extend([128; 10]);
+        expected.extend([0; 11]);
+        assert_eq!(
+            reds_of_first_column(&p),
+            expected,
+            "both rects, and no row beside them"
+        );
+        assert_eq!(
+            p.surfaces[0].dirty,
+            vec![(0, 0, 64, 40), (0, 43, 64, 10)],
+            "the host is told of both"
+        );
+    }
+
+    /// Issue #216: a `StartFrame` ends what a region repaints without carrying it, on every surface.
+    #[test]
+    fn a_region_does_not_repaint_a_tile_only_an_earlier_frame_carried() {
+        let mut p = GraphicsProcessor::default();
+        for id in [1, 2] {
+            create_surface(&mut p, id, 64, 64);
+        }
+        let tile = progressive_one_tile_payload((0, 0, 64, 40));
+        start_frame(&mut p);
+        for id in [1, 2] {
+            wts2(&mut p, id, egfx::CODECID_CAPROGRESSIVE, 4, &tile);
+        }
+        start_frame(&mut p);
+        for id in [1, 2] {
+            let rest = progressive_no_tile_payload(&[&[(0, 43, 64, 10)]]);
+            wts2(&mut p, id, egfx::CODECID_CAPROGRESSIVE, 4, &rest);
+        }
+
+        for surface in &p.surfaces {
+            assert_eq!(
+                surface.dirty,
+                vec![(0, 0, 64, 40)],
+                "surface {}",
+                surface.id
+            );
+        }
+        assert_eq!(
+            p.progressive.painted_tiles(),
+            2,
+            "the store keeps both tiles"
+        );
+    }
+
+    /// Issue #216: a surface recreated inside a frame repaints nothing its deleted namesake held.
+    #[test]
+    fn a_surface_recreated_in_a_frame_repaints_no_tile_of_the_deleted_one() {
+        let mut p = GraphicsProcessor::default();
+        create_surface(&mut p, 1, 64, 64);
+        start_frame(&mut p);
+        progressive(&mut p, &progressive_one_tile_payload((0, 0, 64, 64)));
+        delete_surface(&mut p, 1);
+        create_surface(&mut p, 1, 64, 64);
+        progressive(&mut p, &progressive_no_tile_payload(&[&[(0, 0, 64, 64)]]));
+
+        assert_eq!(reds_of_first_column(&p), [0; 64]);
+        assert_eq!(p.surfaces[0].dirty, vec![]);
+    }
+
     /// Issue #377: a Progressive tile's painting is charged its clipped bytes against the
     /// per-frame paint budget, and skipped once the frame cannot afford it.
     #[test]
@@ -4517,6 +4636,51 @@ mod tests {
             "RDPGFX_WIRE_TO_SURFACE_PDU_2",
             "declared=1 painted=0 skipped=1",
         )]);
+    }
+
+    /// Issue #216: recomputing a tile costs the whole tile however thin the rect, so it is charged
+    /// a whole tile, and skipped once the frame cannot afford one.
+    #[test]
+    #[tracing_test::traced_test]
+    fn recomputing_a_tile_is_charged_a_whole_tile_to_the_frame_budget() {
+        let tile = 64 * 64 * 4;
+        let row = 64 * 4;
+        let run = |left: usize, regions: &[&[(u16, u16, u16, u16)]]| {
+            let mut p = GraphicsProcessor::default();
+            create_surface(&mut p, 1, 64, 64);
+            start_frame(&mut p);
+            progressive(&mut p, &progressive_one_tile_payload((0, 0, 64, 1)));
+            p.frame_paint = MAX_TOTAL_SURFACE_BYTES - left;
+            p.call_spent = 0;
+            p.surfaces[0].dirty.clear();
+            progressive(&mut p, &progressive_no_tile_payload(regions));
+            let charged = p.frame_paint - (MAX_TOTAL_SURFACE_BYTES - left);
+            assert_eq!(
+                p.call_spent, charged,
+                "the session's call is charged the same"
+            );
+            (charged, p.surfaces[0].dirty.len())
+        };
+        let thin: &[(u16, u16, u16, u16)] = &[(0, 9, 64, 1)];
+        let twice: &[(u16, u16, u16, u16)] = &[(0, 9, 64, 1), (0, 20, 64, 1)];
+
+        assert_eq!(run(tile, &[thin]), (tile + row, 1), "one tile affordable");
+        assert_eq!(run(tile - 1, &[twice]), (0, 0), "a byte short of one tile");
+        assert_eq!(
+            run(3 * tile, &[thin, thin, thin, twice, thin]),
+            (3 * (tile + row), 3),
+            "one payload's regions share what the frame has left"
+        );
+        assert_budget_warns!(&[
+            (
+                "RDPGFX_WIRE_TO_SURFACE_PDU_2",
+                "declared=2 painted=0 skipped=2",
+            ),
+            (
+                "RDPGFX_WIRE_TO_SURFACE_PDU_2",
+                "declared=6 painted=3 skipped=3",
+            ),
+        ]);
     }
 
     /// The clip is what #171 added and #172 wires: a tile is painted **only where its region's

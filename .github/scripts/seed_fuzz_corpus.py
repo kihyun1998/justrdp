@@ -94,6 +94,8 @@ def seed_progressive_assembly(out_dir):
 
         u16 width | u16 height | u8 flags | (u32 len, payload)*
 
+    The top bit of `len` starts a frame before its payload.
+
     The dimensions written are the *real* ones the capture was taken against, which is the whole
     reason the target clamps rather than takes a modulo: a bound small enough to look prudent
     would put these seeds outside their own tile grid, and every tile would come back
@@ -102,7 +104,11 @@ def seed_progressive_assembly(out_dir):
 
     The multi-payload runs are the point of this target over `progressive`: a first pass and the
     upgrades that refine it, against one live store, is the composition no single payload
-    reaches. Consecutive payloads are used because the capture is in arrival order.
+    reaches. Consecutive payloads are used because the capture is in arrival order. Each run is
+    written three times: with its payloads in one frame, where a region also repaints the tiles
+    of the payloads before it; with a frame started before each; and in one frame again with
+    the target recomputing at most one tile per payload (`flags` bit 2), so that the limit is
+    reached.
     """
     fixture = REPO / "crates/justrdp-codecs/tests/fixtures/progressive/replay.bin"
     if not fixture.is_file():
@@ -120,12 +126,10 @@ def seed_progressive_assembly(out_dir):
         payloads.append(buf[pos : pos + length])
         pos += length
 
-    header = struct.pack("<HHB", width, height, 0)
-
-    def record(chunks):
-        out = bytearray(header)
+    def record(chunks, frame_start=0, flags=0):
+        out = bytearray(struct.pack("<HHB", width, height, flags))
         for c in chunks:
-            out += struct.pack("<I", len(c))
+            out += struct.pack("<I", len(c) | frame_start)
             out += c
         return bytes(out)
 
@@ -137,8 +141,11 @@ def seed_progressive_assembly(out_dir):
     # set spans the session rather than clustering at its start.
     for n in (2, 3):
         for i in range(0, len(payloads) - n + 1, n):
-            (out_dir / f"run{n}-{i:03d}.bin").write_bytes(record(payloads[i : i + n]))
-            written += 1
+            run = payloads[i : i + n]
+            (out_dir / f"run{n}-{i:03d}.bin").write_bytes(record(run))
+            (out_dir / f"run{n}-{i:03d}-frames.bin").write_bytes(record(run, 1 << 31))
+            (out_dir / f"run{n}-{i:03d}-limit.bin").write_bytes(record(run, flags=4))
+            written += 3
     return written
 
 

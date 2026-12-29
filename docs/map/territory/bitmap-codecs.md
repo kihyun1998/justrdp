@@ -504,6 +504,42 @@ fast-path Bitmap Update a host's test server sends (#690).
   How a change is compared against this floor is `docs/agents/thegraph.md`
   § *Proof of a performance claim*.
 
+- **A Progressive region repaints what earlier regions of its EGFX frame carried** (#216).
+  - **The rule.** The REGION entries of one frame share their tiles: a tile is not repeated in a
+    later entry, and the frame's rects are covered by all of the frame's tiles together.
+    "Frame" here is `StartFrame` to `EndFrame`, which may hold several WireToSurface2 payloads
+    (`[MS-RDPEGFX]` 2.2.4.2.1.5, v20260511). So `TileGrid` keeps the tiles updated since
+    `Progressive::start_frame`, and each region paints, after its own tiles, every other one of
+    them that its rects meet. FreeRDP keeps the same list (`updatedTileIndices`, emptied when the
+    frame id changes).
+  - **What it looked like without it.** Windows 11 build 26100 sends this on an ordinary connect:
+    in one frame the first payload carried tiles (0,16) and (1,16) with a rect ending at y 1067, and
+    the second payload's rect asked for their other 21 rows without sending them again. A 128 x 21
+    strip of wallpaper stayed over the taskbar. Replaying the EGFX PDUs of a fresh sign-in there
+    (1724 x 1139 at 150 %, network detection on, 2026-12-29), 4 of 67 frames had a payload that
+    needed earlier tiles, and the final surface with and without them differed in those 2,688
+    pixels and no other. At 100 % without network detection, 76 frames held no such payload. The
+    WS2019 capture this omission was first accepted on (2026-08-19) had two payloads in 4 of 65
+    frames and no shared tile.
+  - **The pixels are recomputed, not kept** (the maintainer's call, 2026-12-29). The coefficients
+    in the store give the same pixels as the pass that wrote them, byte for byte over the corpus'
+    6193 tiles (`a_recomputed_tile_is_the_tile_its_last_pass_painted`). Keeping each tile's RGBA
+    for the frame would cost 16 KiB per tile, about 7 MiB for the 459 tiles of the frame above,
+    where two tiles are needed again.
+  - **Recomputing is bounded apart from painting**, because it costs a whole tile however thin the
+    rect. Measured `--release` on the maintainer's host, 2026-12-29, with 5461 tiles in the frame
+    (what the store budget admits): about 22 µs per tile, so one region of 127 one-pixel columns,
+    1057 bytes, cost 117 ms and painted 1.4 MB. `decode` therefore takes the number of tiles it may
+    recompute, and `justrdp::egfx` derives it from the
+    [per-frame paint budget](egfx-graphics-pipeline.md).
+  - **Meeting the frame's tiles with the rects is not bounded.** Each tile walks the region's rects
+    once. Same host and day, the lowest of six rounds in one run, 5461 tiles against 65,535 rects
+    (524 KB): 0.72 µs per byte where no rect meets a tile, 0.71 where only the last one does and
+    nothing may be recomputed, 0.91 where it does and every tile is, against 1.51 for decoding the
+    smallest tiles. It costs less per byte than a tile decode, but no budget is charged for it.
+  - **A region that names a tile only a later region carries breaks the specification**, whose
+    `rects` field asks for the region's own tiles and those that "previously appeared within the
+    current frame". The part no earlier tile covers is not painted, as in FreeRDP.
 - **Progressive decodes about 1.6 times as fast with the wavelet on whole rows and the colour
   conversion in 32 bits** (#816, measured 2026-12-28). Before and after in turn, five pairs, pinned
   to one performance core of the i7-14700K at high priority, x86-64 baseline, the host shared with
@@ -734,15 +770,6 @@ reference behaviour as data rather than as citations.
   [decoder dimension overflow on 32-bit](../invariant/decoder-dimension-overflow-32bit.md),
   which is also where the measurement lives that this family's *second* quantity existed at
   all.
-- **FreeRDP's deferred re-blit is not modelled, and that is measured rather than assumed.**
-  Its per-surface frame state — `frameId`, `numUpdatedTiles`, `updatedTileIndices`, a per-tile
-  `dirty` flag (`progressive.h:190-201`), reset by the frame id changing
-  (`progressive.c:2437-2441`) — re-blits the frame's whole accumulated dirty set on every
-  payload (`:2346`). Probed live on 2026-08-19 (#171): **4 of 65 frames carried two
-  WireToSurface2 payloads**, so the mechanism is reachable — and replaying that capture both
-  ways, the carried-over set contributed **0 rectangles and 0 pixels**, leaving the two
-  surfaces byte-identical. Inert *as long as a frame's successive regions do not overlap each
-  other's tiles*; a capture that breaks that is what would make it worth building.
 - **The upgrade path's band walk has no non-extrapolate variant**, matching FreeRDP
   (`progressive.c:1281-1322`) and the capture, where all 52 payloads set
   `RFX_DWT_REDUCE_EXTRAPOLATE`. The first-pass decoder does branch on it, so #169 needs

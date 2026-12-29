@@ -266,6 +266,10 @@ that trusts its server too much) rather than as memory safety.
   wire. Each rectangle it paints is now charged its clipped bytes against the same budget. The
   real-server corpus paints at most one surface per payload (52 payloads, at most 21 rects and
   259 tiles a region), so the budget sits far above it.
+  **#216 added a member**: a `WireToSurface2` region repaints tiles that earlier payloads of the
+  frame carried, so a rect of 8 bytes can cost a whole tile's recomputation. Each one is charged a
+  whole tile to the same budget; the walk that meets the frame's tiles with the rects is not
+  charged ([Codecs](../territory/bitmap-codecs.md) holds the measurements).
 
 - **#203, third: a round-trip cannot reach a decoder whose encoder does not exist.** Every encoder
   in `justrdp-pdu` writes client-to-server, because justrdp is a client — so no server PDU can be
