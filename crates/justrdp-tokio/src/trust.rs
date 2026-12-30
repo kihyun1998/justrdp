@@ -836,8 +836,6 @@ impl CertificateJudge for RedirectedServerVerifier {
     }
 }
 
-/// The TOFU [`CertificateJudge`]: compares the presented certificate's `subjectPublicKey`
-/// against the per-host pin, storing it on first use.
 #[derive(Debug)]
 struct TofuVerifier {
     store: Arc<dyn PinStore>,
