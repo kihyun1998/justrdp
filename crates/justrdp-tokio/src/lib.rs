@@ -5818,13 +5818,22 @@ mod tests {
         true
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    #[derive(Clone, Copy)]
     enum GatewayRun {
-        SignedOut { hold: Duration },
-        LeftIdle { with_sound: bool },
-        AnswersReauthentication { hold: Duration },
-        FailsReauthentication { hold: Duration },
-        IgnoresReauthentication { hold: Duration },
+        LeftIdle {
+            with_sound: bool,
+        },
+        Held {
+            hold: Duration,
+            reauth: Option<Reauthentication>,
+        },
+    }
+
+    #[derive(Clone, Copy)]
+    enum Reauthentication {
+        Answer,
+        Refuse,
+        Ignore,
     }
 
     impl GatewayRun {
@@ -5838,16 +5847,24 @@ mod tests {
                         .expect("JUSTRDP_TEST_GATEWAY_HOLD is a number of seconds"),
                 )
             });
-            let held =
-                || hold.expect("JUSTRDP_TEST_GATEWAY_REAUTH needs JUSTRDP_TEST_GATEWAY_HOLD");
             match (idle.as_deref(), reauth.as_deref()) {
-                (None, None) => Self::SignedOut {
+                (None, None) => Self::Held {
                     hold: hold.unwrap_or_default(),
+                    reauth: None,
                 },
-                (None, Some("answer")) => Self::AnswersReauthentication { hold: held() },
-                (None, Some("refuse")) => Self::FailsReauthentication { hold: held() },
-                (None, Some("ignore")) => Self::IgnoresReauthentication { hold: held() },
-                (None, Some(other)) => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
+                (None, Some(reauth)) => {
+                    let reauth = match reauth {
+                        "answer" => Reauthentication::Answer,
+                        "refuse" => Reauthentication::Refuse,
+                        "ignore" => Reauthentication::Ignore,
+                        other => panic!("JUSTRDP_TEST_GATEWAY_REAUTH is {other:?}"),
+                    };
+                    Self::Held {
+                        hold: hold
+                            .expect("JUSTRDP_TEST_GATEWAY_REAUTH needs JUSTRDP_TEST_GATEWAY_HOLD"),
+                        reauth: Some(reauth),
+                    }
+                }
                 (Some(_), Some(_)) => {
                     panic!("JUSTRDP_TEST_GATEWAY_IDLE and JUSTRDP_TEST_GATEWAY_REAUTH are both set")
                 }
@@ -5860,12 +5877,33 @@ mod tests {
             }
         }
 
+        fn takes_reauthentication(self) -> bool {
+            use Reauthentication::{Answer, Ignore, Refuse};
+            match self {
+                Self::Held {
+                    reauth: Some(Answer | Refuse),
+                    ..
+                } => true,
+                Self::LeftIdle { .. }
+                | Self::Held {
+                    reauth: None | Some(Ignore),
+                    ..
+                } => false,
+            }
+        }
+
         fn is_ended_by_gateway(self) -> bool {
+            use Reauthentication::{Answer, Ignore, Refuse};
             match self {
                 Self::LeftIdle { .. }
-                | Self::FailsReauthentication { .. }
-                | Self::IgnoresReauthentication { .. } => true,
-                Self::SignedOut { .. } | Self::AnswersReauthentication { .. } => false,
+                | Self::Held {
+                    reauth: Some(Refuse | Ignore),
+                    ..
+                } => true,
+                Self::Held {
+                    reauth: None | Some(Answer),
+                    ..
+                } => false,
             }
         }
     }
@@ -5897,10 +5935,7 @@ mod tests {
         let credentials = vm::credentials();
         let mode = GatewayRun::from_env();
         let without_upgrade = std::env::var_os("JUSTRDP_TEST_GATEWAY_TWO_CONNECTIONS").is_some();
-        let takes_reauthentication = matches!(
-            mode,
-            GatewayRun::AnswersReauthentication { .. } | GatewayRun::FailsReauthentication { .. }
-        );
+        let takes_reauthentication = mode.takes_reauthentication();
         let run = |_vm| async move {
             let sign_in = |cookie: Option<String>, credentials: Credentials| match cookie {
                 Some(cookie) => GatewaySignIn::Cookie(async move || {
@@ -5947,7 +5982,10 @@ mod tests {
             let opened = tokio::time::Instant::now();
             let mut events = tunnel.take_events().expect("nobody took the receiver");
             let (second_cookie, second_credentials) = match mode {
-                GatewayRun::FailsReauthentication { .. } => {
+                GatewayRun::Held {
+                    reauth: Some(Reauthentication::Refuse),
+                    ..
+                } => {
                     let nobody = Credentials {
                         username: "nobody".to_string(),
                         ..credentials.clone()
@@ -6026,10 +6064,7 @@ mod tests {
                     );
                     return;
                 }
-                GatewayRun::SignedOut { hold }
-                | GatewayRun::AnswersReauthentication { hold }
-                | GatewayRun::FailsReauthentication { hold }
-                | GatewayRun::IgnoresReauthentication { hold } => hold,
+                GatewayRun::Held { hold, .. } => hold,
             };
             let reason = vm::sign_out_session(
                 outcome,

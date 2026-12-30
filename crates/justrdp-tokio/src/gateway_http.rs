@@ -2,8 +2,8 @@
 //! of both transports, the header of an answer, a 401's challenges, and the cookies the first of two
 //! connections was given, kept for the requests on the second ([`HttpCookies`]).
 
-/// The most bytes of an upgrade response read while looking for the end of its header.
-pub const MAX_UPGRADE_RESPONSE_LEN: usize = 16 * 1024;
+/// The most bytes of a response read while looking for the end of its header.
+pub const MAX_RESPONSE_HEADER_LEN: usize = 16 * 1024;
 
 /// `bytes` in base64 with padding (RFC 4648 section 4).
 pub fn base64(bytes: &[u8]) -> String {
@@ -78,7 +78,7 @@ pub enum RequestKind<'a> {
 
 /// How a request to the RD Gateway authenticates (MS-TSGU 3.3.5.1).
 #[derive(Debug, Clone, Copy)]
-pub enum UpgradeAuth<'a> {
+pub enum RequestAuth<'a> {
     /// With a PAA cookie later, in the tunnel create: `RDG-Auth-Scheme: PAA`.
     Paa,
     /// Not at all: the request that asks the server which schemes it offers.
@@ -99,12 +99,12 @@ pub fn gateway_request(
     connection_id: &str,
     correlation_id: Option<&str>,
     user_id: Option<&str>,
-    auth: UpgradeAuth<'_>,
+    auth: RequestAuth<'_>,
 ) -> Vec<u8> {
     let auth = match auth {
-        UpgradeAuth::Paa => "RDG-Auth-Scheme: PAA\r\n".to_string(),
-        UpgradeAuth::Unauthenticated => String::new(),
-        UpgradeAuth::Authorization(value) => format!("Authorization: {value}\r\n"),
+        RequestAuth::Paa => "RDG-Auth-Scheme: PAA\r\n".to_string(),
+        RequestAuth::Unauthenticated => String::new(),
+        RequestAuth::Authorization(value) => format!("Authorization: {value}\r\n"),
     };
     let correlation = correlation_id
         .map(|id| format!("RDG-Correlation-Id: {{{id}}}\r\n"))
@@ -247,7 +247,7 @@ impl std::fmt::Display for UpgradeError {
         match self {
             UpgradeError::TooLong => write!(
                 f,
-                "the response header is longer than {MAX_UPGRADE_RESPONSE_LEN} bytes"
+                "the response header is longer than {MAX_RESPONSE_HEADER_LEN} bytes"
             ),
             UpgradeError::NotHttp => f.write_str("the response is not HTTP"),
             UpgradeError::Status(status) => write!(f, "the server answered HTTP {status}"),
@@ -268,9 +268,9 @@ pub(crate) struct ResponseHeader<'a> {
 
 impl<'a> ResponseHeader<'a> {
     pub(crate) fn read(buf: &'a [u8]) -> Result<Option<Self>, UpgradeError> {
-        let window = &buf[..buf.len().min(MAX_UPGRADE_RESPONSE_LEN)];
+        let window = &buf[..buf.len().min(MAX_RESPONSE_HEADER_LEN)];
         let Some(end) = window.windows(4).position(|w| w == b"\r\n\r\n") else {
-            return if buf.len() >= MAX_UPGRADE_RESPONSE_LEN {
+            return if buf.len() >= MAX_RESPONSE_HEADER_LEN {
                 Err(UpgradeError::TooLong)
             } else {
                 Ok(None)
@@ -446,7 +446,7 @@ pub(crate) mod tests {
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             None,
             None,
-            UpgradeAuth::Paa,
+            RequestAuth::Paa,
         );
         assert_eq!(
             String::from_utf8(request).unwrap(),
@@ -477,7 +477,7 @@ pub(crate) mod tests {
             "0f8fad5b-d9cb-469f-a165-70867728950e",
             Some("f81d4fae-7dec-11d0-a765-00a0c91e6bf6"),
             None,
-            UpgradeAuth::Paa,
+            RequestAuth::Paa,
         );
         assert_eq!(
             String::from_utf8(request).unwrap(),
@@ -517,11 +517,11 @@ pub(crate) mod tests {
              Sec-WebSocket-Key: a2V5\r\n\
              RDG-Connection-Id: {id}\r\n";
         assert_eq!(
-            request(UpgradeAuth::Unauthenticated),
+            request(RequestAuth::Unauthenticated),
             format!("{common}\r\n")
         );
         assert_eq!(
-            request(UpgradeAuth::Authorization("NTLM TlRMTQ==")),
+            request(RequestAuth::Authorization("NTLM TlRMTQ==")),
             format!("{common}Authorization: NTLM TlRMTQ==\r\n\r\n")
         );
     }
@@ -545,7 +545,7 @@ pub(crate) mod tests {
                 "id",
                 correlation,
                 Some("me"),
-                UpgradeAuth::Paa,
+                RequestAuth::Paa,
             );
             assert_eq!(
                 String::from_utf8(request).unwrap(),

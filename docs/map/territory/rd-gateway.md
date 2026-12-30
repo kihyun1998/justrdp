@@ -150,7 +150,7 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
     every occurrence is a technical call, made on the reasons above.
 - **Binary frame payload is never held whole.** `FrameDecoder` hands payload on as it arrives, so
   a frame's 63-bit length needs no cap. What is capped: a control frame at 125 bytes (RFC 6455
-  5.5), the upgrade response header at 16 KiB, and replies not yet written at 256 KiB.
+  5.5), a response header at 16 KiB, and replies not yet written at 256 KiB.
 - **`capsFlags` is one constant, `ADVERTISED_CAPS`, and one bit the host decides. The constant is 0xE:
   `HTTP_CAPABILITY_IDLE_TIMEOUT` (0x2, #818), `HTTP_CAPABILITY_MESSAGING_CONSENT_SIGN` (0x4) and
   `HTTP_CAPABILITY_MESSAGING_SERVICE_MSG` (0x8, #817).** Those three are handled: the adapter runs
@@ -636,8 +636,8 @@ tunnel create, or an account and password over HTTP NTLM on each connection (#74
   `encode_chunk`, `parse_out_response`, `parse_in_response`, and the stand-in gateway of two
   connections (`TwoEnds`)
 - `justrdp-tokio/src/gateway_http.rs` — the HTTP of both transports: `gateway_request`, `RequestKind`,
-  `UpgradeAuth`, `HttpCookies`, `ResponseHeader`, `parse_unauthorized`, `Unauthorized`, `UpgradeError`,
-  `base64`, `base64_decode`, `MAX_UPGRADE_RESPONSE_LEN`
+  `RequestAuth`, `HttpCookies`, `ResponseHeader`, `parse_unauthorized`, `Unauthorized`, `UpgradeError`,
+  `base64`, `base64_decode`, `MAX_RESPONSE_HEADER_LEN`
 - `justrdp-tokio/src/websocket.rs` — `parse_upgrade_response`, `accept_for`, `encode_frame`, `FrameDecoder`,
   `FrameError`
 - `justrdp-tokio/src/lib.rs` — `connect_over_gateway`, `ConnectWire`, `SessionStream`,

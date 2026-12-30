@@ -341,7 +341,7 @@ impl FrameDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gateway_http::MAX_UPGRADE_RESPONSE_LEN;
+    use crate::gateway_http::MAX_RESPONSE_HEADER_LEN;
     use crate::gateway_http::tests::{ACCEPT, SWITCHING, response, upgrade_response_bytes};
     use proptest::prelude::*;
 
@@ -476,7 +476,7 @@ mod tests {
     #[test]
     fn a_header_that_never_ends_is_refused_at_the_limit() {
         let mut bytes = b"HTTP/1.1 101 Switching Protocols\r\nX: ".to_vec();
-        bytes.resize(MAX_UPGRADE_RESPONSE_LEN - 1, b'a');
+        bytes.resize(MAX_RESPONSE_HEADER_LEN - 1, b'a');
         assert_eq!(parse_upgrade_response(&bytes, ACCEPT), Ok(None));
         bytes.push(b'a');
         assert_eq!(

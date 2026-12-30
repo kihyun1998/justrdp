@@ -16,7 +16,7 @@ use tokio_rustls::client::TlsStream;
 
 use crate::Credentials;
 use crate::gateway::{GatewayFailure, GatewayFailureKind, in_stage};
-use crate::gateway_http::{self, HttpCookies, Unauthorized, UpgradeAuth, UpgradeError};
+use crate::gateway_http::{self, HttpCookies, RequestAuth, Unauthorized, UpgradeError};
 
 /// How the host signs in to the RD Gateway, with the callback that gives what the gateway needs.
 /// Each callback is asked once at most, only after the TLS handshake with the gateway succeeded.
@@ -199,7 +199,7 @@ enum Answer<T> {
 
 impl<R, A, T> Exchange<R, A>
 where
-    R: Fn(UpgradeAuth<'_>) -> Vec<u8>,
+    R: Fn(RequestAuth<'_>) -> Vec<u8>,
     A: Fn(&[u8]) -> Result<Option<(usize, T)>, UpgradeError>,
 {
     pub(crate) async fn sign_in<S, P>(
@@ -227,7 +227,7 @@ where
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        match self.send(io, UpgradeAuth::Paa, received).await? {
+        match self.send(io, RequestAuth::Paa, received).await? {
             Answer::Accepted(accepted) => Ok(accepted),
             Answer::Unauthorized(_) => {
                 Err(self.failure(GatewayFailureKind::Upgrade(UpgradeError::Status(401))))
@@ -247,7 +247,7 @@ where
         P: AsyncFnMut() -> Option<Credentials>,
     {
         let unauthorized = match self
-            .send(io, UpgradeAuth::Unauthenticated, received)
+            .send(io, RequestAuth::Unauthenticated, received)
             .await?
         {
             Answer::Accepted(accepted) => return Ok(accepted),
@@ -292,7 +292,7 @@ where
         let value = |token: &[u8]| format!("{scheme} {}", gateway_http::base64(token));
         let negotiate = value(&client.negotiate().map_err(|e| self.ntlm_failure(e))?);
         let unauthorized = match self
-            .send(io, UpgradeAuth::Authorization(&negotiate), received)
+            .send(io, RequestAuth::Authorization(&negotiate), received)
             .await?
         {
             Answer::Accepted(accepted) => return Ok(accepted),
@@ -312,7 +312,7 @@ where
                 .map_err(|e| self.ntlm_failure(e))?,
         );
         match self
-            .send(io, UpgradeAuth::Authorization(&authenticate), received)
+            .send(io, RequestAuth::Authorization(&authenticate), received)
             .await?
         {
             Answer::Accepted(accepted) => Ok(accepted),
@@ -323,7 +323,7 @@ where
     async fn send<S>(
         &self,
         io: &mut S,
-        auth: UpgradeAuth<'_>,
+        auth: RequestAuth<'_>,
         received: &mut Received,
     ) -> Result<Answer<T>, GatewayFailure>
     where

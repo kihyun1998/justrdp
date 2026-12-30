@@ -312,22 +312,13 @@ mod tests {
         tunnel_auth_response, tunnel_response, within,
     };
     use crate::gateway_auth::tests::{NtlmGateway, sha_256_binding};
+    use crate::gateway_http::tests::response;
     use crate::{
         Credentials, GatewayFailure, GatewayFailureKind, GatewayOptions, GatewaySignIn,
         GatewaySignInError, GatewayStream, GatewayTransport, STAGE_IN_CONNECTION,
         STAGE_WEBSOCKET_UPGRADE, ServerAddr, TrustPolicy, open_gateway, open_gateway_over,
         reauthenticate_gateway_over,
     };
-
-    fn response(status_line: &str, headers: &[&str]) -> Vec<u8> {
-        let mut text = format!("{status_line}\r\n");
-        for header in headers {
-            text.push_str(header);
-            text.push_str("\r\n");
-        }
-        text.push_str("\r\n");
-        text.into_bytes()
-    }
 
     const OK: &str = "HTTP/1.1 200 OK";
 

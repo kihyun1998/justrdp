@@ -32,7 +32,7 @@ use tokio_rustls::client::TlsStream;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::gateway_auth::{self, Account, Exchange, GatewaySignIn, GatewaySignInError, Received};
-use crate::gateway_http::{self, RequestKind, UpgradeAuth, UpgradeError};
+use crate::gateway_http::{self, RequestAuth, RequestKind, UpgradeError};
 use crate::trust::{TlsFailure, tls_handshake};
 use crate::two_connections::{self, BodyDecoder, ChunkError, TwoConnections};
 use crate::websocket::{
@@ -1531,19 +1531,20 @@ struct RequestContext<'a> {
 }
 
 struct Requests<'a> {
-    context: &'a RequestContext<'a>,
+    host: &'a str,
+    options: &'a GatewayOptions,
     connection_id: String,
     correlation_id: Option<String>,
 }
 
 impl Requests<'_> {
-    fn build(&self, kind: RequestKind<'_>, auth: UpgradeAuth<'_>) -> Vec<u8> {
+    fn build(&self, kind: RequestKind<'_>, auth: RequestAuth<'_>) -> Vec<u8> {
         gateway_http::gateway_request(
             kind,
-            self.context.host,
+            self.host,
             &self.connection_id,
             self.correlation_id.as_deref(),
-            self.context.options.user_id.as_deref(),
+            self.options.user_id.as_deref(),
             auth,
         )
     }
@@ -1622,7 +1623,8 @@ where
             )),
         })?;
     let requests = Requests {
-        context,
+        host: context.host,
+        options,
         connection_id: guid_text(connection_id),
         correlation_id: options.correlation_id.map(guid_text),
     };
@@ -1637,7 +1639,7 @@ where
         kind
     };
     let (answer, received) = Exchange {
-        request: |auth: UpgradeAuth<'_>| requests.build(kind, auth),
+        request: |auth: RequestAuth<'_>| requests.build(kind, auth),
         accepted: |buf: &[u8]| out_answer(buf, &expected_accept),
         stage: STAGE_WEBSOCKET_UPGRADE,
         timeout: options.timeouts.stage,
@@ -1679,7 +1681,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
     P: AsyncFnMut() -> Option<Credentials>,
 {
-    let timeout = requests.context.options.timeouts.stage;
+    let timeout = requests.options.timeouts.stage;
     let cookies = &received.cookies;
     tracing::debug!(
         ?cookies,
@@ -1688,7 +1690,7 @@ where
     on_stage(STAGE_IN_CONNECTION);
     let mut input = connect_in().await?;
     Exchange {
-        request: |auth: UpgradeAuth<'_>| requests.build(RequestKind::InSignIn { cookies }, auth),
+        request: |auth: RequestAuth<'_>| requests.build(RequestKind::InSignIn { cookies }, auth),
         accepted: |buf: &[u8]| Ok(two_connections::parse_in_response(buf)?.map(|len| (len, ()))),
         stage: STAGE_IN_CONNECTION,
         timeout,
@@ -1700,8 +1702,8 @@ where
     )
     .await?;
     let auth = match account {
-        None => UpgradeAuth::Paa,
-        Some(_) => UpgradeAuth::Unauthenticated,
+        None => RequestAuth::Paa,
+        Some(_) => RequestAuth::Unauthenticated,
     };
     drop(account);
 
