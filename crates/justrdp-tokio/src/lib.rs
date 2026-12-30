@@ -2572,7 +2572,7 @@ mod tests {
     /// Installs tracing-test's log capture as the global subscriber before the test harness
     /// starts any test thread, so no callsite can be registered while it is half installed
     /// (#535). The core's unit tests hold the same installer. `JUSTRDP_NO_LOG_CAPTURE` skips it,
-    /// for the end-to-end baseline (#556), which times the session with no subscriber listening.
+    /// for the end-to-end baseline (#556), which times the session with no log captured.
     /// `sspi`'s `sspi::credssp::ts_request` is captured at DEBUG only: at TRACE, `sspi` 0.24.0
     /// records the plaintext TSCredentials, password included, by design (#759).
     #[ctor::ctor(unsafe)]
@@ -15079,7 +15079,7 @@ mod tests {
     /// heavy workloads and signs itself out, timed from inside: when each connect stage began,
     /// when the first graphics update's bytes arrived, and how long each `FrameUpdate` took from
     /// the read that completed it. Printed as one `E2E` line for the parser. Run with
-    /// `JUSTRDP_NO_LOG_CAPTURE=1`, so no subscriber is listening.
+    /// `JUSTRDP_NO_LOG_CAPTURE=1`, so no log is captured.
     #[tokio::test]
     #[ignore = "requires the live RDP test VM, its rdpbench account and JUSTRDP_TEST_* env vars"]
     async fn end_to_end_baseline_session_on_the_real_vm() {
@@ -15930,6 +15930,7 @@ mod tests {
 
         #[cfg(windows)]
         use crate::os_credssp::wide;
+        use justrdp::LogonErrorNotification;
 
         /// The test VM, Windows Server 2019. Deliberately private: see the module docs.
         const VM_ADDR: &str = "192.168.136.136:3389";
@@ -18009,6 +18010,134 @@ mod tests {
             }
         }
 
+        const LOGON_NOTIFICATION_TARGET: &str = "rdp_logon_error";
+
+        #[derive(Default)]
+        struct LogonNotification {
+            kind: u32,
+            data: u32,
+            description: String,
+        }
+
+        impl tracing::field::Visit for LogonNotification {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                let value = format!("{value:?}");
+                let raw = || {
+                    let digits = value.strip_prefix("0x").expect("a raw value is in hex");
+                    u32::from_str_radix(digits, 16).expect("a raw value is 32 bits")
+                };
+                match field.name() {
+                    "notification_type" => self.kind = raw(),
+                    "notification_data" => self.data = raw(),
+                    "description" => self.description = value,
+                    _ => {}
+                }
+            }
+        }
+
+        impl LogonNotification {
+            fn why_no_desktop(&self) -> Option<String> {
+                use LogonErrorNotification as N;
+                let is = |named: N| self.kind == named.as_u32();
+                let is_ntstatus = self.kind < N::SessionBusyOptions.as_u32();
+                let only_warns =
+                    is_ntstatus && self.data == justrdp_pdu::session_info::LOGON_WARNING;
+                if is(N::SessionContinue) || is(N::SessionTerminate) || only_warns {
+                    return None;
+                }
+                let said = format!(
+                    "the server answered the sign-in with logon notification {:#010x} ({})",
+                    self.kind, self.description
+                );
+                Some(if is(N::BumpOptions) {
+                    format!(
+                        "the VM's places are taken, so no desktop was reached: {said} and lists \
+                         the users signed in. Sign one of them out on the VM, then run this again"
+                    )
+                } else {
+                    format!("no desktop was reached: {said}")
+                })
+            }
+        }
+
+        struct LogonWatch {
+            log: tracing::Dispatch,
+            max_level: tracing::level_filters::LevelFilter,
+            no_desktop: tokio::sync::watch::Sender<Option<String>>,
+        }
+
+        impl tracing::Subscriber for LogonWatch {
+            fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+                metadata.target() == LOGON_NOTIFICATION_TARGET || self.log.enabled(metadata)
+            }
+
+            fn max_level_hint(&self) -> Option<tracing::level_filters::LevelFilter> {
+                Some(self.max_level)
+            }
+
+            fn new_span(&self, span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+                self.log.new_span(span)
+            }
+
+            fn record(&self, span: &tracing::span::Id, values: &tracing::span::Record<'_>) {
+                self.log.record(span, values);
+            }
+
+            fn record_follows_from(&self, span: &tracing::span::Id, follows: &tracing::span::Id) {
+                self.log.record_follows_from(span, follows);
+            }
+
+            fn event(&self, event: &tracing::Event<'_>) {
+                if self.log.enabled(event.metadata()) {
+                    self.log.event(event);
+                }
+                if event.metadata().target() == LOGON_NOTIFICATION_TARGET {
+                    let mut notification = LogonNotification::default();
+                    event.record(&mut notification);
+                    if let Some(why) = notification.why_no_desktop() {
+                        self.no_desktop.send_replace(Some(why));
+                    }
+                }
+            }
+
+            fn enter(&self, span: &tracing::span::Id) {
+                self.log.enter(span);
+            }
+
+            fn exit(&self, span: &tracing::span::Id) {
+                self.log.exit(span);
+            }
+
+            fn clone_span(&self, id: &tracing::span::Id) -> tracing::span::Id {
+                self.log.clone_span(id)
+            }
+
+            fn try_close(&self, id: tracing::span::Id) -> bool {
+                self.log.try_close(id)
+            }
+        }
+
+        pub(super) async fn reaching_a_desktop<T>(
+            body: impl Future<Output = T>,
+        ) -> Result<T, String> {
+            use tracing::level_filters::LevelFilter;
+            let (no_desktop, mut told) = tokio::sync::watch::channel(None);
+            let _watching = tracing::dispatcher::set_default(&tracing::Dispatch::new(LogonWatch {
+                log: tracing::dispatcher::get_default(Clone::clone),
+                max_level: LevelFilter::current().max(LevelFilter::INFO),
+                no_desktop,
+            }));
+            let ended = tokio::select! {
+                biased;
+                _ = told.wait_for(Option::is_some) => None,
+                value = body => Some(value),
+            };
+            match (told.borrow().clone(), ended) {
+                (None, Some(value)) => Ok(value),
+                (why, _) => Err(why.expect("only a notification ends the wait")),
+            }
+        }
+
         /// Run `body` against the test VM under the suite lock, then **always** return the
         /// Windows session to a known-clean state — including when the body panicked, which is
         /// the case that matters: a failing test that leaves a window open is exactly how one
@@ -18027,9 +18156,32 @@ mod tests {
             F: FnOnce(Vm) -> Fut,
             Fut: Future<Output = T>,
         {
+            with_tidied_session(target, body, tidy_session(target)).await
+        }
+
+        async fn with_tidied_session<F, Fut, T>(
+            target: Target,
+            body: F,
+            tidy: impl Future<Output = ()>,
+        ) -> T
+        where
+            F: FnOnce(Vm) -> Fut,
+            Fut: Future<Output = T>,
+        {
             let _guard = target.lock().lock().await;
-            let outcome = catch_panic(body(Vm { target })).await;
-            let tidy = catch_panic(tidy_session(target)).await;
+            let outcome = reaching_a_desktop(catch_panic(body(Vm { target })))
+                .await
+                .unwrap_or_else(|why| {
+                    panic!(
+                        "vm harness: {why}. The teardown did not run: it would meet the same screen"
+                    )
+                });
+            let tidy = reaching_a_desktop(catch_panic(tidy))
+                .await
+                .unwrap_or_else(|why| {
+                    eprintln!("vm harness: teardown typed nothing — session left as-is: {why}");
+                    Ok(())
+                });
             match (outcome, tidy) {
                 // The body's verdict wins: a teardown failure must never mask it, but it must
                 // still be visible, because the next test is about to inherit the mess.
@@ -18054,7 +18206,9 @@ mod tests {
         {
             let target = Target::from_env();
             let _guard = target.lock().lock().await;
-            body(Vm { target }).await
+            reaching_a_desktop(body(Vm { target }))
+                .await
+                .unwrap_or_else(|why| panic!("vm harness: {why}"))
         }
 
         /// How [`sign_out_drive`] typed the sign-out.
@@ -18220,12 +18374,21 @@ mod tests {
             hold: Duration,
         ) -> justrdp::DisconnectReason {
             let desktop = outcome.activation.desktop_size;
-            let mut machine = SessionStateMachine::new(
+            let machine = SessionStateMachine::new(
                 session_config_from(&outcome, capabilities),
                 outcome.activation.leftover,
             )
             .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
+            sign_out_over(outcome.stream, machine, desktop, sign_out, hold).await
+        }
+
+        async fn sign_out_over(
+            mut stream: impl SessionTransport,
+            mut machine: SessionStateMachine,
+            desktop: (u16, u16),
+            sign_out: SignOut,
+            hold: Duration,
+        ) -> justrdp::DisconnectReason {
             let frames = Arc::new(vm::Frames::default());
             let frames_in_sink = frames.clone();
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<InputEvent>>(32);
@@ -18320,6 +18483,237 @@ mod tests {
                     );
                 }
             }
+        }
+
+        fn a_logon_that_says(notification: LogonErrorNotification, data: u32) -> Vec<u8> {
+            save_session_info(
+                &scrblt_session_config(),
+                &extended_body(None, Some((notification.as_u32(), data))),
+            )
+        }
+
+        fn served(
+            script: Vec<u8>,
+        ) -> (
+            HandDriven<tokio::io::DuplexStream>,
+            impl Future<Output = Vec<u8>>,
+        ) {
+            let (stream, mut server) = tokio::io::duplex(64 * 1024);
+            let machine = SessionStateMachine::new(scrblt_session_config(), Vec::new()).unwrap();
+            let shell = tokio::spawn(async move {
+                let paint = orders_update(&[scrblt_order(0, 12)]);
+                server.write_all(&script).await.unwrap();
+                server.write_all(&paint).await.unwrap();
+                let (mut typed, mut buf) = (Vec::new(), [0u8; 4096]);
+                while let Ok(Ok(read)) =
+                    tokio::time::timeout(Duration::from_secs(30), server.read(&mut buf)).await
+                {
+                    if read == 0 || server.write_all(&paint).await.is_err() {
+                        break;
+                    }
+                    typed.extend_from_slice(&buf[..read]);
+                }
+                typed
+            });
+            (HandDriven::new(machine, stream), async {
+                shell.await.expect("the fake server")
+            })
+        }
+
+        async fn paints(mut session: HandDriven<tokio::io::DuplexStream>, by: &str) -> usize {
+            let mut frames = 0;
+            let watched = Duration::from_secs(10);
+            match by {
+                "run_session" => {
+                    let _ = tokio::time::timeout(
+                        watched,
+                        run_session(
+                            &mut session.stream,
+                            &mut session.machine,
+                            |_, _| frames += 1,
+                            |_| {},
+                        ),
+                    )
+                    .await;
+                }
+                "run_session_with_commands in a task" => {
+                    frames = tokio::spawn(async move {
+                        let mut frames = 0;
+                        let (_tx, mut commands) = tokio::sync::mpsc::channel(1);
+                        let _ = tokio::time::timeout(
+                            watched,
+                            run_session_with_commands(
+                                &mut session.stream,
+                                &mut session.machine,
+                                |_, _| frames += 1,
+                                |_| {},
+                                |_| {},
+                                &mut commands,
+                                &CancellationToken::new(),
+                            ),
+                        )
+                        .await;
+                        frames
+                    })
+                    .await
+                    .unwrap();
+                }
+                "hand" => {
+                    let until = tokio::time::Instant::now() + watched;
+                    while let Ok(Some(_)) = session
+                        .step(tokio::time::sleep_until(until), |output| {
+                            frames += usize::from(matches!(output, SessionOutput::Frame(_)));
+                        })
+                        .await
+                    {}
+                }
+                other => unreachable!("{other}"),
+            }
+            frames
+        }
+
+        const DRIVEN_BY: [&str; 3] = ["run_session", "run_session_with_commands in a task", "hand"];
+
+        async fn a_test_told(notification: LogonErrorNotification, by: &str) -> usize {
+            let (session, _typed) = served(a_logon_that_says(notification, 4));
+            paints(session, by).await
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_test_shown_the_too_many_users_prompt_fails_at_once_and_is_not_tidied() {
+            for by in DRIVEN_BY {
+                let started = std::sync::OnceLock::new();
+                let tidied = AtomicBool::new(false);
+                let panic = catch_panic(with_tidied_session(
+                    Target::Main,
+                    |_vm| {
+                        started.set(tokio::time::Instant::now()).unwrap();
+                        a_test_told(LogonErrorNotification::BumpOptions, by)
+                    },
+                    async { tidied.store(true, Ordering::SeqCst) },
+                ))
+                .await
+                .map(|frames| format!("passed with {frames} frames"))
+                .expect_err(by);
+                let took = started.get().expect("the test ran").elapsed();
+                let why = panic.downcast::<String>().expect("a formatted message");
+                assert!(why.contains("places are taken"), "{by}: {why}");
+                assert!(why.contains("0xfffffffb"), "{by}: {why}");
+                assert!(why.contains("Sign one of them out"), "{by}: {why}");
+                assert!(took < Duration::from_secs(1), "{by}: {took:?}");
+                assert!(!tidied.load(Ordering::SeqCst), "{by}: the teardown ran");
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_self_ending_test_shown_the_too_many_users_prompt_fails_with_the_reason() {
+            let panic = catch_panic(with_self_ending_vm_session(|_vm| {
+                a_test_told(LogonErrorNotification::BumpOptions, "hand")
+            }))
+            .await
+            .expect_err("the prompt is no desktop");
+            let why = panic.downcast::<String>().expect("a formatted message");
+            assert!(why.contains("places are taken"), "{why}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_test_whose_logon_continues_runs_to_its_end_and_is_tidied() {
+            for by in DRIVEN_BY {
+                let tidied = AtomicBool::new(false);
+                let frames = with_tidied_session(
+                    Target::Main,
+                    |_vm| a_test_told(LogonErrorNotification::SessionContinue, by),
+                    async { tidied.store(true, Ordering::SeqCst) },
+                )
+                .await;
+                assert_eq!(frames, 1, "{by}");
+                assert!(tidied.load(Ordering::SeqCst), "{by}");
+            }
+        }
+
+        async fn typed_by_a_teardown_told(notification: LogonErrorNotification) -> Vec<u8> {
+            let mut typed = None;
+            with_tidied_session(Target::Main, |_vm| async {}, async {
+                let (session, by_the_teardown) = served(a_logon_that_says(notification, 4));
+                typed = Some(by_the_teardown);
+                sign_out_over(
+                    session.stream,
+                    session.machine,
+                    (16, 8),
+                    Target::Main.sign_out(),
+                    Duration::ZERO,
+                )
+                .await;
+            })
+            .await;
+            typed.expect("the teardown ran").await
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn the_teardown_types_nothing_into_the_too_many_users_prompt() {
+            use LogonErrorNotification as N;
+            assert_eq!(typed_by_a_teardown_told(N::BumpOptions).await, []);
+            assert_ne!(typed_by_a_teardown_told(N::SessionContinue).await, []);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_logon_notification_ends_a_test_only_when_it_means_no_desktop() {
+            use LogonErrorNotification as N;
+            use justrdp_pdu::session_info::{
+                LOGON_FAILED_BAD_PASSWORD, LOGON_FAILED_OTHER, LOGON_FAILED_UPDATE_PASSWORD,
+                LOGON_WARNING,
+            };
+            const STATUS: N = N::Other(0xC000_006D);
+            for (notification, data, reaches) in [
+                (N::SessionBusyOptions, 4, false),
+                (N::DisconnectRefused, 4, false),
+                (N::NoPermission, 4, false),
+                (N::BumpOptions, LOGON_WARNING, false),
+                (N::ReconnectOptions, 4, false),
+                (N::SessionTerminate, 4, true),
+                (N::SessionContinue, 4, true),
+                (N::AccessDenied, LOGON_WARNING, false),
+                (STATUS, LOGON_FAILED_BAD_PASSWORD, false),
+                (STATUS, LOGON_FAILED_UPDATE_PASSWORD, false),
+                (STATUS, LOGON_FAILED_OTHER, false),
+                (STATUS, LOGON_WARNING, true),
+            ] {
+                let (session, _typed) = served(a_logon_that_says(notification, data));
+                let ended = reaching_a_desktop(paints(session, "hand")).await;
+                assert_eq!(ended.is_ok(), reaches, "{notification:?} {data}: {ended:?}");
+                if let Err(why) = ended {
+                    let raw = format!("{:#010x}", notification.as_u32());
+                    assert!(why.contains(&raw), "{why}");
+                    let taken = notification == N::BumpOptions;
+                    assert_eq!(why.contains("places are taken"), taken, "{why}");
+                }
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_test_with_no_log_capture_is_still_told_of_the_prompt() {
+            let _no_log = tracing::dispatcher::set_default(&tracing::Dispatch::none());
+            let ended =
+                reaching_a_desktop(a_test_told(LogonErrorNotification::BumpOptions, "hand")).await;
+            let why = ended.expect_err("the prompt is no desktop");
+            assert!(why.contains("another session may be disconnected"), "{why}");
+        }
+
+        #[traced_test]
+        #[tokio::test(start_paused = true)]
+        async fn a_watched_test_still_finds_its_own_log_records() {
+            let (session, _typed) = served(a_logon_that_says(
+                LogonErrorNotification::SessionContinue,
+                4,
+            ));
+            reaching_a_desktop(async {
+                tracing::debug!("said while watched");
+                paints(session, "hand").await
+            })
+            .await
+            .expect("the logon continues");
+            assert!(logs_contain("said while watched"));
+            assert!(logs_contain("notification_type=0xfffffffe"));
         }
 
         const WHOLE: FrameUpdate = FrameUpdate {
@@ -20596,12 +20990,16 @@ mod tests {
     }
 
     fn save_session_info_with_a_cookie(config: &justrdp::SessionConfig) -> Vec<u8> {
+        save_session_info(config, &extended_body(Some((1, 48, RANDOM_BITS)), None))
+    }
+
+    fn save_session_info(config: &justrdp::SessionConfig, body: &[u8]) -> Vec<u8> {
         let share_data = justrdp_pdu::share::encode_share_data(
             1002,
             config.share_id,
             justrdp_pdu::share::STREAM_MED,
             justrdp_pdu::share::PDU_TYPE2_SAVE_SESSION_INFO,
-            &extended_body(Some((1, 48, RANDOM_BITS)), None),
+            body,
         )
         .unwrap();
         let mcs =
@@ -26571,7 +26969,10 @@ mod tests {
                 .parse()
                 .expect("the parent passes a socket address");
             let dumps = std::env::var(vm::OS_CREDSSP_DUMPS).expect("the dump folder");
-            vm::os_credssp_child(&mode, addr, std::path::Path::new(&dumps)).await;
+            let child = vm::os_credssp_child(&mode, addr, std::path::Path::new(&dumps));
+            vm::reaching_a_desktop(child)
+                .await
+                .unwrap_or_else(|why| panic!("vm harness: {why}"));
         }
 
         /// A connect on the OS CredSSP path with the password reaches the desktop, and once the

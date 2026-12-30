@@ -156,6 +156,12 @@ trailing padding** after Logon Info V2's strings, and FreeRDP seeks past it. Tha
 consumption is not an invariant of this PDU and why the decoder does not assert it — the corpus
 test does, because *this* server consumes exactly.
 
+**A full WS2019 answers with `0xFFFFFFFB`** (`LogonErrorNotification::BumpOptions`; .136, 2026-12-30, #824's
+runs). Two other users held the VM's two places, and every sign-in got that type in place of
+`0xFFFFFFFE`, on the session leg, 0.8 to 3.2 s after the MCS connect in the 11 sessions whose log shows
+both. The screen was the list of signed-in users. Esc on it brought `0xFFFFFFFD` (`SessionTerminate`) within 0.2 s,
+8 of 8, and the session then ended as `LogoffByUser`.
+
 **The cookie is gated by `AUTORECONNECT_SUPPORTED`** (#306, 2026-09-22). A FreeRDP stream
 dump showed its General capability set advertising `extraFlags = 0x041d`, while justrdp sent
 `0x0405`. Changing only that bit: **0 of 19** justrdp logons without it were issued a cookie,
@@ -205,7 +211,9 @@ server sends, never what servers send.
   receives this, and one of the two session entry points has no event sink at all.
 - [PDU constants & flag tables](pdu-constants.md) — `PDU_TYPE2_SAVE_SESSION_INFO` had been a
   constant nothing read.
-- [Verification harness](verification-harness.md) — the capture hook that would produce this
+- [Verification harness](verification-harness.md) — its `LogonWatch` reads the target and fields of the
+  `rdp_logon_error` record `log_save_session_info` writes, to tell a desktop from a sign-in message;
+  the capture hook that would produce this
   area's first fixture runs on the connect leg only.
 
 ## Known holes / open

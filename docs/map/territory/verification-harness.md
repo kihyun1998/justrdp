@@ -83,7 +83,7 @@ everywhere else.
   derivation and this file kept a copy of it that was already four targets stale by #200
   and would have gone stale again with #189's `zgfx.rs`
 - `justrdp-tokio/src/lib.rs` — the `#[ignore]`d VM tests and the loopback CredSSP
-  test
+  test; `reaching_a_desktop` and `LogonWatch`, which end a VM test whose sign-in reached no desktop
 - `justrdp/tests/codec_corpus.rs` — carves the codec-level corpora of
   `justrdp-codecs/tests/fixtures/` from session captures (#554), and checks the ones carved from
   `justrdp/tests/fixtures/session/` against a fresh carve; `justrdp-codecs/tests/real_server_corpus.rs`
@@ -306,7 +306,8 @@ point to compare it with.
   `campaign.sh` runs the 20 timing sessions, then the 20 CPU sessions; timing and CPU are
   separate runs because FreeRDP's TRACE logging costs CPU.
 - **justrdp** is `end_to_end_baseline_session_on_the_real_vm` in `justrdp-tokio`, a `--release`
-  test binary run with `JUSTRDP_NO_LOG_CAPTURE=1`, so no tracing subscriber listens. Milestones
+  test binary run with `JUSTRDP_NO_LOG_CAPTURE=1`, so no log is captured. The harness's `LogonWatch`,
+  added after these runs, listens there for the logon notification alone. Milestones
   are its `try_connect` stage callbacks; first graphics is the arrival of the read that produced
   the first `FrameUpdate`. Under any other account it returns at once: `rdptest`'s logon
   runs no workload and never signs out, and an idle desktop's frame a minute keeps resetting the
@@ -607,6 +608,33 @@ in-session query.
     In #745's probe (2026-12-21, a 1280×800 window) the typing missed three times in a row; clicking
     Start (24, 780), the user icon (24, 544) and *Sign out* (38, 488) signed out within seconds, so
     that menu route is the fallback when the typing keeps missing.
+- **A full VM answers a sign-in with a list of users, not a desktop** (found by #824, 2026-12-30).
+  WS2019 takes two remote sessions at once. With both places taken, the next sign-in gets Winlogon's
+  "Session Contention" dialog, a row for each signed-in user, and Enter there disconnects the user on the
+  focused row. That day 4 of 6 tests passed on .136 on that screen. What the runs sent into it was one Esc
+  and a click where Start is, and no Enter. The server says so in a logon notification
+  ([Logon & Save Session Info](logon-session-info.md), Reference behaviour).
+  - `vm::with_vm_session`, `vm::with_vm_session_on` and `vm::with_self_ending_vm_session` now run the
+    body inside `vm::reaching_a_desktop`, which ends it as soon as such a notification arrives and
+    fails the test with the reason. The teardown does not run then: the account has no session to sign
+    out, and a second sign-in would meet the same screen. Where only the teardown meets it, the
+    teardown types nothing, says why, and the test keeps its own verdict.
+  - **The watch reads the core's `rdp_logon_error` record, not a `SessionEvent`.** `run_session` and
+    `run_session_with_input` hand the host no Save Session Info, and a test that drives the socket
+    itself has no event sink, but every session goes through `log_save_session_info`.
+    `LogonWatch` is the thread's tracing subscriber while the body runs and passes everything on to the
+    log capture. So a VM test keeps to a current-thread runtime, as `#[tokio::test]` gives it: a session
+    on another thread would not be seen.
+  - **Which notifications mean no desktop** follows `[MS-RDPBCGR]` 2.2.10.1.1.4.1.1: the five types it
+    describes as a dialog Winlogon displays, `ERROR_CODE_ACCESS_DENIED`, and an NTSTATUS unless its data is
+    `LOGON_WARNING`. `LOGON_MSG_SESSION_CONTINUE` is an ordinary logon. `LOGON_MSG_SESSION_TERMINATE` is
+    left out because the session then ends by itself, and a test sees that already.
+  - The OS CredSSP memory tests' child process has no harness around it, so `os_credssp_child` calls
+    `reaching_a_desktop` itself. The tests against xrdp, a server with only Standard RDP Security, the
+    FreeRDP redirector and GNOME remote login do not go through the harness and are not watched.
+  - *What was shown.* The prompt is played by a scripted server in the tests beside `LogonWatch`; the
+    changed harness has not met it on a VM, which would take filling both places. On .136 (2026-12-30) one painting
+    test, one driven and one driven by hand passed, each with `0xFFFFFFFE`, and their teardowns signed out.
 - **A session that ended under a driver still typing hung the test** (#746, 2026-12-23). Another
   run's connect displaced the session; the driver task went on sending input into a full queue nobody
   read any more, and the test waited for the driver without a limit (stopped by hand after about
@@ -639,6 +667,7 @@ in-session query.
   reads the `JUSTRDP_TEST_GATEWAY*` variables that note lists.
 - [Bitmap codecs](bitmap-codecs.md) — every correctness claim there routes through
   here.
+- [Logon & Save Session Info](logon-session-info.md) — `LogonWatch` reads its `rdp_logon_error` record.
 - [EGFX graphics pipeline](egfx-graphics-pipeline.md) — the phase-2 rewrite's exit
   criterion is an oracle pass.
 - [Licensing](licensing.md) — the differential crypto test is its only proof.
