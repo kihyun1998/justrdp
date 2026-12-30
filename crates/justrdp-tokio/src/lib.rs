@@ -7063,14 +7063,16 @@ mod tests {
             if let AudioTransport::Dynamic = transport {
                 session_config.dynamic_channels = vec![DVC_CHANNEL_NAME.to_string()];
             }
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(256);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 256);
             let heard = Arc::new(Mutex::new(Heard::default()));
             let blocks = Arc::new(AtomicUsize::new(0));
             let played = Arc::new(Mutex::new(None::<Instant>));
@@ -7079,8 +7081,6 @@ mod tests {
                 ..AudioOutputConfig::default()
             })
             .expect("the formats are decodable");
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, blocks, played) =
@@ -7662,14 +7662,16 @@ mod tests {
             let drive_channel = vm::channel_id(&outcome, "rdpdr");
             let mut session_config = session_config_from(&outcome, session_capabilities);
             session_config.dynamic_channels = vec![CHANNEL_NAME.to_string()];
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 4096);
             let drive_ready = Arc::new(AtomicUsize::new(0));
             let run = Arc::new(Mutex::new(AudioInputRun::default()));
             let input = Arc::new(Mutex::new(
@@ -7694,8 +7696,6 @@ mod tests {
                     )]),
                 },
             );
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             // The host's capture device: once recording, the pushed signal, ten milliseconds of
             // it every ten milliseconds, on a thread of its own that sleeps to each tick's
@@ -8613,22 +8613,22 @@ mod tests {
                 "this VM accepts Unicode input; flags={:#06x}",
                 session_config.server.input_flags
             );
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let (host_list_tx, mut host_list_answered) =
                 tokio::sync::mpsc::unbounded_channel::<bool>();
             let host_text_requested = Arc::new(AtomicUsize::new(0));
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -8651,14 +8651,6 @@ mod tests {
                         vm::start_menu_run(&input_tx, &frames, desktop, "notepad").await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
 
-                        let key = |vk: u16| {
-                            justrdp::input::scancode_from_windows_vk(vk)
-                                .unwrap_or_else(|| panic!("VK {vk:#04x} maps to a scancode"))
-                        };
-                        let chord = |vk: u16| {
-                            let (ctrl, k) = (key(0x11), key(vk));
-                            vec![ctrl.press(), k.press(), k.release(), ctrl.release()]
-                        };
                         let send = |events: Vec<InputEvent>| {
                             let input_tx = input_tx.clone();
                             async move {
@@ -8684,9 +8676,9 @@ mod tests {
                             tokio::time::sleep(Duration::from_millis(30)).await;
                         }
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        send(chord(0x41)).await?;
+                        send(chord(0x11, 0x41)).await?;
                         vm::drain_stale(&mut texts);
-                        send(chord(0x43)).await?;
+                        send(chord(0x11, 0x43)).await?;
                         let copied =
                             vm::next_reading(&mut texts, Duration::from_secs(20), "text", Some)
                                 .await?;
@@ -8722,12 +8714,12 @@ mod tests {
                                 "the server answered the host's Format List with {accepted:?}"
                             ));
                         }
-                        send(chord(0x41)).await?;
-                        send(chord(0x56)).await?;
+                        send(chord(0x11, 0x41)).await?;
+                        send(chord(0x11, 0x56)).await?;
                         vm::await_desktop(&frames, vm::MENU_DEADLINE).await?;
-                        send(chord(0x41)).await?;
+                        send(chord(0x11, 0x41)).await?;
                         vm::drain_stale(&mut texts);
-                        send(chord(0x43)).await?;
+                        send(chord(0x11, 0x43)).await?;
                         let round_trip =
                             vm::next_reading(&mut texts, Duration::from_secs(20), "text", Some)
                                 .await?;
@@ -9040,14 +9032,16 @@ mod tests {
                 .expect("the Demand Active carries a Bitmap set");
             let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let latest_frame = Arc::new(Mutex::new(Vec::<u8>::new()));
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
@@ -9062,8 +9056,6 @@ mod tests {
             // The padding after `dataLen` of the Format Data Response that was delivered: WS2008
             // R2 pads every message by four bytes (#522), WS2019 does not.
             let delivered_padding = Arc::new(AtomicUsize::new(0));
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, dib_requested) = (
@@ -9087,10 +9079,6 @@ mod tests {
                         let key = |vk: u16| {
                             justrdp::input::scancode_from_windows_vk(vk)
                                 .unwrap_or_else(|| panic!("VK {vk:#04x} maps to a scancode"))
-                        };
-                        let chord = |vk: u16| {
-                            let (ctrl, k) = (key(0x11), key(vk));
-                            vec![ctrl.press(), k.press(), k.release(), ctrl.release()]
                         };
                         let send = |events: Vec<InputEvent>| {
                             let input_tx = input_tx.clone();
@@ -9167,7 +9155,7 @@ mod tests {
                         // The paste is done once Paint has fetched the gradient. Windows 11 Paint
                         // repaints without pause while a pasted selection floats, so the desktop
                         // does not settle until Esc sets the selection down.
-                        send(chord(0x56)).await?;
+                        send(chord(0x11, 0x56)).await?;
                         let start = tokio::time::Instant::now();
                         while dib_requested.load(Ordering::SeqCst) == 0 {
                             if start.elapsed() > vm::MENU_DEADLINE {
@@ -9176,7 +9164,7 @@ mod tests {
                             tokio::time::sleep(Duration::from_millis(100)).await;
                         }
                         vm::drain_stale(&mut images);
-                        send(chord(0x43)).await?;
+                        send(chord(0x11, 0x43)).await?;
                         let (round_trip, _) =
                             vm::next_reading(&mut images, Duration::from_secs(30), "image", Some)
                                 .await?;
@@ -9376,20 +9364,20 @@ mod tests {
             let outcome = vm.connect(config).await;
             let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let clipboard = Arc::new(Mutex::new(Clipboard::without_file_transfer()));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -9632,19 +9620,19 @@ mod tests {
             let outcome = vm.connect(config).await;
             let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done) = (
@@ -9965,14 +9953,16 @@ mod tests {
             let outcome = vm.connect(config).await;
             let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 4096);
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let first_list_id = Arc::new(Mutex::new(None::<u32>));
@@ -9982,8 +9972,6 @@ mod tests {
             let (verdict_tx, mut verdict) =
                 tokio::sync::mpsc::unbounded_channel::<Option<String>>();
             let (released_tx, mut released_rx) = tokio::sync::mpsc::unbounded_channel::<u32>();
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, first_list_id) = (
@@ -10303,22 +10291,22 @@ mod tests {
             let outcome = vm.connect(config).await;
             let channel = vm::channel_id(&outcome, "cliprdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 4096);
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let host_list_id = Arc::new(Mutex::new(None::<u32>));
             let served = Arc::new(Mutex::new(Vec::<(Option<u32>, Option<u32>)>::new()));
             let server_locks = Arc::new(Mutex::new(Vec::<String>::new()));
             let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel::<Seen>();
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, clipboard, handshake_done, host_list_id) = (
@@ -10888,14 +10876,17 @@ mod tests {
             let vm::DeviceSession {
                 device_channel: drive_channel,
                 clip_channel,
-                desktop,
-                mut machine,
-                mut stream,
-                commands_tx,
-                commands,
-                input_tx,
-                cancel,
-                frames,
+                parts:
+                    vm::SessionParts {
+                        desktop,
+                        mut machine,
+                        mut stream,
+                        commands_tx,
+                        commands,
+                        input_tx,
+                        cancel,
+                        frames,
+                    },
             } = vm::connect_with_devices(&vm, Vec::new()).await;
             let ready = Arc::new(AtomicUsize::new(0));
             let (verdict_tx, mut verdict) =
@@ -11206,14 +11197,17 @@ mod tests {
             let vm::DeviceSession {
                 device_channel: drive_channel,
                 clip_channel,
-                desktop,
-                mut machine,
-                mut stream,
-                commands_tx,
-                commands,
-                input_tx,
-                cancel,
-                frames,
+                parts:
+                    vm::SessionParts {
+                        desktop,
+                        mut machine,
+                        mut stream,
+                        commands_tx,
+                        commands,
+                        input_tx,
+                        cancel,
+                        frames,
+                    },
             } = vm::connect_with_devices(&vm, Vec::new()).await;
             let clipboard_ready = Arc::new(AtomicBool::new(false));
             let accepted = Arc::new(AtomicBool::new(false));
@@ -11556,14 +11550,17 @@ mod tests {
         let vm::DeviceSession {
             device_channel,
             clip_channel,
-            desktop,
-            mut machine,
-            mut stream,
-            commands_tx,
-            commands,
-            input_tx,
-            cancel,
-            frames,
+            parts:
+                vm::SessionParts {
+                    desktop,
+                    mut machine,
+                    mut stream,
+                    commands_tx,
+                    commands,
+                    input_tx,
+                    cancel,
+                    frames,
+                },
         } = vm::connect_with_devices(vm, Vec::new()).await;
         let clipboard_ready = Arc::new(AtomicBool::new(false));
         let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
@@ -11958,7 +11955,6 @@ mod tests {
         use justrdp::rdpdr::{
             self, DeviceRedirection, DeviceRedirectionOutput, Port, PortKind, PortRequest,
         };
-        use std::sync::Arc;
 
         const COM3: u32 = 1;
         const LPT1: u32 = 2;
@@ -11992,15 +11988,16 @@ mod tests {
             let outcome = vm.connect(config).await;
             let device_channel = vm::channel_id(&outcome, "rdpdr");
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
-            let input_tx = vm::forward_input(&commands_tx);
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 4096);
             let (lines_tx, mut lines) = tokio::sync::mpsc::unbounded_channel();
             let driver = {
                 let (frames, cancel) = (frames.clone(), cancel.clone());
@@ -12466,14 +12463,17 @@ mod tests {
         let vm::DeviceSession {
             device_channel,
             clip_channel,
-            desktop,
-            mut machine,
-            mut stream,
-            commands_tx,
-            commands,
-            input_tx,
-            cancel,
-            frames,
+            parts:
+                vm::SessionParts {
+                    desktop,
+                    mut machine,
+                    mut stream,
+                    commands_tx,
+                    commands,
+                    input_tx,
+                    cancel,
+                    frames,
+                },
         } = vm::connect_with_devices(&vm, dynamic_channels).await;
         let clipboard_ready = Arc::new(AtomicBool::new(false));
         let (verdict_tx, mut verdict) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
@@ -13279,17 +13279,17 @@ mod tests {
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx: _commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let beeps: Arc<Mutex<Vec<PlaySound>>> = Arc::new(Mutex::new(Vec::new()));
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel) = (frames.clone(), cancel.clone());
@@ -13497,49 +13497,28 @@ mod tests {
                 });
             eprintln!("#150: the server's Demand Active colour depth is {server_bpp:?}");
 
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut session = HandDriven::new(machine, outcome.stream);
+            let mut session = HandDriven::new(
+                session_machine(&outcome, session_capabilities),
+                outcome.stream,
+            );
             let mut inbox = outcome.activation.leftover;
             let mut updates = std::collections::BTreeMap::<u8, usize>::new();
-            let (width, height) = outcome.activation.desktop_size;
-            let (width, height) = (usize::from(width), usize::from(height));
-            let mut painted = vec![false; width * height];
-            let mut frames = 0usize;
+            let mut painted = PaintedDesktop::new(outcome.activation.desktop_size);
             let mut fed = 0usize;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                let on_output = |output| {
-                    if let SessionOutput::Frame(frame) = output {
-                        frames += 1;
-                        for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                            let row = y * width + usize::from(frame.x);
-                            painted[row..row + usize::from(frame.width)].fill(true);
-                        }
-                    }
-                };
                 // Classify a copy of the stream by fast-path update code.
-                while let Some(&first) = inbox.first() {
-                    let len = if fastpath::is_fastpath(first) {
-                        fastpath::frame_len(&inbox)
-                    } else {
-                        justrdp_pdu::tpkt::frame_len(&inbox)
-                    };
-                    let Ok(len) = len else { break };
-                    if inbox.len() < len {
-                        break;
-                    }
-                    let frame: Vec<u8> = inbox.drain(..len).collect();
-                    if fastpath::is_fastpath(first) {
+                while let Some(frame) = take_frame(&mut inbox) {
+                    if fastpath::is_fastpath(frame[0]) {
                         for section in fastpath::decode_updates(&frame).expect("fast-path frame") {
                             *updates.entry(section.code).or_default() += 1;
                         }
                     }
                 }
-                match session.step(tokio::time::sleep_until(deadline), on_output).await {
+                match session
+                    .step(tokio::time::sleep_until(deadline), |output| painted.note(output))
+                    .await
+                {
                     Ok(Some(read)) => {
                         inbox.extend_from_slice(read);
                         fed += read.len();
@@ -13550,10 +13529,11 @@ mod tests {
             }
 
             let fb = session.machine.framebuffer();
-            let covered = painted.iter().filter(|&&p| p).count();
+            let covered = painted.covered();
             eprintln!(
-                "#150: updates by code {updates:?}, frames={frames}, painted {covered} of {} pixels, {fed} session bytes fed",
-                width * height
+                "#150: updates by code {updates:?}, frames={}, painted {covered} of {} pixels, {fed} session bytes fed",
+                painted.frames,
+                painted.pixels.len()
             );
             assert!(
                 updates.get(&fastpath::FP_UPDATE_SURFCMDS).copied().unwrap_or(0) > 0,
@@ -13564,7 +13544,7 @@ mod tests {
                 None,
                 "the desktop arrived as bitmap updates, not surface bits"
             );
-            assert_eq!(covered, width * height, "every pixel of the desktop is painted");
+            assert_eq!(covered, painted.pixels.len(), "every pixel of the desktop is painted");
             let mut distinct = std::collections::HashSet::new();
             for px in fb.pixels().as_chunks::<4>().0 {
                 distinct.insert([px[0], px[1], px[2]]);
@@ -13638,6 +13618,48 @@ mod tests {
         config
     }
 
+    fn take_frame(inbox: &mut Vec<u8>) -> Option<Vec<u8>> {
+        use justrdp_pdu::fastpath;
+        let len = if fastpath::is_fastpath(*inbox.first()?) {
+            fastpath::frame_len(inbox)
+        } else {
+            justrdp_pdu::tpkt::frame_len(inbox)
+        }
+        .ok()?;
+        (inbox.len() >= len).then(|| inbox.drain(..len).collect())
+    }
+
+    struct PaintedDesktop {
+        width: usize,
+        pixels: Vec<bool>,
+        frames: usize,
+    }
+
+    impl PaintedDesktop {
+        fn new((width, height): (u16, u16)) -> Self {
+            let (width, height) = (usize::from(width), usize::from(height));
+            Self {
+                width,
+                pixels: vec![false; width * height],
+                frames: 0,
+            }
+        }
+
+        fn note(&mut self, output: SessionOutput) {
+            if let SessionOutput::Frame(frame) = output {
+                self.frames += 1;
+                for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
+                    let row = y * self.width + usize::from(frame.x);
+                    self.pixels[row..row + usize::from(frame.width)].fill(true);
+                }
+            }
+        }
+
+        fn covered(&self) -> usize {
+            self.pixels.iter().filter(|&&p| p).count()
+        }
+    }
+
     /// A census of a session's server bytes, decoded apart from the session: fast-path updates
     /// by code, and every drawing order by kind.
     #[derive(Default)]
@@ -13681,18 +13703,8 @@ mod tests {
             use justrdp_pdu::fastpath;
             use justrdp_pdu::orders::{self, DrawingOrder, OrdersUpdate};
             self.inbox.extend_from_slice(bytes);
-            while let Some(&first) = self.inbox.first() {
-                let len = if fastpath::is_fastpath(first) {
-                    fastpath::frame_len(&self.inbox)
-                } else {
-                    justrdp_pdu::tpkt::frame_len(&self.inbox)
-                };
-                let Ok(len) = len else { break };
-                if self.inbox.len() < len {
-                    break;
-                }
-                let frame: Vec<u8> = self.inbox.drain(..len).collect();
-                if !fastpath::is_fastpath(first) {
+            while let Some(frame) = take_frame(&mut self.inbox) {
+                if !fastpath::is_fastpath(frame[0]) {
                     self.slow_path_frames += 1;
                     continue;
                 }
@@ -13863,12 +13875,10 @@ mod tests {
             }
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut session = HandDriven::new(machine, outcome.stream);
+            let mut session = HandDriven::new(
+                session_machine(&outcome, session_capabilities),
+                outcome.stream,
+            );
             let mut census = OrderCensus::default();
             census.feed(&outcome.activation.leftover);
             let mut persisted = Vec::new();
@@ -14019,12 +14029,10 @@ mod tests {
         let session_capabilities = config.capabilities.clone();
         let outcome = vm.connect(config).await;
         let announced = outcome.activation.persistent_bitmaps.len();
-        let machine = SessionStateMachine::new(
-            session_config_from(&outcome, session_capabilities),
-            outcome.activation.leftover.clone(),
-        )
-        .expect("the announced bitmaps fit the advertised caches");
-        let mut session = HandDriven::new(machine, outcome.stream);
+        let mut session = HandDriven::new(
+            session_machine(&outcome, session_capabilities),
+            outcome.stream,
+        );
         let mut census = OrderCensus::default();
         census.feed(&outcome.activation.leftover);
         let mut bytes = outcome.activation.leftover.len();
@@ -14154,31 +14162,20 @@ mod tests {
                 &outcome.activation.server_capabilities,
             )
             .bits_per_pixel;
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut session = HandDriven::new(machine, outcome.stream);
+            let mut session = HandDriven::new(
+                session_machine(&outcome, session_capabilities),
+                outcome.stream,
+            );
             let mut census = OrderCensus::default();
             census.feed(&outcome.activation.leftover);
-            let (width, height) = outcome.activation.desktop_size;
-            let (width, height) = (usize::from(width), usize::from(height));
-            let mut painted = vec![false; width * height];
-            let mut frames = 0usize;
+            let mut painted = PaintedDesktop::new(outcome.activation.desktop_size);
             let mut fed = 0usize;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
             loop {
-                let on_output = |output| {
-                    if let SessionOutput::Frame(frame) = output {
-                        frames += 1;
-                        for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                            let row = y * width + usize::from(frame.x);
-                            painted[row..row + usize::from(frame.width)].fill(true);
-                        }
-                    }
-                };
-                match session.step(tokio::time::sleep_until(deadline), on_output).await {
+                match session
+                    .step(tokio::time::sleep_until(deadline), |output| painted.note(output))
+                    .await
+                {
                     Ok(Some(read)) => {
                         census.feed(read);
                         fed += read.len();
@@ -14188,10 +14185,11 @@ mod tests {
                 }
             }
 
-            let covered = painted.iter().filter(|&&p| p).count();
+            let covered = painted.covered();
             eprintln!(
-                "#460: server bpp {server_bpp}, frames={frames}, painted {covered} of {} pixels, {fed} session bytes fed",
-                width * height
+                "#460: server bpp {server_bpp}, frames={}, painted {covered} of {} pixels, {fed} session bytes fed",
+                painted.frames,
+                painted.pixels.len()
             );
             census.print("#460");
             assert!(
@@ -14232,11 +14230,11 @@ mod tests {
             .iter()
             .sum();
             assert_eq!(
-                frames, painting,
+                painted.frames, painting,
                 "every frame is one painting order's, advertised or not: {:?}",
                 census.orders
             );
-            assert_eq!(covered, width * height, "every pixel of the desktop is painted");
+            assert_eq!(covered, painted.pixels.len(), "every pixel of the desktop is painted");
             let fb = session.machine.framebuffer();
             let mut distinct = std::collections::HashSet::new();
             for px in fb.pixels().as_chunks::<4>().0 {
@@ -14260,18 +14258,13 @@ mod tests {
     struct OrderDrive {
         session: HandDriven<SessionStream>,
         census: OrderCensus,
-        frames: usize,
         /// Every rect handed to the host, in order.
         delivered: Vec<FrameUpdate>,
     }
 
-    fn keep_frames(
-        frames: &mut usize,
-        delivered: &mut Vec<FrameUpdate>,
-    ) -> impl FnMut(SessionOutput) {
+    fn keep_frames(delivered: &mut Vec<FrameUpdate>) -> impl FnMut(SessionOutput) {
         |output| {
             if let SessionOutput::Frame(frame) = output {
-                *frames += 1;
                 delivered.push(frame);
             }
         }
@@ -14281,17 +14274,20 @@ mod tests {
         /// How long the frame stream must stay quiet before the logon counts as finished.
         const LOGON_QUIET: Duration = Duration::from_secs(15);
 
-        async fn new(machine: SessionStateMachine, stream: SessionStream, leftover: &[u8]) -> Self {
+        async fn new(
+            outcome: ConnectOutcome,
+            capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+        ) -> Self {
+            let machine = session_machine(&outcome, capabilities);
             let mut drive = Self {
-                session: HandDriven::new(machine, stream),
+                session: HandDriven::new(machine, outcome.stream),
                 census: OrderCensus::default(),
-                frames: 0,
                 delivered: Vec::new(),
             };
-            drive.census.feed(leftover);
+            drive.census.feed(&outcome.activation.leftover);
             drive
                 .session
-                .deliver(keep_frames(&mut drive.frames, &mut drive.delivered))
+                .deliver(keep_frames(&mut drive.delivered))
                 .await
                 .expect("write to the VM");
             drive
@@ -14315,16 +14311,16 @@ mod tests {
         /// `need_frame`, not before something has painted.
         async fn settle_quiet(&mut self, step: &str, need_frame: bool, quiet: Duration) {
             let start = tokio::time::Instant::now();
-            let frames_before = self.frames;
+            let frames_before = self.delivered.len();
             loop {
-                let on_output = keep_frames(&mut self.frames, &mut self.delivered);
+                let on_output = keep_frames(&mut self.delivered);
                 match self
                     .session
                     .step(tokio::time::sleep(quiet), on_output)
                     .await
                 {
                     Ok(Some(read)) => self.census.feed(read),
-                    Ok(None) if !need_frame || self.frames > frames_before => return,
+                    Ok(None) if !need_frame || self.delivered.len() > frames_before => return,
                     Ok(None) => {}
                     Err(why) => panic!("the session stopped: {why:?}, {:?}", self.census.orders),
                 }
@@ -14341,14 +14337,37 @@ mod tests {
             }
         }
 
-        async fn send(&mut self, events: &[InputEvent]) {
-            for frame in self.session.machine.encode_input(events) {
+        async fn write(&mut self, frames: Vec<Vec<u8>>) {
+            for frame in frames {
                 self.session
                     .stream
                     .write_all(&frame)
                     .await
                     .expect("write to the VM");
             }
+        }
+
+        async fn send(&mut self, events: &[InputEvent]) {
+            let frames = self.session.machine.encode_input(events);
+            self.write(frames).await;
+        }
+
+        async fn redraw_desktop(&mut self) -> Vec<u8> {
+            let fb = self.session.machine.framebuffer();
+            let desktop = FrameUpdate {
+                x: 0,
+                y: 0,
+                width: fb.width(),
+                height: fb.height(),
+            };
+            let refresh = self
+                .session
+                .machine
+                .request_refresh_rect(&[desktop])
+                .expect("the VM announces Refresh Rect");
+            self.write(refresh).await;
+            self.settle("the Refresh Rect", true).await;
+            self.session.machine.framebuffer().pixels().to_vec()
         }
 
         /// Press and release each Windows VK in turn, holding `modifier` around them if any.
@@ -14397,12 +14416,10 @@ mod tests {
         let server_bpp =
             justrdp::ServerAnnouncement::from_capabilities(&outcome.activation.server_capabilities)
                 .bits_per_pixel;
-        let machine = SessionStateMachine::new(
-            session_config_from(&outcome, session_capabilities),
-            outcome.activation.leftover.clone(),
-        )
-        .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut session = HandDriven::new(machine, outcome.stream);
+        let mut session = HandDriven::new(
+            session_machine(&outcome, session_capabilities),
+            outcome.stream,
+        );
         let mut census = OrderCensus::default();
         census.feed(&outcome.activation.leftover);
         let mut frames = 0usize;
@@ -14566,41 +14583,12 @@ mod tests {
                 32,
                 "the server's depth"
             );
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive =
-                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
+            let mut drive = OrderDrive::new(outcome, session_capabilities).await;
             drive.settle_logon().await;
             drive.click_start().await;
             drive.settle("the Start click", true).await;
             let painted = drive.session.machine.framebuffer().pixels().to_vec();
-            let (width, height) = (
-                drive.session.machine.framebuffer().width(),
-                drive.session.machine.framebuffer().height(),
-            );
-            let refresh = drive
-                .session
-                .machine
-                .request_refresh_rect(&[FrameUpdate {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                }])
-                .expect("the VM announces Refresh Rect");
-            for frame in refresh {
-                drive
-                    .session
-                    .stream
-                    .write_all(&frame)
-                    .await
-                    .expect("write to the VM");
-            }
-            drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
+            let redrawn = drive.redraw_desktop().await;
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
@@ -14667,13 +14655,7 @@ mod tests {
             }
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive =
-                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
+            let mut drive = OrderDrive::new(outcome, session_capabilities).await;
             drive.settle_logon().await;
             let before_click = drive.session.machine.framebuffer().pixels().to_vec();
             let delivered_before = drive.delivered.len();
@@ -14681,10 +14663,7 @@ mod tests {
             drive.settle("the Start click", true).await;
 
             let painted = drive.session.machine.framebuffer().pixels().to_vec();
-            let (width, height) = (
-                drive.session.machine.framebuffer().width(),
-                drive.session.machine.framebuffer().height(),
-            );
+            let width = drive.session.machine.framebuffer().width();
             // Every pixel the click changed lies in a rect the host was handed: nothing painted
             // is still held when the session goes quiet.
             let handed = &drive.delivered[delivered_before..];
@@ -14706,27 +14685,8 @@ mod tests {
             let blits = drive.census.count("MemBlt")
                 + drive.census.count("Mem3Blt")
                 + drive.census.count("ScrBlt");
-            let frames = drive.frames;
-            let refresh = drive
-                .session
-                .machine
-                .request_refresh_rect(&[FrameUpdate {
-                    x: 0,
-                    y: 0,
-                    width,
-                    height,
-                }])
-                .expect("the VM announces Refresh Rect");
-            for frame in refresh {
-                drive
-                    .session
-                    .stream
-                    .write_all(&frame)
-                    .await
-                    .expect("write to the VM");
-            }
-            drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
+            let frames = drive.delivered.len();
+            let redrawn = drive.redraw_desktop().await;
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
@@ -14790,13 +14750,7 @@ mod tests {
             config.client_info.performance_flags = 0;
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut drive =
-                OrderDrive::new(machine, outcome.stream, &outcome.activation.leftover).await;
+            let mut drive = OrderDrive::new(outcome, session_capabilities).await;
             drive.settle_logon().await;
 
             let before = drive.census.scrblts.len();
@@ -14814,27 +14768,7 @@ mod tests {
                 drive.session.machine.framebuffer().width(),
                 drive.session.machine.framebuffer().height(),
             );
-            let desktop = FrameUpdate {
-                x: 0,
-                y: 0,
-                width,
-                height,
-            };
-            let refresh = drive
-                .session
-                .machine
-                .request_refresh_rect(&[desktop])
-                .expect("the VM announces Refresh Rect");
-            for frame in refresh {
-                drive
-                    .session
-                    .stream
-                    .write_all(&frame)
-                    .await
-                    .expect("write to the VM");
-            }
-            drive.settle("the Refresh Rect", true).await;
-            let redrawn = drive.session.machine.framebuffer().pixels().to_vec();
+            let redrawn = drive.redraw_desktop().await;
             drive.keys(None, &[0x1B]).await;
             drive.settle("Esc", false).await;
 
@@ -14914,48 +14848,28 @@ mod tests {
             | ClientInfoFlags::from_bits(u32::from(ty) << 9);
         let session_capabilities = config.capabilities.clone();
         let outcome = vm.connect(config).await;
-        let machine = SessionStateMachine::new(
-            session_config_from(&outcome, session_capabilities),
-            outcome.activation.leftover.clone(),
-        )
-        .expect("the test desktop size is within MAX_DESKTOP_DIM");
-        let mut session = HandDriven::new(machine, outcome.stream);
+        let mut session = HandDriven::new(
+            session_machine(&outcome, session_capabilities),
+            outcome.stream,
+        );
         let mut inbox = outcome.activation.leftover;
         // compressionFlags of every fast-path update.
         let mut flags = std::collections::BTreeMap::<u8, usize>::new();
-        let (width, height) = outcome.activation.desktop_size;
-        let (width, height) = (usize::from(width), usize::from(height));
-        let mut painted = vec![false; width * height];
+        let mut painted = PaintedDesktop::new(outcome.activation.desktop_size);
         let mut fed = 0usize;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
-            let on_output = |output| {
-                if let SessionOutput::Frame(frame) = output {
-                    for y in usize::from(frame.y)..usize::from(frame.y + frame.height) {
-                        let row = y * width + usize::from(frame.x);
-                        painted[row..row + usize::from(frame.width)].fill(true);
-                    }
-                }
-            };
-            while let Some(&first) = inbox.first() {
-                let len = if fastpath::is_fastpath(first) {
-                    fastpath::frame_len(&inbox)
-                } else {
-                    justrdp_pdu::tpkt::frame_len(&inbox)
-                };
-                let Ok(len) = len else { break };
-                if inbox.len() < len {
-                    break;
-                }
-                let frame: Vec<u8> = inbox.drain(..len).collect();
-                if fastpath::is_fastpath(first) {
+            while let Some(frame) = take_frame(&mut inbox) {
+                if fastpath::is_fastpath(frame[0]) {
                     for section in fastpath::decode_updates(&frame).expect("fast-path frame") {
                         *flags.entry(section.compression_flags).or_default() += 1;
                     }
                 }
             }
             match session
-                .step(tokio::time::sleep_until(deadline), on_output)
+                .step(tokio::time::sleep_until(deadline), |output| {
+                    painted.note(output)
+                })
                 .await
             {
                 Ok(Some(read)) => {
@@ -14972,10 +14886,10 @@ mod tests {
             .filter(|&(f, _)| f & 0x20 != 0 && f & 0x0F == ty)
             .map(|(_, n)| n)
             .sum();
-        let covered = painted.iter().filter(|&&p| p).count();
+        let covered = painted.covered();
         eprintln!(
             "#{tag}: fast-path compressionFlags {flags:?}, painted {covered} of {} pixels, {fed} session bytes fed",
-            width * height
+            painted.pixels.len()
         );
         assert!(
             compressed > 0,
@@ -14983,7 +14897,7 @@ mod tests {
         );
         assert_eq!(
             covered,
-            width * height,
+            painted.pixels.len(),
             "every pixel of the desktop is painted"
         );
         let fb = session.machine.framebuffer();
@@ -15102,12 +15016,7 @@ mod tests {
                         tokio::time::sleep(Duration::from_millis(40)).await;
                     }
                 }
-                let key = |vk: u16| {
-                    justrdp::input::scancode_from_windows_vk(vk)
-                        .unwrap_or_else(|| panic!("VK {vk:#04x} maps to a scancode"))
-                };
-                let (alt, f4) = (key(0x12), key(0x73));
-                tx.send(vec![alt.press(), f4.press(), f4.release(), alt.release()])
+                tx.send(chord(0x12, 0x73))
                     .await
                     .map_err(|_| "the session closed".to_string())?;
                 vm::await_desktop(&frames, vm::MENU_DEADLINE).await
@@ -15191,12 +15100,8 @@ mod tests {
                 .await
                 .unwrap_or_else(|e| panic!("connect failed: {e:?}"));
             let active = start.elapsed().as_millis();
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, capabilities),
-                outcome.activation.leftover,
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut session = HandDriven::new(machine, outcome.stream);
+            let mut session =
+                HandDriven::new(session_machine(&outcome, capabilities), outcome.stream);
             let mut latencies: Vec<u128> = Vec::new();
             let mut first_graphics = None;
             let ended = loop {
@@ -15361,12 +15266,10 @@ mod tests {
             });
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
-            let machine = SessionStateMachine::new(
-                session_config_from(&outcome, session_capabilities),
-                outcome.activation.leftover.clone(),
-            )
-            .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut session = HandDriven::new(machine, outcome.stream);
+            let mut session = HandDriven::new(
+                session_machine(&outcome, session_capabilities),
+                outcome.stream,
+            );
             let mut inbox = outcome.activation.leftover;
 
             // Capture compressed rectangles straight off the wire, reassembling fragmented
@@ -15384,18 +15287,8 @@ mod tests {
                         frames.count(&frame);
                     }
                 };
-                while let Some(&first) = inbox.first() {
-                    let len = if justrdp_pdu::fastpath::is_fastpath(first) {
-                        justrdp_pdu::fastpath::frame_len(&inbox)
-                    } else {
-                        justrdp_pdu::tpkt::frame_len(&inbox)
-                    };
-                    let len = match len {
-                        Ok(n) if inbox.len() >= n => n,
-                        _ => break,
-                    };
-                    let frame: Vec<u8> = inbox.drain(..len).collect();
-                    if !justrdp_pdu::fastpath::is_fastpath(first) {
+                while let Some(frame) = take_frame(&mut inbox) {
+                    if !justrdp_pdu::fastpath::is_fastpath(frame[0]) {
                         continue;
                     }
                     for section in justrdp_pdu::fastpath::decode_updates(&frame).unwrap() {
@@ -15517,6 +15410,17 @@ mod tests {
             egfx: Default::default(),
             persistent_bitmaps: outcome.activation.persistent_bitmaps.clone(),
         }
+    }
+
+    fn session_machine(
+        outcome: &ConnectOutcome,
+        capabilities: Vec<justrdp_pdu::capability::CapabilitySet>,
+    ) -> SessionStateMachine {
+        SessionStateMachine::new(
+            session_config_from(outcome, capabilities),
+            outcome.activation.leftover.clone(),
+        )
+        .expect("a session machine starts from the connect outcome")
     }
 
     async fn run_until_desktop(
@@ -17249,9 +17153,7 @@ mod tests {
             input_tx
         }
 
-        pub(super) struct DeviceSession {
-            pub(super) device_channel: u16,
-            pub(super) clip_channel: u16,
+        pub(super) struct SessionParts {
             pub(super) desktop: (u16, u16),
             pub(super) machine: SessionStateMachine,
             pub(super) stream: SessionStream,
@@ -17260,6 +17162,33 @@ mod tests {
             pub(super) input_tx: tokio::sync::mpsc::Sender<Vec<InputEvent>>,
             pub(super) cancel: CancellationToken,
             pub(super) frames: Arc<Frames>,
+        }
+
+        pub(super) fn session_parts(
+            outcome: ConnectOutcome,
+            session_config: justrdp::SessionConfig,
+            queue: usize,
+        ) -> SessionParts {
+            let desktop = session_config.desktop_size;
+            let machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
+                .expect("the test desktop size is within MAX_DESKTOP_DIM");
+            let (commands_tx, commands) = tokio::sync::mpsc::channel(queue);
+            SessionParts {
+                desktop,
+                machine,
+                stream: outcome.stream,
+                input_tx: forward_input(&commands_tx),
+                commands_tx,
+                commands,
+                cancel: CancellationToken::new(),
+                frames: Arc::default(),
+            }
+        }
+
+        pub(super) struct DeviceSession {
+            pub(super) device_channel: u16,
+            pub(super) clip_channel: u16,
+            pub(super) parts: SessionParts,
         }
 
         pub(super) async fn connect_with_devices(
@@ -17285,21 +17214,10 @@ mod tests {
             );
             let mut session_config = session_config_from(&outcome, session_capabilities);
             session_config.dynamic_channels = dynamic_channels;
-            let desktop = session_config.desktop_size;
-            let machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(4096);
             DeviceSession {
                 device_channel,
                 clip_channel,
-                desktop,
-                machine,
-                stream: outcome.stream,
-                input_tx: forward_input(&commands_tx),
-                commands_tx,
-                commands,
-                cancel: CancellationToken::new(),
-                frames: Arc::default(),
+                parts: session_parts(outcome, session_config, 4096),
             }
         }
 
@@ -17879,25 +17797,25 @@ mod tests {
             if let Some(host) = &host {
                 session_config.dynamic_channels = vec![host.name().to_string()];
             }
-            let desktop = session_config.desktop_size;
+            let SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = session_parts(outcome, session_config, 64);
             let target = resize.as_ref().map(|(_, size)| *size);
             if let Some(target) = target {
                 assert_ne!(desktop, target, "the resize must change the size");
             }
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
             let clipboard = Arc::new(Mutex::new(Clipboard::new(DeviceNames::Pass)));
             let handshake_done = Arc::new(AtomicBool::new(false));
             let display_ready = Arc::new(AtomicBool::new(false));
             let resized = Arc::new(AtomicBool::new(false));
             let (texts_tx, mut texts) = tokio::sync::mpsc::unbounded_channel::<Option<String>>();
-
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, cancel, handshake_done, display_ready, resized) = (
@@ -23663,6 +23581,38 @@ mod tests {
         .await
     }
 
+    fn pack_clearcodec_replay(
+        dump: &std::path::Path,
+        name: &str,
+        mut note: impl FnMut(&[&str], &[u8]),
+    ) -> (u32, usize) {
+        let manifest = std::fs::read_to_string(dump.join("manifest.tsv")).unwrap_or_default();
+        let mut body = Vec::new();
+        let mut entries = 0u32;
+        for row in manifest.lines() {
+            let f: Vec<&str> = row.split('\t').collect();
+            let (Some(idx), Some(w), Some(h)) = (
+                f.first(),
+                f.get(1).and_then(|s| s.parse::<u16>().ok()),
+                f.get(2).and_then(|s| s.parse::<u16>().ok()),
+            ) else {
+                continue;
+            };
+            let bytes = std::fs::read(dump.join(format!("clear-{idx}.bin")))
+                .expect("a manifest row names a payload file");
+            note(&f, &bytes);
+            body.extend_from_slice(&w.to_le_bytes());
+            body.extend_from_slice(&h.to_le_bytes());
+            body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+            body.extend_from_slice(&bytes);
+            entries += 1;
+        }
+        let mut replay = entries.to_le_bytes().to_vec();
+        replay.extend_from_slice(&body);
+        std::fs::write(dump.join(name), &replay).unwrap_or_else(|e| panic!("write {name}: {e}"));
+        (entries, replay.len())
+    }
+
     /// Corpus-capture harness for the ClearCodec glyph cache: an EGFX session with
     /// `JUSTRDP_CLEAR_CAPTURE_DIR` set that opens Notepad from the Start menu and types three lines
     /// of text four times, so the server stores text glyphs and draws them again by index. Writes
@@ -23745,35 +23695,13 @@ mod tests {
                 panic!("{why} — the corpus this run would have written is not one to keep");
             }
 
-            let manifest = std::fs::read_to_string(dump.join("manifest.tsv")).unwrap_or_default();
-            let mut body = Vec::new();
-            let mut entries = 0u32;
             let (mut stores, mut hits) = (0usize, 0usize);
-            for row in manifest.lines() {
-                let f: Vec<&str> = row.split('\t').collect();
-                let (Some(idx), Some(w), Some(h)) = (
-                    f.first(),
-                    f.get(1).and_then(|s| s.parse::<u16>().ok()),
-                    f.get(2).and_then(|s| s.parse::<u16>().ok()),
-                ) else {
-                    continue;
-                };
-                let bytes = std::fs::read(dump.join(format!("clear-{idx}.bin")))
-                    .expect("a manifest row names a payload file");
-                match bytes.first() {
+            let (entries, _) =
+                pack_clearcodec_replay(&dump, "replay-text.bin", |_, bytes| match bytes.first() {
                     Some(flags) if flags & 0x02 != 0 => hits += 1,
                     Some(flags) if flags & 0x01 != 0 => stores += 1,
                     _ => {}
-                }
-                body.extend_from_slice(&w.to_le_bytes());
-                body.extend_from_slice(&h.to_le_bytes());
-                body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                body.extend_from_slice(&bytes);
-                entries += 1;
-            }
-            let mut replay = entries.to_le_bytes().to_vec();
-            replay.extend_from_slice(&body);
-            std::fs::write(dump.join("replay-text.bin"), &replay).expect("write replay-text.bin");
+                });
             eprintln!(
                 "ClearCodec text corpus: {entries} payloads, {stores} glyph stores, {hits} glyph \
                  hits -> {}",
@@ -23820,20 +23748,21 @@ mod tests {
             let session_capabilities = config.capabilities.clone();
             let outcome = vm.connect(config).await;
             let session_config = session_config_from(&outcome, session_capabilities);
-            let desktop = session_config.desktop_size;
-            let mut machine = SessionStateMachine::new(session_config, outcome.activation.leftover)
-                .expect("the test desktop size is within MAX_DESKTOP_DIM");
-            let mut stream = outcome.stream;
-
-            let (commands_tx, commands) = tokio::sync::mpsc::channel(64);
-            let cancel = CancellationToken::new();
-            let frames = Arc::new(vm::Frames::default());
+            let vm::SessionParts {
+                desktop,
+                mut machine,
+                mut stream,
+                commands_tx,
+                commands,
+                input_tx,
+                cancel,
+                frames,
+            } = vm::session_parts(outcome, session_config, 64);
             let size = Arc::new(AtomicU32::new(
                 u32::from(desktop.0) << 16 | u32::from(desktop.1),
             ));
             let display_ready = Arc::new(AtomicBool::new(false));
             let logged_on = Arc::new(AtomicBool::new(false));
-            let input_tx = vm::forward_input(&commands_tx);
 
             let driver = {
                 let (frames, size, cancel) = (frames.clone(), size.clone(), cancel.clone());
@@ -23944,38 +23873,18 @@ mod tests {
                 panic!("{why} — the corpus this run would have written is not one to keep");
             }
 
-            let manifest = std::fs::read_to_string(dump.join("manifest.tsv")).unwrap_or_default();
-            let mut body = Vec::new();
-            let mut entries = 0u32;
             let mut cache_resets = 0usize;
             let mut refused: std::collections::BTreeMap<String, usize> =
                 std::collections::BTreeMap::new();
-            for row in manifest.lines() {
-                let f: Vec<&str> = row.split('\t').collect();
-                let (Some(idx), Some(w), Some(h)) = (
-                    f.first(),
-                    f.get(1).and_then(|s| s.parse::<u16>().ok()),
-                    f.get(2).and_then(|s| s.parse::<u16>().ok()),
-                ) else {
-                    continue;
-                };
-                if let Some(msg) = f.get(4).and_then(|s| s.strip_prefix("err:")) {
-                    *refused.entry(msg.to_string()).or_default() += 1;
-                }
-                let bytes = std::fs::read(dump.join(format!("clear-{idx}.bin")))
-                    .expect("a manifest row names a payload file");
-                if bytes.first().is_some_and(|flags| flags & 0x04 != 0) {
-                    cache_resets += 1;
-                }
-                body.extend_from_slice(&w.to_le_bytes());
-                body.extend_from_slice(&h.to_le_bytes());
-                body.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-                body.extend_from_slice(&bytes);
-                entries += 1;
-            }
-            let mut replay = entries.to_le_bytes().to_vec();
-            replay.extend_from_slice(&body);
-            std::fs::write(dump.join("replay-reset.bin"), &replay).expect("write replay-reset.bin");
+            let (entries, replay_len) =
+                pack_clearcodec_replay(&dump, "replay-reset.bin", |row, bytes| {
+                    if let Some(msg) = row.get(4).and_then(|s| s.strip_prefix("err:")) {
+                        *refused.entry(msg.to_string()).or_default() += 1;
+                    }
+                    if bytes.first().is_some_and(|flags| flags & 0x04 != 0) {
+                        cache_resets += 1;
+                    }
+                });
 
             let events: Arc<Mutex<(usize, Vec<String>)>> = Arc::default();
             let events_in_logs = events.clone();
@@ -24020,8 +23929,7 @@ mod tests {
 
             eprintln!(
                 "ClearCodec reset corpus: {entries} payloads ({traced} traced), {cache_resets} with \
-                 FLAG_CACHE_RESET, {} bytes -> {}",
-                replay.len(),
+                 FLAG_CACHE_RESET, {replay_len} bytes -> {}",
                 dump.display()
             );
             for row in &rows {
