@@ -1044,12 +1044,14 @@ async fn connect_stages<W: ConnectWire>(
                     }
                     tracing::debug!(?selected, "starting TLS handshake");
                     let established = trust::tls_handshake(
-                        &options.trust,
+                        trust::ServerTrust {
+                            policy: &options.trust,
+                            provider: &options.crypto_provider,
+                            redirected_to: sign_in.target_certificate(),
+                        },
                         &server,
-                        &options.crypto_provider,
                         stream,
                         timeouts.stage,
-                        sign_in.target_certificate(),
                     )
                     .await
                     .map_err(tls_failure)?;

@@ -580,34 +580,28 @@ impl std::fmt::Display for NotTheRedirectedServer {
 
 impl std::error::Error for NotTheRedirectedServer {}
 
+#[derive(Clone, Copy)]
+pub(crate) struct ServerTrust<'a> {
+    pub(crate) policy: &'a TrustPolicy,
+    pub(crate) provider: &'a Arc<rustls::crypto::CryptoProvider>,
+    pub(crate) redirected_to: Option<&'a [u8]>,
+}
+
 pub(crate) async fn tls_handshake<IO: AsyncRead + AsyncWrite + Unpin>(
-    trust: &TrustPolicy,
+    trust: ServerTrust<'_>,
     server: &ServerAddr,
-    provider: &Arc<rustls::crypto::CryptoProvider>,
     stream: IO,
     stage: Duration,
-    redirected_to: Option<&[u8]>,
 ) -> Result<TlsStream<IO>, TlsFailure> {
-    let platform = || rustls_platform_verifier::Verifier::new(provider.clone());
-    handshake_then_judge(
-        trust,
-        server,
-        provider,
-        stream,
-        stage,
-        redirected_to,
-        platform,
-    )
-    .await
+    let platform = || rustls_platform_verifier::Verifier::new(trust.provider.clone());
+    handshake_then_judge(trust, server, stream, stage, platform).await
 }
 
 async fn handshake_then_judge<IO, V>(
-    trust: &TrustPolicy,
+    trust: ServerTrust<'_>,
     server: &ServerAddr,
-    provider: &Arc<rustls::crypto::CryptoProvider>,
     stream: IO,
     stage: Duration,
-    redirected_to: Option<&[u8]>,
     platform: impl FnOnce() -> Result<V, rustls::Error>,
 ) -> Result<TlsStream<IO>, TlsFailure>
 where
@@ -615,8 +609,7 @@ where
     V: ServerCertVerifier + 'static,
 {
     let building = |e| TlsFailure::Handshake(format!("building the TLS configuration: {e}"));
-    let (config, recorded) =
-        verified_config(trust, &server.host, provider, redirected_to).map_err(building)?;
+    let (config, recorded) = verified_config(trust, &server.host).map_err(building)?;
     let judge = match recorded {
         Some(recorded) => Some((platform().map_err(building)?, recorded)),
         None => None,
@@ -646,7 +639,7 @@ where
         .await
         .map_err(|_| TlsFailure::Timeout)??;
     if let Some((presented, verdict)) = judged {
-        apply_verdict(trust, server, presented, verdict).await?;
+        apply_verdict(trust.policy, server, presented, verdict).await?;
     }
     Ok(tls)
 }
@@ -669,40 +662,51 @@ pub(crate) fn client_config(
     host: &str,
     provider: &Arc<rustls::crypto::CryptoProvider>,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    Ok(verified_config(trust, host, provider, None)?.0)
+    let trust = ServerTrust {
+        policy: trust,
+        provider,
+        redirected_to: None,
+    };
+    Ok(verified_config(trust, host)?.0)
 }
 
 fn verified_config(
-    trust: &TrustPolicy,
+    trust: ServerTrust<'_>,
     host: &str,
-    provider: &Arc<rustls::crypto::CryptoProvider>,
-    redirected_to: Option<&[u8]>,
 ) -> Result<(rustls::ClientConfig, Option<PresentedSlot>), rustls::Error> {
-    let signatures = HandshakeSignatures(provider.clone());
+    let ServerTrust {
+        policy,
+        provider,
+        redirected_to,
+    } = trust;
     let mut recorded = None;
-    let verifier: Arc<dyn ServerCertVerifier> = match trust {
+    let verifier: Arc<dyn ServerCertVerifier> = match policy {
         TrustPolicy::Chain | TrustPolicy::Decider(_) => {
             let presented = PresentedSlot::default();
             recorded = Some(presented.clone());
-            Arc::new(RecordingVerifier {
-                signatures,
-                presented,
+            Arc::new(SignatureCheckingVerifier {
+                provider: provider.clone(),
+                judge: RecordingVerifier { presented },
             })
         }
-        TrustPolicy::Tofu(store) => Arc::new(TofuVerifier {
-            signatures,
-            store: store.clone(),
-            host: host.to_string(),
+        TrustPolicy::Tofu(store) => Arc::new(SignatureCheckingVerifier {
+            provider: provider.clone(),
+            judge: TofuVerifier {
+                store: store.clone(),
+                host: host.to_string(),
+            },
         }),
         TrustPolicy::DangerAcceptAny => Arc::new(AcceptAnyServerCert {
             provider: provider.clone(),
         }),
     };
     let verifier = match redirected_to {
-        Some(certificate) => Arc::new(RedirectedServerVerifier {
-            signatures: HandshakeSignatures(provider.clone()),
-            certificate: certificate.to_vec(),
-            then: verifier,
+        Some(certificate) => Arc::new(SignatureCheckingVerifier {
+            provider: provider.clone(),
+            judge: RedirectedServerVerifier {
+                certificate: certificate.to_vec(),
+                then: verifier,
+            },
         }),
         None => verifier,
     };
@@ -714,17 +718,37 @@ fn verified_config(
     Ok((config, recorded))
 }
 
-#[derive(Debug)]
-struct RecordingVerifier {
-    signatures: HandshakeSignatures,
-    presented: PresentedSlot,
+trait CertificateJudge: std::fmt::Debug + Send + Sync {
+    fn judge(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error>;
 }
 
 #[derive(Debug)]
-struct HandshakeSignatures(Arc<rustls::crypto::CryptoProvider>);
+struct SignatureCheckingVerifier<J> {
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    judge: J,
+}
 
-impl HandshakeSignatures {
-    fn tls12(
+impl<J: CertificateJudge> ServerCertVerifier for SignatureCheckingVerifier<J> {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        self.judge
+            .judge(end_entity, intermediates, server_name, ocsp_response, now)
+    }
+
+    fn verify_tls12_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
@@ -734,11 +758,11 @@ impl HandshakeSignatures {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
-    fn tls13(
+    fn verify_tls13_signature(
         &self,
         message: &[u8],
         cert: &CertificateDer<'_>,
@@ -748,17 +772,24 @@ impl HandshakeSignatures {
             message,
             cert,
             dss,
-            &self.0.signature_verification_algorithms,
+            &self.provider.signature_verification_algorithms,
         )
     }
 
-    fn schemes(&self) -> Vec<SignatureScheme> {
-        self.0.signature_verification_algorithms.supported_schemes()
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
     }
 }
 
-impl ServerCertVerifier for RecordingVerifier {
-    fn verify_server_cert(
+#[derive(Debug)]
+struct RecordingVerifier {
+    presented: PresentedSlot,
+}
+
+impl CertificateJudge for RecordingVerifier {
+    fn judge(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
@@ -776,40 +807,17 @@ impl ServerCertVerifier for RecordingVerifier {
         });
         Ok(ServerCertVerified::assertion())
     }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls12(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls13(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.signatures.schemes()
-    }
 }
 
 /// `[MS-RDPBCGR]` 5.4.5.3.1: the target's certificate has to be the one the redirection names.
 #[derive(Debug)]
 struct RedirectedServerVerifier {
-    signatures: HandshakeSignatures,
     certificate: Vec<u8>,
     then: Arc<dyn ServerCertVerifier>,
 }
 
-impl ServerCertVerifier for RedirectedServerVerifier {
-    fn verify_server_cert(
+impl CertificateJudge for RedirectedServerVerifier {
+    fn judge(
         &self,
         end_entity: &CertificateDer<'_>,
         intermediates: &[CertificateDer<'_>],
@@ -826,45 +834,20 @@ impl ServerCertVerifier for RedirectedServerVerifier {
         self.then
             .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
     }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls12(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls13(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.signatures.schemes()
-    }
 }
 
-/// The TOFU `ServerCertVerifier`: compares the presented certificate's `subjectPublicKey`
-/// against the per-host pin, storing it on first use. Unlike [`AcceptAnyServerCert`], handshake
-/// signatures are **really** verified — the pin is only meaningful if the peer proves possession
-/// of the pinned key.
+/// The TOFU [`CertificateJudge`]: compares the presented certificate's `subjectPublicKey`
+/// against the per-host pin, storing it on first use.
 #[derive(Debug)]
 struct TofuVerifier {
-    signatures: HandshakeSignatures,
     store: Arc<dyn PinStore>,
     /// `ServerAddr::host` — the pin-store key (kept verbatim rather than re-derived from the
     /// rustls `ServerName`, so the store key always matches what the caller wrote).
     host: String,
 }
 
-impl ServerCertVerifier for TofuVerifier {
-    fn verify_server_cert(
+impl CertificateJudge for TofuVerifier {
+    fn judge(
         &self,
         end_entity: &CertificateDer<'_>,
         _intermediates: &[CertificateDer<'_>],
@@ -874,28 +857,6 @@ impl ServerCertVerifier for TofuVerifier {
     ) -> Result<ServerCertVerified, rustls::Error> {
         check_pin(self.store.as_ref(), &self.host, end_entity.as_ref())?;
         Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls12(message, cert, dss)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        self.signatures.tls13(message, cert, dss)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.signatures.schemes()
     }
 }
 
@@ -1023,12 +984,14 @@ mod tests {
             let recorder = Arc::new(Recorder::default());
             let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
             handshake_then_judge(
-                &TrustPolicy::Decider(recorder.clone()),
+                ServerTrust {
+                    policy: &TrustPolicy::Decider(recorder.clone()),
+                    provider: &provider,
+                    redirected_to: None,
+                },
                 &ServerAddr::new("localhost", addr.port()),
-                &provider,
                 stream,
                 Duration::from_secs(5),
-                None,
                 || Ok(chain),
             )
             .await
@@ -1386,12 +1349,14 @@ mod tests {
     ) -> Result<(), TlsFailure> {
         let stream = tokio::net::TcpStream::connect(addr).await.unwrap();
         handshake_then_judge(
-            policy,
+            ServerTrust {
+                policy,
+                provider: &default_crypto_provider(),
+                redirected_to: None,
+            },
             &ServerAddr::new("localhost", addr.port()),
-            &default_crypto_provider(),
             stream,
             stage,
-            None,
             || Ok(verifier),
         )
         .await

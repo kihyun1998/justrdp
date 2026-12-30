@@ -145,7 +145,7 @@ pub(crate) mod tests {
         blocks: gcc::ClientGccBlocks,
     }
 
-    async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
+    pub(crate) async fn read_frame(stream: &mut (impl AsyncRead + Unpin)) -> Vec<u8> {
         let mut frame = vec![0u8; 4];
         stream.read_exact(&mut frame).await.unwrap();
         frame.resize(tpkt::frame_len(&frame).unwrap(), 0);
@@ -526,10 +526,14 @@ pub(crate) mod tests {
         (host.to_string(), port.parse().expect("a port number"))
     }
 
+    pub(crate) fn redirector_log() -> impl Fn() -> String {
+        let log = std::env::var("JUSTRDP_REDIRECTOR_LOG").expect("set JUSTRDP_REDIRECTOR_LOG");
+        move || std::fs::read_to_string(&log).expect("JUSTRDP_REDIRECTOR_LOG is target.log")
+    }
+
     async fn freerdp_redirects_to_its_second_server(config: ConnectConfig) {
         let (host, port) = redirector();
-        let log = std::env::var("JUSTRDP_REDIRECTOR_LOG").expect("set JUSTRDP_REDIRECTOR_LOG");
-        let lines = || std::fs::read_to_string(&log).expect("JUSTRDP_REDIRECTOR_LOG is target.log");
+        let lines = redirector_log();
         let own = credentials("rdptest", Some("WORKGROUP"));
 
         for in_session in [false, true] {

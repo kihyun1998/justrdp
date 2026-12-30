@@ -33,7 +33,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::gateway_auth::{self, Account, Exchange, GatewaySignIn, GatewaySignInError, Received};
 use crate::gateway_http::{self, RequestAuth, RequestKind, UpgradeError};
-use crate::trust::{TlsFailure, tls_handshake};
+use crate::trust::{ServerTrust, TlsFailure, tls_handshake};
 use crate::two_connections::{self, BodyDecoder, ChunkError, TwoConnections};
 use crate::websocket::{
     self, Control, FrameDecoder, FrameError, OPCODE_BINARY, OPCODE_CLOSE, OPCODE_PONG,
@@ -1418,12 +1418,14 @@ where
     T: AsyncRead + AsyncWrite + Unpin,
 {
     let io = tls_handshake(
-        &options.trust,
+        ServerTrust {
+            policy: &options.trust,
+            provider: &options.crypto_provider,
+            redirected_to: None,
+        },
         gateway,
-        &options.crypto_provider,
         transport,
         options.timeouts.stage,
-        None,
     )
     .await
     .map_err(|failure| GatewayFailure {
@@ -3846,12 +3848,14 @@ pub(crate) mod tests {
             (gateway, target)
         });
         let tls = tls_handshake(
-            &TrustPolicy::DangerAcceptAny,
+            ServerTrust {
+                policy: &TrustPolicy::DangerAcceptAny,
+                provider: &crate::trust::default_crypto_provider(),
+                redirected_to: None,
+            },
             &ServerAddr::new("localhost", 3389),
-            &crate::trust::default_crypto_provider(),
             stream,
             TIMEOUT,
-            None,
         )
         .await
         .map_err(|_| "the target's TLS handshake failed")

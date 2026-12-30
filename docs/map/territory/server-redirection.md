@@ -198,7 +198,7 @@ What the implementation settled:
 - `justrdp-tokio/src/rdstls.rs` — `redirected_rdstls`, `RdstlsSignIn`, `RdstlsUnavailable`, `SignIn`,
   `freerdp_signs_a_redirected_client_in_with_rdstls`,
   `gnome_remote_login_is_followed_from_the_first_connection_to_the_desktop`
-- `justrdp-tokio/src/trust.rs` — `RedirectedServerVerifier`, `NotTheRedirectedServer`
+- `justrdp-tokio/src/trust.rs` — `RedirectedServerVerifier`, `SignatureCheckingVerifier`, `NotTheRedirectedServer`
 - `justrdp-tokio/src/lib.rs` — `ConnectFailure`, `SessionEvent`, `dial_address`,
   `a_redirection_to_the_real_vm_paints_its_desktop`,
   `a_redirection_through_a_real_rd_gateway_reaches_the_target_server`

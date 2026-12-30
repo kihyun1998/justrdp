@@ -3,11 +3,11 @@
 //! panicking, so partial frames surface as the sans-IO "wait for more bytes" signal. Little-endian
 //! is the default (RDP's wire default); big-endian variants carry the `_be` suffix.
 //!
-//! Read-side only for now, apart from the fixed-width UTF-16 writer beside its reader;
+//! Read-side only for now, apart from the string and counted-bytes writers beside the readers;
 //! `WriteCursor` and the object-safe `Encode`/`Decode` traits arrive when an encoding path
 //! needs them.
 
-use crate::error::{DecodeError, EncodeError};
+use crate::error::{DecodeError, EncodeError, u16_length};
 use zeroize::Zeroizing;
 
 /// A cursor reading forward through `buf`, tagging underflow errors with `context`.
@@ -196,6 +196,16 @@ pub(crate) fn put_utf16_nul(
     let len = out.len() - start;
     out.extend_from_slice(&[0, 0]);
     Ok(len)
+}
+
+pub(crate) fn put_counted(
+    out: &mut Vec<u8>,
+    field: &'static str,
+    bytes: &[u8],
+) -> Result<(), EncodeError> {
+    out.extend_from_slice(&u16_length(field, bytes.len())?.to_le_bytes());
+    out.extend_from_slice(bytes);
+    Ok(())
 }
 
 pub(crate) fn put_ansi_fixed(

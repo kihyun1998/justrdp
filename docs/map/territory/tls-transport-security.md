@@ -63,7 +63,8 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
 
 - **`Decider` hands the decision to the host, after the handshake** (#682, ADR-0005's 2026-12-11
   amendment). The handshake verifies the server's signatures with the provider through
-  `HandshakeSignatures`, the piece `TofuVerifier` shares, since the host's decision means something
+  `SignatureCheckingVerifier`, which stands around the certificate judgement of every policy but
+  `DangerAcceptAny`, since the host's decision, like a TOFU pin, means something
   only if the peer holds the leaf's key. The platform verifier, `Chain`'s own, then reaches its
   verdict on `ServerAddr::host` (next bullet).
   `tls_handshake`, the one place
@@ -80,13 +81,13 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   installed on the machine.
 - **Under RDSTLS the certificate has to be the redirection's first** (#821). `verified_config` puts
   `RedirectedServerVerifier` in front of the policy's own verifier: it refuses any other leaf inside the handshake, before
-  a pin is stored or the host is asked, and checks the handshake signature under every policy, `DangerAcceptAny`
-  included. Why is in [Server redirection](server-redirection.md).
+  a pin is stored or the host is asked. A `SignatureCheckingVerifier` of its own checks the handshake signature under
+  every policy, `DangerAcceptAny` included: the policy's verifier is asked about the certificate alone. Why is in [Server redirection](server-redirection.md).
 - **The platform verifier is asked after the handshake, on a thread of its own** (#802, ADR-0005's
   amendment). Its call is synchronous and on Windows may wait for a CRL or OCSP server, so inside
   rustls's verifier it held the thread that polls the connect. For `Chain` and `Decider`,
-  `verified_config` installs `RecordingVerifier`, which verifies the handshake signatures, accepts
-  any certificate and records a `Presented` (chain, stapled OCSP response, time) in the slot
+  `verified_config` installs `RecordingVerifier` in a `SignatureCheckingVerifier`, which verifies the handshake signatures;
+  `RecordingVerifier` accepts any certificate and records a `Presented` (chain, stapled OCSP response, time) in the slot
   returned beside the config. **A handshake completed on a config that came with a slot has not
   judged the certificate**: `handshake_then_judge` does, through `platform_verdict` and
   `apply_verdict`, the verdict under the same `timeout(stage, …)` as the handshake. A verifier that
@@ -116,7 +117,7 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   and `GatewayOptions::crypto_provider`, both defaulting to the aws-lc-rs provider above. The
   adapter takes it verbatim: the `ClientConfig` is built on it, and every `TrustPolicy` offers its
   signature schemes. `Tofu` and `Decider` verify the server's handshake signature with it, and so
-  does `Chain`, through the same `HandshakeSignatures`.
+  does `Chain`, through the same `SignatureCheckingVerifier`.
   `Chain`'s certificate-chain validation, though, is the operating system's on Windows, Apple
   platforms and Android, not the provider's; only rustls-platform-verifier 0.7.1's backend for
   platforms without a native verifier (`verification/others.rs`, Linux among them) validates the
@@ -222,7 +223,9 @@ the extraction of the server's `subjectPublicKey`, which is not a TLS concern at
   `pin_fingerprint`, `verified_config` (the config each policy asks for; `client_config` is its
   test-only wrapper), `TrustDecider` and what it is handed, `tls_handshake` (the
   handshake of the target and of the gateway, then the verdict and the decider, in
-  `handshake_then_judge`), `RedirectedServerVerifier`, `RecordingVerifier`, `evaluate_tls_chain` (the policy on another stack's
+  `handshake_then_judge`), `ServerTrust` (the policy, the provider and the redirection's certificate a handshake
+  takes), `SignatureCheckingVerifier`, `CertificateJudge` and its `RedirectedServerVerifier`, `RecordingVerifier` and
+  `TofuVerifier`, `evaluate_tls_chain` (the policy on another stack's
   chain), `platform_verdict`, `chain_verdict`, `apply_verdict`, `check_pin`
 - `justrdp-tokio/src/os_credssp.rs` (Windows only) — `OsCredSspStream::handshake_tls`, the
   Schannel handshake inside the OS `CREDSSP` package, and `Handles::remote_chain`

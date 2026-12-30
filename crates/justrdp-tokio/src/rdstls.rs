@@ -179,7 +179,7 @@ mod tests {
     use super::*;
     use crate::freed_blocks::freed_holding;
     use crate::redirection_packet::utf16;
-    use crate::server_redirection::tests::redirector;
+    use crate::server_redirection::tests::{accept_any, read_frame, redirector, redirector_log};
     use crate::tests::{
         clear_wire, colour_count, confirm_frame, dump_ppm, open_tunnel, relay_gateway,
         server_config, session_active_script, session_config_from, test_config,
@@ -273,10 +273,7 @@ mod tests {
         let served = tokio::spawn(async move {
             let mut seen = Seen::default();
             let (mut socket, _) = listener.accept().await.unwrap();
-            let mut frame = vec![0; 4];
-            socket.read_exact(&mut frame).await.unwrap();
-            frame.resize(tpkt::frame_len(&frame).unwrap(), 0);
-            socket.read_exact(&mut frame[4..]).await.unwrap();
+            let frame = read_frame(&mut socket).await;
             seen.negotiation = frame[frame.len() - 8..].to_vec();
             let confirm = confirm_frame([0x02, 0x00, 0x08, 0x00, 0x04, 0x00, 0x00, 0x00]);
             socket.write_all(&confirm).await.unwrap();
@@ -336,10 +333,7 @@ mod tests {
             config(),
             sign_in,
             |_| {},
-            ConnectOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..ConnectOptions::default()
-            },
+            accept_any(),
         )
         .await
     }
@@ -595,12 +589,7 @@ mod tests {
     #[ignore = "requires tests/fixtures/freerdp_redirector and JUSTRDP_REDIRECTOR"]
     async fn freerdp_signs_a_redirected_client_in_with_rdstls() {
         let (host, port) = redirector();
-        let log = std::env::var("JUSTRDP_REDIRECTOR_LOG").expect("set JUSTRDP_REDIRECTOR_LOG");
-        let lines = || std::fs::read_to_string(&log).expect("JUSTRDP_REDIRECTOR_LOG is target.log");
-        let accept_any = || ConnectOptions {
-            trust: TrustPolicy::DangerAcceptAny,
-            ..ConnectOptions::default()
-        };
+        let lines = redirector_log();
         let redirected_by = async |port| {
             let first = ConnectConfig {
                 requested: SecurityProtocol::SSL,
@@ -756,11 +745,10 @@ mod tests {
         let mut painted = Vec::new();
         loop {
             let hop = chain.followed();
-            let mut options = ConnectOptions {
-                trust: TrustPolicy::DangerAcceptAny,
-                ..ConnectOptions::default()
+            let options = ConnectOptions {
+                dial_address: Some(dial),
+                ..accept_any()
             };
-            options.dial_address = Some(dial);
             let server = ServerAddr::new(host.clone(), 3389);
             let outcome = connect_with_options(server, config.clone(), sign_in, |_| {}, options)
                 .await

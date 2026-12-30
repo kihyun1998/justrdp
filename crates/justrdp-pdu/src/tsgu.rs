@@ -5,7 +5,7 @@
 //! [`Packet::decode`] reads one packet from the front of a buffer and [`Packet::encode`] writes
 //! one. Extended auth (2.2.10.7) decodes as [`Packet::Other`] with its body unparsed.
 
-use crate::cursor::{ReadCursor, put_utf16_nul, utf16_string};
+use crate::cursor::{ReadCursor, put_counted, put_utf16_nul, utf16_string};
 use crate::error::{DecodeError, EncodeError};
 use zeroize::Zeroizing;
 
@@ -524,7 +524,7 @@ impl<'a> Packet<'a> {
                     body.extend_from_slice(&context.to_le_bytes());
                 }
                 if let Some(cookie) = &p.paa_cookie {
-                    put_blob(body, "PAACookie", cookie.as_bytes())?;
+                    put_counted(body, "PAACookie", cookie.as_bytes())?;
                 }
             }
             Packet::TunnelResponse(p) => {
@@ -553,10 +553,10 @@ impl<'a> Packet<'a> {
                 }
                 if let Some(soh) = &p.soh_request {
                     body.extend_from_slice(&soh.nonce);
-                    put_blob(body, "serverCert", soh.server_cert.as_bytes())?;
+                    put_counted(body, "serverCert", soh.server_cert.as_bytes())?;
                 }
                 if let Some(msg) = &p.consent_msg {
-                    put_blob(body, "consentMsg", msg.as_bytes())?;
+                    put_counted(body, "consentMsg", msg.as_bytes())?;
                 }
             }
             Packet::TunnelAuth(p) => {
@@ -566,9 +566,9 @@ impl<'a> Packet<'a> {
                     0
                 };
                 put_u16(body, fields);
-                put_blob(body, "clientName", p.client_name.as_bytes())?;
+                put_counted(body, "clientName", p.client_name.as_bytes())?;
                 if let Some(soh) = &p.statement_of_health {
-                    put_blob(body, "statementOfHealth", soh)?;
+                    put_counted(body, "statementOfHealth", soh)?;
                 }
             }
             Packet::TunnelAuthResponse(p) => {
@@ -592,7 +592,7 @@ impl<'a> Packet<'a> {
                     put_u32(body, timeout);
                 }
                 if let Some(soh) = &p.soh_response {
-                    put_blob(body, "SoHResponse", soh)?;
+                    put_counted(body, "SoHResponse", soh)?;
                 }
             }
             Packet::ChannelCreate(p) => {
@@ -601,10 +601,10 @@ impl<'a> Packet<'a> {
                 put_u16(body, p.port);
                 put_u16(body, p.protocol);
                 for name in &p.resources {
-                    put_blob(body, "pResource", name.as_bytes())?;
+                    put_counted(body, "pResource", name.as_bytes())?;
                 }
                 for name in &p.alt_resources {
-                    put_blob(body, "pAltResources", name.as_bytes())?;
+                    put_counted(body, "pAltResources", name.as_bytes())?;
                 }
             }
             Packet::ChannelResponse(p) => {
@@ -628,11 +628,11 @@ impl<'a> Packet<'a> {
                     put_u16(body, port);
                 }
                 if let Some(cookie) = &p.authn_cookie {
-                    put_blob(body, "authnCookie", cookie)?;
+                    put_counted(body, "authnCookie", cookie)?;
                 }
             }
-            Packet::Data(data) => put_blob(body, "data", data)?,
-            Packet::ServiceMessage(message) => put_blob(body, "message", message.as_bytes())?,
+            Packet::Data(data) => put_counted(body, "data", data)?,
+            Packet::ServiceMessage(message) => put_counted(body, "message", message.as_bytes())?,
             Packet::ReauthMessage {
                 reauth_tunnel_context,
             } => body.extend_from_slice(&reauth_tunnel_context.to_le_bytes()),
@@ -896,13 +896,6 @@ fn put_u16(out: &mut Vec<u8>, v: u16) {
 
 fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
-}
-
-/// Write `bytes` behind its `u16` length.
-fn put_blob(out: &mut Vec<u8>, field: &'static str, bytes: &[u8]) -> Result<(), EncodeError> {
-    put_u16(out, crate::error::u16_length(field, bytes.len())?);
-    out.extend_from_slice(bytes);
-    Ok(())
 }
 
 fn count_u8(field: &'static str, count: usize) -> Result<u8, EncodeError> {

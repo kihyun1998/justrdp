@@ -2,7 +2,7 @@
 //! target with a password it cannot read. They follow the TLS handshake in place of CredSSP, with no
 //! TPKT header and no length: each of the server's two has one size.
 
-use crate::cursor::{ReadCursor, put_utf16_nul};
+use crate::cursor::{ReadCursor, put_counted, put_utf16_nul};
 use crate::error::u16_length;
 use crate::{DecodeError, EncodeError};
 use zeroize::Zeroizing;
@@ -29,12 +29,6 @@ fn put_header(out: &mut Vec<u8>, pdu_type: u16) {
     for field in [VERSION_1, pdu_type, FIRST_DATA_TYPE] {
         out.extend_from_slice(&field.to_le_bytes());
     }
-}
-
-fn put_bytes(out: &mut Vec<u8>, field: &'static str, bytes: &[u8]) -> Result<(), EncodeError> {
-    out.extend_from_slice(&u16_length(field, bytes.len())?.to_le_bytes());
-    out.extend_from_slice(bytes);
-    Ok(())
 }
 
 fn put_string(out: &mut Vec<u8>, field: &'static str, text: &str) -> Result<(), EncodeError> {
@@ -104,10 +98,10 @@ impl PasswordRequest<'_> {
             + self.password.len();
         let mut out = Zeroizing::new(Vec::with_capacity(len));
         put_header(&mut out, TYPE_AUTHENTICATION_REQUEST);
-        put_bytes(&mut out, "RedirectionGuid", self.redirection_guid)?;
+        put_counted(&mut out, "RedirectionGuid", self.redirection_guid)?;
         put_string(&mut out, "UserName", self.user_name)?;
         put_string(&mut out, "Domain", self.domain)?;
-        put_bytes(&mut out, "Password", self.password)?;
+        put_counted(&mut out, "Password", self.password)?;
         Ok(out)
     }
 }
